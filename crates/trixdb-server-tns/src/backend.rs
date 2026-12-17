@@ -1,5 +1,4 @@
 #[allow(unused_imports)]
-use trixdb_sql::EngineAuthExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 

@@ -32,12 +32,6 @@ pub fn materialized_view_missing(schema: &str, object: &str) -> DbError {
 }
 
 // Oracle-only DDL rules.
-pub fn set_unused_primary_key_column() -> DbError {
-    ora(
-        12988,
-        "cannot set unused column that is part of primary key",
-    )
-}
 pub fn package_without_specification(package: &str) -> DbError {
     ora(4067, format!("package {package} has no specification"))
 }
@@ -47,12 +41,6 @@ pub fn trigger_type_for_object(on_view: bool) -> DbError {
     } else {
         ora(25000, "INSTEAD OF triggers may only be defined on views")
     }
-}
-pub fn cascade_required(user: &str) -> DbError {
-    ora(
-        1922,
-        format!("CASCADE must be specified to drop user {user}"),
-    )
 }
 pub fn statistics_unavailable(schema: &str, name: &str) -> DbError {
     ora(
@@ -72,12 +60,6 @@ pub fn application_error_out_of_range(code: i64) -> DbError {
     ora(
         21000,
         format!("error number argument to raise_application_error of {code} is out of range"),
-    )
-}
-pub fn buffer_overflow(limit: usize) -> DbError {
-    ora(
-        20000,
-        format!("ORU-10027: buffer overflow, limit of {limit} bytes"),
     )
 }
 pub fn metadata_object_not_found(kind: &str, schema: &str, name: &str) -> DbError {

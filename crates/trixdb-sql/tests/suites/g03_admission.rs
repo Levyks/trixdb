@@ -2295,4 +2295,4 @@ mod recorded {
 }
 
 
-use trixdb_sql::{EngineAuthExt as _, EngineExt as _};
+use trixdb_sql::EngineExt as _;

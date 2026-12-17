@@ -1,45 +1,16 @@
 //! Oracle PL/SQL: the parser and interpreter of anonymous blocks and stored
 //! program units, which run against
-//! a [`PlsqlHost`], which supplies SQL execution, `DBMS_OUTPUT` and
+//! a [`ProceduralHost`], which supplies SQL execution, `DBMS_OUTPUT` and
 //! statistics. Constructs outside the implemented grammar fail with an error;
 //! nothing is silently skipped. Catalog, data and
 //! cursors are reached only through the host.
 
-use std::any::Any;
-use std::collections::VecDeque;
-
-use trixdb_core::{ColumnMeta, DbError, Row};
-pub use trixdb_compiler_port::HostCursor;
-
-/// A cursor over rows already read, for a host without streaming cursors.
-#[derive(Debug)]
-pub struct MaterializedCursor {
-    schema: Vec<ColumnMeta>,
-    rows: VecDeque<Row>,
-}
-
-impl MaterializedCursor {
-    pub fn new(schema: Vec<ColumnMeta>, rows: Vec<Row>) -> Self {
-        Self {
-            schema,
-            rows: rows.into(),
-        }
-    }
-}
-
-impl HostCursor for MaterializedCursor {
-    fn schema(&self) -> &[ColumnMeta] {
-        &self.schema
-    }
-
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        Ok(self.rows.pop_front())
-    }
-
-    fn into_any(self: Box<Self>) -> Box<dyn Any> {
-        self
-    }
-}
+pub use trixdb_compiler_port::procedure::{
+    MaterializedCursor, OutputBuffer, ProceduralHost, StoredCode, UnitIdentity,
+};
+pub use trixdb_compiler_port::{
+    HostCursor, PlsqlOutBind, TriggerEvent, TriggerHeader, TriggerTiming, VarValue,
+};
 
 fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte == b'#'
@@ -59,100 +30,13 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
-/// The text of the `RETURN type` clause of a stored function's `CREATE` text.
 pub use staged::{
     CompiledTrigger, call_function_with_host, compile_package_body, compile_subprogram,
     compile_trigger, parse_trigger, run_compiled_trigger, run_trigger,
     stored_return_type, unit_invoker_rights, validate_package_body, with_definition_cause,
 };
 
-/// Who owns a stored program unit and whose rights it runs with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnitIdentity {
-    /// The schema that owns the unit.
-    pub owner: String,
-    /// The unit's name: the procedure or function, or the package.
-    pub name: String,
-    /// Persisted creation language/schema/settings (G13.A/B).
-    pub creation: trixdb_catalog::CreationContext,
-    /// Persisted rights policy (`AUTHID`); triggers are always definer rights.
-    pub rights: trixdb_catalog::RightsPolicy,
-    /// Principal id of the owner at creation; zero when it had none.
-    pub owner_id: u64,
-}
-
-impl UnitIdentity {
-    /// `AUTHID CURRENT_USER`: the unit runs with its caller's rights instead
-    /// of its owner's.
-    pub fn invoker_rights(&self) -> bool {
-        self.rights == trixdb_catalog::RightsPolicy::CurrentUser
-    }
-}
-
-/// Source a call name resolves to.
-#[derive(Debug, Clone)]
-pub enum StoredCode {
-    /// The `CREATE` text of a standalone procedure or function.
-    Sub {
-        source: String,
-        unit: UnitIdentity,
-        /// The catalog record, which keeps the compiled form.
-        definition: std::sync::Arc<trixdb_catalog::ProgramUnitDef>,
-    },
-    /// The `CREATE PACKAGE BODY` text of the package the call names a member
-    /// of, with the qualifier a sibling call is prefixed by.
-    Package {
-        qualifier: String,
-        source: String,
-        unit: UnitIdentity,
-        definition: std::sync::Arc<trixdb_catalog::ProgramUnitDef>,
-    },
-}
-
-impl StoredCode {
-    /// The program unit the code belongs to.
-    pub fn unit(&self) -> &UnitIdentity {
-        match self {
-            Self::Sub { unit, .. } | Self::Package { unit, .. } => unit,
-        }
-    }
-}
-
-/// When a trigger fires relative to its triggering statement or row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriggerTiming {
-    Before,
-    After,
-    InsteadOf,
-}
-
-/// The data-change event a trigger fires on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriggerEvent {
-    Insert,
-    Update,
-    Delete,
-}
-
-/// A parsed `CREATE TRIGGER`.
-#[derive(Debug, Clone)]
-pub struct TriggerHeader {
-    pub timing: TriggerTiming,
-    /// Each event with the `UPDATE OF` columns that restrict it (empty: any).
-    pub events: Vec<(TriggerEvent, Vec<String>)>,
-    /// The `ON` object name parts.
-    pub table: Vec<String>,
-    pub old_alias: String,
-    pub new_alias: String,
-    pub for_each_row: bool,
-    pub when: Option<String>,
-    /// The `DECLARE`/`BEGIN` block that runs.
-    pub body: String,
-}
-
-pub use trixdb_compiler_port::{PlsqlOutBind, VarValue};
-
-pub use staged::{DbmsOutputBuffer, PlsqlHost, execute_block_with_host, try_dbms_metadata_get_ddl};
+pub use staged::{execute_block_with_host, try_dbms_metadata_get_ddl};
 
 mod staged {
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -166,7 +50,7 @@ mod staged {
     use trixdb_core::{ColumnMeta, DbError, Decimal, Row, Value};
 
     use super::{
-        HostCursor, MaterializedCursor, PlsqlOutBind, TriggerEvent, TriggerHeader, TriggerTiming,
+        HostCursor, PlsqlOutBind, ProceduralHost, TriggerEvent, TriggerHeader, TriggerTiming,
         VarValue, is_word_byte, utf8_len,
     };
 
@@ -174,239 +58,10 @@ mod staged {
     // Public Host Trait & DBMS_OUTPUT Buffer
     // ------------------------------------------------------------------------
 
-    /// Buffered line output for Oracle's `DBMS_OUTPUT` package.
-    ///
-    /// Buffering starts enabled by default (unlimited capacity unless
-    /// `enable(Some(limit))` is called) so blocks calling
-    /// `DBMS_OUTPUT.PUT_LINE(...)` without a prior `DBMS_OUTPUT.ENABLE` work
-    /// out of the box, while `DBMS_OUTPUT.DISABLE` clears and disables it.
-    #[derive(Debug, Clone)]
-    pub struct DbmsOutputBuffer {
-        enabled: bool,
-        max_bytes: Option<usize>,
-        lines: VecDeque<String>,
-        current_line: String,
-        total_bytes: usize,
-    }
-
-    impl Default for DbmsOutputBuffer {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
-    impl DbmsOutputBuffer {
-        pub fn new() -> Self {
-            Self {
-                enabled: true,
-                max_bytes: None,
-                lines: VecDeque::new(),
-                current_line: String::new(),
-                total_bytes: 0,
-            }
-        }
-
-        pub fn enable(&mut self, buffer_size: Option<usize>) {
-            self.enabled = true;
-            self.max_bytes = buffer_size;
-        }
-
-        pub fn disable(&mut self) {
-            self.enabled = false;
-            self.clear();
-        }
-
-        pub fn is_enabled(&self) -> bool {
-            self.enabled
-        }
-
-        pub fn is_empty(&self) -> bool {
-            self.lines.is_empty() && self.current_line.is_empty()
-        }
-
-        pub fn clear(&mut self) {
-            self.lines.clear();
-            self.current_line.clear();
-            self.total_bytes = 0;
-        }
-
-        pub fn put(&mut self, text: &str) {
-            let _ = self.try_put(text);
-        }
-
-        pub fn new_line(&mut self) {
-            let _ = self.try_new_line();
-        }
-
-        /// Append what a nested execution wrote, under this buffer's limits.
-        pub fn absorb(&mut self, nested: DbmsOutputBuffer) {
-            for line in &nested.lines {
-                self.put_line(line);
-            }
-            if !nested.current_line.is_empty() {
-                self.put(&nested.current_line);
-            }
-        }
-
-        pub fn put_line(&mut self, text: &str) {
-            let _ = self.try_put_line(text);
-        }
-
-        pub fn try_put(&mut self, text: &str) -> Result<(), DbError> {
-            if !self.enabled {
-                return Ok(());
-            }
-            self.check_capacity(text.len())?;
-            self.current_line.push_str(text);
-            self.total_bytes += text.len();
-            Ok(())
-        }
-
-        pub fn try_new_line(&mut self) -> Result<(), DbError> {
-            if !self.enabled {
-                return Ok(());
-            }
-            let line = std::mem::take(&mut self.current_line);
-            self.lines.push_back(line);
-            Ok(())
-        }
-
-        pub fn try_put_line(&mut self, text: &str) -> Result<(), DbError> {
-            if !self.enabled {
-                return Ok(());
-            }
-            self.try_put(text)?;
-            self.try_new_line()
-        }
-
-        fn check_capacity(&self, add_bytes: usize) -> Result<(), DbError> {
-            if let Some(limit) = self.max_bytes
-                && self.total_bytes + add_bytes > limit
-            {
-                return Err(crate::raise::buffer_overflow(limit));
-            }
-            Ok(())
-        }
-
-        /// Pop one line in `DBMS_OUTPUT.GET_LINE` style: `(Some(line), 0)`
-        /// when a line is available, or `(None, 1)` when empty.
-        pub fn get_line(&mut self) -> (Option<String>, i32) {
-            match self.lines.pop_front() {
-                Some(line) => {
-                    self.total_bytes = self.total_bytes.saturating_sub(line.len());
-                    (Some(line), 0)
-                }
-                None => (None, 1),
-            }
-        }
-
-        /// Pop up to `max_lines` buffered lines in `DBMS_OUTPUT.GET_LINES`
-        /// style.
-        pub fn get_lines(&mut self, max_lines: usize) -> Vec<String> {
-            let count = max_lines.min(self.lines.len());
-            let mut out = Vec::with_capacity(count);
-            for _ in 0..count {
-                if let Some(line) = self.lines.pop_front() {
-                    self.total_bytes = self.total_bytes.saturating_sub(line.len());
-                    out.push(line);
-                }
-            }
-            out
-        }
-
-        /// Snapshot of currently buffered complete lines without draining.
-        pub fn lines(&self) -> Vec<String> {
-            self.lines.iter().cloned().collect()
-        }
-    }
-
-    /// Host execution bridge required by [`execute_block_with_host`].
-    pub trait PlsqlHost {
-        fn query_rows(
-            &mut self,
-            sql: &str,
-            binds: &[Value],
-        ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError>;
-
-        fn execute_sql(&mut self, sql: &str, binds: &[Value]) -> Result<u64, DbError>;
-
-        /// Run DML that has a `RETURNING` clause and return one row per row
-        /// written, as stored after triggers.
-        fn execute_returning(&mut self, _sql: &str, _binds: &[Value]) -> Result<Vec<Row>, DbError> {
-            Err(DbError::Unsupported("RETURNING ... INTO".into()))
-        }
-
-        fn dbms_output(&mut self) -> &mut DbmsOutputBuffer;
-
-        /// Whether the language this host runs statements in numbers its
-        /// placeholders (`:n`); otherwise each `?` reads the next value.
-        fn numbered_binds(&self) -> bool;
-
-        /// Called before every statement so a client break stops the block.
-        fn check_cancel(&mut self) -> Result<(), DbError> {
-            Ok(())
-        }
-
-        /// `DBMS_STATS.GATHER_TABLE_STATS`.
-        fn gather_table_stats(&mut self, _schema: &str, _table: &str) -> Result<(), DbError> {
-            Err(DbError::Unsupported("statistics gathering".into()))
-        }
-
-        fn schema_name(&self) -> &str;
-
-        /// Make `package` the package bare function names in SQL resolve
-        /// against; returns the previous one.
-        fn enter_package(&mut self, _package: Option<String>) -> Option<String> {
-            None
-        }
-
-        /// The `CREATE` text of the stored procedure or function `name` names,
-        /// or `None` when there is none.
-        fn stored_subprogram(&mut self, _name: &str) -> Result<Option<super::StoredCode>, DbError> {
-            Ok(None)
-        }
-
-        /// A stored subprogram of `unit` is about to run. The host checks that
-        /// the running rights may execute it and switches to the rights it
-        /// runs with (its owner's, or the caller's under `AUTHID
-        /// CURRENT_USER`). Every successful call is paired with one
-        /// [`PlsqlHost::leave_routine`].
-        fn enter_routine(&mut self, _unit: &super::UnitIdentity) -> Result<(), DbError> {
-            Ok(())
-        }
-
-        /// The subprogram entered last has finished, however it ended.
-        fn leave_routine(&mut self) {}
-
-        /// The unhandled failure left this stored definition, innermost first.
-        fn note_origin(&mut self, _frame: trixdb_core::DefinitionFrame) {}
-
-        /// A handler caught the failure: the frames noted for it are stale.
-        fn clear_origin(&mut self) {}
-
-        /// The qualified table name and defining query of a materialized view.
-        fn materialized_view(&mut self, _name: &str) -> Result<(String, String), DbError> {
-            Err(DbError::Unsupported("materialized views".into()))
-        }
-
-        /// Open a cursor for `OPEN <rc> FOR <query>`. Defaults to materializing
-        /// via [`PlsqlHost::query_rows`] and wrapping in a
-        /// [`MaterializedCursor`]; real sessions may override to return a
-        /// streaming cursor.
-        fn open_cursor(
-            &mut self,
-            sql: &str,
-            binds: &[Value],
-        ) -> Result<Box<dyn HostCursor>, DbError> {
-            let (schema, rows) = self.query_rows(sql, binds)?;
-            Ok(Box::new(MaterializedCursor::new(schema, rows)))
-        }
-    }
-
     /// Reconstruct Oracle DDL for `TABLE`, `VIEW`, or `SEQUENCE` using
     /// dictionary views queried through `host` (supports `DBMS_METADATA.GET_DDL`).
     pub fn try_dbms_metadata_get_ddl(
-        host: &mut dyn PlsqlHost,
+        host: &mut dyn ProceduralHost,
         object_type: &str,
         name: &str,
         schema: Option<&str>,
@@ -3642,10 +3297,10 @@ mod staged {
     // Public Entry Point
     // ------------------------------------------------------------------------
 
-    /// Execute an anonymous PL/SQL block against a [`PlsqlHost`], returning
+    /// Execute an anonymous PL/SQL block against a [`ProceduralHost`], returning
     /// any assigned `:N` out-binds in assignment order.
     pub fn execute_block_with_host(
-        host: &mut dyn PlsqlHost,
+        host: &mut dyn ProceduralHost,
         sql: &str,
         binds: &[Value],
     ) -> Result<Vec<PlsqlOutBind>, DbError> {
@@ -3926,7 +3581,7 @@ mod staged {
     /// row images as `(COLUMN, value)` pairs; the possibly modified `new`
     /// image comes back.
     pub fn run_compiled_trigger(
-        host: &mut dyn PlsqlHost,
+        host: &mut dyn ProceduralHost,
         compiled: &CompiledTrigger,
         event: TriggerEvent,
         old: Option<Vec<(String, Value)>>,
@@ -4033,7 +3688,7 @@ mod staged {
     /// Run a trigger body. `old` and `new` are the row images as
     /// `(COLUMN, value)` pairs; the possibly modified `new` image comes back.
     pub fn run_trigger(
-        host: &mut dyn PlsqlHost,
+        host: &mut dyn ProceduralHost,
         header: &TriggerHeader,
         event: TriggerEvent,
         old: Option<Vec<(String, Value)>>,
@@ -4202,7 +3857,7 @@ mod staged {
     }
 
     pub fn call_function_with_host(
-        host: &mut dyn PlsqlHost,
+        host: &mut dyn ProceduralHost,
         name: &str,
         args: Vec<Value>,
     ) -> Result<Value, DbError> {
@@ -4259,7 +3914,7 @@ mod staged {
     // ------------------------------------------------------------------------
 
     struct PlsqlRuntime<'a> {
-        host: &'a mut dyn PlsqlHost,
+        host: &'a mut dyn ProceduralHost,
         binds: &'a [Value],
         scopes: Vec<ScopeFrame>,
         out_binds: Vec<PlsqlOutBind>,
@@ -5722,11 +5377,11 @@ mod staged {
                     } else {
                         Some(20_000)
                     };
-                    self.host.dbms_output().enable(size);
+                    self.host.output().enable(size);
                     Ok(())
                 }
                 "DBMS_OUTPUT.DISABLE" => {
-                    self.host.dbms_output().disable();
+                    self.host.output().disable();
                     Ok(())
                 }
                 "DBMS_OUTPUT.PUT" => {
@@ -5738,7 +5393,7 @@ mod staged {
                     let v = self.eval_expr(&arg.expr)?;
                     if let Some(text) = value_to_output_string(&v) {
                         self.host
-                            .dbms_output()
+                            .output()
                             .try_put(&text)
                             .map_err(sql_runtime_err)?;
                     }
@@ -5753,14 +5408,14 @@ mod staged {
                     let v = self.eval_expr(&arg.expr)?;
                     let text = value_to_output_string(&v).unwrap_or_default();
                     self.host
-                        .dbms_output()
+                        .output()
                         .try_put_line(&text)
                         .map_err(sql_runtime_err)?;
                     Ok(())
                 }
                 "DBMS_OUTPUT.NEW_LINE" => {
                     self.host
-                        .dbms_output()
+                        .output()
                         .try_new_line()
                         .map_err(sql_runtime_err)?;
                     Ok(())
@@ -5778,7 +5433,7 @@ mod staged {
                     })?;
                     let line_target = expr_to_target(&line_arg.expr)?;
                     let status_target = expr_to_target(&status_arg.expr)?;
-                    let (line_opt, status) = self.host.dbms_output().get_line();
+                    let (line_opt, status) = self.host.output().get_line();
                     let line_val = match line_opt {
                         Some(s) => Value::Varchar(s),
                         None => Value::Null,
@@ -5800,7 +5455,7 @@ mod staged {
                     })?;
                     let num_val = self.eval_expr(&num_arg.expr)?;
                     let max_lines = value_to_plsql_i64(&num_val)?.max(0) as usize;
-                    let fetched = self.host.dbms_output().get_lines(max_lines);
+                    let fetched = self.host.output().get_lines(max_lines);
                     let num_target = expr_to_target(&num_arg.expr)?;
                     self.assign_target_value(&num_target, Value::Int64(fetched.len() as i64))?;
                     if let Ok(lines_target) = expr_to_target(&_lines_arg.expr) {
@@ -5851,7 +5506,16 @@ mod staged {
                         let (table, query) = self
                             .host
                             .materialized_view(name)
-                            .map_err(ExecSignal::CompileErr)?;
+                            .map_err(|error| {
+                                ExecSignal::CompileErr(match error {
+                                    DbError::DropTargetMissing { name, .. } => {
+                                        let (schema, object) =
+                                            name.split_once('.').unwrap_or(("", &name));
+                                        crate::raise::materialized_view_missing(schema, object)
+                                    }
+                                    other => other,
+                                })
+                            })?;
                         self.host
                             .execute_sql(&format!("DELETE FROM {table}"), &[])
                             .map_err(ExecSignal::CompileErr)?;
@@ -7550,7 +7214,7 @@ mod staged {
 
         struct MockHost {
             schema: String,
-            output: DbmsOutputBuffer,
+            output: OutputBuffer,
             people: Vec<(i64, String, i64)>,
             log: Vec<String>,
             executed_sql: Vec<(String, Vec<Value>)>,
@@ -7560,7 +7224,7 @@ mod staged {
             fn new() -> Self {
                 Self {
                     schema: "CORPUS".into(),
-                    output: DbmsOutputBuffer::new(),
+                    output: OutputBuffer::new(),
                     people: vec![
                         (1, "Ada".into(), 1),
                         (2, "Grace".into(), 1),
@@ -7573,7 +7237,7 @@ mod staged {
             }
         }
 
-        impl PlsqlHost for MockHost {
+        impl ProceduralHost for MockHost {
             fn numbered_binds(&self) -> bool {
                 true
             }
@@ -7717,7 +7381,7 @@ mod staged {
                 Ok(1)
             }
 
-            fn dbms_output(&mut self) -> &mut DbmsOutputBuffer {
+            fn output(&mut self) -> &mut OutputBuffer {
                 &mut self.output
             }
 
@@ -7984,7 +7648,7 @@ mod staged {
             assert!(matches!(out[3].value, VarValue::Scalar(Value::Int64(11))));
             assert!(matches!(&out[4].value, VarValue::Scalar(Value::Varchar(s)) if s == "bcd"));
             assert!(matches!(out[5].value, VarValue::Scalar(Value::Int64(8))));
-            assert_eq!(host.dbms_output().lines(), vec!["world".to_string()]);
+            assert_eq!(host.output().lines(), vec!["world".to_string()]);
         }
 
         #[test]

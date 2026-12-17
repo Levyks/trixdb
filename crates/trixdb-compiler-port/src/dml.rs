@@ -14,6 +14,7 @@ use trixdb_storage::{FrozenReadView, Storage, Transaction};
 
 use crate::bind::{BindInputs, BindLayout};
 use crate::bind_config::BindConfig;
+use crate::query::QueryContext;
 use crate::scope::DefinitionNotes;
 use crate::trigger::{TriggerEvent, TriggerTiming};
 
@@ -242,7 +243,7 @@ impl SourceQuery {
 /// Request to open a subquery evaluator bound to one statement's read view.
 pub struct DmlEvaluatorRequest<'a> {
     pub frozen: &'a Arc<FrozenReadView>,
-    pub catalog: &'a CatalogState,
+    pub catalog_pin: &'a Arc<CatalogState>,
     pub storage: Option<&'a Storage>,
     pub config: &'a dyn BindConfig,
     pub binds: &'a [Value],
@@ -312,109 +313,161 @@ pub trait DmlSubqueryHost {
     fn plan_rights(&self) -> Arc<dyn PlanRights>;
 }
 
-/// Frontend lowering port for one parsed UPDATE.
-pub trait UpdatePlanSource {
-    fn validate(&self, config: &dyn BindConfig) -> Result<bool, DbError>;
+/// What one lowering binds against, and what it learned about the result.
+pub struct LowerContext<'a> {
+    pub catalog: &'a CatalogState,
+    pub config: &'a dyn BindConfig,
+    pub inputs: BindInputs<'a>,
+    /// Leave binds and session values as slots instead of reading them, so the
+    /// result can serve later executions.
+    pub deferred: bool,
+    reusable: std::cell::Cell<bool>,
+}
 
-    fn lower(
-        &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
+impl<'a> LowerContext<'a> {
+    pub fn new(
+        catalog: &'a CatalogState,
+        config: &'a dyn BindConfig,
+        inputs: BindInputs<'a>,
         deferred: bool,
-    ) -> Result<(BoundWritePlan, bool), DbError>;
+    ) -> Self {
+        Self {
+            catalog,
+            config,
+            inputs,
+            deferred,
+            reusable: std::cell::Cell::new(deferred),
+        }
+    }
+
+    /// The result holds a value of this execution that no slot stands for.
+    pub fn depends_on_values(&self) {
+        self.reusable.set(false);
+    }
+
+    pub fn is_reusable(&self) -> bool {
+        self.reusable.get()
+    }
+}
+
+/// Frontend lowering port for one parsed UPDATE.
+pub trait UpdatePlanSource: Send + Sync {
+    fn returning_requested(&self) -> bool;
+
+    fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError>;
 }
 
 /// Frontend lowering port for one parsed DELETE.
-pub trait DeletePlanSource {
-    fn validate(&self, config: &dyn BindConfig) -> Result<bool, DbError>;
+pub trait DeletePlanSource: Send + Sync {
+    fn returning_requested(&self) -> bool;
 
-    fn lower(
-        &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
-        deferred: bool,
-    ) -> Result<(BoundWritePlan, bool), DbError>;
+    fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError>;
 }
 
 /// Frontend lowering port for one parsed INSERT.
-pub trait InsertPlanSource {
+pub trait InsertPlanSource: Send + Sync {
     fn returning_requested(&self) -> bool;
 
-    fn lower_target(
-        &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-    ) -> Result<BoundInsertTarget, DbError>;
+    fn lower_target(&self, context: &LowerContext<'_>) -> Result<BoundInsertTarget, DbError>;
 
     fn lower_inputs(
         &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
+        context: &LowerContext<'_>,
         width: usize,
     ) -> Result<BoundInsertInputs, DbError>;
 
     fn lower_upsert(
         &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
+        context: &LowerContext<'_>,
         table: &TableDef,
     ) -> Result<Option<BoundUpsert>, DbError>;
 
     fn lower_returning(
         &self,
+        context: &LowerContext<'_>,
         table: &TableDef,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
     ) -> Result<Option<BoundReturning>, DbError>;
 }
 
-/// Frontend lowering port for one parsed MERGE.
-pub trait MergePlanSource {
-    fn validate(&self) -> Result<bool, DbError>;
+/// Frontend lowering port for one parsed MERGE. `qualifier` is the name the
+/// target's columns are read through.
+pub trait MergePlanSource: Send + Sync {
+    fn returning_requested(&self) -> bool;
 
-    fn lower_target(
-        &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-    ) -> Result<BoundTable, DbError>;
+    fn lower_target(&self, context: &LowerContext<'_>) -> Result<BoundTable, DbError>;
 
     fn lower_returning(
         &self,
+        context: &LowerContext<'_>,
         table: &TableDef,
-        target_scope: &Scope,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
+        qualifier: &str,
     ) -> Result<Option<BoundReturning>, DbError>;
 
-    fn lower_source(&self, config: &dyn BindConfig) -> Result<BoundMergeSource, DbError>;
+    fn lower_source(&self, context: &LowerContext<'_>) -> Result<BoundMergeSource, DbError>;
 
     fn lower_body(
         &self,
-        catalog: &CatalogState,
+        context: &LowerContext<'_>,
         table: &TableDef,
-        target_scope: &Scope,
+        qualifier: &str,
         source_scope: &Scope,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
     ) -> Result<BoundMergeBody, DbError>;
 }
 
 /// Frontend lowering port for one parsed Oracle multitable INSERT.
-pub trait InsertAllPlanSource {
-    fn effective_layout<'a>(&'a self, fallback: &'a BindLayout) -> &'a BindLayout;
-
+pub trait InsertAllPlanSource: Send + Sync {
     fn source_query(&self) -> &SourceQuery;
 
     fn lower_plan(
         &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-        binds: &[Value],
-        layout: &BindLayout,
+        context: &LowerContext<'_>,
         source_scope: &Scope,
     ) -> Result<BoundInsertAllLowered, DbError>;
+}
+
+/// One row an `INSTEAD OF` trigger decides about, in view column order.
+#[derive(Debug, Clone)]
+pub struct ViewRow {
+    pub old: Option<Vec<Value>>,
+    pub new: Option<Vec<Value>>,
+}
+
+/// The rows a write names in a view it cannot write itself. They are read once,
+/// before the first trigger runs.
+pub trait ViewRowSource: Send + Sync {
+    fn rows(&self, ctx: &QueryContext<'_>) -> Result<Vec<ViewRow>, DbError>;
+}
+
+/// A write to a view that its `INSTEAD OF` triggers carry out.
+#[derive(Clone)]
+pub struct ViewWrite {
+    pub schema: String,
+    pub name: String,
+    pub event: TriggerEvent,
+    pub source: Arc<dyn ViewRowSource>,
+}
+
+/// A lowered write. The frontend keeps the bound expressions behind its plan
+/// source; the engine owns every effect.
+#[derive(Clone)]
+pub enum Mutation {
+    Insert(Arc<dyn InsertPlanSource>),
+    Update(Arc<dyn UpdatePlanSource>),
+    Delete(Arc<dyn DeletePlanSource>),
+    Merge(Arc<dyn MergePlanSource>),
+    InsertAll(Arc<dyn InsertAllPlanSource>),
+    View(ViewWrite),
+}
+
+impl std::fmt::Debug for Mutation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Insert(_) => "Insert",
+            Self::Update(_) => "Update",
+            Self::Delete(_) => "Delete",
+            Self::Merge(_) => "Merge",
+            Self::InsertAll(_) => "InsertAll",
+            Self::View(_) => "View",
+        })
+    }
 }

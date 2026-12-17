@@ -193,33 +193,6 @@ fn persist_sequence_command(
 }
 
 
-/// A mutation lowered to compiler-port plan sources. The engine owns
-/// dispatch and the frontend supplies expression and relation lowering.
-pub enum MutationCommand<'a> {
-    Insert(&'a dyn trixdb_compiler_port::dml::InsertPlanSource),
-    Update(&'a dyn trixdb_compiler_port::dml::UpdatePlanSource),
-    Delete(&'a dyn trixdb_compiler_port::dml::DeletePlanSource),
-    Merge(&'a dyn trixdb_compiler_port::dml::MergePlanSource),
-}
-
-pub fn execute_mutation(
-    txn: &mut Transaction,
-    env: &crate::dml::WriteEnv<'_>,
-    config: &dyn trixdb_compiler_port::BindConfig,
-    inputs: trixdb_compiler_port::BindInputs<'_>,
-    command: MutationCommand<'_>,
-    cache: &dyn crate::dml::DmlWriteProgramSlot,
-    sequences: &mut trixdb_executor::seqproj::SequenceCurrval,
-) -> Result<(u32, crate::dml::DmlCounts), DbError> {
-    use crate::dml::{delete_tracked, insert_tracked, merge_tracked, update_tracked};
-    match command {
-        MutationCommand::Insert(source) => insert_tracked(txn, env, config, inputs, source, sequences),
-        MutationCommand::Update(source) => update_tracked(txn, env, config, inputs, source, cache, sequences),
-        MutationCommand::Delete(source) => delete_tracked(txn, env, config, inputs, source, cache),
-        MutationCommand::Merge(source) => merge_tracked(txn, env, config, inputs, source, sequences),
-    }
-}
-
 pub fn execute_rename_tables(
     txn: &mut Transaction,
     catalog: &CatalogState,

@@ -8,17 +8,20 @@ use sqlparser::tokenizer::Token;
 use trixdb_core::DbError;
 use trixdb_frontend_support::bind::{BindLayout, scan_statement};
 
+#[derive(Debug, Clone)]
 pub struct MultiTableIntoAst {
     pub table: ObjectName,
     pub columns: Vec<ObjectName>,
     pub values: Option<Vec<Expr>>,
 }
 
+#[derive(Debug, Clone)]
 pub struct MultiTableWhenAst {
     pub condition: Expr,
     pub into_clauses: Vec<MultiTableIntoAst>,
 }
 
+#[derive(Debug, Clone)]
 pub enum MultiTableInsertAst {
     Unconditional {
         into_clauses: Vec<MultiTableIntoAst>,
@@ -186,17 +189,14 @@ pub fn parse(sql: &str) -> Result<Option<(MultiTableInsertAst, BindLayout)>, DbE
 }
 
 /// The tables a multitable insert writes and the relations it reads.
-pub fn objects(sql: &str) -> Result<(Vec<ObjectName>, Vec<ObjectName>), DbError> {
-    let Some((ast, _)) = parse(sql)? else {
-        return Ok((Vec::new(), Vec::new()));
-    };
+pub fn objects(ast: &MultiTableInsertAst) -> (Vec<ObjectName>, Vec<ObjectName>) {
     let mut targets = Vec::new();
     let mut sources = Vec::new();
     let mut read = |name: &ObjectName| {
         sources.push(name.clone());
         std::ops::ControlFlow::<()>::Continue(())
     };
-    match &ast {
+    match ast {
         MultiTableInsertAst::Unconditional {
             into_clauses,
             source,
@@ -218,5 +218,5 @@ pub fn objects(sql: &str) -> Result<(Vec<ObjectName>, Vec<ObjectName>), DbError>
             let _ = sqlparser::ast::visit_relations(source, &mut read);
         }
     }
-    Ok((targets, sources))
+    (targets, sources)
 }

@@ -45,6 +45,24 @@ pub struct TriggerHeader {
     pub body: String,
 }
 
+impl TriggerHeader {
+    /// The table or view the trigger is declared on; an unqualified name is in
+    /// the schema the trigger was created in.
+    pub fn target(&self, creation_schema: &str) -> Option<(String, String)> {
+        match self.table.as_slice() {
+            [name] => Some((creation_schema.to_string(), name.clone())),
+            [schema, name] => Some((schema.clone(), name.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether the trigger replaces `event` on a view.
+    pub fn replaces(&self, event: TriggerEvent) -> bool {
+        self.timing == TriggerTiming::InsteadOf
+            && self.events.iter().any(|(wanted, _)| *wanted == event)
+    }
+}
+
 /// A trigger body compiled from its stored definition. The opaque program is
 /// executed by the profile driver that created it; engine trigger dispatch
 /// reads only the parser-independent header metadata.

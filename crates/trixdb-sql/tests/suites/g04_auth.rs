@@ -862,4 +862,4 @@ fn uncertain_commit_fences_the_session_and_reopen_recovers_the_durable_row() {
 }
 
 
-use trixdb_sql::{EngineAuthExt as _, EngineExt as _};
+use trixdb_sql::EngineExt as _;

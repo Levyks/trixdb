@@ -10,14 +10,14 @@
 use std::borrow::Cow;
 use std::ops::ControlFlow;
 
-use crate::plsql::{StoredCode, UnitIdentity};
+use crate::plsql::StoredCode;
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, SelectItem,
     SetExpr, Value as AstValue, VisitMut, VisitorMut, visit_expressions,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
-use trixdb_catalog::{CatalogState, ProgramUnitKind};
+use trixdb_catalog::CatalogState;
 use trixdb_core::{DbError, Dialect};
 
 /// Alias of the first projection item of a lowered routine call; it carries
@@ -224,58 +224,7 @@ pub fn split_marker(query: &Query) -> Option<(String, Query)> {
     Some((name.clone(), args))
 }
 
-/// What the call name `name` refers to, resolved the way Oracle does: a
-/// standalone unit, else a package member (`PACKAGE.MEMBER` in the current
-/// schema, or `SCHEMA.PACKAGE.MEMBER`).
-pub fn resolve_callable(
-    catalog: &CatalogState,
-    current_schema: &str,
-    name: &str,
-) -> Option<StoredCode> {
-    let identity = |unit: &trixdb_catalog::ProgramUnitDef| UnitIdentity {
-        owner: unit.schema.clone(),
-        name: unit.name.clone(),
-        creation: unit.creation.clone(),
-        rights: unit.rights,
-        owner_id: unit.owner_id,
-    };
-    let standalone = |schema: &str, object: &str| {
-        [ProgramUnitKind::Procedure, ProgramUnitKind::Function]
-            .into_iter()
-            .find_map(|kind| catalog.program_unit(schema, kind, object))
-            .map(|unit| StoredCode::Sub {
-                source: unit.source.clone(),
-                unit: identity(&unit),
-                definition: unit,
-            })
-    };
-    let package = |schema: &str, package: &str, qualifier: String| {
-        catalog
-            .program_unit(schema, ProgramUnitKind::PackageBody, package)
-            .map(|body| {
-                // AUTHID sits on the package specification.
-                let spec = catalog.program_unit(schema, ProgramUnitKind::PackageSpec, package);
-                let mut unit = identity(&body);
-                if let Some(spec) = spec {
-                    unit.rights = spec.rights;
-                }
-                StoredCode::Package {
-                    qualifier,
-                    source: body.source.clone(),
-                    unit,
-                    definition: body,
-                }
-            })
-    };
-    let parts: Vec<&str> = name.split('.').collect();
-    match parts.as_slice() {
-        [object] => standalone(current_schema, object),
-        [first, second] => standalone(first, second)
-            .or_else(|| package(current_schema, first, (*first).to_string())),
-        [schema, pkg, _] => package(schema, pkg, format!("{schema}.{pkg}")),
-        _ => None,
-    }
-}
+pub use trixdb_compiler_port::procedure::resolve_callable;
 
 /// The unit of the callable `name` when it is a function.
 fn is_function(code: &StoredCode, name: &str) -> bool {

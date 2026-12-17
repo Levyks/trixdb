@@ -292,6 +292,12 @@ impl TransactionManager {
         Ok(())
     }
 
+    pub fn has_savepoint(&self, name: &str) -> bool {
+        self.stat_savepoints
+            .iter()
+            .any(|(known, _)| known.eq_ignore_ascii_case(name))
+    }
+
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
         self.txn_scope.rollback_to_savepoint(name)?;
         let result = self

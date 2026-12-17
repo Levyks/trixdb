@@ -199,6 +199,9 @@ pub enum DbError {
     /// A column is named twice in one target list.
     #[error("duplicate INSERT column {0}")]
     DuplicateColumn(String),
+    /// A stored program wrote more buffered output than it enabled room for.
+    #[error("program output exceeds its limit of {limit} bytes")]
+    OutputBufferOverflow { limit: usize },
     /// A DROP named an object that does not exist. Distinct from
     /// [`DbError::TableNotFound`], which a read or write raises. `IF EXISTS`
     /// never reaches this condition: the DDL layer treats the statement as a
@@ -443,6 +446,10 @@ pub enum Rule {
     ModifyTypeNeedsEmptyColumn,
     ConstraintNullValues,
     RenameAcrossSchemas,
+    /// `SET UNUSED` names a primary key column.
+    UnusedPrimaryKeyColumn,
+    /// Dropping a user that still owns objects.
+    DropUserNeedsCascade(String),
     SysConnectByPathArguments,
     SysConnectByPathSeparator,
     SelectNotGrouped,
@@ -557,6 +564,12 @@ impl std::fmt::Display for Rule {
             }
             Self::RenameAcrossSchemas => {
                 f.write_str("ALTER TABLE RENAME may not specify a different schema")
+            }
+            Self::UnusedPrimaryKeyColumn => {
+                f.write_str("cannot set unused column that is part of primary key")
+            }
+            Self::DropUserNeedsCascade(user) => {
+                write!(f, "CASCADE must be specified to drop user {user}")
             }
             Self::DuplicateWithName => f.write_str("duplicate name in WITH clause"),
             Self::RecursiveCycle => {

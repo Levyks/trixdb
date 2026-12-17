@@ -1,7 +1,10 @@
 //! INSERT, UPDATE, and DELETE execution.
 
 use trixdb_core::{ColumnMeta, DbError, NotNullColumn, Row, Value};
-use trixdb_compiler_port::{BindConfig, CatalogScope, Compiler, DefinitionNotes};
+use trixdb_compiler_port::frame::Frame;
+use trixdb_compiler_port::{
+    BindConfig, BindInputs, ColumnDefault, Compiler, DefinitionNotes,
+};
 use trixdb_storage::FrozenReadView;
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
@@ -10,6 +13,10 @@ use crate::catalog::{
     ColumnDef, DefinitionKey, DeleteRule, IdentityGeneration, TableDef, allocate_table_rowids,
 };
 use crate::rowstore::find_or_create_partition;
+use crate::write_program::{
+    CompiledInsert, CompiledInsertAll, CompiledMerge, CompiledWrite, InsertAllBody, InsertAllPlan,
+    InsertAllTarget, Lowering, MergeBody, MergeClause, fill_cells,
+};
 use trixdb_compiler_port::{TriggerEvent, TriggerTiming};
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
 use trixdb_executor::{
@@ -17,70 +24,9 @@ use trixdb_executor::{
     remove_visible_row as delete_row_and_indexes,
 };
 pub use trixdb_compiler_port::dml::*;
-use trixdb_compiler_port::dml::BoundMergeClause as LoweredMergeClause;
 use trixdb_ir::access::AccessPath;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
-use trixdb_ir::{Scope, ScopeColumn};
-use trixdb_planner::access::AccessTemplate;
 use trixdb_rowstore::values::{coerce_column, localize};
-
-/// What compiling one UPDATE or DELETE produces before the engine caches it.
-pub struct CompiledWriteProgram {
-    pub target: CompiledTarget,
-    pub captures: Option<std::sync::Arc<dyn DmlSubqueryPlan>>,
-    pub exprs: WriteExprs,
-    /// How candidate rows are read, decided with the program from the
-    /// predicate's subquery-free conjuncts.
-    pub access: AccessTemplate,
-}
-
-/// The candidate read of one execution. It narrows the rows visited; the whole
-/// predicate is still evaluated on each.
-pub struct CandidateAccess {
-    pub path: AccessPath,
-    pub partition_bounds: Vec<(trixdb_ir::CompareOp, i64)>,
-}
-
-/// A resolved compiled write program as the executor sees it.
-pub trait DmlWriteProgram: Send + Sync {
-    fn target(&self) -> &CompiledTarget;
-    fn has_subqueries(&self) -> bool;
-
-    /// The compiled access with this execution's keys.
-    fn access(
-        &self,
-        filled: Option<&BoundExpr>,
-        binds: &[Value],
-        config: &dyn BindConfig,
-        slots: &trixdb_ir::RuntimeSlotFrame,
-    ) -> Result<CandidateAccess, DbError>;
-
-    /// The expressions with this execution's parameters and session values.
-    fn instantiate<'a>(
-        &'a self,
-        binds: &[Value],
-        config: &dyn BindConfig,
-        slots: &trixdb_ir::RuntimeSlotFrame,
-    ) -> Result<std::borrow::Cow<'a, WriteExprs>, DbError>;
-
-    /// Open the generation-cached subquery evaluator of this compiled program.
-    fn open_subquery_eval<'a>(
-        &self,
-        probe_txn: &Transaction,
-        request: DmlEvaluatorRequest<'a>,
-    ) -> Result<Option<Box<dyn DmlSubqueryEval + 'a>>, DbError>;
-}
-
-/// Cache port the engine's statement slot implements for UPDATE/DELETE.
-pub trait DmlWriteProgramSlot {
-    fn resolve(
-        &self,
-        engine_id: u64,
-        catalog: &crate::catalog::CatalogState,
-        config: &dyn BindConfig,
-        compile: &mut dyn FnMut(bool) -> Result<(CompiledWriteProgram, bool), DbError>,
-    ) -> Result<std::sync::Arc<dyn DmlWriteProgram>, DbError>;
-}
 
 /// Distinguishes how an INSERT input cell was supplied (Q2.1). The states
 /// matter even when the evaluated value is NULL: only omitted columns and the
@@ -99,6 +45,8 @@ pub enum InputCell {
 pub struct WriteEnv<'a> {
     pub storage: &'a Storage,
     pub catalog: &'a crate::catalog::CatalogState,
+    /// The same cut, for operators that outlive the borrow.
+    pub catalog_pin: &'a std::sync::Arc<crate::catalog::CatalogState>,
     pub live_catalog: &'a crate::catalog::Catalog,
     /// Cooperative cancellation token of the executing statement. DML source
     /// scans (INSERT..SELECT, UPDATE/DELETE driving scans) poll it through
@@ -121,7 +69,8 @@ pub struct WriteEnv<'a> {
     /// Frontend compiler used for stored expressions (defaults, checks,
     /// generated columns) while binding the write target.
     pub compiler: &'a dyn Compiler,
-    pub engine_id: u64,
+    /// Where the compiled form of the running command is kept.
+    pub compiled: &'a trixdb_catalog::CompiledSlot,
     /// Session values captured for this statement.
     pub slots: &'a trixdb_ir::RuntimeSlotFrame,
     /// Collects `RETURNING` rows; `None` when the caller has nowhere to
@@ -132,6 +81,81 @@ pub struct WriteEnv<'a> {
 }
 
 impl<'a> WriteEnv<'a> {
+    /// What lowering the running command binds against.
+    fn lowering<'e>(&'e self, config: &'e dyn BindConfig, inputs: BindInputs<'e>) -> Lowering<'e> {
+        Lowering {
+            catalog: self.catalog,
+            config,
+            inputs,
+            notes: self.notes(),
+            compiler: self.compiler,
+        }
+    }
+
+    /// Open the evaluator of a statement's captured subqueries on `frozen`.
+    fn subqueries<'e>(
+        &'e self,
+        txn: &Transaction,
+        plan: &Option<std::sync::Arc<dyn DmlSubqueryPlan>>,
+        frozen: &'e std::sync::Arc<FrozenReadView>,
+        config: &'e dyn BindConfig,
+        inputs: BindInputs<'e>,
+    ) -> Result<Option<Box<dyn DmlSubqueryEval + 'e>>, DbError> {
+        plan.as_ref()
+            .map(|plan| {
+                plan.open(
+                    txn,
+                    DmlEvaluatorRequest {
+                        frozen,
+                        catalog_pin: self.catalog_pin,
+                        storage: Some(self.storage),
+                        config,
+                        binds: inputs.values,
+                        layout: inputs.layout,
+                        cancel: &self.cancel,
+                        slots: self.slots,
+                        rights: self.services.plan_rights(),
+                    },
+                )
+            })
+            .transpose()
+    }
+
+    /// Run the query a write reads its rows from, on the statement's view.
+    fn source_rows(
+        &self,
+        txn: &Transaction,
+        frozen: &std::sync::Arc<FrozenReadView>,
+        query: &SourceQuery,
+        config: &dyn BindConfig,
+        inputs: BindInputs<'_>,
+        sequences: &mut trixdb_executor::seqproj::SequenceCurrval,
+    ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
+        let (schema, rows, deferred) = query.plan(DmlSourceQuery {
+            txn,
+            frozen,
+            catalog: self.catalog,
+            config,
+            binds: inputs.values,
+            layout: inputs.layout,
+            cancel: self.cancel.clone(),
+            storage: Some(self.storage.clone()),
+            catalog_pin: Some(std::sync::Arc::clone(self.catalog_pin)),
+            rights: self.services.plan_rights(),
+        })?;
+        let rows = match deferred {
+            Some(deferred) => trixdb_executor::seqproj::evaluate_deferred_projection(
+                self.storage,
+                self.catalog,
+                &deferred,
+                rows,
+                sequences,
+            )?,
+            None => rows,
+        };
+        Ok((schema, rows))
+    }
+
     /// The stored-definition sink for bind failures in this statement.
     pub fn notes(&self) -> &dyn DefinitionNotes {
         self.services.notes()
@@ -345,7 +369,7 @@ pub struct CompiledTarget {
 }
 
 impl CompiledTarget {
-    fn compile(
+    pub fn compile(
         catalog: &crate::catalog::CatalogState,
         table: std::sync::Arc<TableDef>,
         output: &dyn DefinitionNotes,
@@ -362,6 +386,20 @@ impl CompiledTarget {
     }
 }
 
+impl CompiledTarget {
+    /// Constraint work of one statement against this target.
+    pub fn statement<'c>(
+        &self,
+        catalog: &'c crate::catalog::CatalogState,
+    ) -> crate::constraints::Statement<'c> {
+        crate::constraints::Statement::bound(
+            catalog,
+            std::sync::Arc::clone(&self.table),
+            std::sync::Arc::clone(&self.constraints),
+        )
+    }
+}
+
 impl<'a> TableWriter<'a> {
     pub fn new(env: &WriteEnv<'a>, table: std::sync::Arc<TableDef>) -> Result<Self, DbError> {
         Self::compiled(
@@ -372,11 +410,7 @@ impl<'a> TableWriter<'a> {
 
     fn compiled(env: &WriteEnv<'a>, target: CompiledTarget) -> Result<Self, DbError> {
         Ok(Self {
-            constraints: crate::constraints::Statement::bound(
-                env.catalog,
-                std::sync::Arc::clone(&target.table),
-                std::sync::Arc::clone(&target.constraints),
-            ),
+            constraints: target.statement(env.catalog),
             triggers: match env.triggers {
                 Some(host) => host.table_triggers(env.catalog, &target.table)?,
                 None => None,
@@ -832,16 +866,18 @@ enum PendingRow {
     Cells(Vec<InputCell>),
 }
 
-/// Evaluate one `VALUES` row, allocating the sequences it references.
-fn values_row(
+/// Evaluate one row of cells against `source`, allocating the sequences they
+/// reference once, in first-use order.
+pub fn evaluate_cells(
     txn: &Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
-    row: Vec<ValuesCell>,
+    cells: &[ValuesCell],
+    source: &Row,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
     subq_eval: &mut Option<Box<dyn DmlSubqueryEval + '_>>,
 ) -> Result<Vec<InputCell>, DbError> {
-    let exprs: Vec<BoundExpr> = row
+    let exprs: Vec<BoundExpr> = cells
         .iter()
         .filter_map(|cell| match cell {
             ValuesCell::Expr(expr) => Some(expr.clone()),
@@ -854,115 +890,104 @@ fn values_row(
         &exprs,
         sequence_currval,
     )?;
-    let empty = Row::new(Vec::new());
     let mut values = materialized.iter();
-    row.iter()
+    cells
+        .iter()
         .map(|cell| match cell {
             ValuesCell::Default => Ok(InputCell::DefaultKeyword),
             ValuesCell::Expr(_) => {
                 let expr = values.next().expect("one materialized per expr");
-                let value = match subq_eval {
-                    Some(eval) => eval.eval(txn, expr, &empty)?,
-                    None => expr.eval(&empty)?,
-                };
-                Ok(InputCell::Supplied(value))
+                evaluate(txn, subq_eval, expr, source).map(InputCell::Supplied)
             }
         })
         .collect()
+}
+
+/// Evaluate one expression of a write, through its subqueries when it has any.
+fn evaluate(
+    txn: &Transaction,
+    subq_eval: &mut Option<Box<dyn DmlSubqueryEval + '_>>,
+    expr: &BoundExpr,
+    row: &Row,
+) -> Result<Value, DbError> {
+    match subq_eval {
+        Some(eval) => eval.eval(txn, expr, row),
+        None => expr.eval(row),
+    }
+}
+
+/// Whether an optional condition lets the row through.
+fn admits(
+    txn: &Transaction,
+    subq_eval: &mut Option<Box<dyn DmlSubqueryEval + '_>>,
+    condition: &Option<BoundExpr>,
+    row: &Row,
+) -> Result<bool, DbError> {
+    match condition {
+        Some(condition) => {
+            Ok(evaluate(txn, subq_eval, condition, row)?.truthy() == Some(true))
+        }
+        None => Ok(true),
+    }
 }
 
 pub fn insert_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &dyn BindConfig,
-    inputs: trixdb_compiler_port::BindInputs<'_>,
+    inputs: BindInputs<'_>,
     source: &dyn InsertPlanSource,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
 ) -> Result<(u32, DmlCounts), DbError> {
     let storage = env.storage;
     let catalog = env.catalog;
     let live_catalog = env.live_catalog;
-    let binds = inputs.values;
-    let layout = inputs.layout;
     let returned = env.collector(source.returning_requested())?;
-    let target = source.lower_target(catalog, config)?;
-    let program = InsertProgram::compile_target(catalog, config, &target, env.notes(), env.compiler)?;
+    let lowering = env.lowering(config, inputs);
+    let compiled = CompiledInsert::resolve(env.compiled, &lowering, source)?;
+    let frame = Frame::new(inputs.values, config, Some(env.slots));
+    let program = compiled.program.for_statement(&lowering)?;
     let table = std::sync::Arc::clone(&program.table);
-    let target_columns = &program.target_columns;
-    let width = target_columns.len();
-    let bound_inputs = source.lower_inputs(catalog, config, inputs, width)?;
-    let (rows, value_captures): (Vec<PendingRow>, Option<std::sync::Arc<dyn DmlSubqueryPlan>>) = match bound_inputs {
+    let width = program.target_columns.len();
+    let (rows, captures): (Vec<PendingRow>, _) = match &compiled.inputs {
+        BoundInsertInputs::Missing if width == 0 => (vec![PendingRow::Cells(Vec::new())], None),
         BoundInsertInputs::Missing => {
-            if width == 0 {
-                (vec![PendingRow::Cells(Vec::new())], None)
-            } else {
-                return Err(DbError::Syntax("INSERT requires a source query".into()));
-            }
+            return Err(DbError::Syntax("INSERT requires a source query".into()));
         }
-        BoundInsertInputs::Values { rows, captures } => {
-            (rows.into_iter().map(PendingRow::Exprs).collect(), captures)
-        }
+        BoundInsertInputs::Values { rows, captures } => (
+            rows.iter()
+                .map(|row| fill_cells(&frame, row).map(PendingRow::Exprs))
+                .collect::<Result<_, _>>()?,
+            captures.clone(),
+        ),
         BoundInsertInputs::Query(query) => {
             let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
-            let (schema, source_rows, deferred) = query.plan(DmlSourceQuery {
-                txn,
-                frozen: &frozen,
-                catalog,
-                config,
-                binds,
-                layout,
-                cancel: env.cancel.clone(),
-                storage: Some(storage.clone()),
-                catalog_pin: Some(std::sync::Arc::new(catalog.with_security_of(catalog))),
-                rights: env.services.plan_rights(),
-            })?;
+            let (schema, rows) =
+                env.source_rows(txn, &frozen, query, config, inputs, sequence_currval)?;
             if schema.len() != width {
                 return Err(insert_arity_error(schema.len(), width));
             }
-            let rows = match deferred {
-                Some(deferred) => trixdb_executor::seqproj::evaluate_deferred_projection(
-                    storage,
-                    catalog,
-                    &deferred,
-                    source_rows,
-                    sequence_currval,
-                )?,
-                None => source_rows,
-            };
-            (
-                rows.into_iter()
-                    .map(|row| {
-                        PendingRow::Cells(row.values.into_iter().map(InputCell::Supplied).collect())
-                    })
-                    .collect(),
-                None,
-            )
+            let rows = rows
+                .into_iter()
+                .map(|row| {
+                    PendingRow::Cells(row.values.into_iter().map(InputCell::Supplied).collect())
+                })
+                .collect();
+            (rows, None)
         }
     };
     // VALUES expressions evaluate in the row loop, so sequence references
     // allocate once per row, in row order, before that row's triggers (Q2.2).
     // INSERT SELECT rows arrive already evaluated by the deferred projection of
     // their source query.
-    let value_frozen = value_captures
+    let value_frozen = captures
         .is_some()
         .then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
-    let mut value_subq_eval = match (&value_captures, &value_frozen) {
-        (Some(plan), Some(frozen)) => Some(plan.open(
-            txn,
-            DmlEvaluatorRequest {
-                frozen,
-                catalog,
-                storage: Some(storage),
-                config,
-                binds,
-                layout,
-                cancel: &env.cancel,
-                slots: env.slots,
-                rights: env.services.plan_rights(),
-            },
-        )?),
-        _ => None,
+    let mut value_subq_eval = match &value_frozen {
+        Some(frozen) => env.subqueries(txn, &captures, frozen, config, inputs)?,
+        None => None,
     };
+    let empty = Row::new(Vec::new());
 
     let needs_rowid = program.needs_rowid;
     let first_rowid = if needs_rowid && !rows.is_empty() {
@@ -976,15 +1001,15 @@ pub fn insert_tracked(
         None
     };
 
-    let upsert = source.lower_upsert(catalog, config, inputs, &table)?;
-    let returning = match source.lower_returning(&table, config, inputs)? {
+    let upsert = compiled.upsert(&frame)?;
+    let returning = match compiled.returning(&frame)? {
         Some(bound) => {
             env.describe_returning_bound(&bound.names, &bound.exprs);
             bound.exprs
         }
         None => Vec::new(),
     };
-    let mut writer = TableWriter::new(env, std::sync::Arc::clone(&table))?;
+    let mut writer = TableWriter::compiled(env, compiled.target.clone())?;
     writer.before_statement(txn, TriggerEvent::Insert, &[])?;
     let mut affected = 0u64;
     // Duplicates `ON DUPLICATE KEY UPDATE` left as they were: found, not changed.
@@ -1015,11 +1040,12 @@ pub fn insert_tracked(
         };
         let input = match input {
             PendingRow::Cells(cells) => cells,
-            PendingRow::Exprs(row) => values_row(
+            PendingRow::Exprs(cells) => evaluate_cells(
                 txn,
                 storage,
                 catalog,
-                row,
+                &cells,
+                &empty,
                 sequence_currval,
                 &mut value_subq_eval,
             )?,
@@ -1091,10 +1117,11 @@ pub struct DmlCounts {
 /// batch under the table's creation context. Per-row work re-evaluates
 /// clocks, sequences and values at the row boundary — compile caching never
 /// caches their RESULTS, only the immutable programs.
+#[derive(Clone)]
 pub struct InsertProgram {
     pub table: std::sync::Arc<TableDef>,
     pub target_columns: Vec<usize>,
-    defaults: Vec<Option<trixdb_ir::expr::BoundExpr>>,
+    defaults: Vec<Option<ColumnDefault>>,
     pub needs_rowid: bool,
     /// Columns whose default also replaces a supplied NULL.
     on_null: Vec<bool>,
@@ -1109,6 +1136,7 @@ pub struct InsertProgram {
 }
 
 /// The virtual generated columns of a table, compiled once per statement.
+#[derive(Clone)]
 struct VirtualColumns(std::sync::Arc<Vec<(usize, trixdb_ir::expr::BoundExpr)>>);
 
 impl VirtualColumns {
@@ -1148,7 +1176,6 @@ impl VirtualColumns {
             version: table.definition_version,
         };
         let bound = trixdb_catalog::bound_table_expressions(catalog, key, table, text, || {
-            let scope = table.scope(None);
             stored
                 .iter()
                 .map(|(index, sql, creation)| {
@@ -1166,7 +1193,6 @@ impl VirtualColumns {
                                 fault.condition,
                             )
                         })?;
-                    let _ = &scope;
                     Ok((*index, bound))
                 })
                 .collect::<Result<Vec<_>, DbError>>()
@@ -1200,25 +1226,25 @@ impl VirtualColumns {
     }
 }
 
-/// Oracle refuses assignments to virtual and `ALWAYS` identity columns.
 impl InsertProgram {
-    pub fn compile_target(
-        catalog: &crate::catalog::CatalogState,
-        config: &dyn BindConfig,
-        target: &BoundInsertTarget,
-        output: &dyn DefinitionNotes,
-        compiler: &dyn Compiler,
-    ) -> Result<Self, DbError> {
-        let table = target.table.resolve(catalog)?;
-        let mut program = compile_insert_program_for_columns(
-            table,
+    pub fn compile(lowering: &Lowering<'_>, target: &BoundInsertTarget) -> Result<Self, DbError> {
+        compile_insert_program_for_columns(
+            target.table.resolve(lowering.catalog)?,
             target.target_columns.clone(),
-            catalog,
-            config,
-            output,
-            compiler,
-        )?;
-        program.offset_minutes = config.time_zone_minutes();
+            lowering,
+        )
+    }
+
+    /// The program one statement runs: defaults that read the clock or the
+    /// session are bound for it, the others are shared.
+    pub fn for_statement(&self, lowering: &Lowering<'_>) -> Result<Self, DbError> {
+        let mut program = self.clone();
+        let clock = trixdb_core::datetime::now_micros();
+        for (index, default) in program.defaults.iter_mut().enumerate() {
+            if default.as_ref().is_some_and(|default| !default.fixed) {
+                *default = compile_default(&self.table, index, lowering, clock)?;
+            }
+        }
         Ok(program)
     }
 
@@ -1315,7 +1341,7 @@ impl InsertProgram {
                         let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
                             storage,
                             catalog,
-                            std::slice::from_ref(bound),
+                            std::slice::from_ref(&bound.expr),
                             sequence_currval,
                         )?;
                         let value = materialized
@@ -1372,43 +1398,22 @@ fn return_row(
     Ok(())
 }
 
-/// The candidate access of an `UPDATE` or `DELETE`. Subquery conjuncts cannot
-/// select keys: they run only once rows are read.
-fn compile_write_access(table: &TableDef, predicate: Option<&BoundExpr>) -> AccessTemplate {
-    let predicate = predicate.and_then(strip_subquery_conjuncts);
-    AccessTemplate::compile(table, predicate.as_ref(), false)
-}
-
 pub fn update_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &dyn BindConfig,
-    inputs: trixdb_compiler_port::BindInputs<'_>,
+    inputs: BindInputs<'_>,
     source: &dyn UpdatePlanSource,
-    slot: &dyn DmlWriteProgramSlot,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
 ) -> Result<(u32, DmlCounts), DbError> {
     let storage = env.storage;
     let catalog = env.catalog;
     let binds = inputs.values;
-    let layout = inputs.layout;
-    let returned = env.collector(source.validate(config)?)?;
-    let program = slot.resolve(env.engine_id, catalog, config, &mut |deferred| {
-        let (plan, reusable) = source.lower(catalog, config, inputs, deferred)?;
-        let table = plan.table.resolve(catalog)?;
-        let target = CompiledTarget::compile(catalog, table, env.notes(), env.compiler)?;
-        let access = compile_write_access(&target.table, plan.exprs.predicate.as_ref());
-        Ok((
-            CompiledWriteProgram {
-                target,
-                captures: plan.captures,
-                exprs: plan.exprs,
-                access,
-            },
-            reusable,
-        ))
-    })?;
-    let exprs = program.instantiate(binds, config, env.slots)?;
+    let returned = env.collector(source.returning_requested())?;
+    let program =
+        CompiledWrite::update(env.compiled, &env.lowering(config, inputs), source)?;
+    let frame = Frame::new(binds, config, Some(env.slots));
+    let exprs = program.instantiate(&frame)?;
     let WriteExprs {
         assignments,
         predicate,
@@ -1417,40 +1422,27 @@ pub fn update_tracked(
         returning_names,
         ..
     } = &*exprs;
-    let has_subqueries = program.has_subqueries();
+    let has_subqueries = program.captures.is_some();
     let row_limit = evaluate_limit(exprs.limit.as_ref())?;
-    let table = std::sync::Arc::clone(&program.target().table);
+    let table = std::sync::Arc::clone(&program.target.table);
     if let Some(names) = returning_names {
         env.describe_returning_bound(names, returning);
     }
-    let mut writer = TableWriter::compiled(env, program.target().clone())?;
+    let mut writer = TableWriter::compiled(env, program.target.clone())?;
     writer.defer_uniqueness(config.semantics().deferred_uniqueness);
 
     let changed: Vec<usize> = assignments.iter().map(|(index, _)| *index).collect();
 
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
-    let access = program.access(predicate.as_ref(), binds, config, env.slots)?;
+    let access = program.access(predicate.as_ref(), &frame)?;
     let partitions = partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
     let frozen = has_subqueries.then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
     let mut subq_eval = match &frozen {
         None => None,
-        Some(frozen) => program.open_subquery_eval(
-            txn,
-            DmlEvaluatorRequest {
-                frozen,
-                catalog,
-                storage: Some(storage),
-                config,
-                binds,
-                layout,
-                cancel: &env.cancel,
-                slots: env.slots,
-                rights: env.services.plan_rights(),
-            },
-        )?,
+        Some(frozen) => env.subqueries(txn, &program.captures, frozen, config, inputs)?,
     };
     // Candidate selection from the statement-start frozen overlay. Each
     // identity is selected once; the predicate is evaluated once per scanned
@@ -1598,31 +1590,17 @@ pub fn delete_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &dyn BindConfig,
-    inputs: trixdb_compiler_port::BindInputs<'_>,
+    inputs: BindInputs<'_>,
     source: &dyn DeletePlanSource,
-    slot: &dyn DmlWriteProgramSlot,
 ) -> Result<(u32, DmlCounts), DbError> {
     let catalog = env.catalog;
     let cancel = &env.cancel;
     let binds = inputs.values;
-    let layout = inputs.layout;
-    let returned = env.collector(source.validate(config)?)?;
-    let program = slot.resolve(env.engine_id, catalog, config, &mut |deferred| {
-        let (plan, reusable) = source.lower(catalog, config, inputs, deferred)?;
-        let table = plan.table.resolve(catalog)?;
-        let target = CompiledTarget::compile(catalog, table, env.notes(), env.compiler)?;
-        let access = compile_write_access(&target.table, plan.exprs.predicate.as_ref());
-        Ok((
-            CompiledWriteProgram {
-                target,
-                captures: plan.captures,
-                exprs: plan.exprs,
-                access,
-            },
-            reusable,
-        ))
-    })?;
-    let exprs = program.instantiate(binds, config, env.slots)?;
+    let returned = env.collector(source.returning_requested())?;
+    let program =
+        CompiledWrite::delete(env.compiled, &env.lowering(config, inputs), source)?;
+    let frame = Frame::new(binds, config, Some(env.slots));
+    let exprs = program.instantiate(&frame)?;
     let WriteExprs {
         predicate,
         order_keys,
@@ -1630,32 +1608,19 @@ pub fn delete_tracked(
         returning_names,
         ..
     } = &*exprs;
-    let has_subqueries = program.has_subqueries();
+    let has_subqueries = program.captures.is_some();
     let row_limit = evaluate_limit(exprs.limit.as_ref())?;
-    let table = std::sync::Arc::clone(&program.target().table);
+    let table = std::sync::Arc::clone(&program.target.table);
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
-    let access = program.access(predicate.as_ref(), binds, config, env.slots)?;
+    let access = program.access(predicate.as_ref(), &frame)?;
     let partitions = partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
     let frozen = has_subqueries.then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
     let mut subq_eval = match &frozen {
         None => None,
-        Some(frozen) => program.open_subquery_eval(
-            txn,
-            DmlEvaluatorRequest {
-                frozen,
-                catalog,
-                storage: Some(env.storage),
-                config,
-                binds,
-                layout,
-                cancel,
-                slots: env.slots,
-                rights: env.services.plan_rights(),
-            },
-        )?,
+        Some(frozen) => env.subqueries(txn, &program.captures, frozen, config, inputs)?,
     };
     // Candidate selection from the statement-start frozen overlay, once per
     // identity and once per predicate evaluation; applying never re-evaluates
@@ -1707,7 +1672,7 @@ pub fn delete_tracked(
     if let Some(names) = returning_names {
         env.describe_returning_bound(names, returning);
     }
-    let mut writer = TableWriter::compiled(env, program.target().clone())?;
+    let mut writer = TableWriter::compiled(env, program.target.clone())?;
     writer.before_statement(txn, TriggerEvent::Delete, &[])?;
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
@@ -1748,12 +1713,7 @@ fn evaluate_limit(limit: Option<&BoundExpr>) -> Result<Option<u64>, DbError> {
     let Some(expr) = limit else {
         return Ok(None);
     };
-    match expr.eval(&Row::new(Vec::new()))? {
-        Value::Int64(n) if n >= 0 => Ok(Some(n as u64)),
-        _ => Err(DbError::Syntax(
-            "LIMIT must be a non-negative integer".into(),
-        )),
-    }
+    trixdb_ir::spec::row_count(&expr.eval(&Row::new(Vec::new()))?, "LIMIT").map(Some)
 }
 
 /// Keep the rows that pass `predicate`, ordered by `order` (MySQL sorts NULL
@@ -1875,50 +1835,61 @@ pub fn strip_subquery_conjuncts<'a>(expr: impl Into<ExprRef<'a>>) -> Option<Boun
     }
 }
 
+/// The default of one column, bound for a statement at `clock`.
+fn compile_default(
+    table: &TableDef,
+    index: usize,
+    lowering: &Lowering<'_>,
+    clock: i64,
+) -> Result<Option<ColumnDefault>, DbError> {
+    let column = &table.columns[index];
+    let Some(default_sql) = &column.default_sql else {
+        return Ok(None);
+    };
+    let creation = column.default_creation.as_ref().unwrap_or(&table.creation);
+    lowering
+        .compiler
+        .compile_column_default(
+            lowering.catalog,
+            table,
+            index,
+            default_sql,
+            creation,
+            lowering.config,
+            clock,
+        )
+        .map_err(|fault| fault.condition)
+        .and_then(|default| {
+            let mut resolved = trixdb_executor::seqproj::resolve_dml_sequence_refs(
+                vec![default.expr],
+                lowering.catalog,
+            )?;
+            Ok(Some(ColumnDefault {
+                expr: resolved.remove(0),
+                fixed: default.fixed,
+            }))
+        })
+        .map_err(|error| {
+            lowering.notes.note_definition(
+                format_args!("default of {}.{}", table.qualified_name(), column.name),
+                default_sql,
+                creation.dialect,
+                error,
+            )
+        })
+}
+
 fn compile_insert_program_for_columns(
     table: std::sync::Arc<TableDef>,
     target_columns: Vec<usize>,
-    catalog: &crate::catalog::CatalogState,
-    config: &dyn BindConfig,
-    output: &dyn DefinitionNotes,
-    compiler: &dyn Compiler,
+    lowering: &Lowering<'_>,
 ) -> Result<InsertProgram, DbError> {
-    let mut defaults = Vec::with_capacity(table.columns.len());
+    let catalog = lowering.catalog;
     // One instant for every default of this program.
     let clock = trixdb_core::datetime::now_micros();
-    for (index, column) in table.columns.iter().enumerate() {
-        if let Some(default_sql) = &column.default_sql {
-            let creation = column.default_creation.as_ref().unwrap_or(&table.creation);
-            let bound = (|| -> Result<Vec<BoundExpr>, DbError> {
-                let bound = compiler
-                    .compile_column_default(
-                        catalog,
-                        &table,
-                        index,
-                        default_sql,
-                        creation,
-                        config,
-                        clock,
-                    )
-                    .map_err(|fault| fault.condition)?;
-                trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)
-            })()
-            .map_err(|error| {
-                output.note_definition(
-                    format_args!("default of {}.{}", table.qualified_name(), column.name),
-                    default_sql,
-                    creation.dialect,
-                    error,
-                )
-            })?
-            .into_iter()
-            .next()
-            .expect("one in one out");
-            defaults.push(Some(bound));
-        } else {
-            defaults.push(None);
-        }
-    }
+    let defaults = (0..table.columns.len())
+        .map(|index| compile_default(&table, index, lowering, clock))
+        .collect::<Result<_, _>>()?;
     let needs_rowid = table
         .columns
         .iter()
@@ -1941,7 +1912,7 @@ fn compile_insert_program_for_columns(
         .iter()
         .map(|column| identity(column) == Some(IdentityGeneration::Always))
         .collect();
-    let virtuals = VirtualColumns::compile(catalog, &table, output, compiler)?;
+    let virtuals = VirtualColumns::compile(catalog, &table, lowering.notes, lowering.compiler)?;
     let auto = table
         .columns
         .iter()
@@ -1956,7 +1927,7 @@ fn compile_insert_program_for_columns(
     Ok(InsertProgram {
         identity_columns: table.columns.iter().map(|column| identity(column).is_some()).collect(),
         auto,
-        offset_minutes: 0,
+        offset_minutes: lowering.config.time_zone_minutes(),
         table,
         target_columns,
         defaults,
@@ -1967,62 +1938,21 @@ fn compile_insert_program_for_columns(
     })
 }
 
-/// Columns, rows and qualifier of a materialized `MERGE` source.
-type MergeSource = (Vec<ColumnMeta>, Vec<Row>, Option<String>);
-
-#[allow(clippy::too_many_arguments)]
-fn materialize_merge_source(
-    source: &BoundMergeSource,
-    txn: &Transaction,
-    storage: &Storage,
-    frozen: &std::sync::Arc<FrozenReadView>,
-    catalog: &crate::catalog::CatalogState,
-    config: &dyn BindConfig,
-    inputs: trixdb_compiler_port::BindInputs<'_>,
-    sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
-    cancel: &trixdb_core::cancel::Cancel,
-    services: &dyn DmlSubqueryHost,
-) -> Result<MergeSource, DbError> {
-    let (schema, rows, deferred) = source.query.plan(DmlSourceQuery {
-        txn,
-        frozen,
-        catalog,
-        config,
-        binds: inputs.values,
-        layout: inputs.layout,
-        cancel: cancel.clone(),
-        storage: None,
-        catalog_pin: None,
-        rights: services.plan_rights(),
-    })?;
-    let rows = match deferred {
-        Some(deferred) => trixdb_executor::seqproj::evaluate_deferred_projection(
-            storage,
-            catalog,
-            &deferred,
-            rows,
-            sequence_currval,
-        )?,
-        None => rows,
-    };
-    Ok((schema, rows, source.qualifier.clone()))
-}
-
 pub fn merge_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &dyn BindConfig,
-    inputs: trixdb_compiler_port::BindInputs<'_>,
+    inputs: BindInputs<'_>,
     source: &dyn MergePlanSource,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
 ) -> Result<(u32, DmlCounts), DbError> {
-    let returned = env.collector(source.validate()?)?;
-    let bound_table = source.lower_target(env.catalog, config)?;
-    let table_arc = bound_table.resolve(env.catalog)?;
-    let table = table_arc.as_ref().clone();
-    let mut writer = TableWriter::new(env, table_arc.clone())?;
-    let target_scope = table.scope(Some(bound_table.qualifier.clone()));
-    let returning = match source.lower_returning(&table, &target_scope, config, inputs)? {
+    let returned = env.collector(source.returning_requested())?;
+    let lowering = env.lowering(config, inputs);
+    let compiled = CompiledMerge::resolve(env.compiled, &lowering, source)?;
+    let frame = Frame::new(inputs.values, config, Some(env.slots));
+    let table = std::sync::Arc::clone(&compiled.target.table);
+    let mut writer = TableWriter::compiled(env, compiled.target.clone())?;
+    let returning = match compiled.returning(&frame)? {
         Some(bound) => {
             env.describe_returning_bound(&bound.names, &bound.exprs);
             bound.exprs
@@ -2032,114 +1962,21 @@ pub fn merge_tracked(
     writer.defer_uniqueness(config.semantics().deferred_uniqueness);
 
     let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
-    let bound_source = source.lower_source(config)?;
-    let (source_schema, source_rows, source_qualifier) = materialize_merge_source(
-        &bound_source,
+    let (headings, source_rows) = env.source_rows(
         txn,
-        env.storage,
         &frozen,
-        env.catalog,
+        &compiled.source.query,
         config,
         inputs,
         sequence_currval,
-        &env.cancel,
-        env.services,
     )?;
-    let source_scope = Scope {
-        columns: source_schema
-            .iter()
-            .map(|c| {
-                ScopeColumn::new(
-                    c.name.clone(),
-                    source_qualifier.clone(),
-                    c.data_type.clone(),
-                    false,
-                )
-            })
-            .collect(),
-    };
-    let target_width = target_scope.columns.len();
-    let body = source.lower_body(
-        env.catalog,
-        &table,
-        &target_scope,
-        &source_scope,
-        config,
-        inputs,
-    )?;
-    let BoundMergeBody {
-        on_cond,
-        clauses: lowered_clauses,
+    let target_width = table.columns.len();
+    let MergeBody {
+        on: on_cond,
+        clauses,
         captures,
-    } = body;
-    enum BoundMergeClause {
-        MatchedUpdate {
-            clause_pred: Option<BoundExpr>,
-            update_pred: Option<BoundExpr>,
-            delete_pred: Option<BoundExpr>,
-            assignments: Vec<(usize, BoundExpr)>,
-        },
-        MatchedDelete {
-            clause_pred: Option<BoundExpr>,
-        },
-        NotMatchedInsert {
-            clause_pred: Option<BoundExpr>,
-            insert_pred: Option<BoundExpr>,
-            program: InsertProgram,
-            values_rows: Vec<Vec<ValuesCell>>,
-        },
-    }
-    let mut clauses = Vec::with_capacity(lowered_clauses.len());
-    for clause in lowered_clauses {
-        match clause {
-            LoweredMergeClause::MatchedUpdate {
-                clause_pred,
-                update_pred,
-                delete_pred,
-                assignments,
-            } => clauses.push(BoundMergeClause::MatchedUpdate {
-                clause_pred,
-                update_pred,
-                delete_pred,
-                assignments,
-            }),
-            LoweredMergeClause::MatchedDelete { clause_pred } => {
-                clauses.push(BoundMergeClause::MatchedDelete { clause_pred });
-            }
-            LoweredMergeClause::NotMatchedInsert {
-                clause_pred,
-                insert_pred,
-                target,
-                values_rows,
-            } => {
-                let program =
-                    InsertProgram::compile_target(env.catalog, config, &target, env.notes(), env.compiler)?;
-                clauses.push(BoundMergeClause::NotMatchedInsert {
-                    clause_pred,
-                    insert_pred,
-                    program,
-                    values_rows,
-                });
-            }
-        }
-    }
-    let mut subq_eval = match &captures {
-        None => None,
-        Some(plan) => Some(plan.open(
-            txn,
-            DmlEvaluatorRequest {
-                frozen: &frozen,
-                catalog: env.catalog,
-                storage: Some(env.storage),
-                config,
-                binds: inputs.values,
-                layout: inputs.layout,
-                cancel: &env.cancel,
-                slots: env.slots,
-                rights: env.services.plan_rights(),
-            },
-        )?),
-    };
+    } = compiled.body(&lowering, source, &headings, &frame)?;
+    let mut subq_eval = env.subqueries(txn, &captures, &frozen, config, inputs)?;
 
     // Snapshot target rows at statement start.
     let partitions = partitions_for_scan(txn, env.catalog, &table, &[], None)?;
@@ -2165,11 +2002,7 @@ pub fn merge_tracked(
             combined.extend_from_slice(&t_loc.values);
             combined.extend_from_slice(&s_row.values);
             let combined_row = Row::new(combined);
-            let matched = match &mut subq_eval {
-                Some(eval) => eval.eval(txn, &on_cond, &combined_row)?,
-                None => on_cond.eval(&combined_row)?,
-            };
-            if matched.truthy() == Some(true) {
+            if evaluate(txn, &mut subq_eval, &on_cond, &combined_row)?.truthy() == Some(true) {
                 target_matches[t_idx].push(s_idx);
                 source_matched[s_idx] = true;
             }
@@ -2183,19 +2016,19 @@ pub fn merge_tracked(
     let mut assigned_columns = Vec::new();
     for clause in &clauses {
         match clause {
-            BoundMergeClause::MatchedUpdate {
+            MergeClause::Update {
                 assignments,
-                delete_pred,
+                delete,
                 ..
             } => {
                 events.push(TriggerEvent::Update);
-                if delete_pred.is_some() {
+                if delete.is_some() {
                     events.push(TriggerEvent::Delete);
                 }
                 assigned_columns.extend(assignments.iter().map(|(column, _)| *column));
             }
-            BoundMergeClause::MatchedDelete { .. } => events.push(TriggerEvent::Delete),
-            BoundMergeClause::NotMatchedInsert { .. } => events.push(TriggerEvent::Insert),
+            MergeClause::Delete { .. } => events.push(TriggerEvent::Delete),
+            MergeClause::Insert { .. } => events.push(TriggerEvent::Insert),
         }
     }
     let events: Vec<TriggerEvent> = [
@@ -2231,29 +2064,16 @@ pub fn merge_tracked(
 
             for clause in &clauses {
                 match clause {
-                    BoundMergeClause::MatchedUpdate {
-                        clause_pred,
-                        update_pred,
-                        delete_pred,
+                    MergeClause::Update {
+                        clause,
+                        update,
+                        delete,
                         assignments,
                     } => {
-                        if let Some(p) = clause_pred {
-                            let v = match &mut subq_eval {
-                                Some(eval) => eval.eval(txn, p, &combined_row)?,
-                                None => p.eval(&combined_row)?,
-                            };
-                            if v.truthy() != Some(true) {
-                                continue;
-                            }
-                        }
-                        if let Some(p) = update_pred {
-                            let v = match &mut subq_eval {
-                                Some(eval) => eval.eval(txn, p, &combined_row)?,
-                                None => p.eval(&combined_row)?,
-                            };
-                            if v.truthy() != Some(true) {
-                                continue;
-                            }
+                        if !admits(txn, &mut subq_eval, clause, &combined_row)?
+                            || !admits(txn, &mut subq_eval, update, &combined_row)?
+                        {
+                            continue;
                         }
                         if std::mem::replace(&mut changed, true) {
                             return Err(unstable());
@@ -2275,10 +2095,7 @@ pub fn merge_tracked(
                             sequence_currval,
                         )?;
                         for ((col_idx, _), expr) in assignments.iter().zip(&materialized) {
-                            let val = match &mut subq_eval {
-                                Some(eval) => eval.eval(txn, expr, &combined_row)?,
-                                None => expr.eval(&combined_row)?,
-                            };
+                            let val = evaluate(txn, &mut subq_eval, expr, &combined_row)?;
                             let val = localize(
                                 val,
                                 &table.columns[*col_idx].data_type,
@@ -2290,19 +2107,11 @@ pub fn merge_tracked(
                         writer.target.virtuals.apply(&table, &mut new_values)?;
 
                         // Check Oracle's UPDATE ... DELETE WHERE <pred> against updated target values.
-                        let should_delete = if let Some(dp) = delete_pred {
-                            let mut post_combined =
-                                Vec::with_capacity(target_width + s_row.values.len());
-                            post_combined.extend_from_slice(&new_values);
-                            post_combined.extend_from_slice(&s_row.values);
-                            let post_row = Row::new(post_combined);
-                            let v = match &mut subq_eval {
-                                Some(eval) => eval.eval(txn, dp, &post_row)?,
-                                None => dp.eval(&post_row)?,
-                            };
-                            v.truthy() == Some(true)
-                        } else {
-                            false
+                        let should_delete = delete.is_some() && {
+                            let mut post = Vec::with_capacity(target_width + s_row.values.len());
+                            post.extend_from_slice(&new_values);
+                            post.extend_from_slice(&s_row.values);
+                            admits(txn, &mut subq_eval, delete, &Row::new(post))?
                         };
 
                         writer.observe_sequences(sequence_currval);
@@ -2333,15 +2142,9 @@ pub fn merge_tracked(
                         affected += 1;
                         break;
                     }
-                    BoundMergeClause::MatchedDelete { clause_pred } => {
-                        if let Some(p) = clause_pred {
-                            let v = match &mut subq_eval {
-                                Some(eval) => eval.eval(txn, p, &combined_row)?,
-                                None => p.eval(&combined_row)?,
-                            };
-                            if v.truthy() != Some(true) {
-                                continue;
-                            }
+                    MergeClause::Delete { clause } => {
+                        if !admits(txn, &mut subq_eval, clause, &combined_row)? {
+                            continue;
                         }
                         if std::mem::replace(&mut changed, true) {
                             return Err(unstable());
@@ -2360,7 +2163,7 @@ pub fn merge_tracked(
                         affected += 1;
                         break;
                     }
-                    BoundMergeClause::NotMatchedInsert { .. } => {}
+                    MergeClause::Insert { .. } => {}
                 }
             }
         }
@@ -2381,62 +2184,30 @@ pub fn merge_tracked(
         let combined_row = Row::new(combined);
 
         for clause in &clauses {
-            let BoundMergeClause::NotMatchedInsert {
-                clause_pred,
-                insert_pred,
+            let MergeClause::Insert {
+                clause: condition,
+                insert,
                 program,
-                values_rows,
+                rows,
             } = clause
             else {
                 continue;
             };
-            if let Some(p) = clause_pred {
-                let v = match &mut subq_eval {
-                    Some(eval) => eval.eval(txn, p, &combined_row)?,
-                    None => p.eval(&combined_row)?,
-                };
-                if v.truthy() != Some(true) {
-                    continue;
-                }
+            if !admits(txn, &mut subq_eval, condition, &combined_row)?
+                || !admits(txn, &mut subq_eval, insert, &combined_row)?
+            {
+                continue;
             }
-            if let Some(p) = insert_pred {
-                let v = match &mut subq_eval {
-                    Some(eval) => eval.eval(txn, p, &combined_row)?,
-                    None => p.eval(&combined_row)?,
-                };
-                if v.truthy() != Some(true) {
-                    continue;
-                }
-            }
-            for vrow in values_rows {
-                let exprs: Vec<BoundExpr> = vrow
-                    .iter()
-                    .filter_map(|cell| match cell {
-                        ValuesCell::Expr(e) => Some(e.clone()),
-                        ValuesCell::Default => None,
-                    })
-                    .collect();
-                let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
+            for cells in rows {
+                let input = evaluate_cells(
+                    txn,
                     env.storage,
                     env.catalog,
-                    &exprs,
+                    cells,
+                    &combined_row,
                     sequence_currval,
+                    &mut subq_eval,
                 )?;
-                let mut expr_iter = materialized.iter();
-                let mut input = Vec::with_capacity(vrow.len());
-                for cell in vrow {
-                    match cell {
-                        ValuesCell::Default => input.push(InputCell::DefaultKeyword),
-                        ValuesCell::Expr(_) => {
-                            let e = expr_iter.next().expect("one materialized per expr");
-                            let val = match &mut subq_eval {
-                                Some(eval) => eval.eval(txn, e, &combined_row)?,
-                                None => e.eval(&combined_row)?,
-                            };
-                            input.push(InputCell::Supplied(val));
-                        }
-                    }
-                }
                 let rowid = if program.needs_rowid {
                     Some(allocate_table_rowids(env.storage, table.id, 1)?)
                 } else {
@@ -2478,152 +2249,34 @@ pub fn merge_tracked(
 /// Rows written per table id, and in total, by a multitable insert.
 type MultiInsertOutcome = (Vec<(u32, u64)>, u64);
 
-struct CompiledMultiInto {
-    program: InsertProgram,
-    values: Option<Vec<ValuesCell>>,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn try_execute_insert_all(
+pub fn insert_all_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &dyn BindConfig,
-    binds: &[Value],
-    layout: &trixdb_compiler_port::BindLayout,
-    source: Option<&dyn InsertAllPlanSource>,
+    inputs: BindInputs<'_>,
+    source: &dyn InsertAllPlanSource,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
-) -> Result<Option<MultiInsertOutcome>, DbError> {
-    let Some(source) = source else {
-        return Ok(None);
-    };
-    let effective_layout = source.effective_layout(layout);
-    if binds.len() < effective_layout.arity {
-        return Err(DbError::TypeMismatch(format!(
-            "missing bind parameter: expected {}, got {}",
-            effective_layout.arity,
-            binds.len()
-        )));
-    }
-
+) -> Result<MultiInsertOutcome, DbError> {
+    let compiled = CompiledInsertAll::resolve(env.compiled)?;
     let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
-    let source_query = source.source_query();
-    let (schema, source_rows, deferred) = source_query.plan(DmlSourceQuery {
+    let (headings, source_rows) = env.source_rows(
         txn,
-        frozen: &frozen,
-        catalog: env.catalog,
+        &frozen,
+        source.source_query(),
         config,
-        binds,
-        layout: effective_layout,
-        cancel: env.cancel.clone(),
-        storage: None,
-        catalog_pin: None,
-        rights: env.services.plan_rights(),
-    })?;
-    let source_rows = match deferred {
-        Some(deferred) => trixdb_executor::seqproj::evaluate_deferred_projection(
-            env.storage,
-            env.catalog,
-            &deferred,
-            source_rows,
-            sequence_currval,
-        )?,
-        None => source_rows,
-    };
-
-    let source_scope = Scope {
-        columns: schema
-            .iter()
-            .map(|c| ScopeColumn::new(c.name.clone(), None, c.data_type.clone(), false))
-            .collect(),
-    };
-    let lowered = source.lower_plan(env.catalog, config, binds, effective_layout, &source_scope)?;
-    let BoundInsertAllLowered {
-        plan: bound_plan,
-        captures,
-    } = lowered;
-
-    enum CompiledPlan {
-        Unconditional(Vec<CompiledMultiInto>),
-        Conditional {
-            is_first: bool,
-            whens: Vec<(BoundExpr, Vec<CompiledMultiInto>)>,
-            elses: Vec<CompiledMultiInto>,
-        },
-    }
-    let compile_target = |target: BoundInsertAllTarget| -> Result<CompiledMultiInto, DbError> {
-        let BoundInsertAllTarget {
-            table,
-            target_columns,
-            values,
-        } = target;
-        let program = InsertProgram::compile_target(
-            env.catalog,
-            config,
-            &BoundInsertTarget {
-                table,
-                target_columns,
-            },
-            env.notes(),
-            env.compiler,
-        )?;
-        Ok(CompiledMultiInto { program, values })
-    };
-    let plan = match bound_plan {
-        BoundInsertAllPlan::Unconditional(clauses) => CompiledPlan::Unconditional(
-            clauses
-                .into_iter()
-                .map(&compile_target)
-                .collect::<Result<Vec<_>, DbError>>()?,
-        ),
-        BoundInsertAllPlan::Conditional {
-            is_first,
-            whens,
-            elses,
-        } => {
-            let mut compiled_whens = Vec::with_capacity(whens.len());
-            for (cond, clauses) in whens {
-                compiled_whens.push((
-                    cond,
-                    clauses
-                        .into_iter()
-                        .map(&compile_target)
-                        .collect::<Result<Vec<_>, DbError>>()?,
-                ));
-            }
-            let compiled_elses = elses
-                .into_iter()
-                .map(&compile_target)
-                .collect::<Result<Vec<_>, DbError>>()?;
-            CompiledPlan::Conditional {
-                is_first,
-                whens: compiled_whens,
-                elses: compiled_elses,
-            }
-        }
-    };
-    let mut subq_eval = match &captures {
-        None => None,
-        Some(plan) => Some(plan.open(
-            txn,
-            DmlEvaluatorRequest {
-                frozen: &frozen,
-                catalog: env.catalog,
-                storage: Some(env.storage),
-                config,
-                binds,
-                layout: effective_layout,
-                cancel: &env.cancel,
-                slots: env.slots,
-                rights: env.services.plan_rights(),
-            },
-        )?),
-    };
+        inputs,
+        sequence_currval,
+    )?;
+    let frame = Frame::new(inputs.values, config, Some(env.slots));
+    let InsertAllBody { plan, captures } =
+        compiled.body(&env.lowering(config, inputs), source, &headings, &frame)?;
+    let mut subq_eval = env.subqueries(txn, &captures, &frozen, config, inputs)?;
 
     // One writer per distinct target, opened in clause order before the
     // first source row so statement triggers fire once per table.
-    let targets: Vec<&CompiledMultiInto> = match &plan {
-        CompiledPlan::Unconditional(targets) => targets.iter().collect(),
-        CompiledPlan::Conditional { whens, elses, .. } => whens
+    let targets: Vec<&InsertAllTarget> = match &plan {
+        InsertAllPlan::Unconditional(targets) => targets.iter().collect(),
+        InsertAllPlan::Conditional { whens, elses, .. } => whens
             .iter()
             .flat_map(|(_, targets)| targets.iter())
             .chain(elses.iter())
@@ -2647,7 +2300,7 @@ pub fn try_execute_insert_all(
             env.cancel.check()?;
         }
         match &plan {
-            CompiledPlan::Unconditional(targets) => {
+            InsertAllPlan::Unconditional(targets) => {
                 for target in targets {
                     emit_multi_into_row(
                         txn,
@@ -2662,18 +2315,14 @@ pub fn try_execute_insert_all(
                     )?;
                 }
             }
-            CompiledPlan::Conditional {
+            InsertAllPlan::Conditional {
                 is_first,
                 whens,
                 elses,
             } => {
                 let mut matched_any = false;
                 for (cond, targets) in whens {
-                    let v = match &mut subq_eval {
-                        Some(eval) => eval.eval(txn, cond, source_row)?,
-                        None => cond.eval(source_row)?,
-                    };
-                    if v.truthy() == Some(true) {
+                    if evaluate(txn, &mut subq_eval, cond, source_row)?.truthy() == Some(true) {
                         for target in targets {
                             emit_multi_into_row(
                                 txn,
@@ -2719,17 +2368,14 @@ pub fn try_execute_insert_all(
         writer.after_statement(txn, TriggerEvent::Insert, &[])?;
     }
 
-    Ok(Some((
-        counts_by_table.into_iter().collect(),
-        total_affected,
-    )))
+    Ok((counts_by_table.into_iter().collect(), total_affected))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_multi_into_row<'a>(
     txn: &mut Transaction,
     env: &WriteEnv<'a>,
-    target: &CompiledMultiInto,
+    target: &InsertAllTarget,
     source_row: &Row,
     subq_eval: &mut Option<Box<dyn DmlSubqueryEval + '_>>,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
@@ -2745,37 +2391,15 @@ fn emit_multi_into_row<'a>(
             .cloned()
             .map(InputCell::Supplied)
             .collect(),
-        Some(cells) => {
-            let exprs: Vec<BoundExpr> = cells
-                .iter()
-                .filter_map(|c| match c {
-                    ValuesCell::Expr(e) => Some(e.clone()),
-                    ValuesCell::Default => None,
-                })
-                .collect();
-            let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
-                env.storage,
-                env.catalog,
-                &exprs,
-                sequence_currval,
-            )?;
-            let mut expr_iter = materialized.iter();
-            let mut out = Vec::with_capacity(cells.len());
-            for cell in cells {
-                match cell {
-                    ValuesCell::Default => out.push(InputCell::DefaultKeyword),
-                    ValuesCell::Expr(_) => {
-                        let e = expr_iter.next().expect("one materialized per expr");
-                        let val = match subq_eval {
-                            Some(eval) => eval.eval(txn, e, source_row)?,
-                            None => e.eval(source_row)?,
-                        };
-                        out.push(InputCell::Supplied(val));
-                    }
-                }
-            }
-            out
-        }
+        Some(cells) => evaluate_cells(
+            txn,
+            env.storage,
+            env.catalog,
+            cells,
+            source_row,
+            sequence_currval,
+            subq_eval,
+        )?,
     };
     let rowid = if target.program.needs_rowid {
         Some(allocate_table_rowids(env.storage, table.id, 1)?)

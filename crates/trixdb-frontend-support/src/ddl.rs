@@ -387,7 +387,8 @@ pub fn index_column_names(
 }
 
 /// A stored expression is read again on its own, so it cannot hold a bind.
-fn reject_parameters(expr: &Expr, place: &str) -> Result<(), DbError> {
+/// Refuse a placeholder in an expression a definition stores.
+pub fn reject_parameters(expr: &Expr, place: &str) -> Result<(), DbError> {
     if expr.to_string().contains('\u{1}') {
         return Err(DbError::Unsupported(format!(
             "parameters are not supported in {place}"

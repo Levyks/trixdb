@@ -9,24 +9,17 @@
 use std::sync::{Arc, Mutex};
 
 use sqlparser::ast::Query;
+use trixdb_compiler_port::Frame;
 use trixdb_core::{ColumnMeta, DbError, Value};
 use trixdb_executor::PlannedQuery;
 use trixdb_planner::access::{AccessTemplate, BoundAccess};
 use trixdb_planner::simplify;
 
 use crate::catalog::TableDef;
-use crate::dialect::BindConfig;
-use trixdb_ir::expr::{
-    AggregateSpec, BoundExpr, ExprKind, ExprRef, HierarchyExtras, HierarchyPath, SortKey,
-    WindowFunc, WindowSpec, child_exprs,
-};
 
 use super::compiled::{CompiledQuery, open_query};
 use super::direct::DirectPlan;
-use super::{
-    LogicalQuery, QueryColumnUsage, ReadContext, access_path, bind, build_operators,
-    map_bound_children,
-};
+use super::{LogicalQuery, QueryColumnUsage, ReadContext, access_path, bind, build_operators};
 
 pub(crate) struct QueryProgram {
     catalog_generation: u64,
@@ -135,12 +128,8 @@ impl QueryProgram {
     /// plan. No operator is built. A scalar subquery column is typed by the
     /// plan, not by the logical tree.
     pub(crate) fn describe(&self, ctx: &ReadContext<'_, '_>) -> Result<Vec<ColumnMeta>, DbError> {
-        let physical = self.lower(ctx, &Frame { describing: true, ..Frame::new(ctx) })?;
-        Ok(if physical.deferred_projection.is_some() {
-            physical.output_schema
-        } else {
-            physical.plan.output_schema().to_vec()
-        })
+        let physical = self.lower(ctx, &frame_of(ctx).describing())?;
+        Ok(super::described(physical).0)
     }
 
     /// The direct point or index walk that runs this statement without
@@ -171,20 +160,7 @@ impl QueryProgram {
 
     /// Build the operators of one execution.
     pub(crate) fn open(&self, ctx: &ReadContext<'_, '_>) -> Result<PlannedQuery, DbError> {
-        let captured;
-        let slots = match ctx.slots {
-            Some(slots) => slots,
-            None => {
-                captured = ctx.config.capture_runtime_frame();
-                &captured
-            }
-        };
-        let frame = Frame { describing: false,
-            binds: ctx.binds,
-            outer: outer_values(ctx),
-            config: ctx.config,
-            slots: Some(slots),
-        };
+        let frame = frame_of(ctx);
         if let Some(instr) = &ctx.instr {
             instr.stats.count(&instr.stats.program_opens, 1);
         }
@@ -193,204 +169,19 @@ impl QueryProgram {
     }
 }
 
-/// The per-execution values opening fills into a compiled plan's expressions.
-pub(crate) struct Frame<'a> {
-    pub(super) describing: bool,
-    binds: &'a [Value],
-    /// The enclosing block's row, for a correlated program.
-    outer: &'a [Value],
-    config: &'a dyn BindConfig,
-    slots: Option<&'a trixdb_ir::RuntimeSlotFrame>,
+/// The values of this execution.
+pub(crate) fn frame_of<'a>(ctx: &'a ReadContext<'_, '_>) -> Frame<'a> {
+    Frame::new(ctx.binds, ctx.config, ctx.slots).with_outer(outer_values(ctx))
 }
 
-impl<'a> Frame<'a> {
-    pub(crate) fn new<'c: 'a>(ctx: &'a ReadContext<'c, '_>) -> Self {
-        Self { describing: false,
-            binds: ctx.binds,
-            outer: outer_values(ctx),
-            config: ctx.config,
-            slots: ctx.slots,
-        }
-    }
-
-    /// A frame over values the caller captured itself.
-    pub(crate) fn with_values(
-        binds: &'a [Value],
-        config: &'a dyn BindConfig,
-        slots: &'a trixdb_ir::RuntimeSlotFrame,
-    ) -> Self {
-        Self { describing: false,
-            binds,
-            outer: &[],
-            config,
-            slots: Some(slots),
-        }
-    }
-
-    /// The expression an operator of this execution owns.
-    pub(crate) fn expr(&self, expr: &BoundExpr) -> Result<BoundExpr, DbError> {
-        if !has_slot(expr) {
-            return Ok(expr.clone());
-        }
-        Ok(simplify::fold_constants(self.fill(expr.clone())?))
-    }
-
-    pub(crate) fn option(&self, expr: &Option<BoundExpr>) -> Result<Option<BoundExpr>, DbError> {
-        expr.as_ref().map(|expr| self.expr(expr)).transpose()
-    }
-
-    /// The keys a compiled access takes from this execution, or `None` when a
-    /// key guard fails and the filled predicate has to decide.
-    pub(crate) fn bind_access(
-        &self,
-        access: &AccessTemplate,
-        table: &TableDef,
-    ) -> Result<Option<BoundAccess>, DbError> {
-        access.bind(table, |key| {
-            let mut value = self.expr(&key.operand)?;
-            trixdb_frontend_support::expr_bind::normalize_literal(&key.side, &mut value);
-            Ok(match value.node() {
-                ExprKind::Literal(value) => Some(value.clone()),
-                _ => None,
-            })
-        })
-    }
-
-    pub(crate) fn exprs(&self, exprs: &[BoundExpr]) -> Result<Vec<BoundExpr>, DbError> {
-        exprs.iter().map(|expr| self.expr(expr)).collect()
-    }
-
-    pub(crate) fn sort_keys(&self, keys: &[SortKey]) -> Result<Vec<SortKey>, DbError> {
-        keys.iter()
-            .map(|key| {
-                Ok(SortKey {
-                    expr: self.expr(&key.expr)?,
-                    desc: key.desc,
-                    nulls_first: key.nulls_first,
-                })
-            })
-            .collect()
-    }
-
-    pub(crate) fn aggregate(&self, spec: &AggregateSpec) -> Result<AggregateSpec, DbError> {
-        let mut spec = spec.clone();
-        if let Some(arg) = &mut spec.arg {
-            **arg = self.expr(arg)?;
-        }
-        if let Some(ordered) = &mut spec.ordered {
-            for key in &mut ordered.keys {
-                key.expr = self.expr(&key.expr)?;
-            }
-        }
-        Ok(spec)
-    }
-
-    pub(crate) fn window(&self, spec: &WindowSpec) -> Result<WindowSpec, DbError> {
-        let mut spec = spec.clone();
-        if let WindowFunc::Aggregate(aggregate) = &mut spec.func {
-            **aggregate = self.aggregate(aggregate)?;
-        }
-        spec.args = self.exprs(&spec.args)?;
-        spec.partition = self.exprs(&spec.partition)?;
-        for key in &mut spec.order {
-            key.expr = self.expr(&key.expr)?;
-        }
-        Ok(spec)
-    }
-
-    pub(crate) fn hierarchy(&self, extras: &HierarchyExtras) -> Result<HierarchyExtras, DbError> {
-        let mut extras = extras.clone();
-        for key in &mut extras.siblings {
-            key.expr = self.expr(&key.expr)?;
-        }
-        for path in &mut extras.paths {
-            match path {
-                HierarchyPath::Root(expr) | HierarchyPath::Path(expr, _) => {
-                    *expr = self.expr(expr)?;
-                }
-            }
-        }
-        Ok(extras)
-    }
-
-    fn fill(&self, expr: BoundExpr) -> Result<BoundExpr, DbError> {
-        if let ExprKind::BindSlot { index, data_type } = expr.node() {
-            let Some(raw) = self.binds.get(*index) else {
-                return Err(DbError::TypeMismatch(format!(
-                    "bind requires value at index {index}, but only {} values were supplied",
-                    self.binds.len()
-                )));
-            };
-            let normalized = match raw {
-                Value::Varchar(s) if self.config.empty_string_as_null() && s.is_empty() => {
-                    Value::Null
-                }
-                other => other.clone(),
-            };
-            // A slot carries a type only when the caller declared one.
-            let declared = (*data_type != (trixdb_core::DataType::Varchar { max_len: None }))
-                .then_some(data_type);
-            return Ok(trixdb_frontend_support::expr_bind::typed_bind(normalized, declared));
-        }
-        if let ExprKind::Outer { index, .. } = expr.node() {
-            let value =
-                self.outer.get(*index).cloned().ok_or_else(|| {
-                    DbError::Internal(format!("outer column {index} has no value"))
-                })?;
-            return Ok(BoundExpr::literal(value));
-        }
-        if let ExprKind::RuntimeSlot { slot, .. } = expr.node() {
-            let captured;
-            let slots = match self.slots {
-                Some(slots) => slots,
-                None => {
-                    captured = self.config.capture_runtime_frame();
-                    &captured
-                }
-            };
-            let value = match slot {
-                trixdb_ir::RuntimeSlot::SystemVariable(name)
-                    if !slots.system_variables.contains_key(name) =>
-                {
-                    self.config.system_variable(name)?
-                }
-                _ => trixdb_ir::EvalCtx::EMPTY.with_slots(slots).slot(slot)?,
-            };
-            return Ok(BoundExpr::literal(value));
-        }
-        let mapped = map_bound_children(&expr, |child| self.fill(child.to_expr()))?;
-        Ok(match mapped.node() {
-            ExprKind::Binary { left, op, right }
-                if matches!(
-                    op,
-                    trixdb_ir::BinaryOp::Eq
-                        | trixdb_ir::BinaryOp::NotEq
-                        | trixdb_ir::BinaryOp::Lt
-                        | trixdb_ir::BinaryOp::LtEq
-                        | trixdb_ir::BinaryOp::Gt
-                        | trixdb_ir::BinaryOp::GtEq
-                ) =>
-            {
-                let (mut left, mut right) = (left.to_expr(), right.to_expr());
-                trixdb_frontend_support::expr_bind::normalize_literal(&left, &mut right);
-                trixdb_frontend_support::expr_bind::normalize_literal(&right, &mut left);
-                BoundExpr::binary(left, *op, right)
-            }
-            ExprKind::InList {
-                expr: probe,
-                list,
-                negated,
-            } => {
-                let probe = probe.to_expr();
-                let mut list = list.to_vec();
-                for item in &mut list {
-                    trixdb_frontend_support::expr_bind::normalize_literal(&probe, item);
-                }
-                BoundExpr::in_list(probe, list, *negated)
-            }
-            _ => mapped,
-        })
-    }
+/// The keys a compiled access takes from this execution, or `None` when a key
+/// guard fails and the filled predicate has to decide.
+pub(crate) fn bind_access(
+    frame: &Frame<'_>,
+    access: &AccessTemplate,
+    table: &TableDef,
+) -> Result<Option<BoundAccess>, DbError> {
+    access.bind(table, |key| frame.key(&key.side, &key.operand))
 }
 
 fn outer_values<'a>(ctx: &'a ReadContext<'_, '_>) -> &'a [Value] {
@@ -398,12 +189,4 @@ fn outer_values<'a>(ctx: &'a ReadContext<'_, '_>) -> &'a [Value] {
         Some((_, Some(values))) => values,
         _ => &[],
     }
-}
-
-fn has_slot<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
-    let expr = expr.into();
-    matches!(
-        expr.node(),
-        ExprKind::BindSlot { .. } | ExprKind::Outer { .. } | ExprKind::RuntimeSlot { .. }
-    ) || child_exprs(expr).into_iter().any(has_slot)
 }

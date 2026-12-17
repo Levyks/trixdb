@@ -1,0 +1,196 @@
+//! Execution of schema commands: catalog writes and the data maintenance they
+//! imply, inside the statement's private transaction. Commands arrive with
+//! names, types and stored text resolved; this module decides whether the
+//! change is legal on the catalog cut and carries it out.
+
+mod alter;
+mod index;
+mod objects;
+mod table;
+
+use std::sync::Arc;
+
+use trixdb_catalog::{CatalogState, CreationContext, TableDef, scan_partitions};
+use trixdb_compiler_port::schema::SchemaCommand;
+use trixdb_compiler_port::{Compiler, DefinitionExpr, DefinitionRole};
+use trixdb_core::cancel::Cancel;
+use trixdb_core::{DbError, PartitionMeta, Value};
+use trixdb_ir::expr::BoundExpr;
+use trixdb_storage::{Storage, Transaction, key_codec};
+
+use crate::config::{CreationContextExt as _, LanguageState};
+
+pub use objects::{drop_owned_objects, refresh_dependency_edges};
+
+/// What a schema command runs against.
+pub struct SchemaEnv<'a> {
+    pub storage: &'a Storage,
+    pub catalog: &'a Arc<CatalogState>,
+    pub config: &'a LanguageState,
+    pub compiler: &'a dyn Compiler,
+    pub rights: Arc<crate::rights::RightsContext>,
+    pub cancel: &'a Cancel,
+    /// Guards a unique index build may hold at once.
+    pub unique_build_budget: usize,
+}
+
+/// The outcome of one schema command.
+#[derive(Debug, Default)]
+pub struct SchemaReceipt {
+    /// Rows a `TRUNCATE` removed.
+    pub affected: u64,
+    /// Physical partitions that may be unlinked once the command committed,
+    /// and never before: a failed commit leaves their catalog entries alive.
+    pub dropped_partitions: Vec<u64>,
+}
+
+impl SchemaReceipt {
+    fn dropped(dropped_partitions: Vec<u64>) -> Self {
+        Self {
+            affected: 0,
+            dropped_partitions,
+        }
+    }
+}
+
+pub fn execute(
+    txn: &mut Transaction,
+    env: &SchemaEnv<'_>,
+    command: &SchemaCommand,
+) -> Result<SchemaReceipt, DbError> {
+    let catalog = env.catalog.as_ref();
+    match command {
+        SchemaCommand::AlreadyExists => {}
+        SchemaCommand::CreateTable(create) => {
+            table::create_table(txn, env, create)?;
+        }
+        SchemaCommand::CreateView(create) => objects::create_view(txn, env, create)?,
+        SchemaCommand::CreateIndex(create) => index::create_index(txn, env, create)?,
+        SchemaCommand::CreateSequence(create) => {
+            crate::command::execute_create_sequence(txn, env.storage, catalog, env.config, create)?;
+        }
+        SchemaCommand::CreateSynonym {
+            or_replace,
+            public,
+            name,
+            target,
+        } => objects::create_synonym(txn, catalog, *or_replace, *public, name, target)?,
+        SchemaCommand::CreateProgramUnit(create) => {
+            objects::create_program_unit(txn, env, create)?;
+        }
+        SchemaCommand::AlterTable(alter) => alter::alter_table(txn, env, alter)?,
+        SchemaCommand::AlterSequence { target, changes } => {
+            objects::alter_sequence(txn, env, target, changes)?;
+        }
+        SchemaCommand::RenameTables(renames) => {
+            crate::command::execute_rename_tables(txn, catalog, renames)?;
+        }
+        SchemaCommand::Truncate(truncate) => {
+            return Ok(SchemaReceipt {
+                affected: crate::command::execute_truncate(txn, catalog, truncate)?,
+                dropped_partitions: Vec::new(),
+            });
+        }
+        SchemaCommand::DropObjects(drop) => {
+            return objects::drop_objects(txn, catalog, env.compiler, drop)
+                .map(SchemaReceipt::dropped);
+        }
+        SchemaCommand::DropPartitions {
+            table,
+            partitions,
+            if_exists,
+        } => {
+            return objects::drop_partitions(txn, catalog, table, partitions, *if_exists)
+                .map(SchemaReceipt::dropped);
+        }
+        SchemaCommand::DropSynonym {
+            public,
+            if_exists,
+            name,
+        } => objects::drop_synonym(txn, catalog, *public, *if_exists, name)?,
+        SchemaCommand::DropProgramUnit { kind, target } => {
+            objects::drop_program_unit(txn, catalog, *kind, target)?;
+        }
+        SchemaCommand::CommentOnTable { target, comment } => {
+            objects::comment_on_table(txn, catalog, target, comment)?;
+        }
+        SchemaCommand::CommentOnColumn {
+            table,
+            column,
+            comment,
+        } => objects::comment_on_column(txn, catalog, table, column, comment)?,
+    }
+    Ok(SchemaReceipt::default())
+}
+
+impl SchemaEnv<'_> {
+    fn creation(&self) -> CreationContext {
+        CreationContext::capture(self.config)
+    }
+
+    /// Bind an expression over the rows of `table`.
+    fn bind_row(
+        &self,
+        table: &TableDef,
+        sql: &str,
+        creation: &CreationContext,
+    ) -> Result<BoundExpr, DbError> {
+        self.compiler
+            .bind_definition(DefinitionExpr {
+                table,
+                sql,
+                creation,
+                role: DefinitionRole::Row,
+            })
+            .map_err(|fault| fault.condition)
+    }
+}
+
+/// The stored partitions of `table`; a plain table is one partition.
+fn table_partitions(txn: &Transaction, table: &TableDef) -> Result<Vec<PartitionMeta>, DbError> {
+    if table.partition.is_some() {
+        scan_partitions(txn, table.id)
+    } else {
+        Ok(vec![PartitionMeta {
+            id: 0,
+            name: "P0".into(),
+            low_bound: i64::MIN,
+            high_bound: i64::MAX,
+        }])
+    }
+}
+
+/// Partition id, row key and decoded cells of one stored row.
+type RawRow = (u64, Vec<u8>, Vec<Value>);
+
+fn stored_rows(txn: &Transaction, table: &TableDef) -> Result<Vec<RawRow>, DbError> {
+    let (start, end) = key_codec::table_range(table.id);
+    let mut out = Vec::new();
+    for partition in table_partitions(txn, table)? {
+        for (key, encoded) in txn.scan(partition.id, &start, &end)? {
+            out.push((partition.id, key, key_codec::decode_row(&encoded)?));
+        }
+    }
+    Ok(out)
+}
+
+/// The slot of the hidden row id, appended when the table has none.
+fn rowid_slot(table: &mut TableDef) -> usize {
+    if let Some(slot) = table.columns.iter().position(is_rowid) {
+        return slot;
+    }
+    table.columns.push(trixdb_catalog::ColumnDef::hidden_rowid());
+    table.columns.len() - 1
+}
+
+fn is_rowid(column: &trixdb_catalog::ColumnDef) -> bool {
+    column.hidden && column.name == "_ROWID"
+}
+
+/// The slot of the visible column `name`.
+fn visible_column(table: &TableDef, name: &str) -> Result<usize, DbError> {
+    table
+        .column_index(name)
+        .filter(|slot| !table.columns[*slot].hidden)
+        .ok_or_else(|| DbError::ColumnNotFound(name.to_string()))
+}

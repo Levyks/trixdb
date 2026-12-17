@@ -4,12 +4,11 @@
 use crate::dialect::BindConfigExt as _;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
-use trixdb_core::Decimal;
 use trixdb_frontend_support::CatalogScope;
 use trixdb_frontend_support::expr_utils::expr_has_subquery_syntax;
 use trixdb_ir::expr::HierarchyExtras;
 use trixdb_ir::expr::{ExprKind, ExprRef, HierarchyPath, ScalarFunc, WindowOrderKey};
-use trixdb_ir::spec::{FetchCount, FetchWindow};
+use trixdb_ir::spec::RowLimit;
 
 use sqlparser::ast::{
     BinaryOperator, ConnectByKind, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator,
@@ -313,18 +312,19 @@ fn bind_query_typed<'t>(
         None
     };
 
-    let mut page_limit = None;
-    let mut page_offset = None;
-    let (mut limit, mut offset) = limit_offset(query, &mut binder, &mut page_limit, &mut page_offset)?;
-    let window = fetch_window(query, offset, &mut binder)?;
-    if window.is_some() {
-        if page_offset.is_some() { binder.template_uncacheable = true; }
-        if deferred_exprs_present {
-            return Err(DbError::Unsupported(
-                "FETCH WITH TIES/PERCENT over sequence values is not supported".into(),
-            ));
-        }
-        (limit, offset) = (None, 0);
+    let row_limit = bind_row_limit(
+        query,
+        &mut binder,
+        ctx.config.semantics().clamps_row_limit,
+    )?;
+    if deferred_exprs_present
+        && row_limit
+            .as_ref()
+            .is_some_and(|limit| limit.needs_sorted_input())
+    {
+        return Err(DbError::Unsupported(
+            "FETCH WITH TIES/PERCENT over sequence values is not supported".into(),
+        ));
     }
     if defer_binds && binder.template_uncacheable {
         return Ok(None);
@@ -341,8 +341,7 @@ fn bind_query_typed<'t>(
             carry_input_for_order: carry_input_for_order && deferred_exprs.is_none(),
             output_schema: bound.output_schema,
             projection: bound.projection,
-            page_limit, page_offset, limit, offset,
-            window,
+            row_limit,
             deferred_projection: bound.deferred_projection,
             used_outer: binder.used_outer,
             locks,
@@ -468,112 +467,66 @@ fn names_cte_rows(relation: &TableFactor, ctx: &ReadContext<'_, '_>) -> bool {
     })
 }
 
-/// `FETCH ... WITH TIES` and `PERCENT` count rows of the sorted result, so
-/// the sort applies them together with the offset.
-fn fetch_window(
+/// The row limiting clause of a query block. An operand that is a constant is
+/// checked here, so that preparing the statement reports it; a parameter is
+/// read by each execution.
+fn bind_row_limit(
     query: &Query,
-    offset: u64,
     binder: &mut Binder<'_>,
-) -> Result<Option<FetchWindow>, DbError> {
-    let Some(fetch) = query.fetch.as_ref().filter(|f| f.with_ties || f.percent) else {
-        return Ok(None);
+    clamped: bool,
+) -> Result<Option<RowLimit<BoundExpr>>, DbError> {
+    let mut operand = |expr: &Expr| binder.bind(expr, &Scope::default());
+    let mut limit = RowLimit {
+        offset: None,
+        count: None,
+        percent: false,
+        ties: false,
+        clamped,
     };
-    let count = match &fetch.quantity {
-        Some(expr) if fetch.percent => {
-            let bound = binder.bind(expr, &Scope::default())?;
-            if binder.defer_binds && trixdb_ir::expr::contains_open_value(&bound) {
-                binder.template_uncacheable = true;
-                return Ok(None);
+    match &query.limit_clause {
+        None => {}
+        Some(LimitClause::LimitOffset {
+            limit: count,
+            offset,
+            limit_by,
+        }) => {
+            if !limit_by.is_empty() {
+                return Err(DbError::Unsupported("LIMIT BY is not supported".into()));
             }
-            let value = bound.eval(&Row::new(Vec::new()))?;
-            let percent = match value {
-                Value::Int64(v) => Decimal::from(v),
-                Value::Decimal(v) => v,
-                Value::Null => Decimal::ZERO,
-                _ => {
-                    return Err(DbError::TypeMismatch(
-                        "FETCH FIRST percentage must be a number".into(),
-                    ));
-                }
-            };
-            FetchCount::Percent(percent.clamp(Decimal::ZERO, Decimal::from(100)))
+            limit.count = count.as_ref().map(&mut operand).transpose()?;
+            limit.offset = offset
+                .as_ref()
+                .map(|offset| operand(&offset.value))
+                .transpose()?;
         }
-        Some(expr) => FetchCount::Rows(eval_u64_constant(expr, binder, "FETCH FIRST")?),
-        None => FetchCount::Rows(1),
-    };
-    Ok(Some(FetchWindow {
-        count,
-        offset,
-        ties: fetch.with_ties,
-    }))
-}
-
-fn limit_offset(query: &Query, binder: &mut Binder<'_>, page_limit: &mut Option<BoundExpr>, page_offset: &mut Option<BoundExpr>) -> Result<(Option<u64>, u64), DbError> {
-    let mut limit = None;
-    let mut offset = 0;
-    if let Some(limit_clause) = &query.limit_clause {
-        match limit_clause {
-            LimitClause::LimitOffset {
-                limit: limit_expr,
-                offset: offset_expr,
-                limit_by,
-            } => {
-                if !limit_by.is_empty() {
-                    return Err(DbError::Unsupported("LIMIT BY is not supported".into()));
-                }
-                if let Some(expr) = limit_expr {
-                    limit = Some(page_operand(expr, binder, "LIMIT", page_limit)?);
-                }
-                if let Some(offset_expr) = offset_expr {
-                    offset = page_operand(&offset_expr.value, binder, "OFFSET", page_offset)?;
-                }
-            }
-            LimitClause::OffsetCommaLimit {
-                offset: offset_expr,
-                limit: limit_expr,
-            } => {
-                offset = page_operand(offset_expr, binder, "LIMIT offset", page_offset)?;
-                limit = Some(page_operand(limit_expr, binder, "LIMIT", page_limit)?);
-            }
+        Some(LimitClause::OffsetCommaLimit {
+            offset,
+            limit: count,
+        }) => {
+            limit.offset = Some(operand(offset)?);
+            limit.count = Some(operand(count)?);
         }
     }
-    if let Some(fetch) = query.fetch.as_ref().filter(|f| !f.with_ties && !f.percent) {
-        limit = Some(match &fetch.quantity {
-            Some(expr) => page_operand(expr, binder, "FETCH FIRST", page_limit)?,
-            None => 1,
+    if let Some(fetch) = &query.fetch {
+        limit.count = Some(match &fetch.quantity {
+            Some(quantity) => operand(quantity)?,
+            None => BoundExpr::literal(Value::Int64(1)),
         });
+        limit.percent = fetch.percent;
+        limit.ties = fetch.with_ties;
     }
-    Ok((limit, offset))
-}
-
-fn page_operand(expr: &Expr, binder: &mut Binder<'_>, context: &str, slot: &mut Option<BoundExpr>) -> Result<u64, DbError> {
-    let bound = binder.bind(expr, &Scope::default())?;
-    if binder.defer_binds && trixdb_ir::expr::contains_open_value(&bound) {
-        *slot = Some(bound);
-        return Ok(0);
+    if limit.offset.is_none() && limit.count.is_none() {
+        return Ok(None);
     }
-    page_value(bound.eval(&Row::new(Vec::new()))?, context)
-}
-
-fn eval_u64_constant(expr: &Expr, binder: &mut Binder<'_>, context: &str) -> Result<u64, DbError> {
-    let bound = binder.bind(expr, &Scope::default())?;
-    if binder.defer_binds && trixdb_ir::expr::contains_open_value(&bound) {
-        binder.template_uncacheable = true;
-        return Ok(0);
-    }
-    let value = bound.eval(&Row::new(Vec::new()))?;
-    page_value(value, context)
-}
-
-pub(super) fn page_value(value: Value, context: &str) -> Result<u64, DbError> {
-    let negative = DbError::TypeMismatch(format!("{context} must be a non-negative integer"));
-    match value {
-        Value::Int64(v) if v >= 0 => Ok(v as u64),
-        Value::Decimal(v) if v >= trixdb_core::Decimal::ZERO && v.fract().is_zero() => {
-            v.to_string().parse::<u64>().map_err(|_| negative)
+    let empty = Row::new(Vec::new());
+    limit.resolve(|operand| {
+        if trixdb_ir::expr::contains_open_value(operand) {
+            Ok(Value::Int64(0))
+        } else {
+            operand.eval(&empty)
         }
-        _ => Err(negative),
-    }
+    })?;
+    Ok(Some(limit))
 }
 
 fn unify_branch_type(
@@ -2449,15 +2402,11 @@ fn bind_lateral_join<'t>(
         ));
     }
     let dialect = ctx.config.dialect();
-    // The shape of the subquery's rows, from a probe bind against the left scope.
-    let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Compiled against the left scope; its values are read for each left row.
     let mut probe_ctx = ctx.with_subquery_outer(Some((left.scope.clone(), None)));
     probe_ctx.explain_only = true;
-    probe_ctx.outer_used_out = Some(used_outer);
-    let usage = analyze_query_column_usage(subquery, dialect);
-    let probe = bind_query_impl(subquery, &probe_ctx, &usage, false)?
-        .ok_or_else(|| DbError::Internal("LATERAL probe produced no plan".into()))?;
-    let mut right_schema = probe.output_schema.clone();
+    let (right, mut right_schema, _) =
+        super::recursive::Member::compile(subquery.clone(), &probe_ctx)?;
     if let Some(alias) = alias
         && !alias.columns.is_empty()
     {
@@ -2490,19 +2439,11 @@ fn bind_lateral_join<'t>(
         }
     };
 
-    // Compiled once; a shape that cannot be is planned from its syntax tree
-    // for each left row.
-    let program = super::QueryProgram::compile_body(subquery, &probe_ctx, &usage)
-        .ok()
-        .flatten();
     let output_schema = merged_scope.column_meta(true);
     Ok(Some(BoundRelation {
         plan: LogicalPlan::Lateral {
             left: Box::new(left.plan),
-            right: std::sync::Arc::new(super::recursive::Member {
-                query: subquery.clone(),
-                program,
-            }),
+            right: std::sync::Arc::new(right),
             left_scope: left.scope,
             predicate,
             keep_unmatched: join_type == JoinType::Left,

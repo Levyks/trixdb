@@ -10,7 +10,8 @@ use sqlparser::ast::{Cte, Query, SetExpr, SetOperator, SetQuantifier};
 use trixdb_core::{ColumnMeta, DbError, Row, Rule};
 
 use super::{
-    CteRows, QueryProgram, ReadContext, analyze_query_column_usage, bind, collect_planned,
+    CteRows, QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, bind, drain,
+    plan_query_with_column_usage,
 };
 
 /// Ceiling on the rows one recursion may produce. A level depends only on the
@@ -44,9 +45,10 @@ fn branches<'q>(body: &'q SetExpr, out: &mut Vec<&'q SetExpr>) -> Result<(), DbE
 
 /// One body opened during execution.
 pub(crate) struct Member {
-    pub(super) query: Query,
+    query: Query,
+    usage: QueryColumnUsage,
     /// `None` when every evaluation has to bind the syntax tree.
-    pub(super) program: Option<QueryProgram>,
+    program: Option<QueryProgram>,
 }
 
 impl std::fmt::Debug for Member {
@@ -60,12 +62,16 @@ impl std::fmt::Debug for Member {
 impl Member {
     /// Compile `query`, returning it with its columns and whether it reads a
     /// column of an enclosing block.
-    fn compile(
+    pub(super) fn compile(
         query: Query,
         ctx: &ReadContext<'_, '_>,
     ) -> Result<(Self, Vec<ColumnMeta>, bool), DbError> {
         let usage = analyze_query_column_usage(&query, ctx.config.dialect());
-        let program = QueryProgram::compile_body(&query, ctx, &usage)?;
+        // A template that does not bind may still bind with values; binding it
+        // that way reports the error it really has.
+        let program = QueryProgram::compile_body(&query, ctx, &usage)
+            .ok()
+            .flatten();
         let (columns, used_outer) = match &program {
             Some(program) => (program.output_schema().to_vec(), program.is_correlated()),
             None => {
@@ -73,21 +79,26 @@ impl Member {
                 (logical.output_schema, logical.used_outer)
             }
         };
-        let member = Self { query, program };
+        let member = Self {
+            query,
+            usage,
+            program,
+        };
         Ok((member, columns, used_outer))
     }
 
     pub(super) fn rows(&self, ctx: &ReadContext<'_, '_>) -> Result<Vec<Row>, DbError> {
-        let Some(program) = &self.program else {
-            return Ok(collect_planned(&self.query, ctx)?.1);
+        let planned = match &self.program {
+            Some(program) => program.open(ctx)?,
+            None => plan_query_with_column_usage(&self.query, ctx, &self.usage)?,
         };
-        let planned = program.open(ctx)?;
-        if planned.deferred.is_some() {
+        let (_, rows, deferred) = drain(planned)?;
+        if deferred.is_some() {
             return Err(DbError::Internal(
                 "sequence-carrying query reached the synchronous collector".into(),
             ));
         }
-        Ok(trixdb_executor::operators::collect(planned.exec)?.1)
+        Ok(rows)
     }
 }
 
@@ -114,7 +125,7 @@ impl RecursiveTable {
     }
 
     /// The working table with `rows` in it, as names resolve it.
-    fn holding(&self, rows: Vec<Row>) -> CteRows {
+    pub(super) fn holding(&self, rows: Vec<Row>) -> CteRows {
         CteRows {
             name: self.name.clone(),
             columns: self.columns.clone(),

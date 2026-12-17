@@ -2,9 +2,9 @@
 //! account statements against the catalog. Their grammar is the frontend's.
 
 use crate::access::{Access, CatalogPrivileges as _, Subject};
-use crate::program::AdmissionObserver;
+use crate::admission::AdmissionEvent;
 use crate::session::Session;
-use trixdb_core::{DbError, Password};
+use trixdb_core::{DbError, IsolationLevel, Password};
 use trixdb_storage::Transaction;
 
 use crate::catalog::CatalogState;
@@ -15,7 +15,8 @@ use trixdb_catalog::{
     SYS_ID, decode_grant_key, decode_grant_value, encode_grant_value, encode_principal, grant_key,
     principal_key,
 };
-use trixdb_compiler_port::account::{AccountStatement, Item, SessionSetting};
+use trixdb_compiler_port::SessionChange;
+use trixdb_compiler_port::account::{AccountStatement, IsolationSetting, Item, SessionSetting};
 
 /// Who issues an account statement: the unrestricted owner or a created user.
 struct Issuer<'a> {
@@ -210,7 +211,7 @@ pub fn apply(
     config: &LanguageState,
     subject: Option<Subject<'_>>,
     statement: &AccountStatement,
-    host: &dyn AccountDropHost,
+    compiler: &dyn trixdb_compiler_port::Compiler,
 ) -> Result<Vec<u64>, DbError> {
     let issuer = Issuer {
         access: match subject {
@@ -310,7 +311,7 @@ pub fn apply(
                 .principal(name)
                 .filter(|principal| principal.kind == PrincipalKind::User)
                 .ok_or_else(|| DbError::UnknownPrincipal(name.clone()))?;
-            let partitions = host.drop_owned_objects(txn, catalog, config, name, *cascade)?;
+            let partitions = crate::schema::drop_owned_objects(txn, catalog, compiler, name, *cascade)?;
             revoke_where(txn, catalog, |grant| {
                 grant.grantee == principal.id || grant.grantor == principal.id
             })?;
@@ -485,70 +486,23 @@ pub fn apply(
     Ok(Vec::new())
 }
 
-/// Engine-owned account DDL orchestration hooks. The frontend supplies only
-/// its parser-aware authorization decision, admission observer and the
-/// parser-aware drop adapter; transaction, schema admission and publication
-/// remain engine-owned.
-pub struct AccountExecutionSnapshot {
-    pub issuer_config: LanguageState,
-    pub subject_name: Option<String>,
-    pub subject_id: Option<u64>,
-}
-
-pub trait AccountExecutionFrontend: Sized {
-    type Observer: AdmissionObserver;
-
-    fn account_observer(&self) -> Self::Observer;
-
-    fn authorize_account(
-        &self,
-        session: &Session<Self>,
-        cut: &CatalogState,
-    ) -> Result<(), DbError>;
-
-    fn account_snapshot(&self, session: &Session<Self>) -> AccountExecutionSnapshot;
-
-    fn account_drop_host(&self) -> &'static dyn AccountDropHost;
-
-    fn definer_frames_empty(&self) -> bool;
-
-    fn clear_plan_caches(&mut self);
-}
-
-/// Host service for the SQL-representation DDL needed when dropping a user
-/// cascades to the objects owned by that user's schema. The engine account
-/// pipeline owns authorization and catalog mutations; the frontend supplies
-/// only this parser-aware drop adapter.
-pub trait AccountDropHost {
-    fn drop_owned_objects(
-        &self,
-        txn: &mut Transaction,
-        catalog: &CatalogState,
-        config: &LanguageState,
-        owner: &str,
-        cascade: bool,
-    ) -> Result<Vec<u64>, DbError>;
-}
-
-impl<F: AccountExecutionFrontend> Session<F> {
-    /// Dispatch one typed account command. ALTER SESSION maps to the shared
-    /// parser-free session-change pipeline; all other forms run engine-owned
-    /// account DDL orchestration.
-    pub fn execute_account(&mut self, statement: &AccountStatement) -> Result<(), DbError> {
+impl Session {
+    /// Run one typed account command. `ALTER SESSION` is a session change; all
+    /// other forms are definition changes.
+    pub(crate) fn execute_account(&mut self, statement: &AccountStatement) -> Result<(), DbError> {
         match statement {
-            AccountStatement::AlterSession(setting) => self.alter_session(setting),
+            AccountStatement::AlterSession(setting) => {
+                let change = self.session_change(setting)?;
+                self.change_session(change)
+            }
             _ => self.execute_account_ddl(statement),
         }
     }
 
-    /// Apply one parser-free ALTER SESSION setting through the engine
-    /// session-change dispatcher and invalidate frontend plan caches.
-    pub fn alter_session(&mut self, setting: &SessionSetting) -> Result<(), DbError> {
-        use trixdb_compiler_port::account::{IsolationSetting, SessionSetting};
-        use trixdb_compiler_port::SessionChange;
-        let change = match setting {
+    fn session_change(&self, setting: &SessionSetting) -> Result<SessionChange, DbError> {
+        Ok(match setting {
             SessionSetting::CurrentSchema(schema) => {
-                if !self.frontend.definer_frames_empty() {
+                if !self.frames.is_empty() {
                     return Err(DbError::Unsupported(
                         "ALTER SESSION SET CURRENT_SCHEMA is not allowed inside a stored unit"
                             .into(),
@@ -570,104 +524,53 @@ impl<F: AccountExecutionFrontend> Session<F> {
                 minutes: *minutes,
                 region: region.clone(),
             },
-            SessionSetting::Isolation(IsolationSetting::Serializable) => {
-                SessionChange::SetIsolation(trixdb_core::IsolationLevel::Snapshot)
-            }
-            SessionSetting::Isolation(IsolationSetting::ReadCommitted) => {
-                SessionChange::SetIsolation(trixdb_core::IsolationLevel::ReadCommitted)
-            }
-        };
-        self.core.apply_session_change(
-            &self.engine,
-            &mut self.txn_manager,
-            change,
-            &(),
-            &(),
-        )?;
-        self.frontend.clear_plan_caches();
-        Ok(())
+            SessionSetting::Isolation(isolation) => SessionChange::SetIsolation(match isolation {
+                IsolationSetting::Serializable => IsolationLevel::Snapshot,
+                IsolationSetting::ReadCommitted => IsolationLevel::ReadCommitted,
+            }),
+        })
     }
 
-    /// Apply an account DDL statement under engine-owned exclusive schema
-    /// admission, private DDL transaction and publication commit. The
-    /// frontend supplies authorization, observation and parser-aware cascade
-    /// drop hooks only.
-    pub fn execute_account_ddl(&mut self, statement: &AccountStatement) -> Result<(), DbError> {
-        self.core.refuse_if_guarded(&self.txn_manager)?;
-        let observer = self.frontend.account_observer();
-        observer.pre_commit();
-        self.commit()?;
-        self.txn_manager
-            .txn_scope
-            .apply_event(trixdb_core::TxnEvent::DdlPrecommit)?;
+    /// Apply an account change in a private transaction under exclusive schema
+    /// admission.
+    fn execute_account_ddl(&mut self, statement: &AccountStatement) -> Result<(), DbError> {
+        self.precommit_before_ddl()?;
         let admission = self.engine.inner.schema_admission.clone().write_owned();
-        self.core
-            .ensure_txn(&self.engine, &mut self.txn_manager)?;
+        self.core.ensure_txn(&self.engine, &mut self.txn_manager)?;
         self.txn_manager.ddl_private_txn = true;
-        let pinned = self
-            .txn_manager
-            .pinned_catalog
-            .clone()
-            .unwrap_or_else(|| self.engine.inner.catalog.pin());
-        if let Err(error) = self.frontend.authorize_account(self, &pinned) {
-            self.txn_manager.discard_ddl_private_txn();
-            return Err(error);
+        let cut = self.current_cut();
+        let rights = self.effective_rights();
+        self.observe(AdmissionEvent::Authorized);
+        self.observe(AdmissionEvent::FirstEffect);
+        let mut config = self.core.language.clone();
+        if let Some(who) = &rights.principal {
+            config.user.clone_from(&who.name);
         }
-        observer.authorized();
-        observer.first_effect();
-        let snapshot = self.frontend.account_snapshot(self);
-        let subject = snapshot.subject_name.as_deref().map(|name| Subject {
-            name,
-            id: snapshot.subject_id,
-        });
-        let txn = self
-            .txn_manager
-            .txn
-            .as_mut()
-            .expect("transaction ensured");
-        let partitions = match apply(
+        let compiler = std::sync::Arc::clone(&self.engine.inner.compiler);
+        let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
+        // Which change the issuer may make is decided here, under the same
+        // exclusive admission that publishes it.
+        let applied = apply(
             txn,
-            &pinned,
-            &snapshot.issuer_config,
-            subject,
+            &cut,
+            &config,
+            rights.principal.as_ref().map(|who| who.as_subject()),
             statement,
-            self.frontend.account_drop_host(),
-        ) {
-            Ok(partitions) => partitions,
+            compiler.as_ref(),
+        )
+        .and_then(|partitions| {
+            crate::schema::refresh_dependency_edges(txn, compiler.as_ref())?;
+            Ok(partitions)
+        });
+        match applied {
+            Ok(partitions) => {
+                let destructive = matches!(statement, AccountStatement::DropUser { .. });
+                self.commit_schema_change(admission, destructive, partitions)
+            }
             Err(error) => {
                 self.txn_manager.discard_ddl_private_txn();
-                return Err(error);
-            }
-        };
-        let txn = self
-            .txn_manager
-            .txn
-            .take()
-            .expect("transaction ensured");
-        self.txn_manager.ddl_private_txn = false;
-        self.txn_manager.pinned_catalog = None;
-        self.core.end_txn_scope(&mut self.txn_manager);
-        let destructive = matches!(statement, AccountStatement::DropUser { .. });
-        if let Err(error) = self.core.commit_ddl_private(
-            &self.engine,
-            &mut self.txn_manager,
-            txn,
-            admission,
-            destructive,
-        ) {
-            if matches!(
-                error,
-                DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
-            ) {
-                self.core.mark_invalidated(&mut self.txn_manager, &error);
-            }
-            return Err(error);
-        }
-        for partition in partitions {
-            if let Err(error) = self.engine.inner.storage.mark_partition_dropped(partition) {
-                tracing::warn!(partition, %error, "committed DROP USER left a partition");
+                Err(error)
             }
         }
-        Ok(())
     }
 }

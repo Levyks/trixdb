@@ -43,6 +43,9 @@ pub struct DialectSemantics {
     pub folds_inferred_names: bool,
     /// `UPDATE` and `DELETE` take `ORDER BY` and `LIMIT`.
     pub ordered_dml: bool,
+    /// A row limit clamps negative counts to zero, cuts fractions off and reads
+    /// `NULL` as no rows, instead of refusing them.
+    pub clamps_row_limit: bool,
     /// `SET` assignments see the ones to their left.
     pub sequential_assignment: bool,
     /// `UPDATE` reports rows changed rather than rows matched.
@@ -97,6 +100,7 @@ pub const ORACLE_SEMANTICS: DialectSemantics = DialectSemantics {
     upper_cases_view_columns: true,
     folds_inferred_names: false,
     ordered_dml: false,
+    clamps_row_limit: true,
     sequential_assignment: false,
     counts_changed_rows: false,
     deferred_uniqueness: true,
@@ -129,6 +133,7 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     upper_cases_view_columns: false,
     folds_inferred_names: true,
     ordered_dml: true,
+    clamps_row_limit: false,
     sequential_assignment: true,
     counts_changed_rows: true,
     deferred_uniqueness: false,

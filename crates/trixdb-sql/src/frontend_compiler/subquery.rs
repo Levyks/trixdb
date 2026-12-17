@@ -202,28 +202,24 @@ pub(crate) fn build_subquery_specs(
         }
         let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let probe_ctx = ReadContext {
-            txn: ctx.txn,
-            frozen: ctx.frozen,
-            catalog: ctx.catalog,
-            config: ctx.config,
-            binds: ctx.binds,
-            layout: ctx.layout,
-            partition_trace: None,
             explain_only: true,
             view_path: ctx.view_path,
-            instr: None,
-            cancel: ctx.cancel.clone(),
             subquery_outer: Some((capture.outer_scope.clone(), None)),
             outer_used_out: Some(used_outer.clone()),
             storage: Some(storage.clone()),
             catalog_pin: Some(catalog_pin.clone()),
             pending_stat_churn: ctx.pending_stat_churn,
-            for_update: None,
-            cte_rows: &[],
-            rights: ctx.rights.clone(),
-            slots: None,
             virtual_relation: ctx.virtual_relation,
             subquery_runner: ctx.subquery_runner,
+            ..ReadContext::new(
+                ctx.txn,
+                ctx.frozen,
+                ctx.catalog,
+                ctx.config,
+                (ctx.binds, ctx.layout),
+                ctx.rights.clone(),
+                ctx.cancel.clone(),
+            )
         };
         let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect());
         let cache_disabled = ctx.instr.as_ref().is_some_and(|i| i.controls.disable_cache);

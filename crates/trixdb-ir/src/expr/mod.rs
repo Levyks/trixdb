@@ -5,6 +5,7 @@ mod arena;
 mod builtin;
 mod coerce;
 mod eval;
+mod fold;
 mod functions;
 pub(crate) mod json;
 mod mysql;
@@ -16,6 +17,7 @@ pub use arena::*;
 pub use builtin::*;
 pub use coerce::*;
 pub use eval::*;
+pub use fold::{fold_constants, normalize_literal, typed_bind};
 pub use functions::scalar_data_type;
 pub use json::JsonFunc;
 pub use mysql::{MySqlFunc, TimeUnit};
@@ -234,5 +236,25 @@ pub fn collect_expr_columns<'a>(expr: impl Into<ExprRef<'a>>, out: &mut Vec<usiz
                 collect_expr_columns(child, out);
             }
         }
+    }
+}
+
+/// Counts of the nodes executions rewrite, so a test can hold instantiation to
+/// one visit per node.
+#[cfg(feature = "test-support")]
+pub mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FILLED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn filled(nodes: usize) {
+        FILLED.with(|count| count.set(count.get() + nodes as u64));
+    }
+
+    /// Nodes visited on this thread since the last call.
+    pub fn take_filled_nodes() -> u64 {
+        FILLED.with(|count| count.replace(0))
     }
 }

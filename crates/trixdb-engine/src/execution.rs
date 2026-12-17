@@ -1,0 +1,1358 @@
+//! The statement driver: one path from an admitted statement to its outcome.
+//!
+//! Text, prepared handles, batch rows, blocks and the statements stored code
+//! issues all pass the same stages. A statement's effects are admitted against
+//! the session's restrictions, a catalog cut is pinned, its privileges are
+//! checked on that cut, and only then does its typed command run inside a
+//! statement frame. Nothing here reads SQL: the compiler port supplies the
+//! statement and, per cut, the program.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use trixdb_catalog::{CatalogState, CompiledSlot, TableDef};
+use trixdb_compiler_port::dml::{DmlSubqueryHost, DmlTableTriggers, DmlTriggerHost, Mutation};
+use trixdb_compiler_port::{
+    BindInputs, BindLayout, Command, CompileInput, DefinitionNotes, Effects, LockTables, Program,
+    QueryContext, QueryOutput, QueryProgram, SnapshotRead, Statement, StatementAction,
+    StatementSource,
+};
+use trixdb_core::cancel::Cancel;
+use trixdb_core::{
+    ColumnMeta, DataType, DbError, IsolationLevel, Row, StaleReason, TxnEvent, Value,
+};
+use trixdb_executor::operators::{Executor, collect};
+use trixdb_executor::seqproj::SequenceCurrval;
+use trixdb_executor::{ForUpdateRuntime, PlannedQuery};
+use trixdb_ir::controls::PlanInstrumentation;
+use trixdb_ir::{ObjectKind, RuntimeSlotFrame, Validity};
+use trixdb_storage::{FrozenReadView, LockMode, LockWait, StatementFrameToken, Transaction};
+
+use crate::config::LanguageState;
+use crate::cursor::{CursorCancelGuard, QueryCursor};
+use crate::engine::{Engine, EngineInner};
+use crate::result::{ContextFingerprint, Execution, MutationResult, Outcome, SessionStatus};
+use crate::rights::{RightsContext, as_plan_rights};
+use crate::schema::SchemaEnv;
+use crate::session::{CancelSlotGuard, Session};
+use crate::statement_cache::StatementCache;
+use crate::triggers::{NestedState, StatementTriggers};
+
+/// Restarts of one statement or batch that concurrent commits overtook. Each
+/// means another transaction committed, so this only bounds a pathological
+/// hot row.
+pub const MAX_READ_COMMITTED_RESTARTS: usize = 256;
+
+/// How long a statement waits for a lock when nothing says otherwise.
+pub(crate) const DEFAULT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Proof that a statement passed the session's restrictions (read-only session,
+/// `READ ONLY` transaction). Built only by [`Session::admit`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Permit {
+    effects: Effects,
+}
+
+/// Proof that a statement passed the privilege check against current grants on
+/// one catalog cut. A restart on a new cut needs a new one. Nested work derives
+/// its rights from it and never from the live catalog again, so one statement
+/// sees one set of grants.
+#[derive(Clone)]
+pub(crate) struct Authorized {
+    generation: u64,
+    pub(crate) rights: Arc<RightsContext>,
+}
+
+impl Authorized {
+    /// Whether the proof was made for `cut`'s generation.
+    pub(crate) fn covers(&self, cut: &CatalogState) -> bool {
+        self.generation == cut.generation()
+    }
+}
+
+/// One statement to run.
+pub(crate) struct Call<'a> {
+    pub statement: &'a Arc<Statement>,
+    /// The program a prepared handle holds. It is refused, not replaced, when
+    /// the cut it was compiled on is no longer the one the statement sees: the
+    /// caller was promised its description.
+    pub prepared: Option<&'a Arc<Program>>,
+    pub binds: &'a [Value],
+    /// The authorization a batch took once for its cut. It covers the first
+    /// attempt of each row.
+    pub batch: Option<&'a Authorized>,
+}
+
+/// What a statement produced, before the session wraps it.
+pub(crate) enum Output {
+    Rows {
+        schema: Vec<ColumnMeta>,
+        rows: Vec<Row>,
+    },
+    Stream {
+        schema: Vec<ColumnMeta>,
+        exec: Box<dyn Executor>,
+        cancel: Option<CursorCancelGuard>,
+    },
+    Write {
+        affected: u64,
+        matched: Option<u64>,
+        changed: Option<u64>,
+    },
+    Command,
+}
+
+impl Output {
+    pub(crate) fn affected(&self) -> Option<u64> {
+        match self {
+            Self::Write { affected, .. } => Some(*affected),
+            _ => None,
+        }
+    }
+}
+
+/// The environment one statement executes in: its cut, rights, settings and
+/// what it shares with the statements nested inside it.
+pub(crate) struct StatementEnv<'a> {
+    pub engine: &'a Engine,
+    pub config: &'a LanguageState,
+    /// The catalog cut the statement reads and writes against.
+    pub catalog: &'a Arc<CatalogState>,
+    pub rights: Arc<RightsContext>,
+    pub cancel: Cancel,
+    /// Uncommitted table churn of this transaction, visible only to it.
+    pub pending_stat_churn: &'a BTreeMap<u32, u64>,
+    pub read_committed: bool,
+    pub snapshot_seq: u64,
+    /// Set when a row lock found the row changed after the snapshot.
+    pub retry: Arc<AtomicBool>,
+    /// Nesting of trigger bodies that issued DML which fired further triggers.
+    pub trigger_depth: Cell<usize>,
+    /// Zero-based row the statement's own DML loop was processing when it
+    /// failed; fresh for every attempt.
+    pub fault_row: Cell<Option<u64>>,
+    /// Session values captured once for this statement. Nested statements
+    /// receive their own frame.
+    pub slots: &'a RuntimeSlotFrame,
+    /// Session state that nested executions of this statement add to.
+    pub nested: &'a RefCell<NestedState>,
+    pub statements: &'a RefCell<StatementCache>,
+    pub instr: &'a Arc<PlanInstrumentation>,
+}
+
+/// The rights and definition notes nested evaluation of a write uses.
+struct WriteServices(Arc<RightsContext>);
+
+impl DmlSubqueryHost for WriteServices {
+    fn notes(&self) -> &dyn DefinitionNotes {
+        self.0.output.as_ref()
+    }
+
+    fn plan_rights(&self) -> Arc<dyn trixdb_ir::PlanRights> {
+        as_plan_rights(Arc::clone(&self.0))
+    }
+}
+
+/// What one dispatched command left for the driver to settle.
+#[derive(Default)]
+pub(crate) struct Effect {
+    /// Rows changed per table, for statistics.
+    pub churn: Vec<(u32, u64)>,
+    /// Physical partitions to unlink once the command has committed.
+    pub dropped_partitions: Vec<u64>,
+    /// The count of a write whose output became the rows it returned.
+    returned: Option<u64>,
+}
+
+impl StatementEnv<'_> {
+    /// Run one compiled command in `txn`.
+    pub(crate) fn dispatch(
+        &self,
+        txn: &mut Transaction,
+        program: &Program,
+        layout: &BindLayout,
+        binds: &[Value],
+        sequences: &mut SequenceCurrval,
+        effect: &mut Effect,
+    ) -> Result<Output, DbError> {
+        match &program.command {
+            Command::Query(query) => {
+                self.query(txn, query.as_ref(), &program.validity, layout, binds, sequences)
+            }
+            Command::Mutation(mutation) => self.mutate(
+                txn,
+                mutation,
+                &program.compiled,
+                BindInputs::new(binds, layout),
+                sequences,
+                effect,
+            ),
+            Command::Schema(command) => {
+                let receipt = crate::schema::execute(txn, &self.schema_env(), command)?;
+                effect.dropped_partitions = receipt.dropped_partitions;
+                Ok(Output::Write {
+                    affected: receipt.affected,
+                    matched: None,
+                    changed: None,
+                })
+            }
+            Command::Analyze(command) => {
+                crate::command::execute_analyze(txn, self.catalog, &self.cancel, command)?;
+                Ok(Output::Command)
+            }
+            Command::LockTables(command) => {
+                self.lock_tables(txn, command)?;
+                Ok(Output::Command)
+            }
+        }
+    }
+
+    fn schema_env(&self) -> SchemaEnv<'_> {
+        SchemaEnv {
+            storage: &self.engine.inner.storage,
+            catalog: self.catalog,
+            config: self.config,
+            compiler: self.engine.inner.compiler.as_ref(),
+            rights: Arc::clone(&self.rights),
+            cancel: &self.cancel,
+            unique_build_budget: self.engine.inner.unique_build_budget,
+        }
+    }
+
+    /// The execution context of a query program over `txn` as it stands.
+    pub(crate) fn query_context<'q>(
+        &'q self,
+        txn: &'q Transaction,
+        frozen: &'q Arc<FrozenReadView>,
+        layout: &'q BindLayout,
+        binds: &'q [Value],
+        for_update: Option<ForUpdateRuntime>,
+    ) -> QueryContext<'q> {
+        QueryContext {
+            txn,
+            frozen,
+            catalog: self.catalog,
+            config: self.config,
+            binds,
+            layout,
+            instr: Some(Arc::clone(self.instr)),
+            cancel: self.cancel.clone(),
+            storage: Some(self.engine.inner.storage.clone()),
+            catalog_pin: Some(Arc::clone(self.catalog)),
+            pending_stat_churn: Some(self.pending_stat_churn),
+            for_update,
+            rights: as_plan_rights(Arc::clone(&self.rights)),
+            slots: Some(self.slots),
+        }
+    }
+
+    fn query(
+        &self,
+        txn: &mut Transaction,
+        program: &dyn QueryProgram,
+        validity: &Validity,
+        layout: &BindLayout,
+        binds: &[Value],
+        sequences: &mut SequenceCurrval,
+    ) -> Result<Output, DbError> {
+        let Some(wait_secs) = program.row_locks() else {
+            let frozen = Arc::new(FrozenReadView::capture(txn));
+            let output =
+                program.open(&self.query_context(txn, &frozen, layout, binds, None))?;
+            return self.finish_query(output, sequences);
+        };
+        // A row lock also announces a writer, so `LOCK TABLE` excludes it.
+        for object in validity.objects.iter() {
+            if object.kind == ObjectKind::Table
+                && let Some(id) = object.object_id
+            {
+                let wait = wait_secs.map_or(DEFAULT_LOCK_WAIT, std::time::Duration::from_secs);
+                txn.lock_relation(id, LockMode::WriteIntent, LockWait::Wait(wait))?;
+            }
+        }
+        let handle = txn.lock_handle();
+        let own_write_keys = if txn.is_empty() {
+            Arc::default()
+        } else {
+            Arc::new(
+                txn.context()
+                    .write_buf
+                    .iter()
+                    .flat_map(|(partition, writes)| {
+                        writes.keys().map(move |key| (*partition, key.clone()))
+                    })
+                    .collect(),
+            )
+        };
+        let for_update = ForUpdateRuntime {
+            wait_secs,
+            lock_handle: handle.clone(),
+            snapshot_seq: self.snapshot_seq,
+            storage: self.engine.inner.storage.clone(),
+            retry_flag: Arc::clone(&self.retry),
+            own_write_keys,
+        };
+        let frozen = Arc::new(FrozenReadView::capture(txn));
+        // Every selected row is locked before the first one is returned.
+        let locked = program
+            .open(&self.query_context(txn, &frozen, layout, binds, Some(for_update)))
+            .and_then(|output| self.finish_query(output, sequences))
+            .and_then(Output::materialize);
+        match locked {
+            Ok(output) => {
+                txn.adopt_locks(&handle);
+                Ok(output)
+            }
+            Err(error) => {
+                handle.rollback_acquired();
+                Err(error)
+            }
+        }
+    }
+
+    /// A projection that allocates sequence values runs here, over its whole
+    /// input; every other plan streams.
+    fn finish_query(
+        &self,
+        output: QueryOutput,
+        sequences: &mut SequenceCurrval,
+    ) -> Result<Output, DbError> {
+        match output {
+            QueryOutput::Rows { schema, rows } => Ok(Output::Rows { schema, rows }),
+            QueryOutput::Stream { schema, exec } => Ok(Output::Stream {
+                schema,
+                exec,
+                cancel: None,
+            }),
+            QueryOutput::Planned(PlannedQuery { exec, deferred }) => match deferred {
+                Some(deferred) => {
+                    let (_, input) = collect(exec)?;
+                    let rows = trixdb_executor::seqproj::evaluate_deferred_projection(
+                        &self.engine.inner.storage,
+                        self.catalog,
+                        &deferred,
+                        input,
+                        sequences,
+                    )?;
+                    Ok(Output::Rows {
+                        schema: deferred.schema,
+                        rows,
+                    })
+                }
+                None => Ok(Output::Stream {
+                    schema: exec.schema().to_vec(),
+                    exec,
+                    cancel: None,
+                }),
+            },
+        }
+    }
+
+    fn mutate(
+        &self,
+        txn: &mut Transaction,
+        mutation: &Mutation,
+        compiled: &CompiledSlot,
+        inputs: BindInputs<'_>,
+        sequences: &mut SequenceCurrval,
+        effect: &mut Effect,
+    ) -> Result<Output, DbError> {
+        let triggers = StatementTriggers { env: self };
+        if let Mutation::View(write) = mutation {
+            let affected = triggers.replace_view_write(txn, write, inputs)?;
+            return Ok(Output::Write {
+                affected,
+                matched: Some(affected),
+                changed: Some(affected),
+            });
+        }
+        // Taken, so that the statements triggers run do not add to it.
+        let returned = self
+            .nested
+            .borrow_mut()
+            .returning
+            .take()
+            .map(RefCell::new);
+        let returning_schema = RefCell::new(Vec::new());
+        let services = WriteServices(Arc::clone(&self.rights));
+        let engine = &self.engine.inner;
+        let env = crate::dml::WriteEnv {
+            storage: &engine.storage,
+            catalog: self.catalog,
+            catalog_pin: self.catalog,
+            live_catalog: engine.catalog.as_ref(),
+            cancel: self.cancel.clone(),
+            read_committed: self.read_committed,
+            snapshot_seq: self.snapshot_seq,
+            retry_flag: Some(self.retry.as_ref()),
+            triggers: Some(&triggers),
+            // The rows of a statement a trigger issued are not rows of the
+            // statement the client sent.
+            fault_row: (self.trigger_depth.get() == 0).then_some(&self.fault_row),
+            services: &services,
+            compiler: engine.compiler.as_ref(),
+            compiled,
+            slots: self.slots,
+            returning: returned.as_ref(),
+            returning_schema: &returning_schema,
+        };
+        use crate::dml;
+        let (table, counts) = match mutation {
+            Mutation::Insert(source) => {
+                dml::insert_tracked(txn, &env, self.config, inputs, source.as_ref(), sequences)?
+            }
+            Mutation::Update(source) => {
+                dml::update_tracked(txn, &env, self.config, inputs, source.as_ref(), sequences)?
+            }
+            Mutation::Delete(source) => {
+                dml::delete_tracked(txn, &env, self.config, inputs, source.as_ref())?
+            }
+            Mutation::Merge(source) => {
+                dml::merge_tracked(txn, &env, self.config, inputs, source.as_ref(), sequences)?
+            }
+            Mutation::InsertAll(source) => {
+                let (churn, affected) =
+                    dml::insert_all_tracked(txn, &env, self.config, inputs, source.as_ref(), sequences)?;
+                effect.churn = churn;
+                return Ok(Output::Write {
+                    affected,
+                    matched: Some(affected),
+                    changed: Some(affected),
+                });
+            }
+            Mutation::View(_) => unreachable!("handled above"),
+        };
+        if let Some(rows) = returned {
+            let mut nested = self.nested.borrow_mut();
+            nested.returning = Some(rows.into_inner());
+            nested.returning_schema = returning_schema.into_inner();
+        }
+        effect.churn.push((table, counts.affected));
+        Ok(Output::Write {
+            affected: counts.affected,
+            matched: Some(counts.matched),
+            changed: Some(counts.changed),
+        })
+    }
+
+    /// Every writer of a table takes its write intent first, so one relation
+    /// lock excludes them all, over an empty table as over a full one.
+    fn lock_tables(&self, txn: &mut Transaction, command: &LockTables) -> Result<(), DbError> {
+        let wait = if command.nowait {
+            LockWait::NoWait
+        } else {
+            LockWait::Wait(
+                command
+                    .wait_seconds
+                    .map_or(DEFAULT_LOCK_WAIT, std::time::Duration::from_secs),
+            )
+        };
+        let mode = if command.exclusive {
+            LockMode::Exclusive
+        } else {
+            LockMode::Shared
+        };
+        for target in &command.tables {
+            let table = self
+                .catalog
+                .table(&target.schema, &target.name)
+                .ok_or_else(|| {
+                    DbError::TableNotFound(format!("{}.{}", target.schema, target.name))
+                })?;
+            txn.lock_relation(table.id, mode, wait)?;
+        }
+        Ok(())
+    }
+}
+
+impl DmlTriggerHost for StatementTriggers<'_, '_> {
+    fn table_triggers<'t>(
+        &'t self,
+        catalog: &CatalogState,
+        table: &TableDef,
+    ) -> Result<Option<Box<dyn DmlTableTriggers + 't>>, DbError> {
+        crate::trigger::table_triggers(
+            self,
+            self.env.engine.inner.compiler.triggers(),
+            catalog,
+            table,
+        )
+    }
+}
+
+impl Output {
+    /// Read a stream to its end.
+    pub(crate) fn materialize(self) -> Result<Self, DbError> {
+        match self {
+            Self::Stream { exec, .. } => {
+                let (schema, rows) = collect(exec)?;
+                Ok(Self::Rows { schema, rows })
+            }
+            other => Ok(other),
+        }
+    }
+}
+
+/// The compile request for a statement on one cut.
+pub(crate) fn compile_input<'a>(
+    engine: &'a Engine,
+    catalog: &'a Arc<CatalogState>,
+    config: &'a LanguageState,
+    statement: &'a Statement,
+    rights: &Arc<RightsContext>,
+) -> CompileInput<'a> {
+    CompileInput {
+        engine_id: engine.inner.engine_id,
+        catalog,
+        config,
+        layout: &statement.layout,
+        storage: &engine.inner.storage,
+        rights: as_plan_rights(Arc::clone(rights)),
+    }
+}
+
+/// Whether a program compiled earlier serves `config` on `catalog`.
+pub(crate) fn is_valid(
+    engine: &Engine,
+    validity: &Validity,
+    bind: &trixdb_ir::BindKey,
+    catalog: &CatalogState,
+) -> bool {
+    validity.matches_with_objects(
+        engine.inner.engine_id,
+        bind,
+        catalog.generation(),
+        |object| crate::prepared::object_version_matches(object, catalog),
+    )
+}
+
+/// The refusal of a prepared program that does not match `catalog`.
+pub(crate) fn stale_error(
+    validity: &Validity,
+    bind: &trixdb_ir::BindKey,
+    catalog: &CatalogState,
+) -> DbError {
+    DbError::StaleStatement(if validity.bind.same_context(bind) {
+        StaleReason::CatalogChanged {
+            compiled: validity.catalog_generation,
+            pinned: catalog.generation(),
+        }
+    } else {
+        StaleReason::ContextChanged
+    })
+}
+
+/// READ COMMITTED writers hold an exclusive lock on every key they write:
+/// rows, but also unique guards and index entries, so that a later statement's
+/// newer snapshot cannot hide a competing commit. Returns whether one of the
+/// keys written since `token` was already committed by someone else after the
+/// snapshot, in which case the statement must run again.
+pub(crate) fn lock_new_writes(
+    txn: &mut Transaction,
+    engine: &EngineInner,
+    token: StatementFrameToken,
+) -> Result<bool, DbError> {
+    let keys = txn.statement_new_keys(token);
+    if keys.is_empty() {
+        return Ok(false);
+    }
+    // Temporary table rows are private: every key of theirs starts with the
+    // table id in partition 0.
+    let temporary: Vec<u32> = engine
+        .catalog
+        .pin()
+        .temporary_tables()
+        .map(|(table_id, _)| table_id)
+        .collect();
+    let mut stale = false;
+    for key in keys {
+        if key.0 == 0
+            && temporary
+                .iter()
+                .any(|table_id| key.1.starts_with(&table_id.to_be_bytes()))
+        {
+            continue;
+        }
+        txn.lock_key(
+            key.clone(),
+            LockMode::Exclusive,
+            LockWait::Wait(DEFAULT_LOCK_WAIT),
+        )?;
+        if engine.storage.current_seq() > txn.snapshot_seq() {
+            let (_, committed) = engine.storage.committed_get(key.0, &key.1)?;
+            stale |= committed != txn.snapshot_raw_get(key.0, &key.1)?;
+        }
+    }
+    Ok(stale)
+}
+
+/// The result type of a value projected as it was bound. The statement says
+/// nothing about it, so the value does: without this, `SELECT :1` would
+/// describe a date as text and no encoder could represent it.
+fn value_type(value: &Value) -> Option<DataType> {
+    Some(match value {
+        Value::Null => return None,
+        Value::Bool(_) => DataType::Bool,
+        Value::Int64(_) => DataType::Int64,
+        Value::Float64(_) => DataType::Float64,
+        Value::Decimal(_) => DataType::Decimal {
+            precision: None,
+            scale: None,
+        },
+        Value::Varchar(_) => DataType::Varchar { max_len: None },
+        Value::Timestamp(_) => DataType::timestamp(),
+        Value::TimestampTz { .. } => DataType::TimestampTz { precision: 6 },
+        Value::Time(_) => DataType::Time { precision: 6 },
+        Value::IntervalYm(_) => DataType::IntervalYm { precision: 9 },
+        Value::IntervalDs(_) => DataType::IntervalDs {
+            day_precision: 9,
+            fraction_precision: 6,
+        },
+        Value::Uuid(_) => DataType::Uuid,
+        Value::Bytes(_) => DataType::Bytes,
+    })
+}
+
+fn retype_bound_columns(program: &dyn QueryProgram, binds: &[Value], output: &mut Output) {
+    let (Output::Rows { schema, .. } | Output::Stream { schema, .. }) = output else {
+        return;
+    };
+    for (column, slot) in program.bound_columns() {
+        if let Some(data_type) = binds.get(*slot).and_then(value_type)
+            && let Some(column) = schema.get_mut(*column)
+        {
+            column.data_type = data_type;
+        }
+    }
+}
+
+impl Session {
+    /// Check the session's restrictions for a statement with these effects.
+    /// Refusal happens before anything else: no commit, namespace write,
+    /// transaction, sequence value, lock or row id.
+    pub(crate) fn admit(&self, effects: Effects) -> Result<Permit, DbError> {
+        let checked = self.effective_rights().check_restrictions(effects);
+        match checked {
+            Ok(()) => {
+                self.observe(crate::admission::AdmissionEvent::Admitted);
+                Ok(Permit { effects })
+            }
+            Err(error) => {
+                self.observe(crate::admission::AdmissionEvent::Denied);
+                Err(error)
+            }
+        }
+    }
+
+    /// The rights the next statement runs with over `cut`: its objects with the
+    /// users, roles and grants current now.
+    pub(crate) fn rights_on(&self, cut: &Arc<CatalogState>) -> Arc<RightsContext> {
+        let live = self.engine.inner.catalog.pin();
+        let security = if cut.generation() == live.generation() {
+            live
+        } else {
+            Arc::new(cut.with_security_of(&live))
+        };
+        Arc::new(RightsContext {
+            rights: self.effective_rights(),
+            security,
+            output: Arc::clone(&self.function_output),
+        })
+    }
+
+    /// The catalog cut the next statement sees.
+    pub(crate) fn current_cut(&self) -> Arc<CatalogState> {
+        self.txn_manager
+            .pinned_catalog
+            .clone()
+            .unwrap_or_else(|| self.engine.inner.catalog.pin())
+    }
+
+    /// The program of `call` for `cut`, with the proof that it may run there.
+    ///
+    /// The privilege check comes first and reads only names: what a refused
+    /// user learns must not depend on what the objects look like.
+    fn authorize(
+        &self,
+        call: &Call<'_>,
+        source: &dyn StatementSource,
+        cut: &Arc<CatalogState>,
+    ) -> Result<(Authorized, Arc<Program>), DbError> {
+        let engine = &self.engine;
+        let language = &self.core.language;
+        let bind = ContextFingerprint::from_config(language).to_bind_key();
+        let stats = &self.core.instrumentation.stats;
+        let cacheable = !self.core.instrumentation.controls.disable_cache;
+        let known = match call.prepared {
+            Some(program) if is_valid(engine, &program.validity, &bind, cut) => {
+                Some(Arc::clone(program))
+            }
+            Some(program) => {
+                stats.count(&stats.program_validation_failures, 1);
+                return Err(stale_error(&program.validity, &bind, cut));
+            }
+            None if cacheable => self
+                .statements
+                .borrow_mut()
+                .program(call.statement, |validity| {
+                    is_valid(engine, validity, &bind, cut)
+                }),
+            None => None,
+        };
+        let inherited = call.batch.filter(|batch| batch.covers(cut));
+        let authorized = match inherited {
+            Some(batch) => batch.clone(),
+            None => Authorized {
+                generation: cut.generation(),
+                rights: self.rights_on(cut),
+            },
+        };
+        let input = compile_input(engine, cut, language, call.statement, &authorized.rights);
+        if inherited.is_none() {
+            if authorized.rights.rights.is_restricted() {
+                let resolved;
+                let plan = match &known {
+                    Some(program) => &program.access,
+                    None => {
+                        resolved = source.access(&input)?;
+                        &resolved
+                    }
+                };
+                authorized.rights.rights.check_plan(
+                    &authorized.rights.security,
+                    engine.inner.compiler.as_ref(),
+                    plan,
+                )?;
+            }
+        }
+        let program = match known {
+            Some(program) => program,
+            None => {
+                let program = Arc::new(source.compile(&input)?);
+                stats.count(&stats.program_compiles, 1);
+                if cacheable {
+                    self.statements
+                        .borrow_mut()
+                        .store_program(call.statement, &program);
+                }
+                program
+            }
+        };
+        Ok((authorized, program))
+    }
+
+    /// Authorize `call` on the cut the next statement sees, for a batch whose
+    /// rows share the proof.
+    pub(crate) fn authorize_batch(
+        &self,
+        statement: &Arc<Statement>,
+        program: &Arc<Program>,
+    ) -> Result<Authorized, DbError> {
+        let cut = self.current_cut();
+        let rights = self.rights_on(&cut);
+        // Judged before the handle's age: a REVOKE makes every handle stale,
+        // and the revoked user must be told it lost access, not that its
+        // handle is old.
+        if rights.rights.is_restricted() {
+            let input = compile_input(&self.engine, &cut, &self.core.language, statement, &rights);
+            let plan = match &statement.action {
+                StatementAction::Compiled(source) => source.access(&input)?,
+                _ => program.access.clone(),
+            };
+            rights
+                .rights
+                .check_plan(&rights.security, self.engine.inner.compiler.as_ref(), &plan)?;
+        }
+        self.observe(crate::admission::AdmissionEvent::Authorized);
+        Ok(Authorized {
+            generation: cut.generation(),
+            rights,
+        })
+    }
+
+    /// Run one statement from admission to its outcome.
+    pub(crate) fn run(&mut self, call: &Call<'_>) -> Result<Output, DbError> {
+        let permit = self.admit(call.statement.class.effects)?;
+        self.run_admitted(permit, call)
+    }
+
+    pub(crate) fn run_admitted(
+        &mut self,
+        permit: Permit,
+        call: &Call<'_>,
+    ) -> Result<Output, DbError> {
+        // One cancellation generation per statement. The signal half lives in
+        // the session slot for the transport; the token half threads into every
+        // executor this statement builds. The slot clears when the boundary
+        // exits by any path, so a break can never cancel the wrong generation.
+        // A statement inside a block shares the block's generation.
+        let in_block = self.core.block_cancel.is_some();
+        if !in_block {
+            self.core.last_fault_row = None;
+            self.function_output.clear_origin();
+        }
+        let (cancel, slot_guard) = match self.core.block_cancel.clone() {
+            Some(cancel) => (cancel, CancelSlotGuard::none()),
+            None => self.core.open_statement_cancel()?,
+        };
+        // The session schema is registered once per database, invisibly to user
+        // transactions, so dictionary user ids never renumber when unrelated
+        // schemas appear. A restricted user registers only once its statement
+        // was authorized, so a refused statement leaves no trace.
+        if !self.core.restricted() {
+            self.register_namespace()?;
+        }
+        self.core.refresh_user_id(&self.engine);
+        match &call.statement.action {
+            StatementAction::Transaction(action) => {
+                // COMMIT and a full ROLLBACK apply the identity rule themselves.
+                if !matches!(
+                    action,
+                    trixdb_compiler_port::TxnAction::Commit
+                        | trixdb_compiler_port::TxnAction::Rollback
+                ) {
+                    self.require_live_identity()?;
+                }
+                self.core
+                    .apply_txn_action(&self.engine, &mut self.txn_manager, action.clone())?;
+                Ok(Output::Command)
+            }
+            StatementAction::Account(account) => {
+                self.require_live_identity()?;
+                self.execute_account(account)?;
+                Ok(Output::Command)
+            }
+            StatementAction::Session(_) => Err(DbError::Internal(
+                "session statements do not reach the statement driver".into(),
+            )),
+            StatementAction::Compiled(source) => {
+                self.require_live_identity()?;
+                self.run_compiled(permit, call, source.as_ref(), cancel, slot_guard)
+            }
+        }
+    }
+
+    /// An autocommit query outside any transaction, answered straight from the
+    /// committed snapshot when its program can. The program found or compiled
+    /// on the way is returned for the ordinary path.
+    fn read_committed_snapshot(
+        &mut self,
+        call: &Call<'_>,
+        source: &dyn StatementSource,
+        cancel: &Cancel,
+    ) -> Result<Option<Output>, DbError> {
+        let catalog = &self.engine.inner.catalog;
+        let (sequence, snapshot, cut) = self
+            .engine
+            .inner
+            .storage
+            .read_snapshot_with(|| catalog.pin())?;
+        let (_, program) = self.authorize(call, source, &cut)?;
+        let Command::Query(query) = &program.command else {
+            return Ok(None);
+        };
+        let read = SnapshotRead {
+            snapshot: &snapshot,
+            sequence,
+            catalog: &cut,
+            config: &self.core.language,
+            binds: call.binds,
+            instr: &self.core.instrumentation,
+            cancel,
+        };
+        let mut output = match query.open_snapshot(&read)? {
+            None => return Ok(None),
+            Some(QueryOutput::Rows { schema, rows }) => Output::Rows { schema, rows },
+            Some(QueryOutput::Stream { schema, exec }) => Output::Stream {
+                schema,
+                exec,
+                cancel: None,
+            },
+            Some(QueryOutput::Planned(_)) => {
+                return Err(DbError::Internal(
+                    "a snapshot read produced an unfinished plan".into(),
+                ));
+            }
+        };
+        retype_bound_columns(query.as_ref(), call.binds, &mut output);
+        Ok(Some(output))
+    }
+
+    fn run_compiled(
+        &mut self,
+        permit: Permit,
+        call: &Call<'_>,
+        source: &dyn StatementSource,
+        cancel: Cancel,
+        slot_guard: CancelSlotGuard,
+    ) -> Result<Output, DbError> {
+        let class = &call.statement.class;
+        let in_block = self.core.block_cancel.is_some();
+        let idle = self.txn_manager.txn.is_none();
+        let controls = self.core.instrumentation.controls;
+        if idle
+            && class.query
+            && !class.effects.locks_rows
+            && !class.effects.allocates_sequence
+            && !in_block
+            && self.core.effective_autocommit(&self.txn_manager)
+            && !self.core.restricted()
+            && self.core.temp_rows.is_empty()
+            && !controls.generic_only
+            && !controls.force_base_scan
+            && (call.prepared.is_some() || !controls.disable_cache)
+            && let Some(mut output) = self.read_committed_snapshot(call, source, &cancel)?
+        {
+            self.core.language.row_count = -1;
+            self.core.language.warning_count = 0;
+            self.attach_cancel(&mut output, &cancel, slot_guard);
+            return Ok(output);
+        }
+        self.core.ensure_txn(&self.engine, &mut self.txn_manager)?;
+        if idle && self.txn_manager.txn_scope.is_idle() {
+            self.core.enter_implicit_scope(&mut self.txn_manager);
+        }
+        self.txn_manager
+            .txn_scope
+            .apply_event(TxnEvent::StatementStart)?;
+
+        // DDL commits the work before it, then runs in a transaction of its own
+        // under exclusive schema admission: across its snapshot, the build and
+        // the publishing commit no row write and no second DDL can commit, so a
+        // backfill is complete when it is published.
+        let mut schema_admission = None;
+        if class.ddl {
+            self.precommit_before_ddl()?;
+            schema_admission = Some(self.engine.inner.schema_admission.clone().write_owned());
+            self.core.ensure_txn(&self.engine, &mut self.txn_manager)?;
+            self.txn_manager.ddl_private_txn = true;
+        }
+        let read_committed = !class.ddl
+            && self.core.effective_isolation(&self.txn_manager) == IsolationLevel::ReadCommitted;
+        // A batch reads one cut, taken when it starts.
+        if !idle && read_committed && self.txn_manager.batch_scope.is_none() {
+            self.core
+                .refresh_read_committed(&self.engine, &mut self.txn_manager)?;
+        }
+
+        self.sequences.generated_id = None;
+        // A batch row adds to its batch's count; a statement starts its own.
+        if call.batch.is_none() {
+            self.sequences.warnings = 0;
+            self.core.language.warning_count = 0;
+        }
+        let warnings_before = self.sequences.warnings;
+        let mut attempt = 0;
+        loop {
+            let cut = self.current_cut();
+            let first = Call {
+                batch: call.batch.filter(|_| attempt == 0),
+                ..*call
+            };
+            let (authorized, program) = match self.authorize(&first, source, &cut) {
+                Ok(authorized) => {
+                    if first.batch.is_none() {
+                        self.observe(crate::admission::AdmissionEvent::Authorized);
+                    }
+                    authorized
+                }
+                Err(error) => {
+                    // Refused before any effect: the transaction this statement
+                    // opened is gone again, one that held work is as it was.
+                    if class.ddl {
+                        self.txn_manager.discard_ddl_private_txn();
+                    } else {
+                        self.core
+                            .discard_opened_transaction(&mut self.txn_manager, idle);
+                    }
+                    return Err(error);
+                }
+            };
+            if self.core.restricted() {
+                self.register_namespace()?;
+            }
+            if call.batch.is_none() && permit.effects.has_effect() {
+                self.observe(crate::admission::AdmissionEvent::FirstEffect);
+            }
+            let outcome = self.attempt(call, &authorized, &program, &cut, &cancel, read_committed);
+            match outcome {
+                Attempt::Done(output, effect, frame) => {
+                    return self.settle(
+                        call,
+                        &program,
+                        output,
+                        effect,
+                        frame,
+                        schema_admission.take(),
+                        &cancel,
+                        slot_guard,
+                    );
+                }
+                Attempt::Overtaken(frame, churn) if attempt < MAX_READ_COMMITTED_RESTARTS => {
+                    self.undo_statement(frame, churn)?;
+                    self.core
+                        .refresh_read_committed(&self.engine, &mut self.txn_manager)?;
+                    self.sequences.warnings = warnings_before;
+                    // Ids generated by the undone attempt are not reported.
+                    self.sequences.generated_id = None;
+                    attempt += 1;
+                }
+                Attempt::Overtaken(frame, churn) => {
+                    return self.fail(DbError::SerializationConflict, class.ddl, frame, churn);
+                }
+                Attempt::Failed(error, frame, churn) => {
+                    return self.fail(error, class.ddl, frame, churn);
+                }
+            }
+        }
+    }
+
+    /// One execution of the program in its own statement frame.
+    fn attempt(
+        &mut self,
+        call: &Call<'_>,
+        authorized: &Authorized,
+        program: &Arc<Program>,
+        cut: &Arc<CatalogState>,
+        cancel: &Cancel,
+        read_committed: bool,
+    ) -> Attempt {
+        let churn = self.txn_manager.pending_stat_churn.clone();
+        if self.txn_manager.batch_scope.is_none() {
+            self.txn_manager.saved_stat_churn = Some(churn.clone());
+        }
+        let slots = self.core.language.capture_runtime_frame();
+        // Outside stored code the client itself receives the rows.
+        let client_returning = self.returning.is_none() && call.statement.class.returning;
+        // Only trigger bodies read the session's `CURRVAL` through here.
+        let compiler = self.engine.inner.compiler.triggers();
+        let mut nested = if crate::trigger::any_triggers(cut, compiler) {
+            NestedState::seeded(&self.sequences)
+        } else {
+            NestedState::default()
+        };
+        nested.returning = (self.returning.is_some() || client_returning).then(Vec::new);
+        let nested = RefCell::new(nested);
+        let retry = Arc::new(AtomicBool::new(false));
+        let instr = self.statement_instrumentation();
+        let mut effect = Effect::default();
+        let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
+        let frame = txn.push_statement_frame();
+        self.txn_manager.pending_statement_frame = Some(frame);
+        let env = StatementEnv {
+            engine: &self.engine,
+            config: &self.core.language,
+            catalog: cut,
+            rights: Arc::clone(&authorized.rights),
+            cancel: cancel.clone(),
+            pending_stat_churn: &self.txn_manager.pending_stat_churn,
+            read_committed,
+            snapshot_seq: txn.snapshot_seq(),
+            retry: Arc::clone(&retry),
+            trigger_depth: Cell::new(0),
+            fault_row: Cell::new(None),
+            slots: &slots,
+            nested: &nested,
+            statements: &self.statements,
+            instr: &instr,
+        };
+        let mut result = env.dispatch(
+            txn,
+            program,
+            &call.statement.layout,
+            call.binds,
+            &mut self.sequences,
+            &mut effect,
+        );
+        let failed_row = env.fault_row.take();
+        // Output and allocated values stay even when the statement failed.
+        let mut nested = nested.into_inner();
+        let returned = nested.returning.take().unwrap_or_default();
+        let returned_schema = std::mem::take(&mut nested.returning_schema);
+        nested.merge_into(&mut self.output, &mut self.sequences);
+        self.function_output.drain_into(&mut self.output);
+        if self.returning.is_some() {
+            self.returning = Some(returned);
+        } else if client_returning && let Ok(output) = &mut result {
+            effect.returned = output.affected();
+            *output = Output::Rows {
+                schema: returned_schema,
+                rows: returned,
+            };
+        }
+        if read_committed && result.is_ok() {
+            match lock_new_writes(txn, &self.engine.inner, frame) {
+                Ok(false) => {}
+                Ok(true) => {
+                    retry.store(true, Ordering::Release);
+                    result = Err(DbError::SerializationConflict);
+                }
+                Err(error) => result = Err(error),
+            }
+        }
+        self.txn_manager.pending_statement_frame = None;
+        // The row belongs to the attempt that ended the statement: a restart
+        // that later succeeds, or a nested statement, leaves none.
+        if self.core.block_cancel.is_none() {
+            self.core.last_fault_row = if result.is_err() { failed_row } else { None };
+        }
+        match result {
+            Ok(output) => Attempt::Done(output, effect, frame),
+            Err(DbError::SerializationConflict)
+                if read_committed && retry.load(Ordering::Acquire) =>
+            {
+                Attempt::Overtaken(frame, churn)
+            }
+            Err(error) => Attempt::Failed(error, frame, churn),
+        }
+    }
+
+    /// The instrumentation the statement runs under. A transaction whose
+    /// snapshot predates a schema change reads base rows only: the indexes of
+    /// its cut may be gone.
+    fn statement_instrumentation(&self) -> Arc<PlanInstrumentation> {
+        let current = self.engine.inner.schema_generation.load(Ordering::Acquire);
+        if self.txn_manager.txn_generation == current {
+            return Arc::clone(&self.core.instrumentation);
+        }
+        let mut controls = self.core.instrumentation.controls;
+        controls.force_base_scan = true;
+        Arc::new(self.core.instrumentation.with_controls(controls))
+    }
+
+    /// Make a successful statement's effects the transaction's, or commit them.
+    #[allow(clippy::too_many_arguments)]
+    fn settle(
+        &mut self,
+        call: &Call<'_>,
+        program: &Program,
+        mut output: Output,
+        effect: Effect,
+        frame: StatementFrameToken,
+        schema_admission: Option<crate::engine::WriteAdmissionGuard>,
+        cancel: &Cancel,
+        slot_guard: CancelSlotGuard,
+    ) -> Result<Output, DbError> {
+        let batch = call.batch.is_some();
+        if !batch {
+            self.observe(crate::admission::AdmissionEvent::Executed);
+        }
+        self.core
+            .merge_additive_partitions(&self.engine, &mut self.txn_manager);
+        let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
+        if let Err(error) = txn.commit_statement_frame(frame) {
+            self.txn_manager.poisoned = true;
+            return Err(error);
+        }
+        for (table, rows) in effect.churn {
+            if rows > 0 {
+                *self
+                    .txn_manager
+                    .pending_stat_churn
+                    .entry(table)
+                    .or_default() += rows;
+            }
+        }
+        if self.txn_manager.batch_scope.is_none() {
+            self.txn_manager.saved_stat_churn = None;
+        }
+        if let Some(admission) = schema_admission {
+            // The statement's catalog writes are complete: derive the
+            // dependency edges they leave before they commit.
+            let compiler = self.engine.inner.compiler.as_ref();
+            if let Err(error) = crate::schema::refresh_dependency_edges(txn, compiler) {
+                self.txn_manager.discard_ddl_private_txn();
+                return Err(error);
+            }
+            self.commit_schema_change(admission, true, effect.dropped_partitions)?;
+        } else if self.core.effective_autocommit(&self.txn_manager) {
+            self.commit()?;
+        }
+        // A row of a batch publishes nothing: the batch publishes its total
+        // once, the same way on every path.
+        if !batch {
+            self.core.language.row_count = effect
+                .returned
+                .or(output.affected())
+                .map_or(-1, |rows| i64::try_from(rows).unwrap_or(i64::MAX));
+            if let Some(id) = self.sequences.generated_id {
+                self.core.language.last_insert_id = id;
+            }
+            self.core.language.warning_count = self.sequences.warnings;
+        }
+        if let Command::Query(query) = &program.command {
+            retype_bound_columns(query.as_ref(), call.binds, &mut output);
+        }
+        if self.core.block_cancel.is_none() {
+            self.attach_cancel(&mut output, cancel, slot_guard);
+        }
+        Ok(output)
+    }
+
+    /// A streaming result keeps its statement's cancellation generation alive
+    /// until the cursor ends.
+    fn attach_cancel(&self, output: &mut Output, cancel: &Cancel, slot_guard: CancelSlotGuard) {
+        if let Output::Stream { cancel: guard, .. } = output
+            && let Some(flag) = cancel.flag_arc()
+        {
+            *guard = Some(CursorCancelGuard::new(self.core.cancel_handle.clone(), flag));
+            slot_guard.disarm();
+        }
+    }
+
+    /// Take back one attempt. A statement that cannot be undone leaves a
+    /// transaction whose contents are unknown.
+    fn undo_statement(
+        &mut self,
+        frame: StatementFrameToken,
+        churn: BTreeMap<u32, u64>,
+    ) -> Result<(), DbError> {
+        let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
+        if let Err(error) = txn.rollback_statement_frame(frame) {
+            self.txn_manager.poisoned = true;
+            return Err(error);
+        }
+        self.txn_manager.pending_stat_churn = churn;
+        if self.txn_manager.batch_scope.is_none() {
+            self.txn_manager.saved_stat_churn = None;
+        }
+        Ok(())
+    }
+
+    fn fail(
+        &mut self,
+        error: DbError,
+        ddl: bool,
+        frame: StatementFrameToken,
+        churn: BTreeMap<u32, u64>,
+    ) -> Result<Output, DbError> {
+        let _ = self
+            .txn_manager
+            .txn_scope
+            .apply_event(TxnEvent::StatementFailed);
+        if ddl {
+            self.txn_manager.discard_ddl_private_txn();
+        } else if self.core.effective_autocommit(&self.txn_manager) {
+            // The rollback is an entry point of its own and clears the row;
+            // this failure's row survives it.
+            let row = self.core.last_fault_row;
+            self.rollback()?;
+            self.core.last_fault_row = row;
+        } else {
+            self.undo_statement(frame, churn)?;
+        }
+        Err(error)
+    }
+
+    /// Commit the work pending before a definition statement runs.
+    ///
+    /// This is the one place that decides when DDL commits, and every DDL entry
+    /// (a catalog definition, an account statement, a MySQL database command)
+    /// orders its stages through it: parse and shape validation, then session
+    /// restrictions, then this commit, then the privilege check.
+    ///
+    /// The resulting order is that a syntax error commits nothing, while a
+    /// privilege or semantic error has already committed the work before it. It
+    /// follows Oracle's documented implicit commit before DDL ("Oracle Database
+    /// implicitly commits the current transaction before and after every DDL
+    /// statement") and has not been confirmed against a live Oracle run. MySQL
+    /// implicitly commits before DDL, also when the statement then fails, as
+    /// documented.
+    pub(crate) fn precommit_before_ddl(&mut self) -> Result<(), DbError> {
+        self.core.refuse_if_guarded(&self.txn_manager)?;
+        self.observe(crate::admission::AdmissionEvent::PreCommit);
+        self.commit()?;
+        self.txn_manager
+            .txn_scope
+            .apply_event(TxnEvent::DdlPrecommit)?;
+        Ok(())
+    }
+
+    /// Publish the private DDL transaction under the exclusive admission it was
+    /// built with, then unlink what it dropped.
+    pub(crate) fn commit_schema_change(
+        &mut self,
+        admission: crate::engine::WriteAdmissionGuard,
+        destructive: bool,
+        dropped_partitions: Vec<u64>,
+    ) -> Result<(), DbError> {
+        let txn = self
+            .txn_manager
+            .txn
+            .take()
+            .expect("DDL transaction ensured");
+        self.txn_manager.ddl_private_txn = false;
+        self.txn_manager.pinned_catalog = None;
+        self.txn_manager.end_txn_scope();
+        self.txn_manager.txn_isolation = None;
+        self.txn_manager.txn_read_only = false;
+        self.core.commit_ddl_private(
+            &self.engine,
+            &mut self.txn_manager,
+            txn,
+            admission,
+            destructive,
+        )?;
+        for partition in dropped_partitions {
+            if let Err(error) = self.engine.inner.storage.mark_partition_dropped(partition) {
+                tracing::warn!(
+                    partition,
+                    %error,
+                    "a committed schema change could not unlink a physical partition"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn status(&self) -> SessionStatus {
+        SessionStatus {
+            in_transaction: self.txn_manager.txn.is_some(),
+            autocommit: self.core.effective_autocommit(&self.txn_manager),
+            warning_count: self.core.language.warning_count,
+        }
+    }
+
+    /// Wrap a finished statement's output as the public result.
+    pub(crate) fn execution_of(&mut self, statement: &Statement, output: Output) -> Execution {
+        let outcome = match output {
+            Output::Stream {
+                schema,
+                exec,
+                cancel,
+            } => Outcome::Rows(
+                QueryCursor::streaming(schema, exec, cancel)
+                    .tracked(&self.core.cursor_registry)
+                    .owned_by(self.engine.clone()),
+            ),
+            Output::Rows { schema, rows } => Outcome::Rows(QueryCursor::from_parts(schema, rows)),
+            Output::Write {
+                affected,
+                matched,
+                changed,
+            } if statement.class.dml => Outcome::Mutation(MutationResult {
+                affected,
+                matched,
+                changed,
+                generated_id: self.sequences.generated_id.take(),
+                outputs: Vec::new(),
+            }),
+            Output::Write { .. } | Output::Command => Outcome::Command,
+        };
+        Execution {
+            outcome,
+            status: self.status(),
+        }
+    }
+}
+
+/// How one attempt of a statement ended. The frame is still open and the churn
+/// is what the transaction had recorded before it.
+enum Attempt {
+    Done(Output, Effect, StatementFrameToken),
+    /// A concurrent commit changed a row the statement locked.
+    Overtaken(StatementFrameToken, BTreeMap<u32, u64>),
+    Failed(DbError, StatementFrameToken, BTreeMap<u32, u64>),
+}

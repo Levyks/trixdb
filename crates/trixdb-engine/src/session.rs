@@ -1,26 +1,38 @@
-//! Parser-free session runtime state owned by the engine.
+//! The session: identity, settings, transaction state and the public entry
+//! points every caller uses.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-
 use std::sync::atomic::Ordering;
 
-use trixdb_core::cancel::{Cancel, CancelHandle};
-use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_catalog::{
     BUILTIN_ROLES, CatalogDiff, PrincipalKind, TempTableScope, ensure_namespace_registered,
 };
-use trixdb_core::{DbError, IdentityFault, IsolationLevel, Rule, ScopeId, TxnEvent, TxnState, Value};
-use trixdb_compiler_port::TxnAction;
-use trixdb_storage::{ConflictKey, StatementFrameToken, Transaction, WriteOp};
+use trixdb_compiler_port::procedure::OutputBuffer;
+use trixdb_compiler_port::{
+    ProceduralEntry, SessionChange, SessionStatement, Source, Statement, StatementAction, TxnAction,
+};
+use trixdb_core::cancel::{Cancel, CancelHandle};
+use trixdb_core::{
+    ColumnMeta, DataType, DbError, FaultContext, IdentityFault, IsolationLevel, Phase, Row, Rule,
+    ScopeId, TxnEvent, TxnState, Value,
+};
+use trixdb_executor::seqproj::SequenceCurrval;
+use trixdb_ir::controls::PlanInstrumentation;
+use trixdb_ir::expr::BoundExpr;
+use trixdb_storage::{ConflictKey, Transaction, WriteOp};
 
+use crate::admission::AdmissionEvent;
 use crate::config::{LanguageState, SessionConfig};
+use crate::cursor::{CursorRegistry, QueryCursor};
 use crate::engine::{Engine, WriteAdmissionGuard};
+use crate::execution::Call;
+use crate::prepared::validate_bind_arguments;
+use crate::result::{Execution, Outcome};
+use crate::rights::{EffectiveRights, FunctionOutput, NameScope, RightsSubject};
+use crate::statement_cache::{CacheStats, ParseLanguage, StatementCache};
 use crate::transaction::{CommitSettlement, TransactionManager};
-use crate::cursor::{BatchFailure, CursorRegistry, QueryCursor};
-use crate::prepared::{Prepared, PreparedArtifacts, StatementRef};
-use crate::result::{BoundParam, ContextFingerprint, Execution, MutationResult, Outcome, SessionStatus};
 
 /// The identity a session was opened for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,76 +42,48 @@ pub enum SessionIdentity {
     Principal(u64),
 }
 
-/// Engine-owned session runtime. `F` is the frontend's opaque compile/plan
-/// state; the engine owns Engine/config/SessionCore/TransactionManager and
-/// every lifecycle, transaction, prepared and cursor operation. Deref gives
-/// the frontend access to its own state without duplicating session fields.
-pub struct Session<F = ()> {
-    pub engine: Engine,
-    pub config: SessionConfig,
-    pub core: SessionCore,
-    pub txn_manager: TransactionManager,
-    pub frontend: F,
-    batch_counts: Option<Vec<u64>>,
+/// A stored unit running inside a session: the rights it runs with and the
+/// name scope the session had before it started, restored when it ends.
+pub(crate) struct DefinerFrame {
+    rights: EffectiveRights,
+    outer: NameScope,
 }
 
-impl<F> Session<F> {
-    /// Only receipt-requesting callers pay for per-row storage.
-    pub fn record_batch_count(&mut self, affected: u64) {
-        if let Some(counts) = &mut self.batch_counts { counts.push(affected); }
-    }
-
-    pub fn restart_batch_counts(&mut self) {
-        if let Some(counts) = &mut self.batch_counts { counts.clear(); }
-    }
-
-    pub fn with_batch_counts<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> (T, Vec<u64>) {
-        let previous = self.batch_counts.replace(Vec::new());
-        let result = run(self);
-        let counts = std::mem::replace(&mut self.batch_counts, previous);
-        (result, counts.unwrap_or_default())
-    }
-
-    pub fn new(
-        engine: Engine,
-        config: SessionConfig,
-        core: SessionCore,
-        txn_manager: TransactionManager,
-        frontend: F,
-    ) -> Self {
-        Self {
-            engine,
-            config,
-            core,
-            txn_manager,
-            frontend, batch_counts: None,
-        }
-    }
+/// One connection's state. It owns no data: storage, the catalog and the
+/// compiler belong to the engine, which every session of a database shares.
+pub struct Session {
+    pub(crate) engine: Engine,
+    config: SessionConfig,
+    pub(crate) core: SessionCore,
+    pub(crate) txn_manager: TransactionManager,
+    /// Statements parsed and compiled in this session.
+    pub(crate) statements: RefCell<StatementCache>,
+    /// The stored units running inside the current statement, innermost last.
+    /// Empty outside stored code. The session's restrictions are not here:
+    /// they are read from the session whenever rights are used.
+    pub(crate) frames: Vec<DefinerFrame>,
+    /// `CURRVAL` per sequence, the last generated id and statement warnings.
+    pub(crate) sequences: SequenceCurrval,
+    /// Present while a `RETURNING ... INTO` statement of a block runs: the rows
+    /// it returns.
+    pub(crate) returning: Option<Vec<Row>>,
+    /// `DBMS_OUTPUT` lines, kept between blocks until the client reads them.
+    pub(crate) output: OutputBuffer,
+    /// What functions called from queries wrote, and where a failure came from.
+    pub(crate) function_output: Arc<FunctionOutput>,
+    pub(crate) batch_counts: Option<Vec<u64>>,
+    #[cfg(feature = "test-support")]
+    pub(crate) observers: crate::admission::Observers,
 }
 
-impl<F> Deref for Session<F> {
-    type Target = F;
-
-    fn deref(&self) -> &Self::Target {
-        &self.frontend
-    }
-}
-
-impl<F> DerefMut for Session<F> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.frontend
-    }
-}
-
-impl<F> Drop for Session<F> {
+impl Drop for Session {
     fn drop(&mut self) {
         self.engine.release_session();
     }
 }
 
 /// Parser-free mutable session state. Engine operations, cursors, transactions
-/// and cancellation all read or update this state directly; the SQL extension
-/// only carries parser-specific caches and definition frames beside it.
+/// and cancellation all read or update this state directly.
 pub struct SessionCore {
     pub language: LanguageState,
     pub identity: SessionIdentity,
@@ -239,7 +223,7 @@ impl SessionCore {
     }
 
     #[cfg(feature = "test-support")]
-    pub fn reset_plan_stats(&mut self) {
+    pub fn reset_plan_stats(&self) {
         self.instrumentation.stats.reset();
     }
 
@@ -259,15 +243,6 @@ impl SessionCore {
     #[inline]
     pub fn restricted(&self) -> bool {
         matches!(self.identity, SessionIdentity::Principal(_))
-    }
-
-    /// The stable principal id of a principal session.
-    #[inline]
-    pub fn principal_id(&self) -> Option<u64> {
-        match self.identity {
-            SessionIdentity::Principal(id) => Some(id),
-            _ => None,
-        }
     }
 
     /// Whether the session's identity still is what it was opened for on the
@@ -487,14 +462,6 @@ impl SessionCore {
         Ok(())
     }
 
-    pub fn mark_invalidated(&mut self, txn_manager: &mut TransactionManager, error: &DbError) {
-        txn_manager.mark_invalidated(error);
-    }
-
-    pub fn end_txn_scope(&mut self, txn_manager: &mut TransactionManager) {
-        txn_manager.end_txn_scope();
-    }
-
     pub fn enter_implicit_scope(&mut self, txn_manager: &mut TransactionManager) {
         txn_manager.enter_implicit_scope();
     }
@@ -504,13 +471,6 @@ impl SessionCore {
         txn_manager: &mut TransactionManager,
     ) -> Result<(), DbError> {
         txn_manager.enter_explicit_scope()
-    }
-
-    pub fn repair_pending_statement(
-        &mut self,
-        txn_manager: &mut TransactionManager,
-    ) -> Result<(), DbError> {
-        txn_manager.repair_pending_statement()
     }
 
     /// Effective autocommit: the configured flag suspended by an explicit
@@ -932,6 +892,11 @@ impl SessionCore {
     ) -> Result<(), DbError> {
         self.begin_call();
         txn_manager.repair_pending_statement()?;
+        // Naming a savepoint that does not exist undoes nothing and leaves the
+        // transaction as it is.
+        if !txn_manager.has_savepoint(name) {
+            return Err(DbError::SavepointMissing(name.to_string()));
+        }
         self.ensure_txn(engine, txn_manager)?;
         let result = txn_manager.rollback_to_savepoint(name);
         if let Err(error) = result {
@@ -956,6 +921,9 @@ impl SessionCore {
         txn_manager: &mut TransactionManager,
         name: &str,
     ) -> Result<(), DbError> {
+        if !txn_manager.has_savepoint(name) {
+            return Err(DbError::SavepointMissing(name.to_string()));
+        }
         let result = txn_manager.release_savepoint(name);
         if let Err(error) = result {
             self.invalidate(txn_manager, format!("savepoint release failed: {error}"));
@@ -988,61 +956,93 @@ impl SessionCore {
         }
     }
 
-    /// Register the session's namespace in storage, once. Never in a
-    /// read-only session.
-    pub fn register_namespace(
-        &mut self,
-        engine: &Engine,
-        txn_manager: &mut TransactionManager,
-    ) -> Result<(), DbError> {
-        let _ = txn_manager;
-        if self.read_only
-            || self.namespace_ensured.as_deref() == Some(self.language.schema.as_str())
-        {
-            return Ok(());
+    /// Register the session's namespace in storage, once. Never in a read-only
+    /// session. Returns whether the database did not know it yet.
+    pub fn register_namespace(&mut self, engine: &Engine) -> Result<bool, DbError> {
+        let schema = &self.language.schema;
+        if self.read_only || self.namespace_ensured.as_ref() == Some(schema) {
+            return Ok(false);
         }
-        ensure_namespace_registered(
-            &engine.inner.storage,
-            &engine.inner.catalog,
-            &self.language.schema,
-        )?;
-        self.namespace_ensured = Some(self.language.schema.clone());
+        let missing = engine
+            .inner
+            .catalog
+            .pin()
+            .namespace_user_id(schema)
+            .is_none();
+        ensure_namespace_registered(&engine.inner.storage, &engine.inner.catalog, schema)?;
+        self.namespace_ensured = Some(schema.clone());
         self.refresh_user_id(engine);
-        Ok(())
-    }
-
-    /// Statement frame token helper for engine-owned prepared execution.
-    pub fn start_statement_frame(
-        &self,
-        txn_manager: &mut TransactionManager,
-    ) -> Option<StatementFrameToken> {
-        txn_manager
-            .txn
-            .as_mut()
-            .map(|txn| txn.push_statement_frame())
+        Ok(missing)
     }
 }
 
-impl<F> Session<F> {
+/// Read access and settings.
+impl Session {
+    pub(crate) fn open(
+        engine: &Engine,
+        config: SessionConfig,
+        identity: SessionIdentity,
+        closed: bool,
+    ) -> Self {
+        engine.register_session();
+        let language = LanguageState::from_config(&config);
+        let isolation = language.semantics().default_isolation;
+        let mut core = SessionCore::new(
+            language,
+            CursorRegistry::new(),
+            Arc::new(PlanInstrumentation::new()),
+            config.read_only,
+        );
+        core.identity = identity;
+        core.refresh_user_id(engine);
+        Self {
+            function_output: FunctionOutput::new(Arc::clone(&engine.inner.compiler)),
+            engine: engine.clone(),
+            config,
+            core,
+            txn_manager: TransactionManager::new(isolation, closed),
+            statements: RefCell::default(),
+            frames: Vec::new(),
+            sequences: SequenceCurrval::new(),
+            returning: None,
+            output: OutputBuffer::new(),
+            batch_counts: None,
+            #[cfg(feature = "test-support")]
+            observers: crate::admission::Observers::default(),
+        }
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
     pub fn config(&self) -> &LanguageState {
-        self.core.config()
+        &self.core.language
+    }
+
+    pub fn identity(&self) -> SessionIdentity {
+        self.core.identity
     }
 
     pub fn set_read_only(&mut self, read_only: bool) {
-        self.core.set_read_only(read_only);
+        self.core.read_only = read_only;
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.core.read_only
     }
 
     /// Run one client request under the caller's own cancellation token.
     pub fn run_cancellable<T>(
         &mut self,
         cancel: &Cancel,
-        work: impl FnOnce(&mut Session<F>) -> T,
+        work: impl FnOnce(&mut Session) -> T,
     ) -> T {
-        struct Restore<'a, F> {
-            session: &'a mut Session<F>,
+        struct Restore<'a> {
+            session: &'a mut Session,
             outer: Option<Cancel>,
         }
-        impl<F> Drop for Restore<'_, F> {
+        impl Drop for Restore<'_> {
             fn drop(&mut self) {
                 self.session.core.request_cancel = self.outer.take();
             }
@@ -1079,6 +1079,11 @@ impl<F> Session<F> {
         self.core.reset_plan_stats();
     }
 
+    /// What this session's statement cache holds.
+    pub fn statement_cache_stats(&self) -> CacheStats {
+        self.statements.borrow().stats()
+    }
+
     pub fn isolation_level(&self) -> IsolationLevel {
         self.core.effective_isolation(&self.txn_manager)
     }
@@ -1099,14 +1104,41 @@ impl<F> Session<F> {
         self.core.active_scope_id(&self.txn_manager)
     }
 
+    pub fn user(&self) -> &str {
+        &self.core.language.user
+    }
+
+    pub fn current_schema(&self) -> &str {
+        &self.core.language.schema
+    }
+
+    /// Where the most recent statement failed, as far as its own multi-row loop
+    /// knew: the phase, the zero-based row and the stored definitions the
+    /// failure left. Valid until the next statement starts; a server reads it
+    /// while it still holds the session and hands it to a renderer together
+    /// with the error.
+    pub fn last_fault_context(&self) -> FaultContext {
+        let mut context = FaultContext::in_phase(Phase::Execute);
+        context.row = self.core.last_fault_row;
+        context.origin = self.function_output.origin();
+        context
+    }
+
+    /// The buffered `DBMS_OUTPUT` of this session.
+    pub fn program_output(&mut self) -> &mut OutputBuffer {
+        self.function_output.drain_into(&mut self.output);
+        &mut self.output
+    }
+}
+
+/// Transaction control.
+impl Session {
     pub fn begin_explicit_transaction(&mut self) -> Result<ScopeId, DbError> {
-        self.core
-            .begin_explicit_transaction(&mut self.txn_manager)
+        self.core.begin_explicit_transaction(&mut self.txn_manager)
     }
 
     pub fn begin_guarded_transaction(&mut self) -> Result<ScopeId, DbError> {
-        self.core
-            .begin_guarded_transaction(&mut self.txn_manager)
+        self.core.begin_guarded_transaction(&mut self.txn_manager)
     }
 
     pub fn commit_guarded(&mut self, scope: ScopeId) -> Result<CommitSettlement, DbError> {
@@ -1155,418 +1187,314 @@ impl<F> Session<F> {
     }
 
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
-        self.core
-            .release_savepoint(&mut self.txn_manager, name)
-    }
-
-    /// The checks every prepared execution shares, single or batched: the
-    /// handle belongs to this engine, was compiled under this session's
-    /// context and matches the catalog generation the transaction (or the next
-    /// one) pins. A failing handle fails before any side effect.
-    pub fn validate_handle<T: PreparedArtifacts>(
-        &self,
-        stmt: &Prepared<T>,
-    ) -> Result<(), DbError> {
-        self.validate_handle_identity(stmt)?;
-        self.validate_handle_generation(stmt)
-    }
-
-    /// Whose handle it is: this engine, compiled under this session context.
-    pub fn validate_handle_identity<T: PreparedArtifacts>(
-        &self,
-        stmt: &Prepared<T>,
-    ) -> Result<(), DbError> {
-        let bind = ContextFingerprint::from_config(&self.core.language).to_bind_key();
-        if let Err(error) = stmt.validate_identity(&self.engine, &bind) {
-            self.core
-                .instrumentation
-                .stats
-                .count(&self.core.instrumentation.stats.program_validation_failures, 1);
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    /// Whether a compiled artifact's validity proof still matches `cut`.
-    pub fn validity_matches_cut(
-        &self,
-        validity: &trixdb_ir::Validity,
-        cut: &trixdb_catalog::CatalogState,
-    ) -> bool {
-        let bind = ContextFingerprint::from_config(&self.core.language).to_bind_key();
-        validity.matches_with_objects(
-            self.engine.inner.engine_id,
-            &bind,
-            cut.generation(),
-            |object| crate::prepared::object_version_matches(object, cut),
-        )
-    }
-
-    /// Typed stale-handle error for a proof that no longer matches `cut`.
-    pub fn stale_validity_error(
-        &self,
-        validity: &trixdb_ir::Validity,
-        cut: &trixdb_catalog::CatalogState,
-    ) -> Option<DbError> {
-        if self.validity_matches_cut(validity, cut) {
-            return None;
-        }
-        let bind = ContextFingerprint::from_config(&self.core.language).to_bind_key();
-        if !validity.bind.same_context(&bind) {
-            Some(DbError::StaleStatement(
-                trixdb_core::StaleReason::ContextChanged,
-            ))
-        } else {
-            Some(DbError::StaleStatement(
-                trixdb_core::StaleReason::CatalogChanged {
-                    compiled: validity.catalog_generation,
-                    pinned: cut.generation(),
-                },
-            ))
-        }
-    }
-
-    /// Whether the catalog the handle was compiled against is still the one the
-    /// transaction (or the next one after an RC refresh) pins, and every
-    /// recorded object dependency still matches that pinned cut (G05.B).
-    pub fn validate_handle_generation<T: PreparedArtifacts>(
-        &self,
-        stmt: &Prepared<T>,
-    ) -> Result<(), DbError> {
-        let cut = if self.txn_manager.txn.is_some()
-            && self.core.effective_isolation(&self.txn_manager) == IsolationLevel::ReadCommitted
-            && self.txn_manager.batch_scope.is_none()
-        {
-            self.engine.inner.catalog.pin()
-        } else {
-            self.txn_manager
-                .pinned_catalog
-                .clone()
-                .unwrap_or_else(|| self.engine.inner.catalog.pin())
-        };
-        let bind = ContextFingerprint::from_config(&self.core.language).to_bind_key();
-        if let Err(error) = stmt.validate_cut(&bind, self.engine.inner.engine_id, &cut) {
-            self.core
-                .instrumentation
-                .stats
-                .count(&self.core.instrumentation.stats.program_validation_failures, 1);
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub fn user(&self) -> &str {
-        &self.core.language.user
-    }
-
-    pub fn current_schema(&self) -> &str {
-        &self.core.language.schema
-    }
-}
-
-/// Source-language entry points supplied by the frontend for the engine session.
-pub trait SessionFrontend: crate::program::PreparedBatchFrontend {
-    fn last_fault_context(session: &Session<Self>) -> trixdb_core::FaultContext;
-
-    fn reset_frontend(&mut self);
-
-    fn execute(
-        session: &mut Session<Self>,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<Execution, DbError>;
-
-    fn query(
-        session: &mut Session<Self>,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<QueryCursor, DbError>;
-
-    fn execute_prepared(
-        session: &mut Session<Self>,
-        stmt: &Prepared<Self::Artifacts>,
-        args: &[Value],
-    ) -> Result<Execution, DbError>;
-
-    fn execute_prepared_typed(
-        session: &mut Session<Self>,
-        stmt: &Prepared<Self::Artifacts>,
-        args: &[trixdb_core::OwnedBind],
-    ) -> Result<Execution, DbError>;
-
-    fn execute_many(
-        session: &mut Session<Self>,
-        stmt: &Prepared<Self::Artifacts>,
-        rows: &[Vec<Value>],
-    ) -> Result<MutationResult, BatchFailure>;
-
-    fn prepare(session: &mut Session<Self>, sql: &str) -> Result<Prepared<Self::Artifacts>, DbError>;
-
-    fn prepare_typed(
-        session: &mut Session<Self>,
-        sql: &str,
-        params: &[BoundParam],
-    ) -> Result<Prepared<Self::Artifacts>, DbError>;
-
-    fn execute_prepared_bound(
-        session: &mut Session<Self>,
-        stmt: &Prepared<Self::Artifacts>,
-        params: &[BoundParam],
-    ) -> Result<Execution, DbError>;
-
-    fn query_prepared_bound(
-        session: &mut Session<Self>,
-        stmt: &Prepared<Self::Artifacts>,
-        params: &[BoundParam],
-    ) -> Result<QueryCursor, DbError>;
-
-    fn execute_statement_ref(
-        session: &mut Session<Self>,
-        statement: StatementRef<'_, Self::Artifacts>,
-        params: &[BoundParam],
-    ) -> Result<Execution, DbError>;
-
-    fn query_statement_ref(
-        session: &mut Session<Self>,
-        statement: StatementRef<'_, Self::Artifacts>,
-        params: &[BoundParam],
-    ) -> Result<QueryCursor, DbError>;
-}
-
-impl<F: SessionFrontend> Session<F> {
-    pub fn last_fault_context(&self) -> trixdb_core::FaultContext {
-        F::last_fault_context(self)
+        self.core.release_savepoint(&mut self.txn_manager, name)
     }
 
     /// Return a pooled session to its opening state, rolling back an active
     /// transaction. Any open cursor retains its own snapshot.
     pub fn reset(&mut self) -> Result<(), DbError> {
-        self.core.reset(&self.engine, &mut self.txn_manager, &self.config)?;
-        self.frontend.reset_frontend();
+        self.core
+            .reset(&self.engine, &mut self.txn_manager, &self.config)?;
+        self.frames.clear();
+        self.clear_statements();
+        self.sequences = SequenceCurrval::new();
+        self.returning = None;
+        self.output = OutputBuffer::new();
+        self.function_output = FunctionOutput::new(Arc::clone(&self.engine.inner.compiler));
+        self.batch_counts = None;
         Ok(())
-    }
-
-    pub fn execute(
-        &mut self,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<Execution, DbError> {
-        F::execute(self, sql, binds)
-    }
-
-    /// Execute one row-producing statement and return its cursor directly
-    /// (E4): the convenience surface for the dominant embedded case. Kinds
-    /// are validated against the parsed statement BEFORE any execution â€”
-    /// a mutation or command passed here fails without touching data,
-    /// consuming sequences or opening transaction state beyond the parse
-    /// preamble. The cursor is lazy exactly as `execute` cursors are.
-    pub fn query(
-        &mut self,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<QueryCursor, DbError> {
-        F::query(self, sql, binds)
-    }
-
-    /// Execute a prepared handle with argument values (P2). Engine identity,
-    /// context fingerprint and schema generation are validated before any
-    /// data access; a stale handle fails before any side effect and must be
-    /// re-prepared and re-described.
-    pub fn execute_prepared(
-        &mut self,
-        stmt: &Prepared<F::Artifacts>,
-        args: &[Value],
-    ) -> Result<Execution, DbError> {
-        F::execute_prepared(self, stmt, args)
-    }
-
-    /// Execute a prepared handle with owned binds. A NULL keeps the domain
-    /// the caller supplied and is checked against the handle's parameter
-    /// metadata before any side effect. The value stored for the cell is
-    /// still [`Value::Null`].
-    pub fn execute_prepared_typed(
-        &mut self,
-        stmt: &Prepared<F::Artifacts>,
-        args: &[trixdb_core::OwnedBind],
-    ) -> Result<Execution, DbError> {
-        F::execute_prepared_typed(self, stmt, args)
-    }
-
-    /// Execute one mutation shape for many argument rows atomically (P2):
-    /// one statement undo scope across the batch, one commit on complete
-    /// success in autocommit mode, no partial application. On the first
-    /// failure the original error is returned with the zero-based row index
-    /// and every batch effect is undone; independent sequence allocations
-    /// persist, matching ordinary statement atomicity.
-    ///
-    /// The batch is admitted once against the session restrictions (read-only
-    /// session, `READ ONLY` transaction) and authorized once per catalog cut,
-    /// before a transaction is opened or any sequence value, rowid or lock is
-    /// taken; its rows reuse that authorization on the compiled path and on
-    /// the per-row path alike.
-    ///
-    /// An empty batch validates the handle and returns zero affected rows. It
-    /// is not admitted and has no effect: no transaction, namespace write or
-    /// sequence value, and no privilege check.
-    pub fn execute_many(
-        &mut self,
-        stmt: &Prepared<F::Artifacts>,
-        rows: &[Vec<Value>],
-    ) -> Result<MutationResult, BatchFailure> {
-        F::execute_many(self, stmt, rows)
-    }
-
-    pub fn prepare(&mut self, sql: &str) -> Result<Prepared<F::Artifacts>, DbError> {
-        F::prepare(self, sql)
-    }
-
-    /// Prepare with the bind types the caller will declare, given as sample
-    /// parameters (their values are not read). The description then types
-    /// every column computed from a bind, including a bind projected as it is,
-    /// which has no type of its own.
-    pub fn prepare_typed(
-        &mut self,
-        sql: &str,
-        params: &[BoundParam],
-    ) -> Result<Prepared<F::Artifacts>, DbError> {
-        F::prepare_typed(self, sql, params)
-    }
-
-    /// Execute a prepared handle with explicit bind metadata. Typed NULL
-    /// domains and declared bind types are validated against the compiler's
-    /// parameter description, and each value must be exactly representable in
-    /// its declared type, before the ordinary prepared path runs.
-    pub fn execute_prepared_bound(
-        &mut self,
-        stmt: &Prepared<F::Artifacts>,
-        params: &[BoundParam],
-    ) -> Result<Execution, DbError> {
-        F::execute_prepared_bound(self, stmt, params)
-    }
-
-    /// Execute a prepared row query after row-only preflight, returning its
-    /// cursor directly. A mutation or command handle is refused before any
-    /// execution side effect.
-    pub fn query_prepared_bound(
-        &mut self,
-        stmt: &Prepared<F::Artifacts>,
-        params: &[BoundParam],
-    ) -> Result<QueryCursor, DbError> {
-        F::query_prepared_bound(self, stmt, params)
-    }
-
-    /// Execute a [`crate::prepared::StatementRef`] with explicit bind metadata.
-    /// Prepared handles retain full typed validation; raw SQL with typed
-    /// metadata is validated through a prepared descriptor when the statement
-    /// is preparable.
-    pub fn execute_statement_ref(
-        &mut self,
-        statement: StatementRef<'_, F::Artifacts>,
-        params: &[BoundParam],
-    ) -> Result<Execution, DbError> {
-        F::execute_statement_ref(self, statement, params)
-    }
-
-    /// Execute a [`crate::prepared::StatementRef`] as a row-only query with
-    /// preflight classification and explicit bind metadata validation.
-    pub fn query_statement_ref(
-        &mut self,
-        statement: StatementRef<'_, F::Artifacts>,
-        params: &[BoundParam],
-    ) -> Result<QueryCursor, DbError> {
-        F::query_statement_ref(self, statement, params)
     }
 }
 
-impl<F> Session<F> {
-    /// Run an interpreted block with a single cancellation scope and savepoint.
-    pub fn execute_procedural_block<T>(
-        &mut self,
-        clear_origin: impl FnOnce(&mut F),
-        run: impl FnOnce(&mut Self, Cancel) -> Result<T, DbError>,
-        convert_output: impl FnOnce(T) -> Result<Vec<trixdb_compiler_port::PlsqlOutBind<QueryCursor>>, DbError>,
-    ) -> Result<Execution, DbError> {
-        const BLOCK_SAVEPOINT: &str = "TRIXDB$BLOCK";
-        self.core.repair_pending_statement(&mut self.txn_manager)?;
-        // A block that runs no SQL reaches no privilege check; the identity
-        // rule refuses it here.
-        self.core.require_live_identity(&self.engine, &mut self.txn_manager)?;
-        // One cancellation generation covers the whole block; a block run by
-        // EXECUTE IMMEDIATE shares its caller's.
-        let outer = self.core.block_cancel.clone();
-        if outer.is_none() {
-            clear_origin(&mut self.frontend);
+/// What the stages of execution share.
+impl Session {
+    /// Entry of every public statement-running call: whatever it returns must
+    /// not carry the previous failure. A statement inside a block keeps the
+    /// definition frames: its failure may still travel outward.
+    pub(crate) fn begin_request(&mut self) {
+        self.core.begin_call();
+        if self.core.block_cancel.is_none() {
+            self.function_output.clear_origin();
         }
-        let (cancel, slot_guard) = match &outer {
-            Some(cancel) => (cancel.clone(), CancelSlotGuard::none()),
-            None => self.core.open_statement_cancel()?,
-        };
-        // A guarded scope must survive a failing block, so the block savepoint
-        // is taken even when the guard has run no statement yet.
-        if self.core.guarded(&self.txn_manager) {
-            self.core.ensure_txn(&self.engine, &mut self.txn_manager)?;
-        }
-        let started_in = self.txn_manager.txn.as_ref().map(|txn| txn.txn_id());
-        if started_in.is_some() {
-            self.savepoint(BLOCK_SAVEPOINT)?;
-        }
-        self.core.block_cancel = Some(cancel.clone());
-        let result = run(self, cancel.clone());
-        self.core.block_cancel = outer;
-        let out_binds = match result {
-            Ok(out_binds) => {
-                if started_in.is_some() {
-                    self.core.release_savepoint_inner(&mut self.txn_manager, BLOCK_SAVEPOINT)?;
-                }
-                out_binds
-            }
-            Err(error) => {
-                match started_in {
-                    Some(_) if self.rollback_to_savepoint(BLOCK_SAVEPOINT).is_ok() => {
-                        if let Err(release_error) = self.core.release_savepoint_inner(&mut self.txn_manager, BLOCK_SAVEPOINT) {
-                            self.invalidate(format!(
-                                "block savepoint release failed: {release_error}"
-                            ));
-                            return Err(release_error);
-                        }
+    }
+
+    pub(crate) fn clear_statements(&mut self) {
+        self.statements = RefCell::default();
+    }
+
+    /// Whose privileges the next statement is checked against: the rights of
+    /// the innermost running stored unit, or the session's own user. The
+    /// restrictions are always the session's current ones, so no frame can run
+    /// without them.
+    pub(crate) fn effective_rights(&self) -> EffectiveRights {
+        let (read_only, txn_read_only) = (self.core.read_only, self.txn_manager.txn_read_only);
+        match self.frames.last() {
+            Some(frame) => frame
+                .rights
+                .clone()
+                .with_restrictions(read_only, txn_read_only),
+            None => EffectiveRights::caller(
+                match self.core.identity {
+                    SessionIdentity::Principal(id) => {
+                        Some(RightsSubject::new(&self.core.language.user, Some(id)))
                     }
-                    // The block rolled back to an earlier savepoint: the
-                    // transaction is the caller's and stays.
-                    Some(id) if self.txn_manager.txn.as_ref().is_some_and(|txn| txn.txn_id() == id) => {}
-                    // What is left is the block's own work, also after it
-                    // committed or rolled back.
-                    _ => self.rollback()?,
-                }
-                return Err(error);
-            }
-        };
-        if self.core.block_cancel.is_none() && self.autocommit() {
-            self.commit()?;
+                    _ => None,
+                },
+                read_only,
+                txn_read_only,
+            ),
         }
-        // A returned cursor keeps the block's cancellation generation while
-        // the client fetches from it.
-        let mut slot_guard = Some(slot_guard);
-        let mut out_binds = convert_output(out_binds)?;
-        for bind in &mut out_binds {
-            if let trixdb_compiler_port::VarValue::Cursor(cursor) = &mut bind.value
-                && self.core.block_cancel.is_none()
-                && let Some(flag) = cancel.flag_arc()
-                && let Some(guard) = slot_guard.take()
+    }
+
+    /// A stored unit starts running with `rights`: its SQL is checked against
+    /// them, parses in the language the unit was created in and resolves names
+    /// in the frame's schema.
+    pub(crate) fn push_frame(&mut self, rights: EffectiveRights) {
+        let outer = NameScope::of(&self.core.language);
+        if let Some(scope) = rights.scope_change(&self.core.language) {
+            scope.apply(&mut self.core.language);
+        }
+        self.frames.push(DefinerFrame { rights, outer });
+    }
+
+    /// Drop every frame above `depth`, whatever way they were left, and give
+    /// back the scope the session had before the first of them.
+    pub(crate) fn unwind_frames(&mut self, depth: usize) {
+        if let Some(frame) = self.frames.get(depth) {
+            let outer = frame.outer.clone();
+            self.frames.truncate(depth);
+            outer.apply(&mut self.core.language);
+        }
+    }
+
+    pub(crate) fn require_live_identity(&mut self) -> Result<(), DbError> {
+        self.core
+            .require_live_identity(&self.engine, &mut self.txn_manager)
+    }
+
+    /// Register the session's namespace in storage, once. Never in a read-only
+    /// session.
+    pub(crate) fn register_namespace(&mut self) -> Result<(), DbError> {
+        if self.core.register_namespace(&self.engine)? {
+            self.observe(AdmissionEvent::NamespaceWrite);
+        }
+        Ok(())
+    }
+
+    /// Parse `sql`, or find the statement it parsed to before.
+    pub(crate) fn parse_cached(&mut self, sql: &str) -> Result<Arc<Statement>, DbError> {
+        let cached = !self.core.instrumentation.controls.disable_cache;
+        let language = ParseLanguage::of(&self.core.language);
+        if cached
+            && let Some(known) = self.statements.borrow_mut().resolve(sql, language)
+            && known.literals.is_none()
+        {
+            let stats = &self.core.instrumentation.stats;
+            stats.count(&stats.parse_cache_hits, 1);
+            return Ok(known.statement);
+        }
+        let statement = self.parse(sql)?;
+        // Account statements can carry a password; keep no copy of their text.
+        if cached && !matches!(statement.action, StatementAction::Account(_)) {
+            self.statements
+                .borrow_mut()
+                .store(sql, language, &statement);
+        }
+        Ok(statement)
+    }
+
+    fn parse(&self, sql: &str) -> Result<Arc<Statement>, DbError> {
+        self.engine
+            .inner
+            .compiler
+            .parse(&Source {
+                text: sql,
+                dialect: self.core.language.dialect,
+            })
+            .map_err(|fault| fault.condition)
+    }
+
+    /// The statement and binds of a text execution. A simple query whose
+    /// literals can be binds shares one statement with every other spelling of
+    /// them.
+    fn resolve_text(
+        &mut self,
+        sql: &str,
+        binds: &[Value],
+    ) -> Result<(Arc<Statement>, Option<Arc<[Value]>>), DbError> {
+        if !self.core.instrumentation.controls.disable_cache {
+            let language = ParseLanguage::of(&self.core.language);
+            let known = self.statements.borrow_mut().resolve(sql, language);
+            if let Some(known) = known {
+                let stats = &self.core.instrumentation.stats;
+                stats.count(&stats.parse_cache_hits, 1);
+                return Ok((known.statement, known.literals));
+            }
+            if binds.is_empty()
+                && let Some(normalized) = self.engine.inner.compiler.normalize(
+                    &Source {
+                        text: sql,
+                        dialect: self.core.language.dialect,
+                    },
+                    self.core.language.empty_string_as_null,
+                )
             {
-                cursor.attach_cancel(crate::cursor::CursorCancelGuard::new(
-                    self.core.cancel_handle.clone(),
-                    flag,
-                ));
-                guard.disarm();
+                let statement = self.parse_cached(&normalized.text)?;
+                let literals: Arc<[Value]> = Arc::from(normalized.binds);
+                self.statements.borrow_mut().store_alias(
+                    sql,
+                    language,
+                    &normalized.text,
+                    Arc::clone(&literals),
+                );
+                return Ok((statement, Some(literals)));
+            }
+        }
+        Ok((self.parse_cached(sql)?, None))
+    }
+}
+
+/// Text execution.
+impl Session {
+    pub fn execute(&mut self, sql: &str, binds: &[Value]) -> Result<Execution, DbError> {
+        self.begin_request();
+        // Blocks and calls leave for the procedural runtime before any SQL
+        // parsing; the detection is the frontend's and lexical. A stored unit
+        // keeps its own language: a caller of another one only names it.
+        let entry = self.engine.inner.compiler.procedural_entry(&Source {
+            text: sql,
+            dialect: self.core.language.dialect,
+        });
+        match entry {
+            Some(ProceduralEntry::Block { block, callee }) => {
+                return self.execute_block(&block, binds, callee.as_deref());
+            }
+            Some(ProceduralEntry::StoredCall { block, callee })
+                if self.names_stored_unit(&callee) =>
+            {
+                return self.execute_block(&block, binds, Some(&callee));
+            }
+            _ => {}
+        }
+        let (statement, literals) = self.resolve_text(sql, binds)?;
+        self.execute_statement(&statement, literals.as_deref(), binds)
+    }
+
+    /// Execute one row-producing statement and return its cursor directly. The
+    /// kind is checked before any execution: a mutation or command passed here
+    /// fails without touching data, consuming sequences or opening a
+    /// transaction. The cursor is lazy exactly as `execute` cursors are.
+    pub fn query(&mut self, sql: &str, binds: &[Value]) -> Result<QueryCursor, DbError> {
+        self.begin_request();
+        let (statement, literals) = self.resolve_text(sql, binds)?;
+        let returns_rows = statement.class.query
+            || matches!(
+                statement.action,
+                StatementAction::Session(SessionStatement::ShowDatabases { .. })
+            );
+        if !returns_rows {
+            return Err(DbError::Unsupported(format!(
+                "query() requires a row-producing statement; {} statements must use execute()",
+                statement.family
+            )));
+        }
+        match self
+            .execute_statement(&statement, literals.as_deref(), binds)?
+            .outcome
+        {
+            Outcome::Rows(cursor) => Ok(cursor),
+            _ => Err(DbError::Internal("a query produced no rows".into())),
+        }
+    }
+
+    fn execute_statement(
+        &mut self,
+        statement: &Arc<Statement>,
+        literals: Option<&[Value]>,
+        binds: &[Value],
+    ) -> Result<Execution, DbError> {
+        // Checked before any effect, including a sequence value and the
+        // implicit commit of DDL. A text whose literals became binds had no
+        // placeholder of its own.
+        let arity = literals.map_or(statement.layout.arity, |_| 0);
+        validate_bind_arguments(arity, binds)?;
+        self.txn_manager.repair_pending_statement()?;
+        if let StatementAction::Session(session) = &statement.action {
+            return self.execute_session_statement(session);
+        }
+        let output = self.run(&Call {
+            statement,
+            prepared: None,
+            binds: literals.unwrap_or(binds),
+            batch: None,
+        })?;
+        Ok(self.execution_of(statement, output))
+    }
+
+    /// Statements that read or change session state rather than data.
+    fn execute_session_statement(
+        &mut self,
+        statement: &SessionStatement,
+    ) -> Result<Execution, DbError> {
+        // These run outside the statement driver's identity gate.
+        self.require_live_identity()?;
+        match statement {
+            SessionStatement::Change(change) => self.change_session(change.clone())?,
+            SessionStatement::Assign { name, value } => {
+                let cell = match self.execute_statement(value, None, &[])?.outcome {
+                    Outcome::Rows(mut cursor) => cursor
+                        .next_row()?
+                        .and_then(|row| row.values.into_iter().next()),
+                    _ => None,
+                };
+                let (name, value) = (name.clone(), cell.unwrap_or(Value::Null));
+                let is_user_variable = name
+                    .strip_prefix('@')
+                    .is_some_and(|rest| !rest.starts_with('@'));
+                self.change_session(if is_user_variable {
+                    SessionChange::SetUserVariable { name, value }
+                } else {
+                    SessionChange::SetSystemVariable { name, value }
+                })?;
+            }
+            SessionStatement::ShowDatabases { pattern } => {
+                let matches = pattern.as_ref().map(|pattern| {
+                    BoundExpr::like(
+                        BoundExpr::column(
+                            0,
+                            DataType::Varchar { max_len: None },
+                            String::new(),
+                        ),
+                        false,
+                        BoundExpr::literal(Value::Varchar(pattern.clone())),
+                        true,
+                        Some('\\'),
+                    )
+                });
+                let mut rows = Vec::new();
+                for name in self.core.mysql_database_names(&self.engine) {
+                    let row = Row::new(vec![Value::Varchar(name)]);
+                    if let Some(matches) = &matches
+                        && matches.eval(&row)? != Value::Bool(true)
+                    {
+                        continue;
+                    }
+                    rows.push(row);
+                }
+                let schema = vec![ColumnMeta::new(
+                    "Database",
+                    DataType::Varchar { max_len: None },
+                    false,
+                )];
+                return Ok(Execution {
+                    outcome: Outcome::Rows(QueryCursor::from_parts(schema, rows)),
+                    status: self.status(),
+                });
             }
         }
         Ok(Execution {
-            outcome: Outcome::Plsql(out_binds),
-            status: SessionStatus {
-                in_transaction: self.txn_manager.txn.is_some(),
-                autocommit: self.autocommit(),
-                warning_count: self.core.language.warning_count,
-            },
+            outcome: Outcome::Command,
+            status: self.status(),
         })
     }
 }

@@ -200,6 +200,90 @@ pub struct CteRows {
 }
 
 impl<'a, 't> ReadContext<'a, 't> {
+    /// A statement's own read with nothing around it: no enclosing row, view,
+    /// lock or instrumentation.
+    pub fn new(
+        txn: &'t Transaction,
+        frozen: &'a std::sync::Arc<trixdb_storage::FrozenReadView>,
+        catalog: &'a crate::catalog::CatalogState,
+        config: &'a dyn BindConfig,
+        (binds, layout): (&'a [Value], &'a trixdb_frontend_support::bind::BindLayout),
+        rights: std::sync::Arc<dyn trixdb_ir::PlanRights>,
+        cancel: trixdb_core::cancel::Cancel,
+    ) -> Self {
+        Self {
+            txn,
+            frozen,
+            catalog,
+            config,
+            binds,
+            layout,
+            partition_trace: None,
+            explain_only: false,
+            view_path: &[],
+            instr: None,
+            cancel,
+            subquery_outer: None,
+            outer_used_out: None,
+            storage: None,
+            catalog_pin: None,
+            pending_stat_churn: None,
+            for_update: None,
+            cte_rows: &[],
+            rights,
+            virtual_relation: crate::sysrel::open_relation,
+            subquery_runner: crate::subquery_runner::build_subquery_runner,
+            slots: None,
+        }
+    }
+
+    /// The read an engine asks a program to run in.
+    pub(crate) fn of_query(ctx: &'a trixdb_compiler_port::QueryContext<'t>) -> Self
+    where
+        't: 'a,
+    {
+        Self {
+            instr: ctx.instr.clone(),
+            storage: ctx.storage.clone(),
+            catalog_pin: ctx.catalog_pin.clone(),
+            pending_stat_churn: ctx.pending_stat_churn,
+            for_update: ctx.for_update.clone(),
+            slots: ctx.slots,
+            ..Self::new(
+                ctx.txn,
+                ctx.frozen,
+                ctx.catalog,
+                ctx.config,
+                (ctx.binds, ctx.layout),
+                ctx.rights.clone(),
+                ctx.cancel.clone(),
+            )
+        }
+    }
+
+    /// The read that binds a statement before it runs. Its transaction only
+    /// completes the context: no row is read.
+    pub(crate) fn of_compile(
+        input: &'a trixdb_compiler_port::CompileInput<'_>,
+        txn: &'t Transaction,
+        frozen: &'a std::sync::Arc<trixdb_storage::FrozenReadView>,
+        binds: &'a [Value],
+    ) -> Self {
+        Self {
+            storage: Some(input.storage.clone()),
+            catalog_pin: Some(std::sync::Arc::clone(input.catalog)),
+            ..Self::new(
+                txn,
+                frozen,
+                input.catalog,
+                input.config,
+                (binds, input.layout),
+                input.rights.clone(),
+                trixdb_core::cancel::Cancel::never(),
+            )
+        }
+    }
+
     /// This context planning a body that correlates against `outer`.
     pub(crate) fn with_subquery_outer<'b>(
         &'b self,
@@ -283,7 +367,7 @@ fn plan_logical(
     ctx: &ReadContext<'_, '_>,
 ) -> Result<PlannedQuery, DbError> {
     let compiled = access_path::compile_query(logical, ctx)?;
-    let physical = compiled::open_query(&compiled, ctx, &program::Frame::new(ctx))?;
+    let physical = compiled::open_query(&compiled, ctx, &program::frame_of(ctx))?;
     build_operators(physical, ctx)
 }
 
@@ -309,29 +393,32 @@ pub(crate) fn build_operators(
     )
 }
 
-pub fn collect_planned(
+/// The result columns of a query bound afresh, and whether its projection
+/// allocates sequence values. No row is read.
+pub(crate) fn describe_uncompiled(
     query: &Query,
     ctx: &ReadContext<'_, '_>,
-) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
-    let planned = plan_query(query, ctx)?;
-    if planned.deferred.is_some() {
-        return Err(DbError::Internal(
-            "sequence-carrying query reached the synchronous collector".into(),
-        ));
-    }
-    collect(planned.exec)
+    usage: &QueryColumnUsage,
+) -> Result<(Vec<ColumnMeta>, bool), DbError> {
+    let logical = trixdb_planner::simplify::optimize_logical(bind::bind_query(query, ctx, usage)?);
+    let compiled = access_path::compile_query(&logical, ctx)?;
+    let frame = program::frame_of(ctx).describing();
+    Ok(described(compiled::open_query(&compiled, ctx, &frame)?))
 }
 
-/// Plan `query` and drain the pipeline. Sequence-carrying projections return
-/// the pre-projection rows plus the deferred projection for the caller;
-/// ordinary queries return final rows and no deferred work.
+/// The result columns of an opened plan, and whether it defers its projection.
+fn described(physical: PhysicalQuery) -> (Vec<ColumnMeta>, bool) {
+    match physical.deferred_projection {
+        Some(_) => (physical.output_schema, true),
+        None => (physical.plan.output_schema().to_vec(), false),
+    }
+}
+
+/// Drain a planned query. A projection that allocates sequence values is
+/// returned with the rows it still has to be applied to.
 pub type MaybeDeferredRows = (Vec<ColumnMeta>, Vec<Row>, Option<DeferredProjection>);
 
-pub fn collect_planned_maybe_deferred(
-    query: &Query,
-    ctx: &ReadContext<'_, '_>,
-) -> Result<MaybeDeferredRows, DbError> {
-    let planned = plan_query(query, ctx)?;
+pub(crate) fn drain(planned: PlannedQuery) -> Result<MaybeDeferredRows, DbError> {
     let schema = match &planned.deferred {
         Some(deferred) => deferred.schema.clone(),
         None => planned.exec.schema().to_vec(),

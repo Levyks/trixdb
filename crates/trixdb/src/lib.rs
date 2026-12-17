@@ -132,7 +132,7 @@ pub use trixdb_sql::LayoutMigrationReport;
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
 pub use trixdb_sql::ListenerAuth;
 
-pub use trixdb_engine::cursor::{ChunkedBatch, CursorCell};
+pub use trixdb_sql::{ChunkedBatch, CursorCell};
 
 /// Render a condition with the same dialect rules and source context as the listeners.
 pub fn render_diagnostic(dialect: Dialect, fault: &Fault) -> Diagnostic {
@@ -922,4 +922,4 @@ impl Database {
 }
 
 
-use trixdb_sql::{EngineAuthExt as _, EngineExt as _};
+use trixdb_sql::EngineExt as _;

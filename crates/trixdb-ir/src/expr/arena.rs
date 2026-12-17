@@ -3,14 +3,18 @@
 //! ([`ExprRef`]) and matching a node ([`ExprRef::node`]) allocate nothing, and
 //! appending one arena to another rewrites no node.
 
+use std::sync::Arc;
+
 use trixdb_core::{DataType, DbError, Value};
 
+use super::fold::{fold_node, stored_spelling, typed_bind};
 use super::{AggregateSpec, ScalarFunc, SequenceOp, SubqueryHandle};
 use crate::{BinaryOp, UnaryOp};
 
-/// An owned bound expression.
+/// An owned bound expression. Copies share the nodes, so handing a compiled
+/// expression to the operators of an execution copies none of them.
 #[derive(Clone, PartialEq)]
-pub struct BoundExpr(Vec<ExprNode>);
+pub struct BoundExpr(Arc<Vec<ExprNode>>);
 
 /// A borrowed subtree of a [`BoundExpr`].
 #[derive(Clone, Copy)]
@@ -117,7 +121,87 @@ enum Op {
     AggregateRef(usize),
 }
 
+/// The values one execution puts in the slots of a compiled expression.
+pub trait SlotValues {
+    /// The bind at `index`. `declared` is the type of the slot, which is the
+    /// unsized text type when the caller declared none.
+    fn bind(&mut self, index: usize, declared: &DataType) -> Result<BoundExpr, DbError>;
+
+    /// A column of the enclosing block's row.
+    fn outer(&mut self, index: usize) -> Result<Value, DbError>;
+
+    /// A session value, as captured for the statement.
+    fn runtime(&mut self, slot: &crate::RuntimeSlot) -> Result<Value, DbError>;
+}
+
+/// A bind under the type its slot carries. Only a declared slot has one.
+pub fn bind_literal(value: Value, slot: &DataType) -> BoundExpr {
+    let declared = (*slot != (DataType::Varchar { max_len: None })).then_some(slot);
+    typed_bind(value, declared)
+}
+
+/// Finish the operator that ends `out`, whose subtree starts at `start` and
+/// holds a value that was not there when it was compiled.
+fn settle(out: &mut Vec<ExprNode>, start: usize) {
+    let root = out.len() - 1;
+    let mut edits: Vec<(usize, Value)> = Vec::new();
+    {
+        let expr = ExprRef(&out[start..]);
+        // The root position in `out` of the child at `offset`.
+        let literal_at = |offset: u32| {
+            let at = root - offset as usize;
+            match &out[at].op {
+                Op::Literal(value) => Some((at, value)),
+                _ => None,
+            }
+        };
+        let mut respell = |side: u32, literal: u32| {
+            if let Some((at, value)) = literal_at(literal)
+                && let Some(stored) = stored_spelling(expr.child(side), value)
+            {
+                edits.push((at, stored));
+            }
+        };
+        match &out[root].op {
+            Op::Binary { left, op, right }
+                if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::NotEq
+                        | BinaryOp::Lt
+                        | BinaryOp::LtEq
+                        | BinaryOp::Gt
+                        | BinaryOp::GtEq
+                ) =>
+            {
+                respell(*left, *right);
+                respell(*right, *left);
+            }
+            Op::InList { expr, list, .. } => {
+                for item in list {
+                    respell(*expr, *item);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (at, value) in edits {
+        out[at].op = Op::Literal(value);
+    }
+    if let Some(folded) = fold_node(ExprRef(&out[start..])) {
+        out.truncate(start);
+        out.extend(folded.into_nodes());
+    }
+}
+
 impl Op {
+    fn is_slot(&self) -> bool {
+        matches!(
+            self,
+            Self::BindSlot { .. } | Self::Outer { .. } | Self::RuntimeSlot { .. }
+        )
+    }
+
     /// Visit the child offsets in evaluation order.
     fn for_each_child(&mut self, mut f: impl FnMut(&mut u32)) {
         match self {
@@ -463,7 +547,7 @@ impl<'a> ExprRef<'a> {
 
     /// Copy this subtree into its own arena.
     pub fn to_expr(self) -> BoundExpr {
-        BoundExpr(self.0.to_vec())
+        BoundExpr(Arc::new(self.0.to_vec()))
     }
 
     pub fn node(self) -> ExprKind<'a> {
@@ -667,12 +751,12 @@ impl BoundExpr {
     fn assemble(mut op: Op, children: impl IntoIterator<Item = BoundExpr>) -> Self {
         let mut children = children.into_iter();
         let Some(first) = children.next() else {
-            return Self(vec![ExprNode { op, size: 1 }]);
+            return Self::leaf(op);
         };
-        let mut nodes = first.0;
+        let mut nodes = first.into_nodes();
         let mut roots = vec![nodes.len() - 1];
-        for mut child in children {
-            nodes.append(&mut child.0);
+        for child in children {
+            nodes.append(&mut child.into_nodes());
             roots.push(nodes.len() - 1);
         }
         let at = nodes.len();
@@ -684,11 +768,78 @@ impl BoundExpr {
         });
         let size = u32::try_from(at + 1).expect("expression too large");
         nodes.push(ExprNode { op, size });
-        Self(nodes)
+        Self(Arc::new(nodes))
+    }
+
+    fn into_nodes(self) -> Vec<ExprNode> {
+        Arc::try_unwrap(self.0).unwrap_or_else(|shared| shared.as_ref().clone())
     }
 
     fn leaf(op: Op) -> Self {
-        Self(vec![ExprNode { op, size: 1 }])
+        Self(Arc::new(vec![ExprNode { op, size: 1 }]))
+    }
+
+    /// Whether the expression reads a value only an execution supplies.
+    pub fn has_slots(&self) -> bool {
+        self.0.iter().any(|node| node.op.is_slot())
+    }
+
+    /// The expression with every slot replaced by its value for one execution.
+    ///
+    /// One pass over the arena writes each node once, whatever the shape of the
+    /// tree. Only operators above a slot are revisited: their literals take the
+    /// stored spelling of what they are compared with, and they fold when the
+    /// values made them constant. Anything else was folded when it was compiled
+    /// and is copied as it is. An expression without slots is shared.
+    pub fn fill_slots(&self, values: &mut impl SlotValues) -> Result<Self, DbError> {
+        if !self.has_slots() {
+            return Ok(self.clone());
+        }
+        let nodes = self.0.as_slice();
+        #[cfg(feature = "test-support")]
+        super::work::filled(nodes.len());
+        let mut out: Vec<ExprNode> = Vec::with_capacity(nodes.len() + 4);
+        // By old position: where the subtree rooted there starts and ends in
+        // `out`, and whether a slot was filled in it.
+        let mut placed: Vec<(u32, u32, bool)> = Vec::with_capacity(nodes.len());
+        for (at, node) in nodes.iter().enumerate() {
+            let filled = match &node.op {
+                Op::BindSlot { index, data_type } => Some(values.bind(*index, data_type)?),
+                Op::Outer { index, .. } => Some(Self::literal(values.outer(*index)?)),
+                Op::RuntimeSlot { slot, .. } => Some(Self::literal(values.runtime(slot)?)),
+                _ => None,
+            };
+            if let Some(filled) = filled {
+                let start = out.len();
+                out.extend(filled.into_nodes());
+                placed.push((start as u32, out.len() as u32 - 1, true));
+                continue;
+            }
+            // The first leaf of a subtree is also where the subtree starts.
+            let first = at + 1 - node.size as usize;
+            let start = if first == at {
+                out.len() as u32
+            } else {
+                placed[first].0
+            };
+            let root = out.len() as u32;
+            let mut op = node.op.clone();
+            let mut changed = false;
+            op.for_each_child(|offset| {
+                let (_, child, filled) = placed[at - *offset as usize];
+                changed |= filled;
+                *offset = root - child;
+            });
+            out.push(ExprNode {
+                op,
+                size: root - start + 1,
+            });
+            if changed {
+                settle(&mut out, start as usize);
+            }
+            placed.push((start, out.len() as u32 - 1, changed));
+        }
+        Ok(Self(Arc::new(out)))
     }
 
     #[allow(clippy::should_implement_trait)]
@@ -702,7 +853,7 @@ impl BoundExpr {
 
     /// The value of a literal expression, for rewriting it in place.
     pub fn literal_mut(&mut self) -> Option<&mut Value> {
-        match self.0.last_mut().map(|node| &mut node.op) {
+        match Arc::make_mut(&mut self.0).last_mut().map(|node| &mut node.op) {
             Some(Op::Literal(value)) => Some(value),
             _ => None,
         }
@@ -710,7 +861,7 @@ impl BoundExpr {
 
     /// The declared type of a bind placeholder, for retyping it in place.
     pub fn bind_slot_type_mut(&mut self) -> Option<&mut DataType> {
-        match self.0.last_mut().map(|node| &mut node.op) {
+        match Arc::make_mut(&mut self.0).last_mut().map(|node| &mut node.op) {
             Some(Op::BindSlot { data_type, .. }) => Some(data_type),
             _ => None,
         }

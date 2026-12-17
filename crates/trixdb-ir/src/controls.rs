@@ -190,14 +190,19 @@ pub struct PlanStatsSnapshot {
 #[derive(Default)]
 pub struct PlanInstrumentation {
     pub controls: PlanControls,
-    pub stats: PlanStats,
+    pub stats: std::sync::Arc<PlanStats>,
 }
 
 impl PlanInstrumentation {
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The same counters under other controls, for one statement.
+    pub fn with_controls(&self, controls: PlanControls) -> Self {
         Self {
-            controls: PlanControls::default(),
-            stats: PlanStats::default(),
+            controls,
+            stats: std::sync::Arc::clone(&self.stats),
         }
     }
 }

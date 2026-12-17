@@ -48,7 +48,7 @@ impl<'s, 'a> Host<'s, 'a> {
             None => None,
             Some(who) => Some(
                 Access::of_subject(ctx.catalog, who.as_subject())
-                    .ok_or_else(|| crate::rights::no_longer_exists(&who.name))?,
+                    .ok_or_else(|| crate::rights::principal_gone(&who.name))?,
             ),
         };
         Ok(Self { ctx, access })
@@ -104,7 +104,7 @@ impl RelationHost for Host<'_, '_> {
     }
 
     fn trigger_summary(&self, unit: &ProgramUnitDef) -> Option<TriggerSummary> {
-        let header = crate::trigger::header(unit, crate::trigger_compiler::compiler()).ok()?;
+        let header = crate::trigger::header(unit, &crate::trigger_compiler::SqlTriggerCompiler).ok()?;
         Some(TriggerSummary {
             timing: match header.timing {
                 trixdb_compiler_port::TriggerTiming::Before => "BEFORE",

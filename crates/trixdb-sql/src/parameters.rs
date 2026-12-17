@@ -12,23 +12,43 @@ use sqlparser::ast::{
     TableObject, TableWithJoins, Value as SqlValue,
 };
 
+use trixdb_compiler_port::BindLayout;
+use trixdb_core::DataType;
+
 use crate::catalog::{CatalogState, TableDef};
 use crate::parser::ParsedStatement;
-use crate::prepared::ParameterMeta;
 
 struct Target<'a> {
     table: Arc<TableDef>,
     config: &'a dyn crate::dialect::BindConfig,
     layout: &'a trixdb_frontend_support::bind::BindLayout,
-    parameters: &'a mut [ParameterMeta],
+    parameters: &'a mut [Option<DataType>],
+}
+
+/// The type of each parameter: what the statement shows, else what the caller
+/// declared.
+pub(crate) fn types(
+    parsed: &ParsedStatement,
+    layout: &BindLayout,
+    config: &dyn crate::dialect::BindConfig,
+    catalog: &CatalogState,
+) -> Vec<Option<DataType>> {
+    let mut types = vec![None; layout.arity];
+    infer(parsed, config, catalog, &mut types);
+    for (slot, data_type) in types.iter_mut().enumerate() {
+        if data_type.is_none() {
+            *data_type = layout.declared_type(slot).cloned();
+        }
+    }
+    types
 }
 
 /// Fill the types that are still open in `parameters`.
-pub(crate) fn infer<'a>(
+fn infer<'a>(
     parsed: &'a ParsedStatement,
     config: &'a dyn crate::dialect::BindConfig,
     catalog: &CatalogState,
-    parameters: &'a mut [ParameterMeta],
+    parameters: &'a mut [Option<DataType>],
 ) {
     if parsed.extension.is_some() || parameters.is_empty() {
         return;
@@ -149,10 +169,10 @@ impl Target<'_> {
             && let SqlValue::Placeholder(text) = &value.value
             && let Some(id) = trixdb_frontend_support::bind::BindLayout::decode_internal(text)
             && let Some(occurrence) = self.layout.occurrence(id)
-            && let Some(meta) = self.parameters.get_mut(occurrence.slot as usize)
-            && meta.data_type.is_none()
+            && let Some(data_type) = self.parameters.get_mut(occurrence.slot as usize)
+            && data_type.is_none()
         {
-            meta.data_type = Some(self.table.columns[column].data_type.clone());
+            *data_type = Some(self.table.columns[column].data_type.clone());
         }
     }
 

@@ -521,4 +521,4 @@ async fn direct_only_statements_run_and_stale_batches_are_prepared_again() {
 }
 
 
-use trixdb_sql::{EngineAuthExt as _, EngineExt as _};
+use trixdb_sql::EngineExt as _;

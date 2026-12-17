@@ -460,4 +460,4 @@ fn a_login_session_follows_its_principal_not_its_name() {
 }
 
 
-use trixdb_sql::{EngineAuthExt as _, EngineExt as _};
+use trixdb_sql::EngineExt as _;

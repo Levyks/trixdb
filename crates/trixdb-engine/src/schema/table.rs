@@ -1,0 +1,930 @@
+//! `CREATE TABLE`, from a column list, another table or a query, and the
+//! constraint definitions `ALTER TABLE` shares with it.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use trixdb_catalog::{
+    CatalogState, CheckDef, ColumnDef, ConstraintProvenance, CreationContext, ForeignKeyDef,
+    IdentityDef, IndexColumnDef, IndexDef, IndexKind, MAX_TABLE_ID, TableDef, TableExtras,
+    allocate_counter_range, allocate_table_rowids, ensure_namespace_in_txn, persist_partition,
+    persist_sequence, persist_table, persist_table_extras, write_partition_bucket_guard,
+};
+use trixdb_compiler_port::dml::{DmlSourceQuery, SourceQuery};
+use trixdb_compiler_port::schema::{
+    CreateTable, IdentityColumn, ObjectTarget, Partitioning, TableColumn, TableConstraint,
+    TableSource,
+};
+use trixdb_core::{
+    ColumnMeta, ConstraintState, DataType, DbError, PartitionMeta, PartitionSpec, Row, Rule, Value,
+};
+use trixdb_executor::publish_visible_row;
+use trixdb_ir::expr::{BoundExpr, collect_expr_columns};
+use trixdb_rowstore::values::coerce_column;
+use trixdb_storage::{FrozenReadView, Storage, Transaction};
+
+use super::SchemaEnv;
+
+pub(super) fn create_table(
+    txn: &mut Transaction,
+    env: &SchemaEnv<'_>,
+    create: &CreateTable,
+) -> Result<Option<TableDef>, DbError> {
+    let (schema, name) = (&create.name.schema, &create.name.name);
+    if env.catalog.table(schema, name).is_some() {
+        if create.if_not_exists {
+            return Ok(None);
+        }
+        return Err(DbError::TableAlreadyExists(format!(
+            "table {schema}.{name}"
+        )));
+    }
+    if env.catalog.view(schema, name).is_some() {
+        return Err(DbError::TableAlreadyExists(format!(
+            "view {schema}.{name} already uses this object name"
+        )));
+    }
+    match &create.source {
+        TableSource::Columns => {
+            if create.columns.is_empty() {
+                return Err(DbError::Syntax("CREATE TABLE requires columns".into()));
+            }
+            let (table, _) = define_table(txn, env, create, &create.columns, None)?;
+            Ok(Some(table))
+        }
+        TableSource::Like(source) => create_like(txn, env, create, source).map(Some),
+        TableSource::Query {
+            query,
+            upper_case_names,
+            materialized,
+        } => {
+            let (headings, rows) = source_rows(txn, env, query)?;
+            let columns = derived_columns(create, &headings, *upper_case_names)?;
+            if create
+                .constraints
+                .iter()
+                .any(|constraint| matches!(constraint, TableConstraint::Index { .. }))
+            {
+                return Err(DbError::Unsupported(
+                    "indexes are not supported in CREATE TABLE ... AS".into(),
+                ));
+            }
+            let (table, partitions) =
+                define_table(txn, env, create, &columns, materialized.clone())?;
+            load_rows(txn, env, &table, partitions, rows)?;
+            Ok(Some(table))
+        }
+    }
+}
+
+/// Run the query of `CREATE TABLE ... AS` on the statement's cut.
+fn source_rows(
+    txn: &Transaction,
+    env: &SchemaEnv<'_>,
+    query: &SourceQuery,
+) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
+    let frozen = Arc::new(FrozenReadView::capture(txn));
+    let (headings, rows, deferred) = query.plan(DmlSourceQuery {
+        txn,
+        frozen: &frozen,
+        catalog: env.catalog,
+        config: env.config,
+        binds: &[],
+        layout: trixdb_compiler_port::BindLayout::empty(),
+        cancel: env.cancel.clone(),
+        storage: Some(env.storage.clone()),
+        catalog_pin: Some(Arc::clone(env.catalog)),
+        rights: crate::rights::as_plan_rights(Arc::clone(&env.rights)),
+    })?;
+    let rows = match deferred {
+        Some(deferred) => trixdb_executor::seqproj::evaluate_deferred_projection(
+            env.storage,
+            env.catalog,
+            &deferred,
+            rows,
+            &mut trixdb_executor::seqproj::SequenceCurrval::new(),
+        )?,
+        None => rows,
+    };
+    Ok((headings, rows))
+}
+
+/// The declared columns completed by, or taken from, the query's headings.
+fn derived_columns(
+    create: &CreateTable,
+    headings: &[ColumnMeta],
+    upper_case_names: bool,
+) -> Result<Vec<TableColumn>, DbError> {
+    if headings.is_empty() {
+        return Err(DbError::Syntax(
+            "CREATE TABLE AS SELECT query has no columns".into(),
+        ));
+    }
+    if !create.columns.is_empty() && create.columns.len() != headings.len() {
+        return Err(DbError::TypeMismatch(format!(
+            "CREATE TABLE column list has {} columns but query produces {}",
+            create.columns.len(),
+            headings.len()
+        )));
+    }
+    headings
+        .iter()
+        .enumerate()
+        .map(|(index, heading)| {
+            if let Some(column) = create.columns.get(index) {
+                if column.generated.is_some() || column.identity.is_some() {
+                    return Err(DbError::Unsupported(
+                        "generated columns are not supported in CREATE TABLE ... AS".into(),
+                    ));
+                }
+                let mut column = column.clone();
+                column
+                    .data_type
+                    .get_or_insert_with(|| heading.data_type.clone());
+                return Ok(column);
+            }
+            let name = if upper_case_names {
+                heading.name.to_uppercase()
+            } else {
+                heading.name.clone()
+            };
+            if name.is_empty() {
+                return Err(DbError::Rule(Rule::ViewColumnNeedsAlias));
+            }
+            Ok(TableColumn {
+                name,
+                spelling: heading.name.clone(),
+                data_type: Some(heading.data_type.clone()),
+                declared_type: None,
+                nullable: heading.nullable,
+                default: None,
+                default_on_null: false,
+                generated: None,
+                identity: None,
+            })
+        })
+        .collect()
+}
+
+/// The stored form of a declared column. Identity and generated columns are
+/// completed by the caller, which knows the table they belong to.
+pub(super) fn column_def(
+    column: &TableColumn,
+    creation: &CreationContext,
+) -> Result<ColumnDef, DbError> {
+    let data_type = column.data_type.clone().ok_or_else(|| {
+        DbError::Unsupported(format!("column `{}` needs a data type", column.name))
+    })?;
+    let mut def = ColumnDef::visible(column.name.clone(), data_type, column.nullable)?;
+    def.spelling.clone_from(&column.spelling);
+    if let Some(declared) = &column.declared_type {
+        def.set_declared(declared.clone())?;
+    }
+    def.default_sql.clone_from(&column.default);
+    if def.default_sql.is_some() {
+        def.default_creation = Some(creation.clone());
+    }
+    Ok(def)
+}
+
+fn allocate_table_id(storage: &Storage) -> Result<u32, DbError> {
+    // Allocated outside the DDL transaction: ids may have gaps, but
+    // independent concurrent DDL does not conflict on the counter key.
+    let id = allocate_counter_range(storage, "TABLE_ID", 1, 1)?;
+    u32::try_from(id)
+        .ok()
+        .filter(|id| *id <= MAX_TABLE_ID)
+        .ok_or_else(|| {
+            DbError::Unsupported(format!(
+                "table id space exhausted: maximum {MAX_TABLE_ID} reached"
+            ))
+        })
+}
+
+/// Create the sequence behind an identity column and return its definition
+/// with the default that reads it.
+pub(super) fn create_identity(
+    txn: &mut Transaction,
+    storage: &Storage,
+    identity: &IdentityColumn,
+    schema: &str,
+    table: u32,
+    slot: usize,
+) -> Result<(IdentityDef, String), DbError> {
+    let name = format!("ISEQ$$_{table}_{slot}");
+    let mut command = identity.sequence.clone();
+    command.schema = schema.to_string();
+    command.name.clone_from(&name);
+    crate::command::execute_create_identity_sequence(txn, storage, &command)?;
+    let default = format!("\"{schema}\".\"{name}\".NEXTVAL");
+    Ok((
+        IdentityDef {
+            generation: identity.generation,
+            sequence_schema: schema.to_string(),
+            sequence_name: name,
+        },
+        default,
+    ))
+}
+
+/// A generated column may read only stored columns: rows are completed in one
+/// pass, so a generated value is not there yet for another one.
+fn check_generated(
+    env: &SchemaEnv<'_>,
+    table: &TableDef,
+    extras: &TableExtras,
+    sql: &str,
+    creation: &CreationContext,
+) -> Result<BoundExpr, DbError> {
+    let bound = env.bind_row(table, sql, creation)?;
+    let mut read = Vec::new();
+    collect_expr_columns(&bound, &mut read);
+    for slot in read {
+        let name = &table.columns[slot].name;
+        if extras
+            .columns
+            .get(name)
+            .is_some_and(|extras| extras.generated_expr_sql.is_some())
+        {
+            return Err(DbError::ColumnNotFound(name.clone()));
+        }
+    }
+    Ok(bound)
+}
+
+fn slots(columns: &[ColumnDef], names: &[String]) -> Result<Vec<usize>, DbError> {
+    names
+        .iter()
+        .map(|name| {
+            columns
+                .iter()
+                .position(|column| column.name == *name)
+                .ok_or_else(|| DbError::ColumnNotFound(name.clone()))
+        })
+        .collect()
+}
+
+pub(super) fn key_columns(slots: &[usize]) -> Vec<IndexColumnDef> {
+    slots
+        .iter()
+        .map(|slot| IndexColumnDef {
+            column_idx: *slot,
+            desc: false,
+        })
+        .collect()
+}
+
+/// Oracle forbids zone-aware timestamps in unique and primary keys (ORA-02329):
+/// equal instants written in different zones have no single key identity.
+pub(super) fn reject_zoned_key(
+    columns: &[ColumnDef],
+    mut key: impl Iterator<Item = usize>,
+) -> Result<(), DbError> {
+    if key.any(|slot| matches!(columns[slot].data_type, DataType::TimestampTz { .. })) {
+        return Err(DbError::Rule(Rule::ZonedKey));
+    }
+    Ok(())
+}
+
+/// The name a key was declared with, its slots and its enforcement state.
+type DeclaredKey = (Option<String>, Vec<usize>, ConstraintState);
+
+fn define_table(
+    txn: &mut Transaction,
+    env: &SchemaEnv<'_>,
+    create: &CreateTable,
+    declared: &[TableColumn],
+    materialized_query: Option<String>,
+) -> Result<(TableDef, Vec<PartitionMeta>), DbError> {
+    let creation = env.creation();
+    let mut columns: Vec<ColumnDef> = Vec::with_capacity(declared.len() + 1);
+    let mut extras = TableExtras {
+        temporary: create.temporary,
+        columns: BTreeMap::new(),
+        materialized_query,
+    };
+    for column in declared {
+        if columns.iter().any(|known| known.name == column.name) {
+            return Err(DbError::ColumnAlreadyExists(column.name.clone()));
+        }
+        columns.push(column_def(column, &creation)?);
+        if column.default_on_null {
+            extras
+                .columns
+                .entry(column.name.clone())
+                .or_default()
+                .default_on_null = true;
+        }
+    }
+
+    let mut primary: Option<DeclaredKey> = None;
+    let mut unique: Vec<DeclaredKey> = Vec::new();
+    let mut plain: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+    for constraint in &create.constraints {
+        match constraint {
+            TableConstraint::PrimaryKey {
+                name,
+                columns: names,
+                state,
+            } => {
+                let key = slots(&columns, names)?;
+                if primary.is_some() {
+                    return Err(DbError::PrimaryKeyExists);
+                }
+                primary = Some((name.clone(), key, state.normalized()));
+            }
+            TableConstraint::Unique {
+                name,
+                columns: names,
+                state,
+            } => unique.push((name.clone(), slots(&columns, names)?, state.normalized())),
+            TableConstraint::Index {
+                name,
+                columns: names,
+            } => plain.push((name.clone(), slots(&columns, names)?)),
+            TableConstraint::Check { .. } | TableConstraint::ForeignKey { .. } => {}
+        }
+    }
+    for (_, key, _) in primary.iter().chain(&unique) {
+        reject_zoned_key(&columns, key.iter().copied())?;
+    }
+
+    let primary_key = match &primary {
+        Some((_, key, state)) if state.enabled => {
+            for slot in key {
+                columns[*slot].nullable = false;
+            }
+            key.clone()
+        }
+        _ => {
+            columns.push(ColumnDef::hidden_rowid());
+            vec![columns.len() - 1]
+        }
+    };
+    let partition = create
+        .partitioning
+        .as_ref()
+        .map(|clause| partition_spec(&mut columns, clause))
+        .transpose()?;
+
+    let table_id = allocate_table_id(env.storage)?;
+    for (slot, column) in declared.iter().enumerate() {
+        if let Some(identity) = &column.identity {
+            let (def, default) = create_identity(
+                txn,
+                env.storage,
+                identity,
+                &create.name.schema,
+                table_id,
+                slot,
+            )?;
+            columns[slot].default_sql = Some(default);
+            extras
+                .columns
+                .entry(column.name.clone())
+                .or_default()
+                .identity = Some(def);
+        } else if let Some(sql) = &column.generated {
+            let column_extras = extras.columns.entry(column.name.clone()).or_default();
+            column_extras.generated_expr_sql = Some(sql.clone());
+            column_extras.generated_creation = Some(creation.clone());
+        }
+    }
+
+    let mut table = TableDef {
+        id: table_id,
+        schema: create.name.schema.clone(),
+        spelling: create.name.spelling.clone(),
+        name: create.name.name.clone(),
+        columns,
+        primary_key,
+        indexes: declared_indexes(table_id, env, primary, unique, plain),
+        partition,
+        creation: creation.clone(),
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
+        definition_version: 0,
+        dependencies: Vec::new(),
+    };
+    for sql in declared.iter().filter_map(|column| column.generated.as_ref()) {
+        check_generated(env, &table, &extras, sql, &creation)?;
+    }
+    for constraint in &create.constraints {
+        match constraint {
+            TableConstraint::Check {
+                name,
+                column,
+                sql,
+                state,
+            } => {
+                let check = define_check(env, &table, name, column.as_deref(), sql, *state)?;
+                table.checks.push(check);
+            }
+            TableConstraint::ForeignKey { .. } => {
+                let key = define_foreign_key(env.catalog, &table, constraint)?;
+                table.foreign_keys.push(key);
+            }
+            _ => {}
+        }
+    }
+    ensure_namespace_in_txn(txn, &table.schema)?;
+    persist_table(txn, &table)?;
+    persist_table_extras(txn, &table.schema, table.id, &extras)?;
+    let partitions = match &create.partitioning {
+        Some(clause) => create_partitions(txn, env.storage, table_id, clause)?,
+        None => Vec::new(),
+    };
+    Ok((table, partitions))
+}
+
+fn declared_indexes(
+    table: u32,
+    env: &SchemaEnv<'_>,
+    primary: Option<DeclaredKey>,
+    unique: Vec<DeclaredKey>,
+    plain: Vec<(Option<String>, Vec<usize>)>,
+) -> Vec<IndexDef> {
+    let nulls = env.config.semantics().unique_nulls;
+    let mut indexes: Vec<IndexDef> = Vec::new();
+    let mut add = |name: String, key: Vec<usize>, kind, constraint: Option<_>, state| {
+        indexes.push(IndexDef {
+            id: indexes.len() as u32 + 1,
+            name,
+            columns: key_columns(&key),
+            unique: constraint.is_some(),
+            kind,
+            nulls,
+            spelling: String::new(),
+            constraint,
+            state,
+        });
+    };
+    if let Some((name, key, state)) = primary {
+        add(
+            name.unwrap_or_else(|| format!("SYS_C{table}_PK")),
+            key,
+            if state.enabled {
+                IndexKind::PrimaryAlias
+            } else {
+                IndexKind::Secondary
+            },
+            Some(ConstraintProvenance::PrimaryKey),
+            state,
+        );
+    }
+    for (ordinal, (name, key, state)) in unique.into_iter().enumerate() {
+        add(
+            name.unwrap_or_else(|| format!("SYS_C{table}_U{ordinal}")),
+            key,
+            IndexKind::Secondary,
+            Some(ConstraintProvenance::Unique),
+            state,
+        );
+    }
+    for (ordinal, (name, key)) in plain.into_iter().enumerate() {
+        add(
+            name.unwrap_or_else(|| format!("IX_{table}_{ordinal}")),
+            key,
+            IndexKind::Secondary,
+            None,
+            ConstraintState::ENABLED_VALIDATED,
+        );
+    }
+    indexes
+}
+
+fn partition_spec(
+    columns: &mut [ColumnDef],
+    clause: &Partitioning,
+) -> Result<PartitionSpec, DbError> {
+    let slot = columns
+        .iter()
+        .position(|column| column.name == clause.column)
+        .ok_or_else(|| DbError::ColumnNotFound(format!("partition column {}", clause.column)))?;
+    let column = &mut columns[slot];
+    if !column.data_type.is_temporal() || matches!(column.data_type, DataType::TimestampTz { .. }) {
+        return Err(DbError::TypeMismatch(
+            "partition column must have TIMESTAMP/DATE type".into(),
+        ));
+    }
+    column.nullable = false;
+    Ok(PartitionSpec {
+        column_idx: slot,
+        interval_unit: clause.interval_unit,
+        interval_count: clause.interval_count,
+        retention: clause.retention,
+        transition_bound: clause.initial.last().map(|partition| partition.high_bound),
+    })
+}
+
+/// Register the explicit range partitions below the interval transition point.
+/// Their physical files become part of the table in the same catalog commit:
+/// the storage transaction adopts them only when the whole statement commits.
+fn create_partitions(
+    txn: &mut Transaction,
+    storage: &Storage,
+    table: u32,
+    clause: &Partitioning,
+) -> Result<Vec<PartitionMeta>, DbError> {
+    let mut names = HashSet::new();
+    let mut previous = i64::MIN;
+    for initial in &clause.initial {
+        if !names.insert(&initial.name) {
+            return Err(DbError::Partition(format!(
+                "duplicate partition name {}",
+                initial.name
+            )));
+        }
+        if initial.high_bound <= previous {
+            return Err(DbError::Partition(
+                "initial partition bounds must be strictly increasing".into(),
+            ));
+        }
+        previous = initial.high_bound;
+    }
+    if previous == i64::MAX {
+        return Err(DbError::Partition(
+            "interval transition bound cannot be MAXVALUE".into(),
+        ));
+    }
+    let mut low_bound = i64::MIN;
+    clause
+        .initial
+        .iter()
+        .map(|initial| {
+            let partition = new_partition(
+                txn,
+                storage,
+                table,
+                initial.name.clone(),
+                low_bound,
+                initial.high_bound,
+            )?;
+            low_bound = initial.high_bound;
+            Ok(partition)
+        })
+        .collect()
+}
+
+fn new_partition(
+    txn: &mut Transaction,
+    storage: &Storage,
+    table: u32,
+    name: String,
+    low_bound: i64,
+    high_bound: i64,
+) -> Result<PartitionMeta, DbError> {
+    let id = allocate_counter_range(storage, "PARTITION_ID", 1, 1)?;
+    storage.ensure_partition(id)?;
+    let partition = PartitionMeta {
+        id,
+        name,
+        low_bound,
+        high_bound,
+    };
+    persist_partition(txn, table, &partition)?;
+    write_partition_bucket_guard(txn, table, &partition);
+    Ok(partition)
+}
+
+/// Store the rows a `CREATE TABLE ... AS` query returned.
+fn load_rows(
+    txn: &mut Transaction,
+    env: &SchemaEnv<'_>,
+    table: &TableDef,
+    mut partitions: Vec<PartitionMeta>,
+    rows: Vec<Row>,
+) -> Result<(), DbError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let count =
+        u64::try_from(rows.len()).map_err(|_| DbError::Internal("row count overflow".into()))?;
+    let first_rowid = if table.columns.iter().any(|column| column.hidden) {
+        Some(allocate_table_rowids(env.storage, table.id, count)?)
+    } else {
+        None
+    };
+    let mut constraints = crate::constraints::Statement::new(
+        env.catalog,
+        table,
+        env.rights.output.as_ref(),
+        env.compiler,
+    )?;
+    for (index, source) in rows.into_iter().enumerate() {
+        if index % 256 == 0 {
+            env.cancel.check()?;
+        }
+        let mut cells = source.values.into_iter();
+        let row = table
+            .columns
+            .iter()
+            .map(|column| {
+                if column.hidden {
+                    return first_rowid
+                        .and_then(|first| first.checked_add(index as i64))
+                        .map(Value::Int64)
+                        .ok_or_else(|| DbError::Internal("row id overflow".into()));
+                }
+                let value = coerce_column(cells.next().unwrap_or(Value::Null), column)?;
+                if !column.nullable && value.is_null() {
+                    return Err(DbError::NotNullViolation(
+                        format!("{}.{}", table.qualified_name(), column.name).into(),
+                    ));
+                }
+                Ok(value)
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+        let partition = match &table.partition {
+            Some(spec) => partition_of(txn, env.storage, table.id, spec, &mut partitions, &row)?,
+            None => 0,
+        };
+        constraints.row_written(&row)?;
+        publish_visible_row(txn, env.catalog, table, partition, &row)?;
+    }
+    constraints.verify_written(txn)
+}
+
+fn partition_of(
+    txn: &mut Transaction,
+    storage: &Storage,
+    table: u32,
+    spec: &PartitionSpec,
+    partitions: &mut Vec<PartitionMeta>,
+    row: &[Value],
+) -> Result<u64, DbError> {
+    let Value::Timestamp(at) = row[spec.column_idx] else {
+        return Err(DbError::Partition(
+            "partition column requires non-null TIMESTAMP".into(),
+        ));
+    };
+    if let Some(partition) = partitions
+        .iter()
+        .find(|partition| partition.low_bound <= at && at < partition.high_bound)
+    {
+        return Ok(partition.id);
+    }
+    let (low, high) = trixdb_rowstore::partition_runtime::anchored_bucket_bounds(
+        at,
+        spec.interval_unit,
+        spec.interval_count,
+        spec.transition_bound,
+    )?;
+    let name = trixdb_rowstore::partition_runtime::partition_name(low, spec.interval_unit);
+    let partition = new_partition(txn, storage, table, name, low, high)?;
+    let id = partition.id;
+    partitions.push(partition);
+    Ok(id)
+}
+
+/// An empty table with the source table's columns, indexes, checks, generated
+/// columns and identity defaults (`CREATE TABLE new LIKE old`).
+fn create_like(
+    txn: &mut Transaction,
+    env: &SchemaEnv<'_>,
+    create: &CreateTable,
+    source: &ObjectTarget,
+) -> Result<TableDef, DbError> {
+    let catalog = env.catalog;
+    let source_table = catalog
+        .table(&source.schema, &source.name)
+        .ok_or_else(|| DbError::TableNotFound(format!("{}.{}", source.schema, source.name)))?;
+    if source_table.partition.is_some() {
+        return Err(DbError::Unsupported(
+            "CREATE TABLE LIKE of a partitioned table is not supported".into(),
+        ));
+    }
+    let schema = &create.name.schema;
+    let mut table = source_table.as_ref().clone();
+    table.id = allocate_table_id(env.storage)?;
+    table.schema.clone_from(schema);
+    table.name.clone_from(&create.name.name);
+    table.spelling.clone_from(&create.name.spelling);
+    table.creation = env.creation();
+    table.definition_version = 0;
+    table.dependencies.clear();
+    // MySQL copies indexes and checks, not foreign keys.
+    table.foreign_keys.clear();
+
+    let mut extras = catalog
+        .table_extras(source_table.id)
+        .cloned()
+        .unwrap_or_default();
+    extras.temporary = create.temporary;
+    extras.materialized_query = None;
+    for (column, column_extras) in &mut extras.columns {
+        let Some(identity) = column_extras.identity.as_mut() else {
+            continue;
+        };
+        let mut sequence = catalog
+            .sequence(&identity.sequence_schema, &identity.sequence_name)
+            .ok_or_else(|| {
+                DbError::Internal(format!(
+                    "identity sequence {} is missing for {}",
+                    identity.sequence_name, source.name
+                ))
+            })?
+            .as_ref()
+            .clone();
+        let slot = table
+            .columns
+            .iter()
+            .position(|known| known.name == *column)
+            .ok_or_else(|| DbError::Internal("identity column is missing".into()))?;
+        sequence.id = u32::try_from(allocate_counter_range(env.storage, "SEQUENCE_ID", 1, 1)?)
+            .map_err(|_| DbError::Internal("sequence id overflow".into()))?;
+        sequence.schema.clone_from(schema);
+        sequence.name = format!("ISEQ$$_{}_{slot}", table.id);
+        sequence.definition_version = 0;
+        persist_sequence(txn, &sequence)?;
+        table.columns[slot].default_sql =
+            Some(format!("\"{schema}\".\"{}\".NEXTVAL", sequence.name));
+        identity.sequence_schema.clone_from(schema);
+        identity.sequence_name = sequence.name;
+    }
+
+    ensure_namespace_in_txn(txn, &table.schema)?;
+    persist_table(txn, &table)?;
+    persist_table_extras(txn, &table.schema, table.id, &extras)?;
+    Ok(table)
+}
+
+/// Whether `table` already has a constraint called `name`.
+pub(super) fn has_constraint(table: &TableDef, name: &str) -> bool {
+    table
+        .indexes
+        .iter()
+        .any(|index| index.constraint.is_some() && index.name == name)
+        || table.checks.iter().any(|check| check.name == name)
+        || table.foreign_keys.iter().any(|key| key.name == name)
+}
+
+/// The name of a new constraint. Constraint and index names share one
+/// namespace per schema, except that a constraint may take the name of the
+/// standalone index of its own table that supports it.
+pub(super) fn constraint_name(
+    catalog: &CatalogState,
+    table: &TableDef,
+    name: &Option<String>,
+    generated: impl FnOnce() -> String,
+) -> Result<String, DbError> {
+    let Some(name) = name else {
+        return Ok(generated());
+    };
+    let taken = has_constraint(table, name)
+        || catalog
+            .tables()
+            .filter(|other| other.schema == table.schema && other.id != table.id)
+            .any(|other| {
+                has_constraint(other, name) || other.indexes.iter().any(|i| i.name == *name)
+            });
+    if taken {
+        return Err(DbError::ConstraintNameInUse(name.clone()));
+    }
+    Ok(name.clone())
+}
+
+pub(super) fn define_check(
+    env: &SchemaEnv<'_>,
+    table: &TableDef,
+    name: &Option<String>,
+    column: Option<&str>,
+    sql: &str,
+    state: ConstraintState,
+) -> Result<CheckDef, DbError> {
+    let name = constraint_name(env.catalog, table, name, || {
+        format!("SYS_C{}_C{}", table.id, table.checks.len())
+    })?;
+    let creation = env.creation();
+    let bound = env.bind_row(table, sql, &creation)?;
+    if let Some(column) = column {
+        // A column-level constraint reads its own column only.
+        let mut read = Vec::new();
+        collect_expr_columns(&bound, &mut read);
+        if read.iter().any(|slot| table.columns[*slot].name != column) {
+            return Err(DbError::Rule(Rule::CheckOtherColumn));
+        }
+    }
+    Ok(CheckDef {
+        name,
+        expr_sql: sql.to_string(),
+        creation: Some(creation),
+        state: state.normalized(),
+    })
+}
+
+/// Types a referencing column may pair with a referenced one, and a stored
+/// column may change to without losing its values.
+pub(super) fn type_family(data_type: &DataType) -> u8 {
+    match data_type {
+        DataType::Decimal { .. } | DataType::Int64 | DataType::Unsigned { .. } => 0,
+        DataType::Float64 => 1,
+        DataType::Varchar { .. } | DataType::Enum { .. } => 2,
+        DataType::Timestamp { .. }
+        | DataType::TimestampTz { .. }
+        | DataType::TimestampLtz { .. }
+        | DataType::Date
+        | DataType::DateOnly => 3,
+        DataType::Bytes | DataType::Blob => 4,
+        DataType::Bool => 5,
+        DataType::Time { .. } => 6,
+        DataType::IntervalYm { .. } => 7,
+        DataType::IntervalDs { .. } => 8,
+        DataType::Json => 9,
+        DataType::Uuid => 10,
+    }
+}
+
+pub(super) fn define_foreign_key(
+    catalog: &CatalogState,
+    table: &TableDef,
+    constraint: &TableConstraint,
+) -> Result<ForeignKeyDef, DbError> {
+    let TableConstraint::ForeignKey {
+        name,
+        columns,
+        parent: target,
+        parent_columns,
+        on_delete,
+        state,
+    } = constraint
+    else {
+        return Err(DbError::Internal("expected a foreign key".into()));
+    };
+    let name = constraint_name(catalog, table, name, || {
+        format!("SYS_C{}_F{}", table.id, table.foreign_keys.len())
+    })?;
+    let columns = columns
+        .iter()
+        .map(|column| super::visible_column(table, column))
+        .collect::<Result<Vec<_>, _>>()?;
+    let existing;
+    let parent = if target.schema == table.schema && target.name == table.name {
+        table
+    } else {
+        existing = catalog
+            .table(&target.schema, &target.name)
+            .ok_or_else(|| DbError::TableNotFound(format!("{}.{}", target.schema, target.name)))?;
+        existing.as_ref()
+    };
+    if parent.partition.is_some() {
+        return Err(DbError::Unsupported(
+            "foreign keys that reference partitioned tables are not supported".into(),
+        ));
+    }
+    let referenced = if parent_columns.is_empty() {
+        if parent.primary_key.is_empty()
+            || parent
+                .primary_key
+                .iter()
+                .any(|slot| parent.columns[*slot].hidden)
+        {
+            return Err(DbError::Rule(Rule::ForeignKeyParentWithoutKey));
+        }
+        parent.primary_key.clone()
+    } else {
+        parent_columns
+            .iter()
+            .map(|column| {
+                parent
+                    .column_index(column)
+                    .ok_or_else(|| DbError::ColumnNotFound(column.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if referenced.len() != columns.len() {
+        return Err(DbError::Rule(Rule::ForeignKeyColumnCount));
+    }
+    // Both column lists are stored in the order of the referenced key.
+    let key: Vec<usize> = std::iter::once(parent.primary_key.clone())
+        .chain(
+            parent
+                .physical_indexes()
+                .filter(|index| index.unique && index.constraint.is_some() && index.state.enabled)
+                .map(|index| index.columns.iter().map(|column| column.column_idx).collect()),
+        )
+        .find(|slots: &Vec<usize>| {
+            slots.len() == referenced.len() && slots.iter().all(|slot| referenced.contains(slot))
+        })
+        .ok_or(DbError::Rule(Rule::ForeignKeyNoMatchingKey))?;
+    let columns: Vec<usize> = key
+        .iter()
+        .map(|slot| columns[referenced.iter().position(|r| r == slot).expect("matched above")])
+        .collect();
+    for (child, parent_slot) in columns.iter().zip(&key) {
+        if type_family(&table.columns[*child].data_type)
+            != type_family(&parent.columns[*parent_slot].data_type)
+        {
+            return Err(DbError::Rule(Rule::ForeignKeyTypeMismatch));
+        }
+    }
+    Ok(ForeignKeyDef {
+        name,
+        columns,
+        parent_schema: target.schema.clone(),
+        parent_table: target.name.clone(),
+        parent_columns: key,
+        on_delete: *on_delete,
+        state: state.normalized(),
+    })
+}

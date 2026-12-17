@@ -332,6 +332,7 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         DbError::Cancelled => plain(1317),
         // ER_OUTOFMEMORY.
         DbError::ResourceExceeded(_) => plain(1037),
+        DbError::OutputBufferOverflow { .. } => plain(1105),
         DbError::SingleRowSubqueryMultiRow => plain(1242),
         DbError::SubqueryTooManyColumns { .. } => plain(1241),
         DbError::SetOperationColumnCount { .. } => plain(1222),

@@ -49,7 +49,7 @@ pub struct ParsedStatement {
     /// Oracle `CREATE TABLE` clauses the sqlparser AST has no place for.
     pub create_hints: trixdb_dialect_oracle::ddl::OracleCreateHints,
     /// What the statement is, classified once by its frontend.
-    class: Classification,
+    pub(crate) class: Classification,
 }
 
 /// The parsed query of a stored view.
@@ -96,26 +96,6 @@ impl ParsedStatement {
     /// allocation, row locks and code it may run. Computed once.
     pub fn effects(&self) -> Effects {
         self.class.effects
-    }
-
-    /// Whether a read-only session may run the statement.
-    pub fn is_read_only(&self) -> bool {
-        !self.class.effects.refused_by_read_only_session()
-    }
-
-    /// A statement a session command builds itself instead of parsing text.
-    pub(crate) fn synthetic(statement: Statement, sql: &str) -> Self {
-        Self {
-            class: Classification::of(&statement),
-            statement,
-            partition_clause: None,
-            original_sql: Arc::from(sql),
-            bind_layout: BindLayout::default(),
-            account: None,
-            for_update_wait: None,
-            extension: None,
-            create_hints: Default::default(),
-        }
     }
 }
 
@@ -994,14 +974,15 @@ mod tests {
         .unwrap();
         assert!(matches!(
             parsed.extension.as_deref(),
-            Some(StatementExtension::InsertAll)
+            Some(StatementExtension::InsertAll(_))
         ));
         assert!(parsed.is_dml() && !parsed.is_ddl());
         assert!(parsed.effects().allocates_sequence);
         assert_eq!(parsed.bind_layout.arity, 1);
 
         let alter = parse_statement("ALTER SESSION SET CURRENT_SCHEMA = s", Dialect::Oracle).unwrap();
-        assert!(alter.is_session_state() && alter.is_read_only());
+        assert!(alter.is_session_state());
+        assert!(!alter.effects().refused_by_read_only_session());
     }
 
     #[test]
@@ -1121,7 +1102,6 @@ mod tests {
                         let _ = parsed.has_returning();
                         let _ = parsed.is_dml();
                         let _ = parsed.effects();
-                        let _ = parsed.is_read_only();
                         for occurrence in &parsed.bind_layout.occurrences {
                             assert!(
                                 occurrence.byte_start <= occurrence.byte_end

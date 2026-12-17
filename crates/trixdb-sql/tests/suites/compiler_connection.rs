@@ -339,7 +339,7 @@ fn prepared_program_is_revalidated_reauthorized_and_rebound_on_schema_change() {
 }
 
 
-use trixdb_sql::{EngineAuthExt as _, EngineExt as _};
+use trixdb_sql::EngineExt as _;
 
 #[test]
 fn prepared_page_is_resolved_for_each_open() {

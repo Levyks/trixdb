@@ -2384,6 +2384,17 @@ pub fn next_sequence_value_committed(
     })
 }
 
+/// Allocate the next value of a sequence created by this transaction, which no
+/// other transaction can see yet.
+pub fn next_sequence_value_in_txn(
+    txn: &mut Transaction,
+    sequence: &SequenceDef,
+) -> Result<i64, DbError> {
+    let next = advance_sequence_value(read_sequence_state(txn, sequence.id)?, sequence)?;
+    write_sequence_state(txn, sequence.id, next);
+    Ok(next)
+}
+
 /// Make `sequence` continue after `value` if it has not passed it already.
 pub fn advance_sequence_past(
     storage: &Storage,

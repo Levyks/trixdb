@@ -237,6 +237,22 @@ impl ContextFingerprint {
         }
     }
 
+    /// The fingerprint of a binding contract, equal to [`Self::from_config`]
+    /// of the settings behind it.
+    pub fn of(config: &dyn trixdb_compiler_port::BindConfig) -> Self {
+        Self::from_parts(
+            config.dialect(),
+            config.schema().to_string(),
+            config.empty_string_as_null(),
+            config.strict_vendor(),
+            config.date_format().map(str::to_string),
+            config.timestamp_format().map(str::to_string),
+            config.time_zone_minutes(),
+            config.time_zone_region().map(str::to_string),
+            config.routine_package().map(str::to_string),
+        )
+    }
+
     /// Convert to the crate-independent IR [`trixdb_ir::BindKey`].
     pub fn to_bind_key(&self) -> trixdb_ir::BindKey {
         trixdb_ir::BindKey {

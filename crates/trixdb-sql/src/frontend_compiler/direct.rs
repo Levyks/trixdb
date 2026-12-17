@@ -27,6 +27,8 @@ use crate::dialect::BindConfig;
 
 const MAX_MATERIALIZED_LIMIT: usize = 1024;
 
+use trixdb_ir::spec::{FetchCount, RowWindow};
+
 pub(crate) enum DirectOutput {
     Rows(Vec<ColumnMeta>, Vec<Row>),
     Stream(Box<dyn Executor>, Vec<ColumnMeta>),
@@ -41,12 +43,6 @@ enum ReadView<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct DirectPlan {
     pub(crate) catalog_generation: u64,
-    /// True when the predicate equality-constrains every column of a unique
-    /// key, capping the result at one row regardless of bind values. The
-    /// materializing path may only fire then (E4) unless a small constant
-    /// `row_limit` is proven with an ordered index scan; unbounded scans
-    /// stream through [`trixdb_executor::IndexRangeExec`] or the query program.
-    pub(crate) uniquely_bounded: bool,
     pub(crate) row_limit: Option<usize>,
     table: Arc<TableDef>,
     projection: Vec<Projection>,
@@ -76,28 +72,6 @@ impl DirectPlan {
     /// or index-ordered range scan).
     pub(crate) fn has_direct_path(&self) -> bool {
         self.direct_point.is_some() || self.direct_index_range.is_some()
-    }
-
-    /// Column type of each bind slot this plan compares, when a comparison
-    /// proves it. Used to check a typed NULL against the prepared parameter.
-    pub(crate) fn bind_data_types(&self, arity: usize) -> Vec<Option<DataType>> {
-        let mut types = vec![None; arity];
-        let mut record = |ty: &DataType, op: &Operand| {
-            if let Operand::Bind { index } = op
-                && let Some(slot) = types.get_mut(*index)
-                && slot.is_none()
-            {
-                *slot = Some(ty.clone());
-            }
-        };
-        for cmp in &self.predicate {
-            match (&cmp.left, &cmp.right) {
-                (Operand::Column { data_type, .. }, other)
-                | (other, Operand::Column { data_type, .. }) => record(data_type, other),
-                _ => {}
-            }
-        }
-        types
     }
 }
 
@@ -219,7 +193,7 @@ impl DirectPlan {
     /// A scalar or `EXISTS` subquery body that is evaluated per outer row
     /// without building operators, whichever access path it takes.
     pub(crate) fn subquery(logical: &LogicalQuery, catalog_generation: u64) -> Option<Self> {
-        if logical.limit.is_some() {
+        if logical.row_limit.is_some() {
             return None;
         }
         Self::recognize(logical, catalog_generation, true)
@@ -228,15 +202,25 @@ impl DirectPlan {
     fn recognize(logical: &LogicalQuery, catalog_generation: u64, subquery: bool) -> Option<Self> {
         if !logical.recursion.is_empty()
             || logical.locks.is_some()
-            || logical.window.is_some()
             || logical.deferred_projection.is_some()
-            || logical.page_limit.is_some() || logical.page_offset.is_some() || logical.offset != 0
+            || logical
+                .row_limit
+                .as_ref()
+                .is_some_and(|limit| limit.needs_sorted_input())
         {
             return None;
         }
-        let row_limit = match logical.limit {
-            Some(limit) => Some(usize::try_from(limit).ok()?),
-            None => None,
+        // A limit that is a parameter is left to the compiled plan.
+        let row_limit = match logical.constant_window().ok().flatten()? {
+            RowWindow {
+                offset: 0,
+                count: None,
+            } => None,
+            RowWindow {
+                offset: 0,
+                count: Some(FetchCount::Rows(count)),
+            } => Some(usize::try_from(count).ok()?),
+            _ => return None,
         };
         let (relation, outputs) = match logical.body.as_ref() {
             LogicalPlan::Project {
@@ -384,7 +368,6 @@ impl DirectPlan {
 
         Some(Self {
             catalog_generation,
-            uniquely_bounded,
             row_limit,
             table,
             projection,

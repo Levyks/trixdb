@@ -7,43 +7,16 @@
 //! are read from the parsed text and resolved against the cut that asks, so a
 //! dependency that is dropped and created again is simply found again.
 
-use std::collections::HashSet;
-use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use sqlparser::ast::{ObjectName, Query, Statement, Visit, Visitor};
+use sqlparser::ast::{Query, Statement};
+use trixdb_compiler_port::schema::DefinitionTables;
+use trixdb_core::DbError;
 use sqlparser::dialect::OracleDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind, TableDef, ViewDef};
 use crate::config::{CreationContext, CreationContextExt as _};
-
-/// Relation names a query reads, without the names its own `WITH` clauses bind.
-#[derive(Default)]
-struct Relations {
-    names: Vec<ObjectName>,
-    local: HashSet<String>,
-}
-
-impl Visitor for Relations {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        if let Some(with) = &query.with {
-            self.local.extend(
-                with.cte_tables
-                    .iter()
-                    .map(|cte| cte.alias.name.value.to_uppercase()),
-            );
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
-        self.names.push(relation.clone());
-        ControlFlow::Continue(())
-    }
-}
 
 /// How deep views on views are followed.
 const MAX_VIEW_DEPTH: usize = 32;
@@ -58,16 +31,14 @@ fn resolve_query(
     tables: &mut Vec<Arc<TableDef>>,
 ) -> bool {
     let config = creation.binding_config();
-    let mut relations = Relations::default();
-    let _ = query.visit(&mut relations);
     let mut valid = true;
-    for name in &relations.names {
+    for name in &crate::names::relations(query, &config) {
         let Ok(parts) = crate::parser::object_name_parts(name, &config) else {
             valid = false;
             continue;
         };
         if let [bare] = parts.as_slice()
-            && (bare == "DUAL" || relations.local.contains(&bare.to_uppercase()))
+            && bare == "DUAL"
         {
             continue;
         }
@@ -122,28 +93,18 @@ fn view_binds(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef) -> bool {
     let frozen = Arc::new(trixdb_storage::FrozenReadView::capture(ctx.txn));
     let view_path = [(view.schema.clone(), view.name.clone())];
     let read = crate::frontend_compiler::ReadContext {
-        txn: ctx.txn,
-        frozen: &frozen,
-        catalog: ctx.catalog,
-        config: config.as_ref(),
-        binds: &[],
-        layout: &parsed.bind_layout,
-        partition_trace: None,
         explain_only: true,
         view_path: &view_path,
-        instr: None,
-        cancel: ctx.cancel.clone(),
-        subquery_outer: None,
-        outer_used_out: None,
-        storage: None,
         catalog_pin: ctx.catalog_pin.clone(),
-        pending_stat_churn: None,
-        for_update: None,
-        cte_rows: &[],
-        rights: ctx.rights.definer(&view.schema, view.creation.owner_id),
-        slots: None,
-        virtual_relation: crate::sysrel::open_relation,
-        subquery_runner: crate::subquery_runner::build_subquery_runner,
+        ..crate::frontend_compiler::ReadContext::new(
+            ctx.txn,
+            &frozen,
+            ctx.catalog,
+            config.as_ref(),
+            (&[], &parsed.bind_layout),
+            ctx.rights.definer(&view.schema, view.creation.owner_id),
+            ctx.cancel.clone(),
+        )
     };
     let usage = crate::frontend_compiler::analyze_query_column_usage(query, config.dialect());
     match crate::frontend_compiler::bind::bind_query_template(query, &read, &usage) {
@@ -165,55 +126,61 @@ fn view_binds(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef) -> bool {
     }
 }
 
-/// The base tables a view being created depends on.
-pub(crate) fn query_tables(
+/// The base tables a stored view reads, through other views.
+pub(crate) fn view_tables(
     catalog: &CatalogState,
-    query: &Query,
-    creation: &CreationContext,
-) -> Vec<(String, String)> {
+    view: &ViewDef,
+) -> Result<DefinitionTables, DbError> {
+    let parsed = crate::parser::view_statement(catalog, view)?;
     let mut tables = Vec::new();
-    resolve_query(catalog, query, creation, 0, &mut tables);
-    tables
+    if let Statement::Query(query) = &parsed.statement {
+        resolve_query(catalog, query, &view.creation, 0, &mut tables);
+    }
+    Ok(tables
         .iter()
         .map(|table| (table.schema.clone(), table.name.clone()))
+        .collect())
+}
+
+/// The words and punctuation of a stored unit, with names folded as Oracle
+/// folds them.
+fn unit_tokens(source: &str) -> Vec<Token> {
+    Tokenizer::new(&OracleDialect {}, source)
+        .tokenize()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
         .collect()
+}
+
+fn name_at(tokens: &[Token], at: usize) -> Option<String> {
+    match tokens.get(at)? {
+        Token::Word(word) if word.quote_style.is_some() => Some(word.value.clone()),
+        Token::Word(word) => Some(word.value.to_uppercase()),
+        _ => None,
+    }
 }
 
 /// The base tables the text of a program unit names. PL/SQL is read as tokens,
 /// so a variable or column spelled like a table counts too: the result records
 /// possible dependencies and decides nothing.
-pub(crate) fn unit_tables(
-    catalog: &CatalogState,
-    source: &str,
-    creation: &CreationContext,
-) -> Vec<(String, String)> {
-    let Ok(tokens) = Tokenizer::new(&OracleDialect {}, source).tokenize() else {
-        return Vec::new();
-    };
-    let tokens: Vec<Token> = tokens
-        .into_iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_)))
-        .collect();
-    let name = |token: Option<&Token>| match token {
-        Some(Token::Word(word)) if word.quote_style.is_some() => Some(word.value.clone()),
-        Some(Token::Word(word)) => Some(word.value.to_uppercase()),
-        _ => None,
-    };
-    let mut found: Vec<(String, String)> = Vec::new();
-    for (at, token) in tokens.iter().enumerate() {
-        let Some(first) = name(Some(token)) else {
+pub(crate) fn unit_tables(catalog: &CatalogState, unit: &ProgramUnitDef) -> DefinitionTables {
+    let tokens = unit_tokens(&unit.source);
+    let mut found = DefinitionTables::new();
+    for at in 0..tokens.len() {
+        let Some(first) = name_at(&tokens, at) else {
             continue;
         };
-        let mut candidates = vec![(creation.schema.clone(), first.clone())];
+        let mut candidates = vec![(unit.creation.schema.clone(), first.clone())];
         if matches!(tokens.get(at + 1), Some(Token::Period))
-            && let Some(second) = name(tokens.get(at + 2))
+            && let Some(second) = name_at(&tokens, at + 2)
         {
             candidates.push((first, second));
         }
         for (schema, object) in candidates {
             let target = catalog.resolve_object_name(&schema, &object);
-            if catalog.table(&target.0, &target.1).is_some() && !found.contains(&target) {
-                found.push(target);
+            if catalog.table(&target.0, &target.1).is_some() {
+                found.insert(target);
             }
         }
     }
@@ -244,36 +211,25 @@ fn object_exists(catalog: &CatalogState, schema: &str, name: &str) -> bool {
 pub(crate) fn unit_references(
     catalog: &CatalogState,
     source: &str,
-    creation: &CreationContext,
+    schema: &str,
 ) -> Vec<(String, String)> {
-    let Ok(tokens) = Tokenizer::new(&OracleDialect {}, source).tokenize() else {
-        return Vec::new();
-    };
-    let tokens: Vec<Token> = tokens
-        .into_iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_)))
-        .collect();
-    let name = |token: Option<&Token>| match token {
-        Some(Token::Word(word)) if word.quote_style.is_some() => Some(word.value.clone()),
-        Some(Token::Word(word)) => Some(word.value.to_uppercase()),
-        _ => None,
-    };
+    let tokens = unit_tokens(source);
     let mut found: Vec<(String, String)> = Vec::new();
     let mut at = 0;
     while at < tokens.len() {
-        let Some(first) = name(tokens.get(at)) else {
+        let Some(first) = name_at(&tokens, at) else {
             at += 1;
             continue;
         };
         let mut parts = vec![first];
         let mut end = at + 1;
         while matches!(tokens.get(end), Some(Token::Period))
-            && let Some(part) = name(tokens.get(end + 1))
+            && let Some(part) = name_at(&tokens, end + 1)
         {
             parts.push(part);
             end += 2;
         }
-        let before = at.checked_sub(1).and_then(|at| name(tokens.get(at)));
+        let before = at.checked_sub(1).and_then(|at| name_at(&tokens, at));
         let relation = matches!(
             before.as_deref(),
             Some("FROM" | "JOIN" | "INTO" | "UPDATE" | "DELETE")
@@ -281,7 +237,7 @@ pub(crate) fn unit_references(
         let call = matches!(tokens.get(end), Some(Token::LParen | Token::SemiColon));
         if relation || call || parts.len() > 1 {
             // `object`, `schema.object`, `package.member`, `table.column%TYPE`.
-            let mut candidates = vec![(creation.schema.clone(), parts[0].clone())];
+            let mut candidates = vec![(schema.to_string(), parts[0].clone())];
             if let Some(second) = parts.get(1) {
                 candidates.push((parts[0].clone(), second.clone()));
             }
@@ -311,15 +267,15 @@ pub(crate) fn unit_is_valid(catalog: &CatalogState, unit: &Arc<ProgramUnitDef>) 
     match unit.kind {
         ProgramUnitKind::Trigger => crate::trigger::header(
             unit,
-            crate::trigger_compiler::compiler(),
+            &crate::trigger_compiler::SqlTriggerCompiler,
         )
         .is_ok_and(|trigger| {
-            let (schema, name) = match trigger.table.as_slice() {
-                [name] => (unit.creation.schema.as_str(), name.as_str()),
-                [schema, name] => (schema.as_str(), name.as_str()),
-                _ => return false,
-            };
-            catalog.table(schema, name).is_some() || catalog.view(schema, name).is_some()
+            trigger
+                .target(&unit.creation.schema)
+                .is_some_and(|(schema, name)| {
+                    catalog.table(&schema, &name).is_some()
+                        || catalog.view(&schema, &name).is_some()
+                })
         }),
         ProgramUnitKind::Procedure | ProgramUnitKind::Function => {
             trixdb_dialect_oracle::plsql::compile_subprogram(unit).is_ok()

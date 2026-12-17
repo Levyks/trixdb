@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Parser-free plans, bound expressions, their evaluator and operator specs shared across TrixDB"
 
+[features]
+# Work counters that hold expression instantiation to its bound.
+test-support = []
+
 [dependencies]
 trixdb-core.workspace = true
 # "rc": the plan arenas serialize their shared `Arc<[_]>` slices.

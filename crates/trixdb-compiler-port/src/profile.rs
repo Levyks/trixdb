@@ -1,13 +1,14 @@
-//! Typed commands, resolved access requirements and profile policy operations.
+//! Typed commands, session changes and profile policy operations.
 
 use std::sync::Arc;
 
 use trixdb_core::IsolationLevel;
 use trixdb_core::Value;
 
+use crate::dml::Mutation;
 use crate::query::QueryProgram;
+use crate::schema::{LockTables, SchemaCommand};
 
-/// The owned executable command an engine dispatches after compilation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalyzeTable {
     pub schema: String,
@@ -46,11 +47,14 @@ pub struct RenameTable {
     pub spelling: String,
 }
 
+/// The owned executable command an engine dispatches after compilation.
 pub enum Command {
+    /// Returns rows: a query, `EXPLAIN` or a `SHOW` statement.
     Query(Arc<dyn QueryProgram>),
+    Mutation(Mutation),
+    Schema(SchemaCommand),
     Analyze(AnalyzeTable),
-    Truncate(TruncateTable),
-    CreateSequence(CreateSequence),
+    LockTables(LockTables),
 }
 
 impl std::fmt::Debug for Command {
@@ -60,37 +64,12 @@ impl std::fmt::Debug for Command {
                 .debug_struct("Query")
                 .field("output", &program.output_schema())
                 .finish(),
+            Self::Mutation(mutation) => f.debug_tuple("Mutation").field(mutation).finish(),
+            Self::Schema(command) => f.debug_tuple("Schema").field(command).finish(),
             Self::Analyze(command) => f.debug_tuple("Analyze").field(command).finish(),
-            Self::Truncate(command) => f.debug_tuple("Truncate").field(command).finish(),
-            Self::CreateSequence(command) => {
-                f.debug_tuple("CreateSequence").field(command).finish()
-            }
+            Self::LockTables(command) => f.debug_tuple("LockTables").field(command).finish(),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccessAction {
-    Select,
-    Insert,
-    Update,
-    Delete,
-    Execute,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccessTarget {
-    pub schema: String,
-    pub name: String,
-    pub action: AccessAction,
-}
-
-/// Resolved privileges the engine must check and recheck on the pinned cut.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AccessPlan {
-    pub relations: Vec<AccessTarget>,
-    pub sequences: Vec<AccessTarget>,
-    pub units: Vec<AccessTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use trixdb_core::numeric::NumericDomain;
 use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row, Value};
-use trixdb_executor::operators::Executor;
 use trixdb_executor::{
     PhysicalPlan, PhysicalQuery, PhysicalScanSpec, UniqueKey, partitions_for_scan,
 };
@@ -22,11 +21,12 @@ use trixdb_ir::access::{AccessPath, ProbeShape};
 use trixdb_ir::expr::{
     AggregateSpec, BoundExpr, ExprKind, ExprRef, HierarchyExtras, SortKey, WindowSpec, child_exprs,
 };
-use trixdb_ir::spec::{FetchWindow, JoinType, SetOperator};
+use trixdb_ir::spec::{FetchCount, FetchWindow, JoinType, RowLimit, RowWindow, SetOperator};
 use trixdb_planner::access::{AccessTemplate, choose_access, exactly_enforced, partition_bounds};
 use trixdb_planner::logical::{ConjunctId, LogicalConjunct, LogicalLockSpec, RowLockWait};
 
-use super::program::Frame;
+use super::program::bind_access;
+use trixdb_compiler_port::Frame;
 use super::recursive::{Member, RecursiveTable};
 use super::subquery::SemiJoinPlan;
 use super::subquery::build_subquery_evaluator;
@@ -48,17 +48,12 @@ pub(crate) struct CompiledQuery {
     pub(super) output_schema: Vec<ColumnMeta>,
     pub(super) sort: Option<CompiledSort>,
     pub(super) carry_input_for_order: bool,
-    pub(super) page_limit: Option<BoundExpr>,
-    pub(super) page_offset: Option<BoundExpr>,
-    pub(super) limit: Option<u64>,
-    pub(super) offset: u64,
+    pub(super) row_limit: Option<RowLimit<BoundExpr>>,
     pub(super) deferred_projection: Option<Vec<BoundExpr>>,
 }
 
 pub(super) struct CompiledSort {
     pub(super) keys: Vec<SortKey>,
-    pub(super) window: Option<FetchWindow>,
-    pub(super) top: Option<u64>,
     /// Present when the input arrives in `keys` order, provided every access
     /// guard holds and the driving scan reads one partition. `Some(walk)`
     /// inside is the walk that makes it so.
@@ -292,8 +287,11 @@ fn open_block(
     }
     let mut tables = ctx.cte_rows.to_vec();
     for table in &query.recursion {
-        let rows = super::recursive::materialize(table, &tables, ctx)?;
-        tables.push(rows);
+        tables.push(if frame.is_describing() {
+            table.holding(Vec::new())
+        } else {
+            super::recursive::materialize(table, &tables, ctx)?
+        });
     }
     open_clauses(query, &ctx.with_cte_rows(&tables), frame)
 }
@@ -304,15 +302,20 @@ fn open_clauses(
     ctx: &ReadContext<'_, '_>,
     frame: &Frame<'_>,
 ) -> Result<(Opened, Vec<ColumnMeta>), DbError> {
-    let operand = |expr: &Option<BoundExpr>, context: &str, fallback: u64| {
-        match expr {
-            Some(e) if !frame.describing => super::bind::page_value(
-                frame.expr(e)?.eval(&trixdb_core::Row::new(Vec::new()))?, context),
-            _ => Ok(fallback),
+    // A description has no values to limit by; the shape does not depend on
+    // them.
+    let window = match &query.row_limit {
+        Some(limit) if !frame.is_describing() => {
+            let empty = Row::new(Vec::new());
+            Some(limit.resolve(|operand| frame.expr(operand)?.eval(&empty))?)
         }
+        _ => None,
     };
-    let limit = operand(&query.page_limit, "LIMIT", query.limit.unwrap_or(u64::MAX))?;
-    let offset = operand(&query.page_offset, "OFFSET", query.offset)?;
+    let sorted_window = query
+        .row_limit
+        .as_ref()
+        .filter(|limit| limit.needs_sorted_input())
+        .zip(window);
     let reorder = query
         .sort
         .as_ref()
@@ -345,8 +348,17 @@ fn open_clauses(
         plan = PhysicalPlan::Sort {
             input: Box::new(plan),
             keys: frame.sort_keys(&sort.keys)?,
-            window: sort.window,
-            top: if query.page_limit.is_some() || query.page_offset.is_some() { query.limit.map(|_| limit.saturating_add(offset)) } else { sort.top },
+            window: sorted_window.and_then(|(limit, window)| {
+                Some(FetchWindow {
+                    count: window.count?,
+                    offset: window.offset,
+                    ties: limit.ties,
+                })
+            }),
+            top: match sorted_window {
+                Some(_) => None,
+                None => window.and_then(|window| window.reach()),
+            },
             output_schema: output_schema.clone(),
         };
     }
@@ -366,10 +378,17 @@ fn open_clauses(
         };
     }
 
-    if query.limit.is_some() || offset > 0 {
+    if sorted_window.is_none()
+        && let Some(RowWindow { offset, count }) = window
+        && (count.is_some() || offset > 0)
+    {
         plan = PhysicalPlan::Limit {
             input: Box::new(plan),
-            limit, offset,
+            limit: match count {
+                Some(FetchCount::Rows(count)) => count,
+                _ => u64::MAX,
+            },
+            offset,
             output_schema: output_schema.clone(),
         };
     }
@@ -410,13 +429,13 @@ fn open_node(
             columns,
             needed,
             filters,
-        } => Opened::leaf(PhysicalPlan::Source(virtual_relation(
+        } => Opened::leaf(PhysicalPlan::Source((ctx.virtual_relation)(
             parts,
             columns.clone(),
             trixdb_catalog::RelationRequest {
                 needed: needed.clone(),
                 filters: filters.clone(),
-                explain_only: ctx.explain_only,
+                explain_only: ctx.explain_only || frame.is_describing(),
             },
             ctx,
         )?)),
@@ -579,6 +598,11 @@ fn open_lateral(
     ctx: &ReadContext<'_, '_>,
     frame: &Frame<'_>,
 ) -> Result<Opened, DbError> {
+    if frame.is_describing() {
+        return Ok(Opened::leaf(PhysicalPlan::EmptyVec {
+            schema: lateral.schema.clone(),
+        }));
+    }
     let left = open_node(&lateral.left, ctx, frame, None)?.plan;
     let output_schema = left.output_schema().to_vec();
     let mut left_exec = super::build_operators(
@@ -635,28 +659,24 @@ pub(super) fn view_context<'b, 't>(
     view: &ViewDef,
 ) -> ReadContext<'b, 't> {
     ReadContext {
-        txn: ctx.txn,
-        frozen: ctx.frozen,
-        catalog: ctx.catalog,
-        config: env,
-        binds: ctx.binds,
-        layout: ctx.layout,
         partition_trace: ctx.partition_trace,
         explain_only: ctx.explain_only,
         view_path: ctx.view_path,
         instr: ctx.instr.clone(),
-        cancel: ctx.cancel.clone(),
-        subquery_outer: None,
-        outer_used_out: None,
         storage: ctx.storage.clone(),
         catalog_pin: ctx.catalog_pin.clone(),
         pending_stat_churn: ctx.pending_stat_churn,
-        for_update: None,
-        cte_rows: &[],
-        rights: ctx.rights.definer(&view.schema, view.creation.owner_id),
-        slots: None,
         virtual_relation: ctx.virtual_relation,
         subquery_runner: ctx.subquery_runner,
+        ..ReadContext::new(
+            ctx.txn,
+            ctx.frozen,
+            ctx.catalog,
+            env,
+            (ctx.binds, ctx.layout),
+            ctx.rights.definer(&view.schema, view.creation.owner_id),
+            ctx.cancel.clone(),
+        )
     }
 }
 
@@ -682,7 +702,7 @@ fn open_scan(
     reorder: Option<&Reorder>,
 ) -> Result<Opened, DbError> {
     let force_base = force_base_scan(ctx);
-    let bound = frame.bind_access(&scan.access, &scan.table)?;
+    let bound = bind_access(frame, &scan.access, &scan.table)?;
     let held = bound.is_some();
     let (path, bounds, exact, keys) = match bound {
         Some(bound) => {
@@ -1064,16 +1084,6 @@ fn open_general(
         held: left.held,
         single_partition: left.single_partition,
     })
-}
-
-/// The rows of a dictionary relation as this statement sees them.
-fn virtual_relation(
-    parts: &[String],
-    columns: Vec<ColumnMeta>,
-    request: trixdb_catalog::RelationRequest,
-    ctx: &ReadContext<'_, '_>,
-) -> Result<Box<dyn Executor>, DbError> {
-    (ctx.virtual_relation)(parts, columns, request, ctx)
 }
 
 fn is_single_scan_chain(plan: &PhysicalPlan) -> bool {

@@ -60,9 +60,13 @@ fn compile_block(
 ) -> Result<CompiledQuery, DbError> {
     let body = compile_node(&logical.body, ctx, false)?;
     let output_width = logical.output_schema.len();
-    let sort = if logical.order_by.is_some() || logical.window.is_some() {
+    let needs_sorted_input = logical
+        .row_limit
+        .as_ref()
+        .is_some_and(|limit| limit.needs_sorted_input());
+    let sort = if logical.order_by.is_some() || needs_sorted_input {
         let keys = logical.order_by.clone().unwrap_or_default();
-        let elide = if logical.window.is_some() {
+        let elide = if needs_sorted_input {
             None
         } else if body
             .scan_ordering
@@ -83,19 +87,15 @@ fn compile_block(
                 &keys,
                 &logical.projection,
                 output_width,
-                logical.limit.is_some(),
+                logical
+                    .row_limit
+                    .as_ref()
+                    .is_some_and(|limit| limit.count.is_some()),
                 ctx,
             )
             .map(Some)
         };
-        Some(CompiledSort {
-            keys,
-            window: logical.window,
-            top: logical
-                .limit
-                .map(|limit| limit.saturating_add(logical.offset)),
-            elide,
-        })
+        Some(CompiledSort { keys, elide })
     } else {
         None
     };
@@ -106,9 +106,7 @@ fn compile_block(
         output_schema: logical.output_schema.clone(),
         sort,
         carry_input_for_order: logical.carry_input_for_order,
-        page_limit: logical.page_limit.clone(), page_offset: logical.page_offset.clone(),
-        limit: logical.limit,
-        offset: logical.offset,
+        row_limit: logical.row_limit.clone(),
         deferred_projection: logical.deferred_projection.clone(),
     })
 }

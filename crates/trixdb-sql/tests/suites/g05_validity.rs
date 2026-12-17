@@ -250,4 +250,4 @@ fn shared_prepared_handle_evaluates_runtime_slots_per_session() {
 }
 
 
-use trixdb_sql::{EngineAuthExt as _, EngineExt as _};
+use trixdb_sql::EngineExt as _;

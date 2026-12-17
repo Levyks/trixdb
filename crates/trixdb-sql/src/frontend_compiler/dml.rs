@@ -9,21 +9,99 @@ use sqlparser::ast::{
     TableWithJoins, Update, visit_expressions,
 };
 use trixdb_catalog::{CatalogState, TableDef};
-use trixdb_core::{DbError, Value};
+use trixdb_core::DbError;
 use trixdb_frontend_support::CatalogScope;
-use trixdb_frontend_support::bind::{BindInputs, BindLayout};
-use trixdb_frontend_support::dml::{
+use trixdb_compiler_port::dml::{
     BoundInsertAllLowered, BoundInsertAllPlan, BoundInsertAllTarget, BoundInsertInputs,
     BoundInsertTarget, BoundMergeBody, BoundMergeClause, BoundMergeSource, BoundReturning,
     BoundTable, BoundUpsert, BoundWritePlan, DeletePlanSource, InsertAllPlanSource,
-    InsertPlanSource, MergePlanSource, SourceQuery, UpdatePlanSource, ValuesCell, WriteExprs,
+    InsertPlanSource, LowerContext, MergePlanSource, Mutation, SourceQuery, UpdatePlanSource, ValuesCell, WriteExprs,
     insert_arity_error, resolve_dml_sequence_refs,
 };
-use trixdb_frontend_support::expr_bind::{BindConfig, Binder, bind_order_limit};
+use trixdb_compiler_port::BindConfig;
+use trixdb_frontend_support::expr_bind::{Binder, bind_order_limit};
 use trixdb_ir::Scope;
 use trixdb_ir::expr::BoundExpr;
 
 const NEW_ROW: &str = "__NEW_ROW";
+
+use std::sync::Arc;
+
+use sqlparser::ast::Statement as Ast;
+use trixdb_dialect_oracle::insert_all::{
+    MultiTableInsertAst, MultiTableIntoAst, MultiTableWhenAst,
+};
+
+use crate::parser::ParsedStatement;
+use crate::subquery_runner::{source_query, subquery_plan};
+
+/// The lowering of a write to a table, refusing forms no execution could run.
+pub(crate) fn lower(
+    parsed: &Arc<ParsedStatement>,
+    config: &dyn BindConfig,
+) -> Result<Mutation, DbError> {
+    let parsed = Arc::clone(parsed);
+    Ok(match &parsed.statement {
+        Ast::Insert(insert) => {
+            check_insert_form(insert)?;
+            Mutation::Insert(Arc::new(InsertLowering(parsed)))
+        }
+        Ast::Update(update) => {
+            if update.from.is_some()
+                || update.output.is_some()
+                || update.or.is_some()
+                || (!config.semantics().ordered_dml
+                    && (!update.order_by.is_empty() || update.limit.is_some()))
+            {
+                return Err(DbError::Unsupported("unsupported UPDATE form".into()));
+            }
+            Mutation::Update(Arc::new(UpdateLowering(parsed)))
+        }
+        Ast::Delete(delete) => {
+            if delete.output.is_some()
+                || delete.using.is_some()
+                || (!config.semantics().ordered_dml
+                    && (!delete.order_by.is_empty() || delete.limit.is_some()))
+                || !delete.tables.is_empty()
+            {
+                return Err(DbError::Unsupported("unsupported DELETE form".into()));
+            }
+            Mutation::Delete(Arc::new(DeleteLowering(parsed)))
+        }
+        Ast::Merge(merge) => {
+            if merge.clauses.is_empty() {
+                return Err(DbError::Syntax("MERGE requires a WHEN clause".into()));
+            }
+            returning_items(merge)?;
+            Mutation::Merge(Arc::new(MergeLowering(parsed)))
+        }
+        _ => return Err(not_a_write()),
+    })
+}
+
+fn not_a_write() -> DbError {
+    DbError::Internal("a write lowering over another statement".into())
+}
+
+/// The binder of one lowering: reusable when the context asks for a template.
+fn binder_of<'a>(context: &LowerContext<'a>) -> Binder<'a> {
+    let mut binder = Binder::new(
+        context.inputs.values,
+        context.config,
+        context.config.frontend(),
+        context.inputs.layout,
+    );
+    binder.defer_binds = context.deferred;
+    binder.capture_bind_slots = context.deferred;
+    binder
+}
+
+/// Tell the context when the binder folded a value of this execution.
+fn settle(context: &LowerContext<'_>, binder: &Binder<'_>) {
+    if binder.template_uncacheable {
+        context.depends_on_values();
+    }
+}
 
 /// Bind a possibly routine/rowid-lowered DML expression.
 fn bind_dml_expr(
@@ -210,40 +288,25 @@ fn check_assignable(
 }
 
 /// Lowering source for one parsed UPDATE.
-pub(crate) struct UpdateLowering<'a> {
-    update: &'a Update,
-}
+struct UpdateLowering(Arc<ParsedStatement>);
 
-impl<'a> UpdateLowering<'a> {
-    pub(crate) fn new(update: &'a Update) -> Self {
-        Self { update }
-    }
-}
-
-impl UpdatePlanSource for UpdateLowering<'_> {
-    fn validate(&self, config: &dyn BindConfig) -> Result<bool, DbError> {
-        let update = self.update;
-        if update.from.is_some()
-            || update.output.is_some()
-            || update.or.is_some()
-            || (!config.semantics().ordered_dml
-                && (!update.order_by.is_empty() || update.limit.is_some()))
-        {
-            return Err(DbError::Unsupported(
-                "unsupported UPDATE form for embedded Oracle v1".into(),
-            ));
+impl UpdateLowering {
+    fn update(&self) -> Result<&Update, DbError> {
+        match &self.0.statement {
+            Ast::Update(update) => Ok(update),
+            _ => Err(not_a_write()),
         }
-        Ok(update.returning.is_some())
+    }
+}
+
+impl UpdatePlanSource for UpdateLowering {
+    fn returning_requested(&self) -> bool {
+        self.update().is_ok_and(|update| update.returning.is_some())
     }
 
-    fn lower(
-        &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
-        deferred: bool,
-    ) -> Result<(BoundWritePlan, bool), DbError> {
-        let update = self.update;
+    fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
+        let (catalog, config) = (context.catalog, context.config);
+        let update = self.update()?;
         let (bound_table, table, scope) = single_write_table(&update.table, catalog, config)?;
         let rowid_alias = match &update.table.relation {
             TableFactor::Table { alias, .. } => alias
@@ -252,9 +315,7 @@ impl UpdatePlanSource for UpdateLowering<'_> {
             _ => None,
         };
         let rowid_address = trixdb_frontend_support::lower::table_row_address(catalog, &table);
-        let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
-        binder.defer_binds = deferred;
-        binder.capture_bind_slots = deferred;
+        let mut binder = binder_of(context);
         binder.allow_sequence_refs = true;
         binder.allow_scalar_subqueries = true;
         let mut assignments = Vec::with_capacity(update.assignments.len());
@@ -308,7 +369,7 @@ impl UpdatePlanSource for UpdateLowering<'_> {
             .returning
             .as_ref()
             .map(|items| returning_names(items, &returning));
-        let captures = crate::subquery_runner::subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
+        let captures = subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
         let assignments = assignments
             .into_iter()
             .map(|(column_idx, expr)| {
@@ -321,7 +382,7 @@ impl UpdatePlanSource for UpdateLowering<'_> {
                 ))
             })
             .collect::<Result<Vec<_>, DbError>>()?;
-        let reusable = !binder.template_uncacheable;
+        settle(context, &binder);
         let exprs = WriteExprs {
             assignments,
             predicate,
@@ -330,52 +391,34 @@ impl UpdatePlanSource for UpdateLowering<'_> {
             returning,
             returning_names,
         };
-        Ok((
-            BoundWritePlan {
-                table: bound_table,
-                captures,
-                exprs,
-            },
-            reusable,
-        ))
+        Ok(BoundWritePlan {
+            table: bound_table,
+            captures,
+            exprs,
+        })
     }
 }
 
 /// Lowering source for one parsed DELETE.
-pub(crate) struct DeleteLowering<'a> {
-    delete: &'a Delete,
-}
+struct DeleteLowering(Arc<ParsedStatement>);
 
-impl<'a> DeleteLowering<'a> {
-    pub(crate) fn new(delete: &'a Delete) -> Self {
-        Self { delete }
-    }
-}
-
-impl DeletePlanSource for DeleteLowering<'_> {
-    fn validate(&self, config: &dyn BindConfig) -> Result<bool, DbError> {
-        let delete = self.delete;
-        if delete.output.is_some()
-            || delete.using.is_some()
-            || (!config.semantics().ordered_dml
-                && (!delete.order_by.is_empty() || delete.limit.is_some()))
-            || !delete.tables.is_empty()
-        {
-            return Err(DbError::Unsupported(
-                "unsupported DELETE form for embedded Oracle v1".into(),
-            ));
+impl DeleteLowering {
+    fn delete(&self) -> Result<&Delete, DbError> {
+        match &self.0.statement {
+            Ast::Delete(delete) => Ok(delete),
+            _ => Err(not_a_write()),
         }
-        Ok(delete.returning.is_some())
+    }
+}
+
+impl DeletePlanSource for DeleteLowering {
+    fn returning_requested(&self) -> bool {
+        self.delete().is_ok_and(|delete| delete.returning.is_some())
     }
 
-    fn lower(
-        &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
-        deferred: bool,
-    ) -> Result<(BoundWritePlan, bool), DbError> {
-        let delete = self.delete;
+    fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
+        let (catalog, config) = (context.catalog, context.config);
+        let delete = self.delete()?;
         let tables = match &delete.from {
             FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
         };
@@ -392,9 +435,7 @@ impl DeletePlanSource for DeleteLowering<'_> {
             _ => None,
         };
         let rowid_address = trixdb_frontend_support::lower::table_row_address(catalog, &table);
-        let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
-        binder.defer_binds = deferred;
-        binder.capture_bind_slots = deferred;
+        let mut binder = binder_of(context);
         binder.allow_scalar_subqueries = true;
         let predicate = delete
             .selection
@@ -420,8 +461,8 @@ impl DeletePlanSource for DeleteLowering<'_> {
             .returning
             .as_ref()
             .map(|items| returning_names(items, &returning));
-        let captures = crate::subquery_runner::subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
-        let reusable = !binder.template_uncacheable;
+        let captures = subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
+        settle(context, &binder);
         let exprs = WriteExprs {
             assignments: Vec::new(),
             predicate,
@@ -430,14 +471,11 @@ impl DeletePlanSource for DeleteLowering<'_> {
             returning,
             returning_names,
         };
-        Ok((
-            BoundWritePlan {
-                table: bound_table,
-                captures,
-                exprs,
-            },
-            reusable,
-        ))
+        Ok(BoundWritePlan {
+            table: bound_table,
+            captures,
+            exprs,
+        })
     }
 }
 
@@ -473,51 +511,42 @@ fn insert_target_columns(
     Ok(out)
 }
 
+fn check_insert_form(insert: &Insert) -> Result<(), DbError> {
+    if insert.overwrite
+        || insert.partitioned.is_some()
+        || !insert.after_columns.is_empty()
+        || insert.output.is_some()
+        || !insert.assignments.is_empty()
+        || insert.multi_table_insert_type.is_some()
+        || !insert.multi_table_into_clauses.is_empty()
+        || !insert.multi_table_when_clauses.is_empty()
+        || insert.multi_table_else_clause.is_some()
+    {
+        return Err(DbError::Unsupported("unsupported INSERT form".into()));
+    }
+    Ok(())
+}
+
 /// Lowering source for one parsed INSERT.
-pub(crate) struct InsertLowering<'a> {
-    insert: &'a Insert,
-}
+struct InsertLowering(Arc<ParsedStatement>);
 
-impl<'a> InsertLowering<'a> {
-    pub(crate) fn new(insert: &'a Insert) -> Self {
-        Self { insert }
-    }
-
-    /// Resolve the target table and target columns for batch drivers.
-    pub(crate) fn lower_target_plan(
-        &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-    ) -> Result<BoundInsertTarget, DbError> {
-        <Self as InsertPlanSource>::lower_target(self, catalog, config)
-    }
-}
-
-impl InsertPlanSource for InsertLowering<'_> {
-    fn returning_requested(&self) -> bool {
-        self.insert.returning.is_some()
-    }
-
-    fn lower_target(
-        &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-    ) -> Result<BoundInsertTarget, DbError> {
-        let insert = self.insert;
-        if insert.overwrite
-            || insert.partitioned.is_some()
-            || !insert.after_columns.is_empty()
-            || insert.output.is_some()
-            || !insert.assignments.is_empty()
-            || insert.multi_table_insert_type.is_some()
-            || !insert.multi_table_into_clauses.is_empty()
-            || !insert.multi_table_when_clauses.is_empty()
-            || insert.multi_table_else_clause.is_some()
-        {
-            return Err(DbError::Unsupported(
-                "unsupported INSERT form for embedded Oracle v1".into(),
-            ));
+impl InsertLowering {
+    fn insert(&self) -> Result<&Insert, DbError> {
+        match &self.0.statement {
+            Ast::Insert(insert) => Ok(insert),
+            _ => Err(not_a_write()),
         }
+    }
+}
+
+impl InsertPlanSource for InsertLowering {
+    fn returning_requested(&self) -> bool {
+        self.insert().is_ok_and(|insert| insert.returning.is_some())
+    }
+
+    fn lower_target(&self, context: &LowerContext<'_>) -> Result<BoundInsertTarget, DbError> {
+        let (catalog, config) = (context.catalog, context.config);
+        let insert = self.insert()?;
         let TableObject::TableName(table_name) = &insert.table else {
             return Err(DbError::Unsupported(
                 "INSERT into table functions/subqueries is not supported".into(),
@@ -548,12 +577,11 @@ impl InsertPlanSource for InsertLowering<'_> {
 
     fn lower_inputs(
         &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
+        context: &LowerContext<'_>,
         width: usize,
     ) -> Result<BoundInsertInputs, DbError> {
-        let insert = self.insert;
+        let (catalog, config) = (context.catalog, context.config);
+        let insert = self.insert()?;
         let Some(source) = &insert.source else {
             return Ok(BoundInsertInputs::Missing);
         };
@@ -563,7 +591,7 @@ impl InsertPlanSource for InsertLowering<'_> {
                     && source.limit_clause.is_none()
                     && source.fetch.is_none() =>
             {
-                let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
+                let mut binder = binder_of(context);
                 binder.allow_sequence_refs = true;
                 binder.allow_scalar_subqueries = true;
                 let empty_scope = Scope::default();
@@ -612,25 +640,24 @@ impl InsertPlanSource for InsertLowering<'_> {
                             .collect::<Result<Vec<_>, DbError>>()
                     })
                     .collect::<Result<Vec<_>, DbError>>()?;
-                let captures = crate::subquery_runner::subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
+                settle(context, &binder);
+                let captures = subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
                 Ok(BoundInsertInputs::Values { rows, captures })
             }
             _ => Ok(BoundInsertInputs::Query(Box::new(
-                crate::subquery_runner::source_query((**source).clone()),
+                source_query((**source).clone(), config),
             ))),
         }
     }
 
     fn lower_upsert(
         &self,
-        _catalog: &CatalogState,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
+        context: &LowerContext<'_>,
         table: &TableDef,
     ) -> Result<Option<BoundUpsert>, DbError> {
         let syntax = trixdb_dialect_mysql::lower::upsert_syntax(
-            self.insert,
-            config.semantics().upsert_syntax,
+            self.insert()?,
+            context.config.semantics().upsert_syntax,
         )?;
         let Some(syntax) = syntax else {
             return Ok(None);
@@ -654,7 +681,7 @@ impl InsertPlanSource for InsertLowering<'_> {
             column.hidden = true;
         }
         let scope = existing.merge(&rejected);
-        let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
+        let mut binder = binder_of(context);
         let mut bound = Vec::with_capacity(assignments.len());
         for assignment in assignments {
             let column = table
@@ -664,61 +691,57 @@ impl InsertPlanSource for InsertLowering<'_> {
             let value = trixdb_dialect_mysql::lower::rejected_row_values(assignment.value, NEW_ROW);
             bound.push((column, binder.bind(&value, &scope)?));
         }
+        settle(context, &binder);
         Ok(Some(BoundUpsert::Update(bound)))
     }
 
     fn lower_returning(
         &self,
+        context: &LowerContext<'_>,
         table: &TableDef,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
     ) -> Result<Option<BoundReturning>, DbError> {
-        let Some(items) = self.insert.returning.as_deref() else {
+        let Some(items) = self.insert()?.returning.as_deref() else {
             return Ok(None);
         };
         let scope = table.scope(None);
-        let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
+        let mut binder = binder_of(context);
         let exprs = bind_returning_exprs(&mut binder, &scope, Some(items))?;
+        settle(context, &binder);
         let names = returning_names(items, &exprs);
         Ok(Some(BoundReturning { exprs, names }))
     }
 }
 
+fn returning_items(merge: &Merge) -> Result<Option<&[SelectItem]>, DbError> {
+    match &merge.output {
+        None => Ok(None),
+        Some(OutputClause::Returning { select_items, .. }) => Ok(Some(select_items)),
+        Some(_) => Err(DbError::Unsupported(
+            "MERGE OUTPUT clause is not supported".into(),
+        )),
+    }
+}
+
 /// Lowering source for one parsed MERGE.
-pub(crate) struct MergeLowering<'a> {
-    merge: &'a Merge,
-}
+struct MergeLowering(Arc<ParsedStatement>);
 
-impl<'a> MergeLowering<'a> {
-    pub(crate) fn new(merge: &'a Merge) -> Self {
-        Self { merge }
-    }
-
-    fn returning_items(&self) -> Result<Option<&[SelectItem]>, DbError> {
-        match &self.merge.output {
-            None => Ok(None),
-            Some(OutputClause::Returning { select_items, .. }) => Ok(Some(select_items)),
-            Some(_) => Err(DbError::Unsupported(
-                "MERGE OUTPUT clause is not supported".into(),
-            )),
+impl MergeLowering {
+    fn merge(&self) -> Result<&Merge, DbError> {
+        match &self.0.statement {
+            Ast::Merge(merge) => Ok(merge),
+            _ => Err(not_a_write()),
         }
     }
 }
 
-impl MergePlanSource for MergeLowering<'_> {
-    fn validate(&self) -> Result<bool, DbError> {
-        if self.merge.clauses.is_empty() {
-            return Err(DbError::Syntax("MERGE requires a WHEN clause".into()));
-        }
-        Ok(self.returning_items()?.is_some())
+impl MergePlanSource for MergeLowering {
+    fn returning_requested(&self) -> bool {
+        self.merge().is_ok_and(|merge| merge.output.is_some())
     }
 
-    fn lower_target(
-        &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-    ) -> Result<BoundTable, DbError> {
-        let TableFactor::Table { name, alias, .. } = &self.merge.table else {
+    fn lower_target(&self, context: &LowerContext<'_>) -> Result<BoundTable, DbError> {
+        let (catalog, config) = (context.catalog, context.config);
+        let TableFactor::Table { name, alias, .. } = &self.merge()?.table else {
             return Err(DbError::Unsupported(
                 "MERGE target must be a base table".into(),
             ));
@@ -733,22 +756,24 @@ impl MergePlanSource for MergeLowering<'_> {
 
     fn lower_returning(
         &self,
+        context: &LowerContext<'_>,
         table: &TableDef,
-        target_scope: &Scope,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
+        qualifier: &str,
     ) -> Result<Option<BoundReturning>, DbError> {
-        let _ = table;
-        let Some(items) = self.returning_items()? else {
+        let Some(items) = returning_items(self.merge()?)? else {
             return Ok(None);
         };
-        let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
-        let exprs = bind_returning_exprs(&mut binder, target_scope, Some(items))?;
+        let scope = table.scope(Some(qualifier.to_string()));
+        let mut binder = binder_of(context);
+        let exprs = bind_returning_exprs(&mut binder, &scope, Some(items))?;
+        settle(context, &binder);
         let names = returning_names(items, &exprs);
         Ok(Some(BoundReturning { exprs, names }))
     }
 
-    fn lower_source(&self, config: &dyn BindConfig) -> Result<BoundMergeSource, DbError> {
+    fn lower_source(&self, context: &LowerContext<'_>) -> Result<BoundMergeSource, DbError> {
+        let config = context.config;
+        let merge = self.merge()?;
         let mut dummy_query = config
             .frontend()
             .parse_select_query("SELECT * FROM DUAL")
@@ -759,10 +784,10 @@ impl MergePlanSource for MergeLowering<'_> {
             ));
         };
         select.from = vec![TableWithJoins {
-            relation: self.merge.source.clone(),
+            relation: merge.source.clone(),
             joins: Vec::new(),
         }];
-        let src_qualifier = match &self.merge.source {
+        let src_qualifier = match &merge.source {
             TableFactor::Table { name, alias, .. } => {
                 if let Some(a) = alias {
                     Some(config.frontend().normalize_ident(&a.name))
@@ -779,24 +804,24 @@ impl MergePlanSource for MergeLowering<'_> {
             _ => None,
         };
         Ok(BoundMergeSource {
-            query: crate::subquery_runner::source_query(dummy_query),
+            query: source_query(dummy_query, config),
             qualifier: src_qualifier,
         })
     }
 
     fn lower_body(
         &self,
-        catalog: &CatalogState,
+        context: &LowerContext<'_>,
         table: &TableDef,
-        target_scope: &Scope,
+        qualifier: &str,
         source_scope: &Scope,
-        config: &dyn BindConfig,
-        inputs: BindInputs<'_>,
     ) -> Result<BoundMergeBody, DbError> {
-        let merge = self.merge;
+        let (catalog, config) = (context.catalog, context.config);
+        let merge = self.merge()?;
+        let target_scope = table.scope(Some(qualifier.to_string()));
         let combined_scope = target_scope.merge(source_scope);
         let target_width = target_scope.columns.len();
-        let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
+        let mut binder = binder_of(context);
         binder.allow_sequence_refs = true;
         binder.allow_scalar_subqueries = true;
         let on_cond = bind_dml_expr(
@@ -963,7 +988,8 @@ impl MergePlanSource for MergeLowering<'_> {
                 }
             }
         }
-        let captures = crate::subquery_runner::subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
+        settle(context, &binder);
+        let captures = subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
         Ok(BoundMergeBody {
             on_cond,
             clauses,
@@ -973,56 +999,50 @@ impl MergePlanSource for MergeLowering<'_> {
 }
 
 enum InsertAllShape {
-    Unconditional(Vec<trixdb_dialect_oracle::insert_all::MultiTableIntoAst>),
+    Unconditional(Vec<MultiTableIntoAst>),
     Conditional {
         is_first: bool,
-        whens: Vec<trixdb_dialect_oracle::insert_all::MultiTableWhenAst>,
-        elses: Vec<trixdb_dialect_oracle::insert_all::MultiTableIntoAst>,
+        whens: Vec<MultiTableWhenAst>,
+        elses: Vec<MultiTableIntoAst>,
     },
 }
 
 /// Lowering source for one parsed Oracle multitable INSERT.
-struct InsertAllLowering {
+pub(crate) struct InsertAllLowering {
     shape: InsertAllShape,
     source: SourceQuery,
-    scanned_layout: BindLayout,
 }
 
-pub(crate) fn insert_all_source(
-    sql: &str,
-) -> Result<Option<Box<dyn InsertAllPlanSource>>, DbError> {
-    let Some((ast, scanned_layout)) = trixdb_dialect_oracle::insert_all::parse(sql)? else {
-        return Ok(None);
-    };
-    let lowering = match ast {
-        trixdb_dialect_oracle::insert_all::MultiTableInsertAst::Unconditional {
-            into_clauses,
-            source,
-        } => InsertAllLowering {
-            shape: InsertAllShape::Unconditional(into_clauses),
-            source: crate::subquery_runner::source_query(*source),
-            scanned_layout,
-        },
-        trixdb_dialect_oracle::insert_all::MultiTableInsertAst::Conditional {
-            is_first,
-            when_clauses,
-            else_clauses,
-            source,
-        } => InsertAllLowering {
-            shape: InsertAllShape::Conditional {
+impl InsertAllLowering {
+    pub(crate) fn new(insert: MultiTableInsertAst, config: &dyn BindConfig) -> Self {
+        let (shape, source) = match insert {
+            MultiTableInsertAst::Unconditional {
+                into_clauses,
+                source,
+            } => (InsertAllShape::Unconditional(into_clauses), source),
+            MultiTableInsertAst::Conditional {
                 is_first,
-                whens: when_clauses,
-                elses: else_clauses,
-            },
-            source: crate::subquery_runner::source_query(*source),
-            scanned_layout,
-        },
-    };
-    Ok(Some(Box::new(lowering)))
+                when_clauses,
+                else_clauses,
+                source,
+            } => (
+                InsertAllShape::Conditional {
+                    is_first,
+                    whens: when_clauses,
+                    elses: else_clauses,
+                },
+                source,
+            ),
+        };
+        Self {
+            shape,
+            source: source_query(*source, config),
+        }
+    }
 }
 
 fn lower_multi_into(
-    into: &trixdb_dialect_oracle::insert_all::MultiTableIntoAst,
+    into: &MultiTableIntoAst,
     source_scope: &Scope,
     binder: &mut Binder<'_>,
     catalog: &CatalogState,
@@ -1071,27 +1091,17 @@ fn lower_multi_into(
 }
 
 impl InsertAllPlanSource for InsertAllLowering {
-    fn effective_layout<'a>(&'a self, fallback: &'a BindLayout) -> &'a BindLayout {
-        if fallback.arity == 0 && !self.scanned_layout.occurrences.is_empty() {
-            &self.scanned_layout
-        } else {
-            fallback
-        }
-    }
-
     fn source_query(&self) -> &SourceQuery {
         &self.source
     }
 
     fn lower_plan(
         &self,
-        catalog: &CatalogState,
-        config: &dyn BindConfig,
-        binds: &[Value],
-        layout: &BindLayout,
+        context: &LowerContext<'_>,
         source_scope: &Scope,
     ) -> Result<BoundInsertAllLowered, DbError> {
-        let mut binder = Binder::new(binds, config, config.frontend(), layout);
+        let (catalog, config) = (context.catalog, context.config);
+        let mut binder = binder_of(context);
         binder.allow_sequence_refs = true;
         binder.allow_scalar_subqueries = true;
         let plan = match &self.shape {
@@ -1145,7 +1155,8 @@ impl InsertAllPlanSource for InsertAllLowering {
                 }
             }
         };
-        let captures = crate::subquery_runner::subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
+        settle(context, &binder);
+        let captures = subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
         Ok(BoundInsertAllLowered { plan, captures })
     }
 }

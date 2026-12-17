@@ -1,0 +1,435 @@
+//! What a parsed statement means to the engine, and its compilation on one
+//! catalog cut.
+
+use std::sync::Arc;
+
+use sqlparser::ast::{
+    Expr, Set, Statement as Ast, TransactionAccessMode, TransactionIsolationLevel, TransactionMode,
+    Value as AstValue,
+};
+use trixdb_compiler_port::dml::Mutation;
+use trixdb_compiler_port::{
+    AccessPlan, Command, CompileInput, Program, SessionChange, SessionStatement, Statement,
+    StatementAction, StatementClass, StatementSource, TxnAction,
+};
+use trixdb_core::sqltext::skip_leading_comments;
+use trixdb_core::{DbError, Dialect, IsolationLevel};
+use trixdb_dialect_mysql::session::{SessionCommand, session_command, value_query};
+use trixdb_dialect_oracle::ddl::OracleDdlCommand;
+use trixdb_engine::result::ContextFingerprint;
+use trixdb_frontend_support::classify::Classification;
+use trixdb_ir::Validity;
+
+use crate::dialect::{BindConfig, semantics_for};
+use crate::frontend_compiler::dml;
+use crate::names;
+use crate::parser::{ParsedStatement, StatementExtension, object_last_name, parse_statement};
+use crate::query;
+
+/// Parse the one statement in `sql`.
+pub(crate) fn parse(sql: &str, dialect: Dialect) -> Result<Arc<Statement>, DbError> {
+    if semantics_for(dialect).session_commands
+        && let Some(command) = session_command(skip_leading_comments(sql))
+    {
+        return session_statement(sql, dialect, command).map(Arc::new);
+    }
+    let parsed = parse_statement(sql, dialect)?;
+    if let Some(account) = &parsed.account {
+        let action = StatementAction::Account(account.as_ref().clone());
+        return Ok(Arc::new(described(&parsed, "account", action)));
+    }
+    if let Some(action) = transaction_action(&parsed.statement)? {
+        return Ok(Arc::new(described(
+            &parsed,
+            family(&parsed.statement),
+            StatementAction::Transaction(action),
+        )));
+    }
+    Ok(Arc::new(compiled(parsed)))
+}
+
+/// A statement the engine asks this frontend to compile.
+fn compiled(parsed: ParsedStatement) -> Statement {
+    let family = match parsed.extension.as_deref() {
+        Some(StatementExtension::InsertAll(_)) => "INSERT ALL",
+        Some(StatementExtension::Ddl(command)) => command_family(command),
+        None => family(&parsed.statement),
+    };
+    let parsed = Arc::new(parsed);
+    let source = Arc::new(SqlStatement {
+        parsed: Arc::clone(&parsed),
+    });
+    Statement {
+        preparable: match parsed.extension.as_deref() {
+            Some(extension) => matches!(extension, StatementExtension::InsertAll(_)),
+            None => matches!(
+                parsed.statement,
+                Ast::Query(_) | Ast::Insert(_) | Ast::Update(_) | Ast::Delete(_) | Ast::Merge(_)
+            ),
+        },
+        ..described(&parsed, family, StatementAction::Compiled(source))
+    }
+}
+
+fn described(
+    parsed: &ParsedStatement,
+    family: &'static str,
+    action: StatementAction,
+) -> Statement {
+    Statement {
+        source: Arc::clone(&parsed.original_sql),
+        layout: parsed.bind_layout.clone(),
+        class: StatementClass {
+            effects: parsed.effects(),
+            ddl: parsed.is_ddl(),
+            tx_control: parsed.is_tx_control(),
+            session_state: parsed.is_session_state(),
+            dml: parsed.is_dml(),
+            returning: parsed.has_returning(),
+            query: parsed.extension.is_none()
+                && matches!(
+                    parsed.statement,
+                    Ast::Query(_)
+                        | Ast::Explain { .. }
+                        | Ast::ShowTables { .. }
+                        | Ast::ShowColumns { .. }
+                        | Ast::ShowCreate { .. }
+                ),
+        },
+        family,
+        preparable: false,
+        action,
+    }
+}
+
+/// The MySQL statements that read or change session state.
+fn session_statement(
+    sql: &str,
+    dialect: Dialect,
+    command: SessionCommand,
+) -> Result<Statement, DbError> {
+    let (family, statement) = match command {
+        SessionCommand::Assign { name, value } => {
+            let query = ParsedStatement::synthetic(value_query(&value)?, sql);
+            (
+                "SET",
+                SessionStatement::Assign {
+                    name,
+                    value: Arc::new(compiled(query)),
+                },
+            )
+        }
+        SessionCommand::SetNames => ("SET", SessionStatement::Change(SessionChange::SetNames)),
+        SessionCommand::Use(name) => (
+            "USE",
+            SessionStatement::Change(SessionChange::UseSchema(object_last_name(&name, dialect)?)),
+        ),
+        SessionCommand::ShowDatabases { pattern } => {
+            ("SHOW", SessionStatement::ShowDatabases { pattern })
+        }
+        SessionCommand::CreateDatabase {
+            name,
+            if_not_exists,
+        } => (
+            "CREATE DATABASE",
+            SessionStatement::Change(SessionChange::CreateDatabase {
+                name: object_last_name(&name, dialect)?,
+                if_not_exists,
+            }),
+        ),
+        SessionCommand::DropDatabase { name, if_exists } => (
+            "DROP DATABASE",
+            SessionStatement::Change(SessionChange::DropDatabase {
+                name: object_last_name(&name, dialect)?,
+                if_exists,
+            }),
+        ),
+        SessionCommand::Describe { statement, .. } => {
+            return Ok(compiled(ParsedStatement::synthetic(*statement, sql)));
+        }
+        SessionCommand::Refused(error) => return Err(error),
+    };
+    let database = matches!(
+        statement,
+        SessionStatement::Change(
+            SessionChange::CreateDatabase { .. } | SessionChange::DropDatabase { .. }
+        )
+    );
+    Ok(Statement {
+        source: Arc::from(skip_leading_comments(sql)),
+        layout: Default::default(),
+        class: StatementClass {
+            effects: if database {
+                trixdb_compiler_port::Effects::schema()
+            } else {
+                trixdb_compiler_port::Effects::none()
+            },
+            ddl: database,
+            session_state: !database,
+            ..StatementClass::default()
+        },
+        family,
+        preparable: false,
+        action: StatementAction::Session(statement),
+    })
+}
+
+fn transaction_modes(
+    modes: &[TransactionMode],
+    refuse: impl Fn(&TransactionIsolationLevel) -> DbError,
+) -> Result<(bool, Option<IsolationLevel>), DbError> {
+    let mut read_only = false;
+    let mut isolation = None;
+    for mode in modes {
+        match mode {
+            TransactionMode::AccessMode(access) => {
+                read_only |= matches!(access, TransactionAccessMode::ReadOnly);
+            }
+            TransactionMode::IsolationLevel(TransactionIsolationLevel::ReadCommitted) => {
+                isolation = Some(IsolationLevel::ReadCommitted);
+            }
+            TransactionMode::IsolationLevel(TransactionIsolationLevel::Serializable) => {
+                isolation = Some(IsolationLevel::Snapshot);
+            }
+            TransactionMode::IsolationLevel(level) => return Err(refuse(level)),
+        }
+    }
+    Ok((read_only, isolation))
+}
+
+/// The transaction command a statement is; `None` for any other statement.
+fn transaction_action(statement: &Ast) -> Result<Option<TxnAction>, DbError> {
+    Ok(Some(match statement {
+        Ast::Commit { .. } => TxnAction::Commit,
+        Ast::Rollback {
+            savepoint: Some(name),
+            ..
+        } => TxnAction::RollbackToSavepoint(name.value.clone()),
+        Ast::Rollback { .. } => TxnAction::Rollback,
+        Ast::Savepoint { name } => TxnAction::Savepoint(name.value.clone()),
+        Ast::ReleaseSavepoint { name } => TxnAction::ReleaseSavepoint(name.value.clone()),
+        Ast::StartTransaction { modes, .. } => {
+            let (read_only, isolation) = transaction_modes(modes, |level| {
+                DbError::Unsupported(format!(
+                    "transaction characteristics are not supported: {level}"
+                ))
+            })?;
+            TxnAction::Begin {
+                read_only,
+                isolation,
+            }
+        }
+        Ast::Set(Set::SetTransaction { modes, .. }) => {
+            let (read_only, isolation) = transaction_modes(modes, |level| {
+                DbError::Unsupported(format!(
+                    "SET TRANSACTION ISOLATION LEVEL {level} is not supported"
+                ))
+            })?;
+            TxnAction::SetTransaction {
+                read_only,
+                isolation,
+            }
+        }
+        Ast::Set(Set::SingleAssignment {
+            variable, values, ..
+        }) if variable
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
+        {
+            let [Expr::Value(value)] = values.as_slice() else {
+                return Err(DbError::Unsupported(
+                    "autocommit accepts a single 0/1 value".into(),
+                ));
+            };
+            TxnAction::SetAutocommit(match &value.value {
+                AstValue::Number(number, _) if number == "1" => true,
+                AstValue::Number(number, _) if number == "0" => false,
+                AstValue::Boolean(enabled) => *enabled,
+                _ => {
+                    return Err(DbError::Unsupported("autocommit accepts only 0/1".into()));
+                }
+            })
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// The statement family, for refusals that name it.
+pub(crate) fn family(statement: &Ast) -> &'static str {
+    match statement {
+        Ast::Query(_) => "SELECT",
+        Ast::Insert(_) => "INSERT",
+        Ast::Update(_) => "UPDATE",
+        Ast::Delete(_) => "DELETE",
+        Ast::Merge(_) => "MERGE",
+        Ast::CreateTable(_) => "CREATE TABLE",
+        Ast::CreateView(_) => "CREATE VIEW",
+        Ast::CreateIndex(_) => "CREATE INDEX",
+        Ast::CreateSequence { .. } => "CREATE SEQUENCE",
+        Ast::Drop { .. } => "DROP",
+        Ast::AlterTable(_) => "ALTER TABLE",
+        Ast::RenameTable(_) => "RENAME TABLE",
+        Ast::Truncate(_) => "TRUNCATE",
+        Ast::Analyze(_) => "ANALYZE",
+        Ast::Savepoint { .. } | Ast::ReleaseSavepoint { .. } => "savepoint control",
+        Ast::Commit { .. }
+        | Ast::Rollback { .. }
+        | Ast::StartTransaction { .. }
+        | Ast::Set(_) => "transaction control",
+        Ast::Explain { .. } => "EXPLAIN",
+        Ast::ShowTables { .. } | Ast::ShowColumns { .. } | Ast::ShowCreate { .. } => "SHOW",
+        _ => "this",
+    }
+}
+
+fn command_family(command: &OracleDdlCommand) -> &'static str {
+    match command {
+        OracleDdlCommand::CommentOnTable { .. } | OracleDdlCommand::CommentOnColumn { .. } => {
+            "COMMENT"
+        }
+        OracleDdlCommand::CreateSynonym { .. } => "CREATE SYNONYM",
+        OracleDdlCommand::DropSynonym { .. } => "DROP SYNONYM",
+        OracleDdlCommand::AlterSequence { .. } => "ALTER SEQUENCE",
+        OracleDdlCommand::AlterTable(_) => "ALTER TABLE",
+        OracleDdlCommand::LockTable { .. } => "LOCK TABLE",
+        OracleDdlCommand::CreateProgramUnit { .. } => "CREATE program unit",
+        OracleDdlCommand::DropProgramUnit { .. } => "DROP program unit",
+    }
+}
+
+/// The catalog-dependent half of one parsed statement.
+struct SqlStatement {
+    parsed: Arc<ParsedStatement>,
+}
+
+impl SqlStatement {
+    fn command(&self, input: &CompileInput<'_>) -> Result<Command, DbError> {
+        let config = input.config;
+        let parsed = &self.parsed;
+        if let Some(StatementExtension::InsertAll(insert)) = parsed.extension.as_deref() {
+            return Ok(Command::Mutation(Mutation::InsertAll(Arc::new(
+                dml::InsertAllLowering::new(insert.clone(), config),
+            ))));
+        }
+        if let Some(command) = crate::ddl::lower(parsed, input)? {
+            return Ok(command);
+        }
+        Ok(match &parsed.statement {
+            Ast::Query(_) => Command::Query(Arc::new(query::SqlQuery::compile(
+                Arc::clone(parsed),
+                input,
+            )?)),
+            Ast::Explain { .. } => {
+                Command::Query(Arc::new(query::Explain::compile(Arc::clone(parsed))?))
+            }
+            Ast::ShowTables { .. } | Ast::ShowColumns { .. } | Ast::ShowCreate { .. }
+                if config.semantics().session_commands =>
+            {
+                Command::Query(Arc::new(query::Show::new(Arc::clone(parsed))))
+            }
+            Ast::Insert(_) | Ast::Update(_) | Ast::Delete(_) | Ast::Merge(_) => {
+                Command::Mutation(match crate::view_write::lower(parsed, input)? {
+                    Some(write) => Mutation::View(write),
+                    None => dml::lower(parsed, config)?,
+                })
+            }
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "unsupported SQL statement `{other}`"
+                )));
+            }
+        })
+    }
+}
+
+/// The relations and sequences a statement names.
+fn used(
+    parsed: &ParsedStatement,
+    config: &dyn BindConfig,
+) -> (Vec<sqlparser::ast::ObjectName>, Vec<(String, String)>) {
+    match parsed.extension.as_deref() {
+        Some(StatementExtension::InsertAll(insert)) => {
+            let (mut named, sources) = trixdb_dialect_oracle::insert_all::objects(insert);
+            named.extend(sources);
+            (named, Vec::new())
+        }
+        Some(StatementExtension::Ddl(_)) => Default::default(),
+        None => (
+            names::relations(&parsed.statement, config),
+            names::sequences(&parsed.statement, config),
+        ),
+    }
+}
+
+impl StatementSource for SqlStatement {
+    fn access(&self, input: &CompileInput<'_>) -> Result<AccessPlan, DbError> {
+        crate::security::access_plan(input.catalog, &self.parsed, input.config)
+    }
+
+    fn compile(&self, input: &CompileInput<'_>) -> Result<Program, DbError> {
+        let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Lowering);
+        let config = input.config;
+        let command = self.command(input)?;
+        let (relations, sequences) = used(&self.parsed, config);
+        let output: Arc<[trixdb_core::ColumnMeta]> = match &command {
+            Command::Query(program) => Arc::from(program.output_schema()),
+            _ => Arc::default(),
+        };
+        let program_bytes = match &command {
+            Command::Query(program) => program.retained_bytes(),
+            _ => 1024,
+        };
+        Ok(Program {
+            validity: Validity {
+                engine_id: input.engine_id,
+                bind: ContextFingerprint::of(config)
+                    .to_bind_key_with_types(input.layout.declared.clone()),
+                catalog_generation: input.catalog.generation(),
+                objects: names::object_versions(&relations, &sequences, config, input.catalog),
+            },
+            parameter_types: crate::parameters::types(
+                &self.parsed,
+                input.layout,
+                config,
+                input.catalog,
+            ),
+            access: self.access(input)?,
+            retained_bytes: program_bytes
+                + output
+                    .iter()
+                    .map(|column| column.name.len() + 64)
+                    .sum::<usize>(),
+            output,
+            command,
+            compiled: Default::default(),
+        })
+    }
+
+    fn relations(&self, input: &CompileInput<'_>) -> Vec<(String, String)> {
+        used(&self.parsed, input.config)
+            .0
+            .iter()
+            .filter_map(|name| names::resolved(name, input.config, input.catalog).ok())
+            .collect()
+    }
+}
+
+impl ParsedStatement {
+    /// A statement the frontend builds itself instead of parsing text. `source`
+    /// is the text it stands for.
+    fn synthetic(statement: Ast, source: &str) -> Self {
+        Self {
+            class: Classification::of(&statement),
+            statement,
+            partition_clause: None,
+            original_sql: Arc::from(skip_leading_comments(source)),
+            bind_layout: Default::default(),
+            account: None,
+            for_update_wait: None,
+            extension: None,
+            create_hints: Default::default(),
+        }
+    }
+}

@@ -11,8 +11,6 @@ mod convert;
 mod guard;
 mod session;
 mod workers;
-
-use trixdb_sql::EngineAuthExt as _;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;

@@ -9,6 +9,7 @@
 
 #![allow(clippy::result_large_err)]
 
+pub mod access;
 pub mod account;
 pub mod bind;
 pub mod bind_config;
@@ -16,32 +17,44 @@ pub mod compiler;
 pub mod cursor;
 pub mod dml;
 pub mod effects;
+pub mod frame;
 pub mod plsql;
 pub mod policy;
+pub mod procedure;
 pub mod profile;
 pub mod query;
+pub mod schema;
 pub mod scope;
+pub mod statement;
 pub mod trigger;
 
+pub use access::{AccessPlan, AccessRequirement, ViewAccess};
 pub use bind::{BindInputs, BindLabel, BindLayout, MAX_BIND_SLOTS, Occurrence};
 pub use bind_config::BindConfig;
 pub use compiler::{
-    BindType, CatalogRead, CompileInput, Compiler, Program, ResolutionContext, Source,
-    ScriptAnalysis,
+    ColumnDefault, CompileInput, Compiler, DefinitionExpr, DefinitionRole, Program, ScriptAnalysis, Source,
 };
 pub use cursor::HostCursor;
+pub use dml::Mutation;
+pub use effects::Effects;
+pub use frame::Frame;
 pub use plsql::{PlsqlOutBind, VarValue};
 pub use policy::{
     DISPLAY_PARAMETER_DEFAULTS, MysqlSessionValues, display_parameter_default,
     is_display_parameter, mysql_system_variable,
 };
-pub use effects::Effects;
+pub use procedure::{ProceduralHost, ProceduralRuntime, TriggerRun};
 pub use profile::{
-    AccessAction, AccessPlan, AccessTarget, AnalyzeTable, Command, CreateSequence, DialectPolicy, DialectPolicyOp,
-    DialectPolicyResult, RenameTable, SessionChange, TruncateTable, TxnAction,
+    AnalyzeTable, Command, CreateSequence, DialectPolicy, DialectPolicyOp, DialectPolicyResult,
+    RenameTable, SessionChange, TruncateTable, TxnAction,
 };
-pub use query::{QueryContext, QueryProgram};
+pub use query::{QueryContext, QueryOutput, QueryProgram, SnapshotRead};
+pub use schema::{LockTables, SchemaCommand};
 pub use scope::{CatalogScope, DefinitionNotes};
+pub use statement::{
+    NormalizedText, ProceduralEntry, SessionStatement, Statement, StatementAction, StatementClass,
+    StatementSource,
+};
 pub use trigger::{
     CompiledTrigger, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerTiming,
 };

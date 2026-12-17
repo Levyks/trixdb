@@ -1,0 +1,189 @@
+//! The values one execution supplies to compiled expressions.
+
+use std::borrow::Cow;
+use std::cell::OnceCell;
+
+use trixdb_core::{DataType, DbError, Value};
+use trixdb_ir::expr::{
+    AggregateSpec, BoundExpr, ExprKind, HierarchyExtras, HierarchyPath, SlotValues, SortKey,
+    WindowFunc, WindowSpec, bind_literal, normalize_literal,
+};
+use trixdb_ir::{EvalCtx, RuntimeSlot, RuntimeSlotFrame};
+
+use crate::bind_config::BindConfig;
+
+/// Binds, session values and the enclosing row of one execution. Opening a
+/// compiled plan asks it for the expressions its operators own.
+pub struct Frame<'a> {
+    binds: &'a [Value],
+    /// The enclosing block's row, for a correlated program.
+    outer: &'a [Value],
+    config: &'a dyn BindConfig,
+    slots: Option<&'a RuntimeSlotFrame>,
+    /// Captured on first use when the caller brought no frame of its own.
+    captured: OnceCell<RuntimeSlotFrame>,
+    /// The plan is opened for its result description only: values that must be
+    /// supplied, such as a row limit, are not read.
+    describing: bool,
+}
+
+impl<'a> Frame<'a> {
+    pub fn new(
+        binds: &'a [Value],
+        config: &'a dyn BindConfig,
+        slots: Option<&'a RuntimeSlotFrame>,
+    ) -> Self {
+        Self {
+            binds,
+            outer: &[],
+            config,
+            slots,
+            captured: OnceCell::new(),
+            describing: false,
+        }
+    }
+
+    pub fn with_outer(mut self, outer: &'a [Value]) -> Self {
+        self.outer = outer;
+        self
+    }
+
+    pub fn describing(mut self) -> Self {
+        self.describing = true;
+        self
+    }
+
+    pub fn is_describing(&self) -> bool {
+        self.describing
+    }
+
+    fn slots(&self) -> &RuntimeSlotFrame {
+        match self.slots {
+            Some(slots) => slots,
+            None => self
+                .captured
+                .get_or_init(|| self.config.capture_runtime_frame()),
+        }
+    }
+
+    /// The expression an operator of this execution owns.
+    pub fn expr(&self, expr: &BoundExpr) -> Result<BoundExpr, DbError> {
+        expr.fill_slots(&mut &*self)
+    }
+
+    /// [`Self::expr`] without a copy when nothing has to be filled in.
+    pub fn expr_cow<'e>(&self, expr: &'e BoundExpr) -> Result<Cow<'e, BoundExpr>, DbError> {
+        if expr.has_slots() {
+            self.expr(expr).map(Cow::Owned)
+        } else {
+            Ok(Cow::Borrowed(expr))
+        }
+    }
+
+    pub fn option(&self, expr: &Option<BoundExpr>) -> Result<Option<BoundExpr>, DbError> {
+        expr.as_ref().map(|expr| self.expr(expr)).transpose()
+    }
+
+    pub fn exprs(&self, exprs: &[BoundExpr]) -> Result<Vec<BoundExpr>, DbError> {
+        exprs.iter().map(|expr| self.expr(expr)).collect()
+    }
+
+    /// The value of an operand compared with `side`, in the spelling `side`
+    /// stores. `None` when the values of this execution leave it an expression.
+    pub fn key(&self, side: &BoundExpr, operand: &BoundExpr) -> Result<Option<Value>, DbError> {
+        let mut operand = self.expr(operand)?;
+        normalize_literal(side, &mut operand);
+        Ok(match operand.node() {
+            ExprKind::Literal(value) => Some(value.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn sort_keys(&self, keys: &[SortKey]) -> Result<Vec<SortKey>, DbError> {
+        keys.iter()
+            .map(|key| {
+                Ok(SortKey {
+                    expr: self.expr(&key.expr)?,
+                    desc: key.desc,
+                    nulls_first: key.nulls_first,
+                })
+            })
+            .collect()
+    }
+
+    pub fn aggregate(&self, spec: &AggregateSpec) -> Result<AggregateSpec, DbError> {
+        let mut spec = spec.clone();
+        if let Some(arg) = &mut spec.arg {
+            **arg = self.expr(arg)?;
+        }
+        if let Some(ordered) = &mut spec.ordered {
+            for key in &mut ordered.keys {
+                key.expr = self.expr(&key.expr)?;
+            }
+        }
+        Ok(spec)
+    }
+
+    pub fn window(&self, spec: &WindowSpec) -> Result<WindowSpec, DbError> {
+        let mut spec = spec.clone();
+        if let WindowFunc::Aggregate(aggregate) = &mut spec.func {
+            **aggregate = self.aggregate(aggregate)?;
+        }
+        spec.args = self.exprs(&spec.args)?;
+        spec.partition = self.exprs(&spec.partition)?;
+        for key in &mut spec.order {
+            key.expr = self.expr(&key.expr)?;
+        }
+        Ok(spec)
+    }
+
+    pub fn hierarchy(&self, extras: &HierarchyExtras) -> Result<HierarchyExtras, DbError> {
+        let mut extras = extras.clone();
+        for key in &mut extras.siblings {
+            key.expr = self.expr(&key.expr)?;
+        }
+        for path in &mut extras.paths {
+            match path {
+                HierarchyPath::Root(expr) | HierarchyPath::Path(expr, _) => {
+                    *expr = self.expr(expr)?;
+                }
+            }
+        }
+        Ok(extras)
+    }
+}
+
+impl SlotValues for &Frame<'_> {
+    fn bind(&mut self, index: usize, declared: &DataType) -> Result<BoundExpr, DbError> {
+        let Some(value) = self.binds.get(index) else {
+            return Err(DbError::TypeMismatch(format!(
+                "bind requires value at index {index}, but only {} values were supplied",
+                self.binds.len()
+            )));
+        };
+        let value = match value {
+            Value::Varchar(text) if text.is_empty() && self.config.empty_string_as_null() => {
+                Value::Null
+            }
+            other => other.clone(),
+        };
+        Ok(bind_literal(value, declared))
+    }
+
+    fn outer(&mut self, index: usize) -> Result<Value, DbError> {
+        self.outer
+            .get(index)
+            .cloned()
+            .ok_or_else(|| DbError::Internal(format!("outer column {index} has no value")))
+    }
+
+    fn runtime(&mut self, slot: &RuntimeSlot) -> Result<Value, DbError> {
+        let slots = self.slots();
+        match slot {
+            RuntimeSlot::SystemVariable(name) if !slots.system_variables.contains_key(name) => {
+                self.config.system_variable(name)
+            }
+            _ => EvalCtx::EMPTY.with_slots(slots).slot(slot),
+        }
+    }
+}

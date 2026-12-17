@@ -1,87 +1,138 @@
-//! Parser-aware TrixDB SQL frontend layer: parsing, binding, planning, DDL/DML
-//! execution, session state, access control and protocol-facing results. It
-//! consumes parser-free engine services and shared runtime state from
-//! `trixdb-engine`.
+//! The SQL frontend: parsing, name resolution, binding, planning and lowering
+//! to the typed programs of `trixdb-compiler-port`. Execution, sessions,
+//! transactions and privileges belong to `trixdb-engine`, which calls this
+//! crate only through [`compiler::SqlCompiler`].
 
-pub use trixdb_catalog::catalog;
-pub use trixdb_catalog::catalog_codec;
-pub use trixdb_catalog::upgrade;
-pub use trixdb_ir as ir;
-pub use trixdb_ir::controls;
-pub use trixdb_rowstore::keyutil;
-
-pub mod account;
-pub use trixdb_engine::{
-    auth, config, constraints, db_upgrade, dml, password, rowstore, trigger, upsert,
-};
-pub mod classify;
-pub mod compiler;
-pub mod ddl;
-mod definitions;
-pub mod dialect;
-#[cfg(test)]
-mod expr_tests;
-pub mod frontend_compiler;
-mod mutation_program;
-mod parser;
-/// SQL frontend compiler and query-program glue (parser-aware).
-pub use frontend_compiler as planner;
-pub mod prepared;
-pub mod rights;
-pub mod security;
-pub mod session;
-pub mod subquery_runner;
-pub mod sysrel;
-pub(crate) mod trigger_compiler;
+use std::sync::Arc;
 
 use trixdb_core::DbError;
 use trixdb_storage::Storage;
 
-pub use classify::{GuardSqlClass, classify_for_guard, enforce_guard_sql};
-pub use trixdb_core::{Scope, ScopeId, TxnState};
+pub mod classify;
+pub mod compiler;
+mod ddl;
+mod definitions;
+pub mod dialect;
+#[cfg(test)]
+mod expr_tests;
+mod frontend_compiler;
+mod names;
+mod normalize;
+mod parameters;
+mod parser;
+mod query;
+pub mod security;
+mod statement;
+pub mod subquery_runner;
+pub mod sysrel;
+mod trigger_compiler;
+mod view_write;
 
-// Re-export the engine runtime types owned by the engine layer.
-pub use auth::{
-    AuthenticatedIdentity, DevCredentials, ListenerAuth, LoginTicket, PrincipalLease,
-    is_literal_loopback, validate_listener_bind,
-};
-pub use controls::{PlanControls, PlanInstrumentation, PlanStats, PlanStatsSnapshot};
-pub use db_upgrade::upgrade_database_catalog;
-#[cfg(feature = "redb")]
-pub use db_upgrade::{
-    inspect_database_directory, migrate_database_layout, upgrade_database_directory,
-};
+/// Planning entry points for tools that plan a query without a session.
+pub mod planner {
+    pub use crate::frontend_compiler::{ReadContext, plan_query};
+}
+
+pub use classify::{GuardSqlClass, classify_for_guard, enforce_guard_sql};
 pub use dialect::fold_unquoted;
+
+// The engine's runtime surface, so embedders name one crate.
+pub use trixdb_catalog::catalog;
+pub use trixdb_catalog::catalog_codec;
+pub use trixdb_catalog::upgrade;
 pub use trixdb_catalog::{
     CatalogHeader, CatalogInspection, CatalogState, CreationContext, FeatureBits, RightsPolicy,
     inspect_catalog,
 };
-pub use trixdb_ir::{EvalCtx, RuntimeSlotFrame, Validity};
-/// One OUT value of a procedural block, with the session's cursor type.
-pub type VarValue = trixdb_dialect_oracle::plsql::VarValue<trixdb_engine::cursor::QueryCursor>;
-// Public result/cursor values owned by the engine, exposed through the SQL
-// facade surface for the existing public API.
-pub use trixdb_engine::cursor::{
-    BatchFailure, FetchLimits, FetchedBatch, OwnedRowIter, QueryCursor, value_cost,
-};
-pub use trixdb_engine::result::{
-    BatchMode, BindKind, BoundParam, ContextFingerprint, Description, Execution, MutationResult,
-    Outcome, ParameterMeta, ResultColumn, SessionStatus, StatementKind,
-};
-
-pub use config::{EngineOptions, LanguageState, SessionConfig, SpillPolicy};
-pub use prepared::{Prepared, StatementRef};
-pub use session::prepared::validate_bound_params;
-pub use session::{
-    Engine, EngineAuthExt, EngineExt, IsolationLevel, Session, SweepReport,
-};
 pub use trixdb_core::cancel::{Cancel, CancelHandle, CancelSignal};
+pub use trixdb_core::{IsolationLevel, Scope, ScopeId, TxnState};
+pub use trixdb_engine::{
+    AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BoundParam, ChunkedBatch,
+    ContextFingerprint, CursorCell, Description, DevCredentials, Engine, EngineOptions, Execution, FetchLimits, FetchedBatch,
+    LanguageState, ListenerAuth, LoginTicket, MutationResult, Outcome, OwnedRowIter,
+    ParameterMeta, Prepared, PrincipalLease, QueryCursor, ResultColumn, Session, SessionConfig,
+    SessionStatus, SpillPolicy, StatementKind, StatementRef, SweepReport, VarValue,
+    is_literal_loopback, upgrade_database_catalog, validate_bound_params, validate_listener_bind,
+    value_cost,
+};
+#[cfg(feature = "redb")]
+pub use trixdb_engine::{
+    inspect_database_directory, migrate_database_layout, upgrade_database_directory,
+};
+pub use trixdb_engine::{
+    access, admission, auth, config, constraints, db_upgrade, dml, password, prepared, rights,
+    rowstore, session, trigger, upsert,
+};
 pub use trixdb_frontend_support::bind::{BindLabel, BindLayout};
+pub use trixdb_ir as ir;
+pub use trixdb_ir::controls;
+pub use trixdb_ir::controls::{PlanControls, PlanInstrumentation, PlanStats, PlanStatsSnapshot};
+pub use trixdb_ir::{EvalCtx, RuntimeSlotFrame, Validity};
+pub use trixdb_rowstore::keyutil;
 #[cfg(feature = "redb")]
 pub use trixdb_storage::LayoutMigrationReport;
 pub use trixdb_storage::{
     DEFAULT_PERSISTENT_LAYOUT, MemoryImage, RedbDurability as Durability, StorageLayout,
 };
+
+fn sql_compiler() -> Arc<dyn trixdb_compiler_port::Compiler> {
+    Arc::new(compiler::SqlCompiler)
+}
+
+/// Constructors that give an engine this crate's compiler. An embedder with
+/// another frontend calls the engine's own constructors instead.
+pub trait EngineExt: Sized {
+    fn in_memory() -> Result<Self, DbError>;
+    fn in_memory_with_options(options: EngineOptions) -> Result<Self, DbError>;
+    #[cfg(feature = "redb")]
+    fn open(path: impl AsRef<std::path::Path>) -> Result<Self, DbError>;
+    #[cfg(feature = "redb")]
+    fn open_with_options(
+        path: impl AsRef<std::path::Path>,
+        options: EngineOptions,
+    ) -> Result<Self, DbError>;
+    fn new(storage: Storage) -> Result<Self, DbError>;
+    fn from_template_child(
+        storage: Storage,
+        options: EngineOptions,
+        catalog_state: Arc<CatalogState>,
+    ) -> Result<Self, DbError>;
+}
+
+impl EngineExt for Engine {
+    fn in_memory() -> Result<Self, DbError> {
+        Self::in_memory_with_options(EngineOptions::default())
+    }
+
+    fn in_memory_with_options(options: EngineOptions) -> Result<Self, DbError> {
+        Engine::in_memory_with_options_and_compiler(options, sql_compiler())
+    }
+
+    #[cfg(feature = "redb")]
+    fn open(path: impl AsRef<std::path::Path>) -> Result<Self, DbError> {
+        Self::open_with_options(path, EngineOptions::default())
+    }
+
+    #[cfg(feature = "redb")]
+    fn open_with_options(
+        path: impl AsRef<std::path::Path>,
+        options: EngineOptions,
+    ) -> Result<Self, DbError> {
+        Engine::open_with_options_and_compiler(path, options, sql_compiler())
+    }
+
+    fn new(storage: Storage) -> Result<Self, DbError> {
+        Engine::new_with_options_and_compiler(storage, EngineOptions::default(), sql_compiler())
+    }
+
+    fn from_template_child(
+        storage: Storage,
+        options: EngineOptions,
+        catalog_state: Arc<CatalogState>,
+    ) -> Result<Self, DbError> {
+        Engine::from_template_child_with_compiler(storage, options, catalog_state, sql_compiler())
+    }
+}
 
 /// Oracle client rendering of semantic conditions, for protocol adapters.
 pub mod oracle {
@@ -149,6 +200,3 @@ pub mod mysql {
 pub fn inspect_database_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> {
     trixdb_catalog::inspect_catalog(storage)
 }
-
-#[cfg(feature = "test-support")]
-pub use session::SessionTestControl;

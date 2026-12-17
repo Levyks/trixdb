@@ -1,114 +1,80 @@
-//! Frontend-owned trigger compilation service.
+//! The stored-language services of the SQL frontend: compiling triggers and
+//! running blocks, both through the Oracle PL/SQL interpreter.
 //!
-//! Headers and bodies are compiled separately: the generation-scoped catalog
-//! index compiles headers only; a matching trigger compiles its body once,
-//! cached on the definition. Driver execution uses the already compiled body
-//! and never parses the stored text again.
+//! Headers and bodies are compiled separately: the catalog's trigger index
+//! needs headers only, and a body is compiled once, when its trigger first
+//! fires. Running one never parses the stored text again.
 
 use std::sync::Arc;
 
 use trixdb_catalog::ProgramUnitDef;
+use trixdb_compiler_port::procedure::{ProceduralHost, RowImage};
 use trixdb_compiler_port::{
-    CompiledTrigger, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerTiming,
+    CompiledTrigger, PlsqlOutBind, ProceduralRuntime, TriggerCompiler, TriggerHeader, TriggerRun,
 };
-use trixdb_core::{DbError, Fault, FaultContext, Phase};
-use trixdb_dialect_oracle::plsql as oracle;
+use trixdb_core::{DbError, Fault, FaultContext, Phase, Value};
+use trixdb_dialect_oracle::plsql;
 
-/// Opaque profile artifact embedded in a [`CompiledTrigger`]: the header plus
-/// the body block compiled once at creation/lazy load time.
-pub(crate) struct OracleTriggerProgram {
-    pub(crate) compiled: oracle::CompiledTrigger,
+fn prepare_fault(condition: DbError) -> Fault {
+    Fault::new(condition, FaultContext::in_phase(Phase::Prepare))
 }
 
-/// The stateless compiler service used by the composed SQL frontend.
 pub(crate) struct SqlTriggerCompiler;
-
-pub(crate) static SQL_TRIGGER_COMPILER: SqlTriggerCompiler = SqlTriggerCompiler;
 
 impl TriggerCompiler for SqlTriggerCompiler {
     fn compile_header(&self, unit: &ProgramUnitDef) -> Result<TriggerHeader, Fault> {
-        let header = oracle::parse_trigger(&unit.source)
-            .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))?;
-        Ok(port_header(&header))
+        let mut header = plsql::parse_trigger(&unit.source).map_err(prepare_fault)?;
+        for (_, columns) in &mut header.events {
+            for column in columns {
+                *column = column.to_uppercase();
+            }
+        }
+        Ok(header)
     }
 
     fn compile_body(
         &self,
-        unit: &ProgramUnitDef,
-        _header: &TriggerHeader,
+        _unit: &ProgramUnitDef,
+        header: &TriggerHeader,
     ) -> Result<CompiledTrigger, Fault> {
-        let header = oracle::parse_trigger(&unit.source)
-            .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))?;
-        let port = port_header(&header);
-        let compiled = oracle::compile_trigger(&header)
-            .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))?;
         Ok(CompiledTrigger {
-            header: port,
-            program: Arc::new(OracleTriggerProgram { compiled }),
+            header: header.clone(),
+            program: Arc::new(plsql::compile_trigger(header).map_err(prepare_fault)?),
         })
     }
 }
 
-fn port_header(header: &oracle::TriggerHeader) -> TriggerHeader {
-    TriggerHeader {
-        table: header.table.clone(),
-        events: header
-            .events
-            .iter()
-            .map(|(event, columns)| {
-                (
-                    port_event(*event),
-                    columns.iter().map(|c| c.to_uppercase()).collect(),
-                )
-            })
-            .collect(),
-        timing: port_timing(header.timing),
-        for_each_row: header.for_each_row,
-        old_alias: header.old_alias.clone(),
-        new_alias: header.new_alias.clone(),
-        when: header.when.clone(),
-        body: header.body.clone(),
+pub(crate) struct SqlProcedures;
+
+impl ProceduralRuntime for SqlProcedures {
+    fn run_block(
+        &self,
+        host: &mut dyn ProceduralHost,
+        sql: &str,
+        binds: &[Value],
+    ) -> Result<Vec<PlsqlOutBind>, DbError> {
+        plsql::execute_block_with_host(host, sql, binds)
     }
-}
 
-pub(crate) fn compiler() -> &'static dyn TriggerCompiler {
-    &SQL_TRIGGER_COMPILER
-}
-
-pub(crate) fn dialect_compiled(trigger: &CompiledTrigger) -> Option<&oracle::CompiledTrigger> {
-    trigger
-        .program
-        .downcast_ref::<OracleTriggerProgram>()
-        .map(|program| &program.compiled)
-}
-
-pub(crate) fn port_event(event: oracle::TriggerEvent) -> TriggerEvent {
-    match event {
-        oracle::TriggerEvent::Insert => TriggerEvent::Insert,
-        oracle::TriggerEvent::Update => TriggerEvent::Update,
-        oracle::TriggerEvent::Delete => TriggerEvent::Delete,
+    fn run_trigger(
+        &self,
+        host: &mut dyn ProceduralHost,
+        run: TriggerRun<'_>,
+    ) -> Result<Option<RowImage>, DbError> {
+        let compiled = run
+            .trigger
+            .program
+            .downcast_ref::<plsql::CompiledTrigger>()
+            .ok_or_else(|| DbError::Internal("trigger program is not a PL/SQL body".into()))?;
+        let definition = format!("{}.{}", run.owner, run.name);
+        plsql::run_compiled_trigger(
+            host,
+            compiled,
+            run.event,
+            run.old,
+            run.new,
+            (&definition, run.source),
+        )
+        .map_err(|error| plsql::with_definition_cause(error, run.owner, run.name))
     }
-}
-
-pub(crate) fn dialect_event(event: TriggerEvent) -> oracle::TriggerEvent {
-    match event {
-        TriggerEvent::Insert => oracle::TriggerEvent::Insert,
-        TriggerEvent::Update => oracle::TriggerEvent::Update,
-        TriggerEvent::Delete => oracle::TriggerEvent::Delete,
-    }
-}
-
-pub(crate) fn port_timing(timing: oracle::TriggerTiming) -> TriggerTiming {
-    match timing {
-        oracle::TriggerTiming::Before => TriggerTiming::Before,
-        oracle::TriggerTiming::After => TriggerTiming::After,
-        oracle::TriggerTiming::InsteadOf => TriggerTiming::InsteadOf,
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn compile_trigger_header(unit: &ProgramUnitDef) -> Result<TriggerHeader, DbError> {
-    SQL_TRIGGER_COMPILER
-        .compile_header(unit)
-        .map_err(|fault| fault.condition)
 }

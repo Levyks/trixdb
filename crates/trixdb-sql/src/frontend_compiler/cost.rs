@@ -3,7 +3,7 @@
 
 use super::ReadContext;
 use super::compiled::{Node, ScanNode};
-use super::program::Frame;
+use trixdb_compiler_port::Frame;
 use crate::catalog::TableDef;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::expr::{ExprKind, ExprRef};

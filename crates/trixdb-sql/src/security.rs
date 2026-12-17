@@ -1,614 +1,415 @@
-//! Persisted principals (users and roles), grants and authorization.
+//! What a statement needs the privilege to do.
 //!
-//! A user is a namespace with a principal record; its id is the namespace id,
-//! so creating one user never renumbers another. Roles take ids from the same
-//! counter. A session opened with [`crate::Engine::session`] is the embedded
-//! owner of the database and is not restricted; one opened with
-//! [`crate::Engine::login`] as a created user is checked here before every
-//! statement.
+//! This is the half of authorization that reads syntax: it resolves the names a
+//! statement uses on a catalog cut and lists one requirement per use. The
+//! engine decides each of them against the grants current on that cut.
 
-use std::collections::BTreeSet;
-use std::ops::ControlFlow;
-
-use sqlparser::ast::{Expr, ObjectName, ObjectType, Statement, visit_expressions, visit_relations};
-use trixdb_core::DbError;
-
-use crate::catalog::CatalogState;
-use crate::config::CreationContext;
-use crate::parser::normalize_ident;
-use trixdb_catalog::ObjectRef;
-pub use trixdb_catalog::{
-    Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, META_GRANT, META_PRINCIPAL, ObjectClass,
-    PUBLIC_ID, Principal, PrincipalKind, Privilege, RESOURCE_ID, SYS_ID, SYSTEM_PRIVILEGES,
-    builtin_role_id, decode_grant_key, decode_grant_value, decode_principal, encode_grant_value,
-    encode_principal, grant_key, principal_key,
+use sqlparser::ast::{
+    CreateTableLikeKind, FromTable, MergeAction, ObjectName, ObjectType, Statement, TableFactor,
+    TableObject, Visit,
 };
+use trixdb_catalog::{CatalogState, ProgramUnitKind, ViewDef};
+use trixdb_compiler_port::{AccessPlan, AccessRequirement, ViewAccess};
+use trixdb_core::DbError;
+use trixdb_dialect_oracle::ddl::OracleDdlCommand;
 
+pub use trixdb_catalog::{
+    Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, ObjectClass, PUBLIC_ID, Principal,
+    PrincipalKind, Privilege, RESOURCE_ID, SYS_ID, SYSTEM_PRIVILEGES,
+};
 pub use trixdb_engine::access::{Access, CatalogPrivileges, Subject};
-pub use trixdb_engine::access::{purge_execute_grants, purge_object_grants};
 
-/// Check an object privilege including the view-owner delegation rule, which
-/// compiles the view definition through the SQL frontend.
-pub(crate) trait AccessRequire {
-    fn require(&self, object: &ObjectRef, action: Action) -> Result<(), DbError>;
+use crate::dialect::{BindConfig, creation_binding};
+use crate::names;
+use crate::parser::{ParsedStatement, StatementExtension};
+
+struct Plan<'a> {
+    catalog: &'a CatalogState,
+    config: &'a dyn BindConfig,
+    requirements: AccessPlan,
+    /// The statement may go on when an object is invisible to the user.
+    allow_invisible: bool,
 }
 
-impl AccessRequire for Access<'_> {
-    fn require(&self, object: &ObjectRef, action: Action) -> Result<(), DbError> {
-        self.require_without_view_owner(object, action)?;
-        if object.class == ObjectClass::View && object.owner != self.user() {
-            require_view_owner(self.catalog(), self.user(), object, 0)?;
-        }
-        Ok(())
-    }
-}
-
-/// A view runs with its owner's rights. An owner that is a created user must
-/// still be able to pass those rights on: `SELECT` on every base object, plus
-/// `EXECUTE` on every stored function the view calls. A write through a view
-/// needs nothing more of the owner: the view is written only through
-/// `INSTEAD OF` triggers, and the trigger's owner performs the base writes.
-fn require_view_owner(
-    catalog: &CatalogState,
-    _user: &str,
-    view: &ObjectRef,
-    depth: usize,
-) -> Result<(), DbError> {
-    let denied =
-        || DbError::InsufficientPrivileges(format!("view {}.{}", view.owner, view.name));
-    let Some(owner) = Access::of(catalog, &view.owner) else {
-        return Ok(());
-    };
-    let Some(definition) = catalog.view(&view.owner, &view.name) else {
-        return Err(denied());
-    };
-    if depth > 32 {
-        return Err(denied());
-    }
-    let parsed =
-        crate::parser::parse_statement(&definition.query_sql, definition.creation.dialect)?;
-    for (schema, name) in relations(&parsed.statement, &definition.creation) {
-        let Some(base) = catalog.relation_ref(&schema, &name) else {
-            continue;
-        };
-        if !owner.may_grant(&base, Action::Select) {
-            return Err(denied());
-        }
-        if base.class == ObjectClass::View && base.owner != view.owner {
-            require_view_owner(catalog, owner.user(), &base, depth + 1)?;
-        }
-    }
-    for (unit_owner, unit) in trixdb_dialect_oracle::routine::called_units(
-        &parsed.statement,
-        catalog,
-        definition.creation.dialect,
-        &definition.creation.schema,
-        None,
-    ) {
-        if !owner.may_execute(&unit_owner, &unit) {
-            return Err(denied());
-        }
-    }
-    Ok(())
-}
-
-fn qualified(name: &ObjectName, context: &CreationContext) -> (String, String) {
-    let mut parts = name
-        .0
-        .iter()
-        .filter_map(|part| part.as_ident())
-        .map(|ident| normalize_ident(ident, context.dialect));
-    let first = parts.next().unwrap_or_default();
-    match parts.next() {
-        Some(second) => (first, second),
-        None => (context.schema.clone(), first),
-    }
-}
-
-/// Every relation a statement names, excluding its own `WITH` names.
-fn relations(statement: &Statement, context: &CreationContext) -> Vec<(String, String)> {
-    let mut local = BTreeSet::new();
-    let _ = sqlparser::ast::visit_statements(statement, |inner| {
-        if let Statement::Query(query) = inner
-            && let Some(with) = &query.with
-        {
-            for cte in &with.cte_tables {
-                local.insert(normalize_ident(&cte.alias.name, context.dialect));
-            }
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    let mut found = Vec::new();
-    let _ = visit_relations(statement, |name| {
-        let (schema, object) = qualified(name, context);
-        if !(name.0.len() == 1 && local.contains(&object)) {
-            found.push((schema, object));
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    found
-}
-
-fn sequences(statement: &Statement, context: &CreationContext) -> Vec<(String, String)> {
-    let mut found = Vec::new();
-    let _ = visit_expressions(statement, |expr| {
-        if let Expr::CompoundIdentifier(parts) = expr
-            && let [prefix @ .., last] = parts.as_slice()
-            && (last.value.eq_ignore_ascii_case("nextval")
-                || last.value.eq_ignore_ascii_case("currval"))
-        {
-            let names: Vec<String> = prefix
-                .iter()
-                .map(|ident| normalize_ident(ident, context.dialect))
-                .collect();
-            match names.as_slice() {
-                [name] => found.push((context.schema.clone(), name.clone())),
-                [schema, name] => found.push((schema.clone(), name.clone())),
-                _ => {}
-            }
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    found
-}
-
-/// Refuse `statement` unless `user` may run it with `context.schema` as the
-/// current schema. Statement kinds not listed here are refused.
-pub(crate) fn authorize(
-    catalog: &CatalogState,
-    who: Subject<'_>,
-    statement: &Statement,
-    context: &CreationContext,
-) -> Result<(), DbError> {
-    let user = who.name;
-    let access = Access::of_subject(catalog, who).ok_or_else(|| {
-        DbError::Identity(trixdb_core::IdentityFault::PrincipalGone {
-            user: user.to_string(),
-        })
-    })?;
-    // Sources need SELECT; `target`, named once among them, needs `action`.
-    let data = |target: Option<(&ObjectName, Action)>| -> Result<(), DbError> {
-        let resolve =
-            |(schema, name): (String, String)| catalog.resolve_object_name(&schema, &name);
-        let mut named: Vec<(String, String)> = relations(statement, context)
-            .into_iter()
-            .map(resolve)
-            .collect();
-        if let Some((name, action)) = target {
-            let target = resolve(qualified(name, context));
-            if let Some(at) = named.iter().position(|found| *found == target) {
-                named.remove(at);
-            }
-            if let Some(object) = catalog.relation_ref(&target.0, &target.1) {
-                access.require(&object, action)?;
-            }
-        }
-        for (schema, name) in named {
-            if let Some(object) = catalog.relation_ref(&schema, &name) {
-                access.require(&object, Action::Select)?;
-            }
-        }
-        for (schema, name) in sequences(statement, context).into_iter().map(resolve) {
-            if let Some(object) = catalog.sequence_ref(&schema, &name) {
-                access.require(&object, Action::Select)?;
-            }
-        }
-        Ok(())
-    };
-    let system = |privilege: &str| {
-        if access.has_system(privilege) {
-            Ok(())
-        } else {
-            Err(DbError::InsufficientPrivileges(privilege.to_string()))
-        }
-    };
-    let create = |name: &ObjectName, own: &str, any: &str| {
-        if qualified(name, context).0 == user && access.has_system(own) {
-            Ok(())
-        } else {
-            system(any)
-        }
-    };
-    let own_or = |name: &ObjectName, any: &str| {
-        if qualified(name, context).0 == user {
-            Ok(())
-        } else {
-            system(any)
-        }
-    };
-    // Reading the rows a write returns is reading: `RETURNING` needs `SELECT`
-    // on the target besides the write privilege. Oracle's DML documentation
-    // states that READ or SELECT is needed for the returning clause; a live
-    // reference run has not yet confirmed the error it raises.
-    let returning_needs_select = |returning: bool, name: &ObjectName| -> Result<(), DbError> {
-        if !returning {
-            return Ok(());
-        }
-        let (schema, table) = {
-            let (schema, table) = qualified(name, context);
-            catalog.resolve_object_name(&schema, &table)
-        };
-        match catalog.relation_ref(&schema, &table) {
-            Some(object) => access.require(&object, Action::Select),
-            None => Ok(()),
-        }
-    };
-    let relation_target = |factor: &sqlparser::ast::TableFactor| match factor {
-        sqlparser::ast::TableFactor::Table { name, .. } => Ok(name.clone()),
-        _ => Err(DbError::InsufficientPrivileges("this DML target".into())),
-    };
-    match statement {
-        Statement::Query(_) => data(None),
-        Statement::Insert(insert) => match &insert.table {
-            sqlparser::ast::TableObject::TableName(name) => {
-                if insert.replace_into {
-                    data(Some((name, Action::Delete)))?;
-                }
-                if insert.on.is_some() {
-                    data(Some((name, Action::Update)))?;
-                }
-                data(Some((name, Action::Insert)))?;
-                returning_needs_select(insert.returning.is_some(), name)
-            }
-            _ => Err(DbError::InsufficientPrivileges("this DML target".into())),
-        },
-        Statement::Update(update) => {
-            let name = relation_target(&update.table.relation)?;
-            data(Some((&name, Action::Update)))?;
-            returning_needs_select(update.returning.is_some(), &name)
-        }
-        Statement::Delete(delete) => {
-            let tables = match &delete.from {
-                sqlparser::ast::FromTable::WithFromKeyword(tables)
-                | sqlparser::ast::FromTable::WithoutKeyword(tables) => tables,
-            };
-            let name = relation_target(
-                &tables
-                    .first()
-                    .ok_or_else(|| DbError::InsufficientPrivileges("this DML target".into()))?
-                    .relation,
-            )?;
-            data(Some((&name, Action::Delete)))?;
-            returning_needs_select(delete.returning.is_some(), &name)
-        }
-        Statement::Explain { statement, .. } => authorize(catalog, who, statement, context),
-        Statement::Merge(merge) => {
-            let (schema, name) = qualified(&relation_target(&merge.table)?, context);
-            let (schema, name) = catalog.resolve_object_name(&schema, &name);
-            if let Some(object) = catalog.relation_ref(&schema, &name) {
-                if merge.output.is_some() {
-                    access.require(&object, Action::Select)?;
-                }
-                for clause in &merge.clauses {
-                    access.require(
-                        &object,
-                        match clause.action {
-                            sqlparser::ast::MergeAction::Insert(_) => Action::Insert,
-                            sqlparser::ast::MergeAction::Update(_) => Action::Update,
-                            sqlparser::ast::MergeAction::Delete { .. } => Action::Delete,
-                        },
-                    )?;
-                }
-            }
-            data(None)
-        }
-        Statement::CreateTable(table) => {
-            create(&table.name, "CREATE TABLE", "CREATE ANY TABLE")?;
-            if let Some(like) = &table.like {
-                let source = match like {
-                    sqlparser::ast::CreateTableLikeKind::Plain(like)
-                    | sqlparser::ast::CreateTableLikeKind::Parenthesized(like) => &like.name,
-                };
-                let (schema, name) = qualified(source, context);
-                let (schema, name) = catalog.resolve_object_name(&schema, &name);
-                if let Some(object) = catalog.relation_ref(&schema, &name) {
-                    access.require(&object, Action::Select)?;
-                }
-            }
-            data(Some((&table.name, Action::Insert))).or_else(|error| match error {
-                // The table being created is not in the catalog yet.
-                DbError::TableNotFound(_) if table.query.is_none() => Ok(()),
-                other => Err(other),
-            })
-        }
-        Statement::CreateView(view) => {
-            create(&view.name, "CREATE VIEW", "CREATE ANY VIEW")?;
-            for (schema, name) in relations(&Statement::Query(view.query.clone()), context) {
-                let (schema, name) = catalog.resolve_object_name(&schema, &name);
-                if let Some(object) = catalog.relation_ref(&schema, &name) {
-                    access.require(&object, Action::Select)?;
-                }
-            }
-            Ok(())
-        }
-        Statement::CreateIndex(index) => own_or(&index.table_name, "CREATE ANY INDEX"),
-        Statement::CreateSequence { name, .. } => {
-            create(name, "CREATE SEQUENCE", "CREATE ANY SEQUENCE")
-        }
-        Statement::Drop {
-            object_type, names, ..
-        } => {
-            let any = match object_type {
-                ObjectType::Table => "DROP ANY TABLE",
-                ObjectType::View => "DROP ANY VIEW",
-                ObjectType::Index => "DROP ANY INDEX",
-                ObjectType::Sequence => "DROP ANY SEQUENCE",
-                other => return Err(DbError::InsufficientPrivileges(format!("DROP {other}"))),
-            };
-            names.iter().try_for_each(|name| own_or(name, any))
-        }
-        Statement::AlterTable(alter) => own_or(&alter.name, "ALTER ANY TABLE"),
-        Statement::RenameTable(renames) => {
-            for rename in renames {
-                own_or(&rename.old_name, "ALTER ANY TABLE")?;
-                create(&rename.new_name, "CREATE TABLE", "CREATE ANY TABLE")?;
-            }
-            Ok(())
-        }
-        Statement::Truncate(truncate) => truncate
-            .table_names
-            .iter()
-            .try_for_each(|table| own_or(&table.name, "DROP ANY TABLE")),
-        Statement::Analyze(analyze) => match &analyze.table_name {
-            // Same rule and same refusal as DBMS_STATS.GATHER_TABLE_STATS.
-            Some(name) => {
-                let (schema, table) = qualified(name, context);
-                if schema == user || access.has_system("ANALYZE ANY") {
-                    Ok(())
-                } else {
-                    Err(crate::rights::statistics_denied(&schema, &table))
-                }
-            }
-            None => system("ANALYZE ANY"),
-        },
-        Statement::ShowTables { .. } => Ok(()),
-        // `DESCRIBE` and `SHOW COLUMNS` reveal an object's columns, `SHOW
-        // CREATE` its definition: any privilege on it for the first, `SELECT`
-        // for the second. An object the user cannot see does not exist for them.
-        Statement::ShowColumns { show_options, .. } => {
-            match show_options
-                .show_in
-                .as_ref()
-                .and_then(|show| show.parent_name.as_ref())
-            {
-                Some(name) => {
-                    let (schema, table) = qualified(name, context);
-                    let (schema, table) = catalog.resolve_object_name(&schema, &table);
-                    match catalog.relation_ref(&schema, &table) {
-                        Some(object) if access.sees(&object) => Ok(()),
-                        _ => Err(DbError::TableNotFound(format!("{schema}.{table}"))),
-                    }
-                }
-                None => Ok(()),
-            }
-        }
-        Statement::ShowCreate { obj_name, .. } => {
-            let (schema, table) = qualified(obj_name, context);
-            let (schema, table) = catalog.resolve_object_name(&schema, &table);
-            match catalog.relation_ref(&schema, &table) {
-                Some(object) => access.require(&object, Action::Select),
-                None => Err(DbError::TableNotFound(format!("{schema}.{table}"))),
-            }
-        }
-        other => Err(DbError::InsufficientPrivileges(
-            crate::session::statement_kind_name(other).to_string(),
-        )),
-    }
-}
-
-/// Resolve the relation, sequence and routine access targets a statement
-/// names on `catalog` under `context`. This is the parser-aware half of
-/// authorization; the engine checks these resolved targets against current
-/// grants on the pinned catalog cut.
+/// The requirements of `parsed`, in the order they are reported.
 pub(crate) fn access_plan(
     catalog: &CatalogState,
-    statement: &Statement,
-    context: &CreationContext,
-) -> trixdb_compiler_port::AccessPlan {
-    let mut plan = trixdb_compiler_port::AccessPlan::default();
-    for (schema, name) in relations(statement, context) {
-        if let Some(target) = resolved_relation_target(
-            catalog,
-            &schema,
-            &name,
-            trixdb_compiler_port::AccessAction::Select,
-        ) && !plan
-            .relations
-            .iter()
-            .any(|seen| seen.schema == target.schema && seen.name == target.name)
-        {
-            plan.relations.push(target);
-        }
-    }
-    for (schema, name) in sequences(statement, context) {
-        let (schema, name) = catalog.resolve_object_name(&schema, &name);
-        if catalog.sequence(&schema, &name).is_some() {
-            plan.sequences.push(trixdb_compiler_port::AccessTarget {
-                schema,
-                name,
-                action: trixdb_compiler_port::AccessAction::Select,
-            });
-        }
-    }
-    for (owner, unit) in trixdb_dialect_oracle::routine::called_units(
-        statement,
+    parsed: &ParsedStatement,
+    config: &dyn BindConfig,
+) -> Result<AccessPlan, DbError> {
+    let mut plan = Plan {
         catalog,
-        context.dialect,
-        &context.schema,
-        None,
-    ) {
-        plan.units.push(trixdb_compiler_port::AccessTarget {
-            schema: owner,
-            name: unit,
-            action: trixdb_compiler_port::AccessAction::Execute,
-        });
+        config,
+        requirements: AccessPlan::default(),
+        allow_invisible: false,
+    };
+    match parsed.extension.as_deref() {
+        Some(StatementExtension::Ddl(command)) => plan.oracle_command(command)?,
+        Some(StatementExtension::InsertAll(insert)) => {
+            let (targets, sources) = trixdb_dialect_oracle::insert_all::objects(insert);
+            for target in &targets {
+                plan.relation(target, Action::Insert)?;
+            }
+            for source in &sources {
+                plan.relation(source, Action::Select)?;
+            }
+        }
+        None => plan.statement(&parsed.statement)?,
     }
-    plan
+    Ok(plan.requirements)
 }
 
-fn resolved_relation_target(
+/// The base objects the stored query of `view` reads and calls.
+pub(crate) fn view_access(catalog: &CatalogState, view: &ViewDef) -> Result<ViewAccess, DbError> {
+    let parsed = crate::parser::view_statement(catalog, view)?;
+    let config = creation_binding(&view.creation);
+    Ok(ViewAccess {
+        relations: names::relations(&parsed.statement, &config)
+            .iter()
+            .map(|name| names::object(name, &config))
+            .collect::<Result<_, _>>()?,
+        units: called_units(&parsed.statement, catalog, &config),
+    })
+}
+
+fn called_units<V: Visit>(
+    tree: &V,
     catalog: &CatalogState,
-    schema: &str,
-    name: &str,
-    action: trixdb_compiler_port::AccessAction,
-) -> Option<trixdb_compiler_port::AccessTarget> {
-    let (schema, name) = catalog.resolve_object_name(schema, name);
-    (catalog.relation_ref(&schema, &name).is_some()).then_some(
-        trixdb_compiler_port::AccessTarget {
-            schema,
-            name,
-            action,
-        },
+    config: &dyn BindConfig,
+) -> Vec<(String, String)> {
+    trixdb_dialect_oracle::routine::called_units(
+        tree,
+        catalog,
+        config.dialect(),
+        config.schema(),
+        config.routine_package(),
     )
 }
 
-/// [`authorize`] for the statements sqlparser cannot represent.
-pub(crate) fn authorize_extension(
-    catalog: &CatalogState,
-    who: Subject<'_>,
-    extension: &crate::parser::StatementExtension,
-    sql: &str,
-    context: &CreationContext,
-) -> Result<(), DbError> {
-    use crate::parser::StatementExtension;
-    use trixdb_dialect_oracle::ddl::OracleDdlCommand;
-    let user = who.name;
-    let access = Access::of_subject(catalog, who).ok_or_else(|| {
-        DbError::Identity(trixdb_core::IdentityFault::PrincipalGone {
-            user: user.to_string(),
-        })
-    })?;
-    let system = |privilege: &str| {
-        if access.has_system(privilege) {
-            Ok(())
-        } else {
-            Err(DbError::InsufficientPrivileges(privilege.to_string()))
+impl Plan<'_> {
+    fn require(&mut self, requirement: AccessRequirement) {
+        self.requirements.require(requirement);
+    }
+
+    fn schema_of(&self, name: &ObjectName) -> Result<String, DbError> {
+        names::object(name, self.config).map(|(schema, _)| schema)
+    }
+
+    fn relation(&mut self, name: &ObjectName, action: Action) -> Result<(), DbError> {
+        let target = names::resolved(name, self.config, self.catalog)?;
+        self.relation_at(target, action);
+        Ok(())
+    }
+
+    fn relation_at(&mut self, (schema, name): (String, String), action: Action) {
+        self.require(AccessRequirement::Relation {
+            schema,
+            name,
+            action,
+            allow_invisible: self.allow_invisible,
+        });
+    }
+
+    /// Everything `tree` reads needs `SELECT`; `target`, named once among it,
+    /// needs `action` instead. Functions it calls need `EXECUTE`.
+    fn data<V: Visit>(
+        &mut self,
+        tree: &V,
+        target: Option<(&ObjectName, Action)>,
+    ) -> Result<(), DbError> {
+        let mut named = names::relations(tree, self.config)
+            .iter()
+            .map(|name| names::resolved(name, self.config, self.catalog))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some((name, action)) = target {
+            let target = names::resolved(name, self.config, self.catalog)?;
+            if let Some(at) = named.iter().position(|found| *found == target) {
+                named.remove(at);
+            }
+            self.relation_at(target, action);
         }
-    };
-    let own_or = |name: &ObjectName, any: &str| {
-        if qualified(name, context).0 == user {
-            Ok(())
-        } else {
-            system(any)
+        for source in named {
+            self.relation_at(source, Action::Select);
         }
-    };
-    match extension {
-        StatementExtension::Ddl(command) => match command {
-            OracleDdlCommand::CommentOnTable { target, .. } => own_or(target, "COMMENT ANY TABLE"),
+        for (schema, name) in names::sequences(tree, self.config) {
+            let (schema, name) = self.catalog.resolve_object_name(&schema, &name);
+            self.require(AccessRequirement::Sequence { schema, name });
+        }
+        for (owner, unit) in called_units(tree, self.catalog, self.config) {
+            self.require(AccessRequirement::Execute { owner, unit });
+        }
+        Ok(())
+    }
+
+    /// A write to `target`. Reading the rows it returns is reading: `RETURNING`
+    /// needs `SELECT` on the target besides the write privilege. Oracle's DML
+    /// documentation states that READ or SELECT is needed for the returning
+    /// clause; a live reference run has not yet confirmed the error it raises.
+    fn write(
+        &mut self,
+        statement: &Statement,
+        target: &ObjectName,
+        action: Action,
+        returning: bool,
+    ) -> Result<(), DbError> {
+        self.data(statement, Some((target, action)))?;
+        if returning {
+            self.relation(target, Action::Select)?;
+        }
+        Ok(())
+    }
+
+    fn create(
+        &mut self,
+        name: &ObjectName,
+        own: &'static str,
+        any: &'static str,
+    ) -> Result<(), DbError> {
+        let schema = self.schema_of(name)?;
+        self.require(AccessRequirement::Create { schema, own, any });
+        Ok(())
+    }
+
+    fn own_or(&mut self, name: &ObjectName, any: &'static str) -> Result<(), DbError> {
+        let schema = self.schema_of(name)?;
+        self.require(AccessRequirement::Owner { schema, any });
+        Ok(())
+    }
+
+    /// A form no created user may run.
+    fn refuse(&mut self, what: impl Into<String>) {
+        self.require(AccessRequirement::Refused(what.into()));
+    }
+
+    fn write_target<'s>(&mut self, factor: Option<&'s TableFactor>) -> Option<&'s ObjectName> {
+        match factor {
+            Some(TableFactor::Table { name, .. }) => Some(name),
+            _ => {
+                self.refuse("this DML target");
+                None
+            }
+        }
+    }
+
+    fn statement(&mut self, statement: &Statement) -> Result<(), DbError> {
+        match statement {
+            Statement::Query(_) => self.data(statement, None)?,
+            Statement::Insert(insert) => {
+                let TableObject::TableName(name) = &insert.table else {
+                    self.refuse("this DML target");
+                    return Ok(());
+                };
+                if insert.replace_into {
+                    self.data(statement, Some((name, Action::Delete)))?;
+                }
+                if insert.on.is_some() {
+                    self.data(statement, Some((name, Action::Update)))?;
+                }
+                self.write(statement, name, Action::Insert, insert.returning.is_some())?;
+            }
+            Statement::Update(update) => {
+                if let Some(name) = self.write_target(Some(&update.table.relation)) {
+                    self.write(statement, name, Action::Update, update.returning.is_some())?;
+                }
+            }
+            Statement::Delete(delete) => {
+                let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) =
+                    &delete.from;
+                if let Some(name) = self.write_target(tables.first().map(|table| &table.relation))
+                {
+                    self.write(statement, name, Action::Delete, delete.returning.is_some())?;
+                }
+            }
+            Statement::Merge(merge) => {
+                let Some(name) = self.write_target(Some(&merge.table)) else {
+                    return Ok(());
+                };
+                let target = names::resolved(name, self.config, self.catalog)?;
+                if merge.output.is_some() {
+                    self.relation_at(target.clone(), Action::Select);
+                }
+                for clause in &merge.clauses {
+                    self.relation_at(
+                        target.clone(),
+                        match clause.action {
+                            MergeAction::Insert(_) => Action::Insert,
+                            MergeAction::Update(_) => Action::Update,
+                            MergeAction::Delete { .. } => Action::Delete,
+                        },
+                    );
+                }
+                self.data(statement, None)?;
+            }
+            Statement::Explain { statement, .. } => self.statement(statement)?,
+            Statement::CreateTable(table) => {
+                self.create(&table.name, "CREATE TABLE", "CREATE ANY TABLE")?;
+                if let Some(
+                    CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like),
+                ) = &table.like
+                {
+                    self.relation(&like.name, Action::Select)?;
+                }
+                // The table being created is not in the catalog yet.
+                self.allow_invisible = table.query.is_none();
+                self.data(statement, Some((&table.name, Action::Insert)))?;
+            }
+            Statement::CreateView(view) => {
+                self.create(&view.name, "CREATE VIEW", "CREATE ANY VIEW")?;
+                for name in names::relations(&*view.query, self.config) {
+                    self.relation(&name, Action::Select)?;
+                }
+            }
+            Statement::CreateIndex(index) => self.own_or(&index.table_name, "CREATE ANY INDEX")?,
+            Statement::CreateSequence { name, .. } => {
+                self.create(name, "CREATE SEQUENCE", "CREATE ANY SEQUENCE")?;
+            }
+            Statement::Drop {
+                object_type, names, ..
+            } => {
+                let any = match object_type {
+                    ObjectType::Table => "DROP ANY TABLE",
+                    ObjectType::View => "DROP ANY VIEW",
+                    ObjectType::Index => "DROP ANY INDEX",
+                    ObjectType::Sequence => "DROP ANY SEQUENCE",
+                    other => {
+                        self.refuse(format!("DROP {other}"));
+                        return Ok(());
+                    }
+                };
+                for name in names {
+                    self.own_or(name, any)?;
+                }
+            }
+            Statement::AlterTable(alter) => self.own_or(&alter.name, "ALTER ANY TABLE")?,
+            Statement::RenameTable(renames) => {
+                for rename in renames {
+                    self.own_or(&rename.old_name, "ALTER ANY TABLE")?;
+                    self.create(&rename.new_name, "CREATE TABLE", "CREATE ANY TABLE")?;
+                }
+            }
+            Statement::Truncate(truncate) => {
+                for table in &truncate.table_names {
+                    self.own_or(&table.name, "DROP ANY TABLE")?;
+                }
+            }
+            Statement::Analyze(analyze) => match &analyze.table_name {
+                // Same rule and same refusal as DBMS_STATS.GATHER_TABLE_STATS.
+                Some(name) => {
+                    let (schema, name) = names::object(name, self.config)?;
+                    self.require(AccessRequirement::Statistics { schema, name });
+                }
+                None => self.require(AccessRequirement::System("ANALYZE ANY")),
+            },
+            Statement::ShowTables { .. } => {}
+            // `DESCRIBE` and `SHOW COLUMNS` reveal an object's columns, `SHOW
+            // CREATE` its definition: any privilege on it for the first,
+            // `SELECT` for the second.
+            Statement::ShowColumns { show_options, .. } => {
+                if let Some(name) = show_options
+                    .show_in
+                    .as_ref()
+                    .and_then(|show| show.parent_name.as_ref())
+                {
+                    let (schema, name) = names::resolved(name, self.config, self.catalog)?;
+                    self.require(AccessRequirement::Visible { schema, name });
+                }
+            }
+            Statement::ShowCreate { obj_name, .. } => {
+                let (schema, name) = names::resolved(obj_name, self.config, self.catalog)?;
+                self.require(AccessRequirement::Definition { schema, name });
+            }
+            other => self.refuse(crate::statement::family(other)),
+        }
+        Ok(())
+    }
+
+    fn oracle_command(&mut self, command: &OracleDdlCommand) -> Result<(), DbError> {
+        match command {
+            OracleDdlCommand::CommentOnTable { target, .. } => {
+                self.own_or(target, "COMMENT ANY TABLE")?;
+            }
             OracleDdlCommand::CommentOnColumn { target, .. } => {
                 // The last part names the column.
                 let mut table = target.clone();
                 table.0.pop();
-                own_or(&table, "COMMENT ANY TABLE")
+                self.own_or(&table, "COMMENT ANY TABLE")?;
             }
-            OracleDdlCommand::CreateSynonym { public: true, .. } => system("CREATE PUBLIC SYNONYM"),
+            OracleDdlCommand::CreateSynonym { public: true, .. } => {
+                self.require(AccessRequirement::System("CREATE PUBLIC SYNONYM"));
+            }
             OracleDdlCommand::CreateSynonym { name, .. } => {
-                if qualified(name, context).0 == user {
-                    system("CREATE SYNONYM")
-                } else {
-                    system("CREATE ANY SYNONYM")
-                }
+                let schema = self.schema_of(name)?;
+                self.require(AccessRequirement::CreateOwn {
+                    schema,
+                    own: "CREATE SYNONYM",
+                    any: "CREATE ANY SYNONYM",
+                });
             }
-            OracleDdlCommand::DropSynonym { public: true, .. } => system("DROP PUBLIC SYNONYM"),
-            OracleDdlCommand::DropSynonym { name, .. } => own_or(name, "DROP ANY SYNONYM"),
-            OracleDdlCommand::AlterSequence { name, .. } => own_or(name, "ALTER ANY SEQUENCE"),
+            OracleDdlCommand::DropSynonym { public: true, .. } => {
+                self.require(AccessRequirement::System("DROP PUBLIC SYNONYM"));
+            }
+            OracleDdlCommand::DropSynonym { name, .. } => {
+                self.own_or(name, "DROP ANY SYNONYM")?;
+            }
+            OracleDdlCommand::AlterSequence { name, .. } => {
+                self.own_or(name, "ALTER ANY SEQUENCE")?;
+            }
             OracleDdlCommand::CreateProgramUnit {
                 kind, name, source, ..
             } => {
-                let (own, any, _) = program_unit_privileges(*kind);
-                let schema = qualified(name, context).0;
-                // The own-schema privilege covers a unit in the user's own
-                // schema, and a trigger only when its table is there too.
-                let own_schema = schema == user
-                    && (*kind != crate::catalog::ProgramUnitKind::Trigger
-                        || trigger_table_schema(catalog, source, context)? == user);
-                if own_schema {
-                    system(own)
+                let (own, any, _) = unit_privileges(*kind);
+                let schema = self.schema_of(name)?;
+                let table_schema = if *kind == ProgramUnitKind::Trigger {
+                    let header = trixdb_dialect_oracle::plsql::parse_trigger(source)?;
+                    let (schema, table) = header
+                        .target(self.config.schema())
+                        .ok_or_else(|| DbError::Syntax("invalid trigger table name".into()))?;
+                    Some(self.catalog.resolve_object_name(&schema, &table).0)
                 } else {
-                    system(any)?;
-                    // A unit runs with the rights of its owner's principal. A
-                    // schema without one is the unrestricted embedded owner:
-                    // a restricted creator may not hand it code to run.
-                    match catalog.principal(&schema) {
-                        Some(principal) if principal.kind == PrincipalKind::User => Ok(()),
-                        _ => Err(DbError::UnknownPrincipal(schema.clone())),
-                    }
-                }
+                    None
+                };
+                self.require(AccessRequirement::CreateUnit {
+                    schema,
+                    own,
+                    any,
+                    table_schema,
+                });
             }
             OracleDdlCommand::DropProgramUnit { kind, name } => {
-                own_or(name, program_unit_privileges(*kind).2)
+                self.own_or(name, unit_privileges(*kind).2)?;
             }
-            OracleDdlCommand::AlterTable(alter) => own_or(&alter.table_name, "ALTER ANY TABLE"),
+            OracleDdlCommand::AlterTable(alter) => {
+                self.own_or(&alter.table_name, "ALTER ANY TABLE")?;
+            }
             OracleDdlCommand::LockTable { tables, .. } => {
                 for table in tables {
-                    own_or(table, "LOCK ANY TABLE")?;
-                }
-                Ok(())
-            }
-        },
-        StatementExtension::InsertAll => {
-            let (targets, sources) = trixdb_dialect_oracle::insert_all::objects(sql)?;
-            let uses = targets
-                .iter()
-                .map(|name| (name, Action::Insert))
-                .chain(sources.iter().map(|name| (name, Action::Select)));
-            for (name, action) in uses {
-                let (schema, name) = qualified(name, context);
-                let (schema, name) = catalog.resolve_object_name(&schema, &name);
-                if let Some(object) = catalog.relation_ref(&schema, &name) {
-                    access.require(&object, action)?;
+                    self.own_or(table, "LOCK ANY TABLE")?;
                 }
             }
-            Ok(())
         }
+        Ok(())
     }
-}
-
-/// The schema that owns the table or view a `CREATE TRIGGER` is on, after
-/// synonyms.
-fn trigger_table_schema(
-    catalog: &CatalogState,
-    source: &str,
-    context: &CreationContext,
-) -> Result<String, DbError> {
-    let header = trixdb_dialect_oracle::plsql::parse_trigger(source)?;
-    let (schema, table) = match header.table.as_slice() {
-        [table] => (context.schema.clone(), table.clone()),
-        [schema, table] => (schema.clone(), table.clone()),
-        _ => return Err(DbError::Syntax("invalid trigger table name".into())),
-    };
-    Ok(catalog.resolve_object_name(&schema, &table).0)
 }
 
 /// The system privileges that create a program unit in the user's own schema,
 /// create one anywhere, and drop one anywhere.
-fn program_unit_privileges(
-    kind: crate::catalog::ProgramUnitKind,
-) -> (&'static str, &'static str, &'static str) {
-    use crate::catalog::ProgramUnitKind as Kind;
+fn unit_privileges(kind: ProgramUnitKind) -> (&'static str, &'static str, &'static str) {
     match kind {
-        Kind::Procedure => (
+        ProgramUnitKind::Procedure
+        | ProgramUnitKind::Function
+        | ProgramUnitKind::PackageSpec
+        | ProgramUnitKind::PackageBody => (
             "CREATE PROCEDURE",
             "CREATE ANY PROCEDURE",
             "DROP ANY PROCEDURE",
         ),
-        Kind::Function => (
-            "CREATE PROCEDURE",
-            "CREATE ANY PROCEDURE",
-            "DROP ANY PROCEDURE",
-        ),
-        Kind::PackageSpec | Kind::PackageBody => (
-            "CREATE PROCEDURE",
-            "CREATE ANY PROCEDURE",
-            "DROP ANY PROCEDURE",
-        ),
-        Kind::Trigger => ("CREATE TRIGGER", "CREATE ANY TRIGGER", "DROP ANY TRIGGER"),
+        ProgramUnitKind::Trigger => ("CREATE TRIGGER", "CREATE ANY TRIGGER", "DROP ANY TRIGGER"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use trixdb_catalog::{GrantKey, Privilege, SYS_ID, decode_grant_key, grant_key};
 
     #[test]
     fn an_unknown_privilege_tag_is_a_newer_version_not_corruption() {

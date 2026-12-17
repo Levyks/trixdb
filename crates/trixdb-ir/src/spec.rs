@@ -1,7 +1,70 @@
 //! Join, sort-window, aggregate, analytic and hierarchy descriptors shared by
 //! the planner and the operators.
 
-use trixdb_core::{DataType, Decimal};
+use trixdb_core::{DataType, DbError, Decimal, Value};
+
+/// The count a `LIMIT` names: a non-negative whole number, nothing else.
+pub fn row_count(value: &Value, clause: &str) -> Result<u64, DbError> {
+    let invalid = || DbError::TypeMismatch(format!("{clause} must be a non-negative integer"));
+    match value {
+        Value::Int64(count) => u64::try_from(*count).map_err(|_| invalid()),
+        Value::Decimal(count) if *count >= Decimal::ZERO && count.fract().is_zero() => {
+            count.to_string().parse().map_err(|_| invalid())
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// The count an Oracle `OFFSET` or `FETCH` names: a negative number counts as
+/// zero, a fraction is cut off and a number past every row means all of them.
+/// `None` is `NULL`, with which the clause returns no rows.
+pub fn row_bound(value: &Value, clause: &str) -> Result<Option<u64>, DbError> {
+    let invalid = || DbError::TypeMismatch(format!("{clause} must be a number"));
+    Ok(Some(match value {
+        Value::Null => return Ok(None),
+        Value::Int64(count) => u64::try_from(*count).unwrap_or(0),
+        Value::Decimal(count) if *count <= Decimal::ZERO => 0,
+        Value::Decimal(count) => count.trunc().to_string().parse().unwrap_or(u64::MAX),
+        // Casting saturates, so neither infinities nor NaN wrap around.
+        Value::Float64(count) => *count as u64,
+        Value::Varchar(text) => {
+            let number: Decimal = text.trim().parse().map_err(|_| invalid())?;
+            return row_bound(&Value::Decimal(number), clause);
+        }
+        _ => return Err(invalid()),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decimal(text: &str) -> Value {
+        Value::Decimal(text.parse().expect("a decimal"))
+    }
+
+    #[test]
+    fn a_limit_is_a_whole_non_negative_number() {
+        assert_eq!(row_count(&Value::Int64(0), "LIMIT").unwrap(), 0);
+        assert_eq!(row_count(&decimal("3.00"), "LIMIT").unwrap(), 3);
+        for refused in [Value::Null, Value::Int64(-1), decimal("1.5"), decimal("99999999999999999999")] {
+            assert!(row_count(&refused, "LIMIT").is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_fetch_clamps_truncates_and_returns_nothing_for_null() {
+        assert_eq!(row_bound(&Value::Null, "FETCH").unwrap(), None);
+        assert_eq!(row_bound(&Value::Int64(-5), "FETCH").unwrap(), Some(0));
+        assert_eq!(row_bound(&decimal("2.9"), "FETCH").unwrap(), Some(2));
+        assert_eq!(
+            row_bound(&decimal("99999999999999999999"), "FETCH").unwrap(),
+            Some(u64::MAX)
+        );
+        assert!(row_bound(&Value::Bool(true), "FETCH").is_err());
+    }
+}
+
 
 /// One analytic function call: what to compute and over which window.
 #[derive(Debug, Clone)]
@@ -173,6 +236,93 @@ pub struct FetchWindow {
     pub offset: u64,
     /// Also keep the rows whose sort keys equal those of the last one.
     pub ties: bool,
+}
+
+/// A row limiting clause as written. Its operands are expressions, because a
+/// parameter has a value only when the query runs.
+#[derive(Debug, Clone)]
+pub struct RowLimit<E> {
+    pub offset: Option<E>,
+    /// `None` keeps every row past the offset.
+    pub count: Option<E>,
+    /// `count` is a percentage of the sorted result.
+    pub percent: bool,
+    /// Also keep the rows whose sort keys equal those of the last one.
+    pub ties: bool,
+    /// Operands follow [`row_bound`] rather than [`row_count`].
+    pub clamped: bool,
+}
+
+/// The rows one execution keeps.
+#[derive(Debug, Clone, Copy)]
+pub struct RowWindow {
+    pub offset: u64,
+    pub count: Option<FetchCount>,
+}
+
+impl RowWindow {
+    /// Rows needed from the start of the input, when their number is known.
+    pub fn reach(&self) -> Option<u64> {
+        match self.count {
+            Some(FetchCount::Rows(count)) => Some(count.saturating_add(self.offset)),
+            _ => None,
+        }
+    }
+}
+
+impl<E> RowLimit<E> {
+    /// Whether the clause can only be applied to the sorted result.
+    pub fn needs_sorted_input(&self) -> bool {
+        self.percent || self.ties
+    }
+
+    /// The window of one execution, whose operand values `eval` supplies.
+    pub fn resolve(
+        &self,
+        mut eval: impl FnMut(&E) -> Result<Value, DbError>,
+    ) -> Result<RowWindow, DbError> {
+        let nothing = RowWindow {
+            offset: 0,
+            count: Some(FetchCount::Rows(0)),
+        };
+        let mut bound = |operand: &E, clause: &str| -> Result<Option<u64>, DbError> {
+            let value = eval(operand)?;
+            if self.clamped {
+                row_bound(&value, clause)
+            } else {
+                row_count(&value, clause).map(Some)
+            }
+        };
+        let offset = match &self.offset {
+            Some(operand) => match bound(operand, "OFFSET")? {
+                Some(offset) => offset,
+                None => return Ok(nothing),
+            },
+            None => 0,
+        };
+        let count = match &self.count {
+            None => None,
+            Some(operand) if self.percent => {
+                let percent = match eval(operand)? {
+                    Value::Null => Decimal::ZERO,
+                    Value::Int64(value) => Decimal::from(value),
+                    Value::Decimal(value) => value,
+                    _ => {
+                        return Err(DbError::TypeMismatch(
+                            "FETCH FIRST percentage must be a number".into(),
+                        ));
+                    }
+                };
+                Some(FetchCount::Percent(
+                    percent.clamp(Decimal::ZERO, Decimal::from(100)),
+                ))
+            }
+            Some(operand) => Some(FetchCount::Rows(
+                bound(operand, if self.clamped { "FETCH" } else { "LIMIT" })?.unwrap_or(0),
+            )),
+        };
+        Ok(RowWindow { offset, count })
+    }
 }
 
 /// The set operation combining two query blocks.

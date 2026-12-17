@@ -21,7 +21,7 @@ use crate::partition::PartitionClause;
 pub enum StatementExtension {
     Ddl(OracleDdlCommand),
     /// Multitable `INSERT ALL` / `INSERT FIRST`, parsed again by its executor.
-    InsertAll,
+    InsertAll(crate::insert_all::MultiTableInsertAst),
 }
 
 /// A parsed Oracle statement.
@@ -160,10 +160,10 @@ pub fn parse(sql: &str) -> Result<OracleStatement, DbError> {
                 class,
             ));
         }
-        if let Some((_, layout)) = crate::insert_all::parse(sql)? {
+        if let Some((insert, layout)) = crate::insert_all::parse(sql)? {
             return Ok(OracleStatement::extended(
                 layout,
-                StatementExtension::InsertAll,
+                StatementExtension::InsertAll(insert),
                 Classification {
                     effects: Effects {
                         reads: true,

@@ -1,0 +1,589 @@
+//! The programs of statements that return rows: queries, `EXPLAIN` and `SHOW`.
+
+use std::sync::{Arc, Mutex};
+
+use sqlparser::ast::{
+    AnalyzeFormat, AnalyzeFormatKind, Expr, Query, SelectItem, SetExpr, Statement as Ast,
+    Value as AstValue,
+};
+use trixdb_compiler_port::{
+    BindLayout, CompileInput, QueryContext, QueryOutput, QueryProgram as QueryPort, SnapshotRead,
+};
+use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_executor::operators::collect;
+use trixdb_ir::controls::{PlanControls, PlanStatsSnapshot};
+use trixdb_storage::FrozenReadView;
+
+use crate::frontend_compiler::direct::{self, DirectOutput, DirectPlan};
+use crate::frontend_compiler::{
+    PartitionScanTrace, QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage,
+    describe_uncompiled, plan_query, plan_query_with_column_usage,
+};
+use crate::parser::ParsedStatement;
+
+/// A query bound and planned once for its catalog cut.
+pub(crate) struct SqlQuery {
+    parsed: Arc<ParsedStatement>,
+    usage: QueryColumnUsage,
+    /// `None` when the shape depends on the values of an execution, which then
+    /// binds the syntax tree again.
+    program: Option<QueryProgram>,
+    /// The point or index walk that runs the statement without operators.
+    direct: Option<Arc<DirectPlan>>,
+    output: Vec<ColumnMeta>,
+    bound_columns: Vec<(usize, usize)>,
+}
+
+fn query_of(parsed: &ParsedStatement) -> Result<&Query, DbError> {
+    match &parsed.statement {
+        Ast::Query(query) => Ok(query),
+        _ => Err(DbError::Internal("a query program without a query".into())),
+    }
+}
+
+impl SqlQuery {
+    pub(crate) fn compile(
+        parsed: Arc<ParsedStatement>,
+        input: &CompileInput<'_>,
+    ) -> Result<Self, DbError> {
+        let query = query_of(&parsed)?;
+        let usage = analyze_query_column_usage(query, input.config.dialect());
+        // A description has no values: a shape that needs them is described
+        // from NULLs.
+        let nulls = vec![Value::Null; input.layout.arity];
+        let probe = input.storage.begin()?;
+        let frozen = Arc::new(FrozenReadView::capture(&probe));
+        let read = ReadContext::of_compile(input, &probe, &frozen, &nulls);
+        let program = QueryProgram::compile(query, &read, &usage)?;
+        let output = match &program {
+            Some(program) => program.describe(&read)?,
+            None => describe_uncompiled(query, &read, &usage)?.0,
+        };
+        let direct = program
+            .as_ref()
+            // A direct plan reads bind values without their declared types.
+            .filter(|_| input.layout.declared.is_empty())
+            .and_then(QueryProgram::direct_select)
+            .map(Arc::new);
+        let bound_columns = bound_columns(query, input.layout);
+        Ok(Self {
+            parsed,
+            usage,
+            program,
+            direct,
+            output,
+            bound_columns,
+        })
+    }
+}
+
+impl QueryPort for SqlQuery {
+    fn output_schema(&self) -> &[ColumnMeta] {
+        &self.output
+    }
+
+    fn open(&self, ctx: &QueryContext<'_>) -> Result<QueryOutput, DbError> {
+        if let Some(direct) = &self.direct
+            && let Some(output) = direct::execute_txn(
+                direct,
+                ctx.txn,
+                ctx.catalog,
+                ctx.config,
+                ctx.binds,
+                ctx.instr.as_ref(),
+                &ctx.cancel,
+            )?
+        {
+            if let Some(instr) = &ctx.instr {
+                instr.stats.count(&instr.stats.simple_selects, 1);
+            }
+            return Ok(output.into());
+        }
+        if let Some(instr) = &ctx.instr {
+            instr.stats.count(&instr.stats.generic_selects, 1);
+            if self.program.is_none() {
+                instr.stats.count(&instr.stats.program_uncacheable, 1);
+            }
+        }
+        let read = ReadContext::of_query(ctx);
+        Ok(QueryOutput::Planned(match &self.program {
+            Some(program) => program.open(&read)?,
+            None => plan_query_with_column_usage(query_of(&self.parsed)?, &read, &self.usage)?,
+        }))
+    }
+
+    fn open_snapshot(&self, read: &SnapshotRead<'_>) -> Result<Option<QueryOutput>, DbError> {
+        let Some(direct) = &self.direct else {
+            return Ok(None);
+        };
+        let output = direct::execute_snapshot(
+            direct,
+            read.snapshot,
+            read.sequence,
+            read.catalog,
+            read.config,
+            read.binds,
+            Some(read.instr),
+            read.cancel,
+        )?;
+        if output.is_some() {
+            read.instr.stats.count(&read.instr.stats.simple_selects, 1);
+        }
+        Ok(output.map(Into::into))
+    }
+
+    fn row_locks(&self) -> Option<Option<u64>> {
+        query_of(&self.parsed)
+            .is_ok_and(|query| !query.locks.is_empty())
+            .then_some(self.parsed.for_update_wait)
+    }
+
+    fn bound_columns(&self) -> &[(usize, usize)] {
+        &self.bound_columns
+    }
+
+    fn retained_bytes(&self) -> usize {
+        // The syntax tree is the statement's; this is the plan built from it.
+        4096 + self.parsed.original_sql.len() * 8
+    }
+}
+
+impl From<DirectOutput> for QueryOutput {
+    fn from(output: DirectOutput) -> Self {
+        match output {
+            DirectOutput::Rows(schema, rows) => Self::Rows { schema, rows },
+            DirectOutput::Stream(exec, schema) => Self::Stream { schema, exec },
+        }
+    }
+}
+
+/// The result columns that are a parameter without a declared type, projected
+/// as it is.
+fn bound_columns(query: &Query, layout: &BindLayout) -> Vec<(usize, usize)> {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (column, item) in select.projection.iter().enumerate() {
+        let mut expr = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+            SelectItem::ExprWithAliases { .. } => continue,
+            // A wildcard takes an unknown number of positions.
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => return Vec::new(),
+        };
+        while let Expr::Nested(inner) = expr {
+            expr = inner;
+        }
+        if let Expr::Value(value) = expr
+            && let AstValue::Placeholder(text) = &value.value
+            && let Some(occurrence) =
+                BindLayout::decode_internal(text).and_then(|id| layout.occurrence(id))
+            && layout.declared_type(occurrence.slot as usize).is_none()
+        {
+            found.push((column, occurrence.slot as usize));
+        }
+    }
+    found
+}
+
+/// The columns of a view being defined by `query`. `path` names the view, so
+/// that a definition reading itself is refused.
+pub(crate) fn view_columns(
+    query: &Query,
+    input: &CompileInput<'_>,
+    path: &[(String, String)],
+) -> Result<Vec<ColumnMeta>, DbError> {
+    let probe = input.storage.begin()?;
+    let frozen = Arc::new(FrozenReadView::capture(&probe));
+    let read = ReadContext {
+        explain_only: true,
+        view_path: path,
+        ..ReadContext::of_compile(input, &probe, &frozen, &[])
+    };
+    let usage = analyze_query_column_usage(query, input.config.dialect());
+    let (columns, allocates) = describe_uncompiled(query, &read, &usage)?;
+    if allocates {
+        return Err(DbError::Unsupported(
+            "sequence references are not supported in view definitions".into(),
+        ));
+    }
+    Ok(columns)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExplainFormat {
+    Text,
+    Json,
+}
+
+/// `EXPLAIN [ANALYZE]` of a query, planned afresh for each run so that its
+/// trace shows the decisions of that run.
+pub(crate) struct Explain {
+    parsed: Arc<ParsedStatement>,
+    analyze: bool,
+    verbose: bool,
+    format: ExplainFormat,
+    output: [ColumnMeta; 1],
+}
+
+impl Explain {
+    pub(crate) fn compile(parsed: Arc<ParsedStatement>) -> Result<Self, DbError> {
+        let Ast::Explain {
+            analyze,
+            verbose,
+            estimate,
+            statement,
+            format,
+            options,
+            ..
+        } = &parsed.statement
+        else {
+            return Err(DbError::Internal("EXPLAIN without its statement".into()));
+        };
+        if *estimate || options.is_some() {
+            return Err(DbError::Unsupported(
+                "EXPLAIN ESTIMATE and utility options are not supported".into(),
+            ));
+        }
+        let format = match format {
+            None => ExplainFormat::Text,
+            Some(AnalyzeFormatKind::Keyword(kind) | AnalyzeFormatKind::Assignment(kind)) => {
+                match kind {
+                    AnalyzeFormat::TEXT | AnalyzeFormat::TRADITIONAL | AnalyzeFormat::TREE => {
+                        ExplainFormat::Text
+                    }
+                    AnalyzeFormat::JSON => ExplainFormat::Json,
+                    other => {
+                        return Err(DbError::Unsupported(format!(
+                            "EXPLAIN format {other} is not supported"
+                        )));
+                    }
+                }
+            }
+        };
+        let Ast::Query(query) = statement.as_ref() else {
+            return Err(DbError::Unsupported(
+                "EXPLAIN currently supports SELECT queries".into(),
+            ));
+        };
+        if *analyze && !query.locks.is_empty() {
+            return Err(DbError::Unsupported(
+                "EXPLAIN ANALYZE does not execute locking reads".into(),
+            ));
+        }
+        Ok(Self {
+            analyze: *analyze,
+            verbose: *verbose,
+            format,
+            output: [ColumnMeta::new(
+                "PLAN_OUTPUT",
+                DataType::Varchar {
+                    max_len: Some(DataType::CLOB_LENGTH),
+                },
+                false,
+            )],
+            parsed,
+        })
+    }
+
+    fn explained(&self) -> Result<(&Ast, &Query), DbError> {
+        if let Ast::Explain { statement, .. } = &self.parsed.statement
+            && let Ast::Query(query) = statement.as_ref()
+        {
+            Ok((statement, query))
+        } else {
+            Err(DbError::Internal("EXPLAIN without its query".into()))
+        }
+    }
+}
+
+struct Report {
+    trace: Vec<PartitionScanTrace>,
+    actual_rows: Option<usize>,
+    elapsed_us: u64,
+    before: PlanStatsSnapshot,
+    after: PlanStatsSnapshot,
+}
+
+impl QueryPort for Explain {
+    fn output_schema(&self) -> &[ColumnMeta] {
+        &self.output
+    }
+
+    fn open(&self, ctx: &QueryContext<'_>) -> Result<QueryOutput, DbError> {
+        let (statement, query) = self.explained()?;
+        let instr = ctx.instr.clone().unwrap_or_else(|| {
+            Arc::new(
+                trixdb_ir::controls::PlanInstrumentation::new()
+                    .with_controls(PlanControls::default()),
+            )
+        });
+        let before = instr.stats.snapshot();
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = std::time::Instant::now();
+        let trace = Mutex::new(Vec::new());
+        let read = ReadContext {
+            partition_trace: Some(&trace),
+            explain_only: !self.analyze,
+            instr: Some(Arc::clone(&instr)),
+            ..ReadContext::of_query(ctx)
+        };
+        // Planning alone validates the statement and records its access paths;
+        // only ANALYZE pulls rows.
+        let planned = plan_query(query, &read)?;
+        let actual_rows = if self.analyze {
+            if planned.deferred.is_some() {
+                return Err(DbError::Unsupported(
+                    "EXPLAIN ANALYZE cannot run sequence-allocating projections".into(),
+                ));
+            }
+            Some(collect(planned.exec)?.1.len())
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        #[cfg(target_arch = "wasm32")]
+        let elapsed_us = 0;
+        let report = Report {
+            trace: trace.into_inner().unwrap_or_else(|error| error.into_inner()),
+            actual_rows,
+            elapsed_us,
+            before,
+            after: instr.stats.snapshot(),
+        };
+        let text = match self.format {
+            ExplainFormat::Text => self.text(statement, &report),
+            ExplainFormat::Json => self.json(statement, &report),
+        };
+        Ok(QueryOutput::Rows {
+            schema: self.output.to_vec(),
+            rows: vec![Row::new(vec![Value::Varchar(text)])],
+        })
+    }
+
+    fn retained_bytes(&self) -> usize {
+        512
+    }
+}
+
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A value an estimate may lack, as `missing` when it does.
+fn or(value: Option<impl ToString>, missing: &str) -> String {
+    value.map_or_else(|| missing.to_string(), |value| value.to_string())
+}
+
+impl Explain {
+    fn text(&self, statement: &Ast, report: &Report) -> String {
+        let mut lines = vec!["TRIXDB QUERY PLAN v1".to_string()];
+        if self.verbose {
+            lines.push(format!("STATEMENT {statement}"));
+        }
+        if report.trace.is_empty() {
+            lines.push("NO PHYSICAL TABLE SCAN".to_string());
+        }
+        for scan in &report.trace {
+            let names = if scan.selected_partition_names.is_empty() {
+                "<none>".to_string()
+            } else {
+                scan.selected_partition_names.join(",")
+            };
+            let estimate = match scan.estimated_rows {
+                Some(rows) => format!(
+                    " estimated_rows={} estimated_bytes={} stats_generation={} sample_seed={} confidence_bps={}",
+                    rows,
+                    scan.estimated_bytes.unwrap_or(0),
+                    or(scan.statistics_generation, "unavailable"),
+                    or(scan.statistics_sample_seed, "unavailable"),
+                    or(scan.statistics_confidence_bps, "unavailable"),
+                ),
+                None => " estimated_rows=unavailable".to_string(),
+            };
+            lines.push(format!(
+                "PARTITION SCAN table={}.{} selected_partitions={} total_partitions={} partitions={}{}",
+                scan.schema,
+                scan.table,
+                scan.selected_partitions,
+                scan.total_partitions,
+                names,
+                estimate
+            ));
+        }
+        lines.push(format!(
+            "ACTUAL rows={} elapsed_us={}",
+            or(report.actual_rows, "not_executed"),
+            report.elapsed_us
+        ));
+        let (before, after) = (&report.before, &report.after);
+        lines.push(format!(
+            "COUNTERS point_scans={} index_scans={} covering_index_scans={} full_scans={} scan_visit_calls={} partitions_pruned={} rows={} fallbacks={}",
+            after.point_scans.saturating_sub(before.point_scans),
+            after.index_scans.saturating_sub(before.index_scans),
+            after
+                .covering_index_scans
+                .saturating_sub(before.covering_index_scans),
+            after.full_scans.saturating_sub(before.full_scans),
+            after.scan_visit_calls.saturating_sub(before.scan_visit_calls),
+            after
+                .partitions_pruned
+                .saturating_sub(before.partitions_pruned),
+            report.actual_rows.unwrap_or(0),
+            after
+                .program_fallbacks
+                .saturating_sub(before.program_fallbacks),
+        ));
+        lines.join("\n")
+    }
+
+    fn json(&self, statement: &Ast, report: &Report) -> String {
+        let scans: Vec<String> = report
+            .trace
+            .iter()
+            .map(|scan| {
+                let names: Vec<String> = scan
+                    .selected_partition_names
+                    .iter()
+                    .map(|name| json_string(name))
+                    .collect();
+                format!(
+                    "{{\"schema\":{},\"table\":{},\"selected_partitions\":{},\"total_partitions\":{},\"partitions\":[{}],\"estimated_rows\":{},\"estimated_bytes\":{},\"stats_generation\":{},\"sample_seed\":{},\"confidence_bps\":{}}}",
+                    json_string(&scan.schema),
+                    json_string(&scan.table),
+                    scan.selected_partitions,
+                    scan.total_partitions,
+                    names.join(","),
+                    or(scan.estimated_rows, "null"),
+                    or(scan.estimated_bytes, "null"),
+                    or(scan.statistics_generation, "null"),
+                    or(scan.statistics_sample_seed, "null"),
+                    or(scan.statistics_confidence_bps, "null")
+                )
+            })
+            .collect();
+        let (before, after) = (&report.before, &report.after);
+        let counters: Vec<String> = [
+            ("point_scans", before.point_scans, after.point_scans),
+            ("index_scans", before.index_scans, after.index_scans),
+            (
+                "covering_index_scans",
+                before.covering_index_scans,
+                after.covering_index_scans,
+            ),
+            ("full_scans", before.full_scans, after.full_scans),
+            (
+                "join_lookup_scans",
+                before.join_lookup_scans,
+                after.join_lookup_scans,
+            ),
+            (
+                "projected_row_decodes",
+                before.projected_row_decodes,
+                after.projected_row_decodes,
+            ),
+            (
+                "full_row_decodes",
+                before.full_row_decodes,
+                after.full_row_decodes,
+            ),
+            (
+                "scan_visit_calls",
+                before.scan_visit_calls,
+                after.scan_visit_calls,
+            ),
+            (
+                "partitions_pruned",
+                before.partitions_pruned,
+                after.partitions_pruned,
+            ),
+            (
+                "program_executions",
+                before.program_executions,
+                after.program_executions,
+            ),
+            (
+                "program_compiles",
+                before.program_compiles,
+                after.program_compiles,
+            ),
+            ("program_opens", before.program_opens, after.program_opens),
+            (
+                "program_fallbacks",
+                before.program_fallbacks,
+                after.program_fallbacks,
+            ),
+            ("plan_lowerings", before.plan_lowerings, after.plan_lowerings),
+        ]
+        .into_iter()
+        .map(|(name, before, after)| format!("\"{name}\":{}", after.saturating_sub(before)))
+        .collect();
+        format!(
+            "{{\"version\":1,\"verbose\":{},\"statement\":{},\"analyze\":{},\"rows_actual\":{},\"elapsed_us\":{},\"partition_scans\":[{}],\"counters\":{{{}}}}}",
+            self.verbose,
+            json_string(&statement.to_string()),
+            self.analyze,
+            or(report.actual_rows, "null"),
+            report.elapsed_us,
+            scans.join(","),
+            counters.join(",")
+        )
+    }
+}
+
+/// `SHOW TABLES`, `SHOW COLUMNS` and `SHOW CREATE`, read from the dictionary
+/// as the running user sees it.
+pub(crate) struct Show {
+    parsed: Arc<ParsedStatement>,
+}
+
+impl Show {
+    pub(crate) fn new(parsed: Arc<ParsedStatement>) -> Self {
+        Self { parsed }
+    }
+}
+
+impl QueryPort for Show {
+    /// The columns depend on the form and are reported with the rows.
+    fn output_schema(&self) -> &[ColumnMeta] {
+        &[]
+    }
+
+    fn open(&self, ctx: &QueryContext<'_>) -> Result<QueryOutput, DbError> {
+        let scan = crate::sysrel::ScanContext {
+            catalog: ctx.catalog,
+            txn: ctx.txn,
+            session: ctx.config,
+            catalog_pin: ctx.catalog_pin.clone(),
+            cancel: ctx.cancel.clone(),
+            rights: crate::rights::concrete_plan_rights(&ctx.rights)?,
+        };
+        let (schema, rows) = crate::sysrel::with_host(&scan, |host| {
+            trixdb_dialect_mysql::dictionary::execute_show(
+                &self.parsed.statement,
+                ctx.catalog,
+                host,
+            )
+        })?;
+        Ok(QueryOutput::Rows { schema, rows })
+    }
+
+    fn retained_bytes(&self) -> usize {
+        256
+    }
+}

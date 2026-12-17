@@ -1,63 +1,48 @@
-//! Parser-free prepared statement handles, validity proofs and statement refs.
+//! Prepared statement handles, their validity and the binds they admit.
 
-use std::ops::Deref;
 use std::sync::Arc;
 
 use trixdb_catalog::CatalogState;
-use trixdb_core::DbError;
-use trixdb_ir::{BindKey, ObjectKind, ObjectVersion, Validity};
-
-use crate::engine::{Engine, EngineInnerToken};
-use crate::cursor::BatchFailure;
-use crate::result::{BindKind, Description, ParameterMeta, ResultColumn, StatementKind};
-
+use trixdb_compiler_port::{BindLabel, Command, Program, Source, Statement, StatementAction};
 pub use trixdb_compiler_port::BindLayout;
+use trixdb_core::domain::{IntervalSpec, ZonePolicy};
+use trixdb_core::{DataType, DbError, Domain, OwnedBind, StaleReason, Value};
+use trixdb_ir::{BindKey, ObjectKind, ObjectVersion};
 
-/// Parser-aware artifacts a compiled prepared handle carries beside its
-/// parser-free identity, validity and metadata. Engine code never inspects
-/// them.
-pub trait PreparedArtifacts: Send + Sync + std::fmt::Debug {
-    /// Plan-specific retained bytes beyond the common handle metadata.
-    fn retained_bytes(&self) -> usize;
-}
+use crate::cursor::QueryCursor;
+use crate::engine::{Engine, EngineInnerToken};
+use crate::execution::{Call, compile_input, is_valid, stale_error};
+use crate::result::{
+    BindKind, BoundParam, ContextFingerprint, Description, Execution, Outcome, ParameterMeta,
+    ResultColumn, StatementKind,
+};
+use crate::session::Session;
 
-/// Shared prepared handle state. `T` is the frontend-owned compiled artifact.
-pub struct PreparedInner<T> {
-    pub sql: String,
-    pub program: Option<Arc<trixdb_compiler_port::Program>>,
-    pub layout: BindLayout,
-    pub engine: Arc<EngineInnerToken>,
-    pub validity: Validity,
-    pub description: Description,
-    pub artifacts: T,
-}
-
-impl<T> Deref for PreparedInner<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        &self.artifacts
-    }
+/// The immutable state clones of one handle share.
+pub struct PreparedInner {
+    pub(crate) statement: Arc<Statement>,
+    pub(crate) program: Arc<Program>,
+    engine: Arc<EngineInnerToken>,
+    description: Description,
 }
 
 /// A prepared statement handle. Cheap to clone; clones share the compiled
-/// artifact. Independent of any text cache eviction.
-pub struct Prepared<T> {
-    pub inner: Arc<PreparedInner<T>>,
+/// program. Independent of any text cache eviction.
+#[derive(Clone)]
+pub struct Prepared {
+    pub(crate) inner: Arc<PreparedInner>,
 }
 
-impl<T> Clone for Prepared<T> {
-    fn clone(&self) -> Self {
+impl Prepared {
+    fn new(engine: &Engine, statement: Arc<Statement>, program: Arc<Program>) -> Self {
+        let description = describe(&statement, &program);
         Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-}
-
-impl<T: PreparedArtifacts> Prepared<T> {
-    pub fn new(inner: PreparedInner<T>) -> Self {
-        Self {
-            inner: Arc::new(inner),
+            inner: Arc::new(PreparedInner {
+                statement,
+                program,
+                engine: Arc::clone(&engine.inner),
+                description,
+            }),
         }
     }
 
@@ -65,245 +50,147 @@ impl<T: PreparedArtifacts> Prepared<T> {
         &self.inner.description
     }
 
-    /// Estimated heap bytes this handle keeps alive, for registries that
-    /// bound what one connection may retain (G05.C): its text, compiled
-    /// artifacts, validity proof and description. Every input is fixed at
-    /// prepare, so a handle always costs the same.
+    /// The statement as written.
+    pub fn sql(&self) -> &str {
+        &self.inner.statement.source
+    }
+
+    /// Estimated heap bytes this handle keeps alive, for registries that bound
+    /// what one connection may retain. Every input is fixed at prepare, so a
+    /// handle always costs the same.
     pub fn retained_bytes(&self) -> usize {
-        let common = &self.inner;
-        const PER_TEXT_BYTE: usize = 16;
-        let columns: usize = common
+        let inner = &self.inner;
+        let columns: usize = inner
             .description
             .columns
             .iter()
             .map(|column| column.meta.name.len() + 128)
             .sum();
-        let program = common
-            .program
-            .as_ref()
-            .map_or(0, |program| program.retained_bytes);
-        common
-            .sql
-            .len()
-            .saturating_mul(PER_TEXT_BYTE)
-            .saturating_add(1024)
-            .saturating_add(program)
+        inner
+            .statement
+            .retained_bytes()
+            .saturating_add(inner.program.retained_bytes)
             .saturating_add(columns)
-            .saturating_add(common.description.parameters.len() * 64)
-            .saturating_add(common.artifacts.retained_bytes())
+            .saturating_add(inner.description.parameters.len() * 64)
+            .saturating_add(512)
     }
 
-    /// The compiler's immutable lexical bind layout this handle was compiled
-    /// against. Validation and metadata both derive from this one layout.
+    /// The lexical bind layout this handle was compiled against. Validation and
+    /// metadata both derive from this one layout.
     pub fn bind_layout(&self) -> &BindLayout {
-        &self.inner.layout
+        &self.inner.statement.layout
     }
 
-    /// Build a prepared handle from a compiler-port owned program. Identity,
-    /// metadata, bind layout and output description all derive from the
-    /// compiled program; the frontend contributes only its opaque artifacts.
-    pub fn from_program(
-        engine: &Engine,
-        sql: String,
-        program: Arc<trixdb_compiler_port::Program>,
-        artifacts: T,
-    ) -> Self {
-        let mut parameters: Vec<ParameterMeta> = (0..program.layout.arity)
-            .map(|position| ParameterMeta {
-                position,
-                data_type: program
-                    .parameter_types
-                    .get(position)
-                    .and_then(Clone::clone)
-                    .or_else(|| program.layout.declared_type(position).cloned()),
-                kind: BindKind::Positional,
-                occurrences: 0,
-            })
-            .collect();
-        for occurrence in &program.layout.occurrences {
-            let Some(meta) = parameters.get_mut(occurrence.slot as usize) else {
-                continue;
-            };
-            meta.occurrences += 1;
-            if meta.occurrences == 1 {
-                meta.kind = match &occurrence.label {
-                    trixdb_compiler_port::BindLabel::Numbered(position) => {
-                        BindKind::Numbered {
-                            position: *position,
-                        }
-                    }
-                    trixdb_compiler_port::BindLabel::Named { spelling, quoted } => {
-                        BindKind::Named {
-                            name: spelling.clone(),
-                            quoted: *quoted,
-                        }
-                    }
-                    trixdb_compiler_port::BindLabel::Anonymous => BindKind::Positional,
-                };
-            }
-        }
-        let columns = program
-            .output
-            .iter()
-            .cloned()
-            .map(|meta| ResultColumn { meta })
-            .collect::<Vec<_>>();
-        let kind = match &program.command {
-            trixdb_compiler_port::Command::Query(_) => StatementKind::Query,
-            trixdb_compiler_port::Command::Analyze(_) => StatementKind::Command,
-            trixdb_compiler_port::Command::Truncate(_) => StatementKind::Mutation,
-            trixdb_compiler_port::Command::CreateSequence(_) => StatementKind::Command,
-        };
-        let validity = program.validity.clone();
-        let layout = program.layout.clone();
-        Self::new(PreparedInner {
-            sql,
-            program: Some(program),
-            layout,
-            engine: Arc::clone(&engine.inner),
-            validity,
-            description: Description {
-                parameters,
-                columns,
-                kind,
-            },
-            artifacts,
-        })
-    }
-
-    /// Validate an argument count against the handle's compiler bind layout.
+    /// Validate an argument count against the handle's bind layout.
     pub fn validate_arguments(&self, supplied: usize) -> Result<(), DbError> {
         self.inner.description.validate_arity(supplied)
     }
 
-    /// Validate the mutation batch shape before any row executes: the handle
-    /// must be one mutation without RETURNING and every supplied row must
-    /// match the exact bind arity and finite-FLOAT domain.
-    pub fn validate_batch_rows(&self, rows: &[Vec<trixdb_core::Value>]) -> Result<(), BatchFailure> {
-        if !matches!(self.inner.description.kind, StatementKind::Mutation) {
-            return Err(BatchFailure::new(
-                0,
-                DbError::Unsupported(
-                    "execute_many supports one mutation without RETURNING".into(),
-                ),
-            ));
-        }
-        let arity = self.inner.layout.arity;
-        for (index, args) in rows.iter().enumerate() {
-            validate_bind_arguments(arity, args)
-                .map_err(|error| BatchFailure::new(index, error))?;
-        }
-        Ok(())
-    }
-
     /// Refuse a handle belonging to another engine or compiled under a
     /// different binding context.
-    pub fn validate_identity(&self, engine: &Engine, bind: &BindKey) -> Result<(), DbError> {
+    fn check_identity(&self, engine: &Engine, bind: &BindKey) -> Result<(), DbError> {
         if !Arc::ptr_eq(&self.inner.engine, &engine.inner)
-            || self.inner.validity.engine_id != engine.inner.engine_id
+            || self.inner.program.validity.engine_id != engine.inner.engine_id
         {
             return Err(DbError::WrongEngine(
                 "prepared statement belongs to a different engine; forked template children and other databases must prepare their own handles".into(),
             ));
         }
-        if !self.inner.validity.bind.same_context(bind) {
-            return Err(DbError::StaleStatement(
-                trixdb_core::StaleReason::ContextChanged,
-            ));
+        if !self.inner.program.validity.bind.same_context(bind) {
+            return Err(DbError::StaleStatement(StaleReason::ContextChanged));
         }
         Ok(())
     }
+}
 
-    /// Stale-handle error for a validity proof that no longer matches `cut`.
-    pub fn stale_validity_error(
-        &self,
-        bind: &BindKey,
-        engine_id: u64,
-        cut: &CatalogState,
-    ) -> Option<DbError> {
-        let validity = &self.inner.validity;
-        let matches = validity.matches_with_objects(
-            engine_id,
-            bind,
-            cut.generation(),
-            |object| object_version_matches(object, cut),
-        );
-        if matches {
-            return None;
-        }
-        if !validity.bind.same_context(bind) {
-            Some(DbError::StaleStatement(
-                trixdb_core::StaleReason::ContextChanged,
-            ))
-        } else {
-            Some(DbError::StaleStatement(
-                trixdb_core::StaleReason::CatalogChanged {
-                    compiled: validity.catalog_generation,
-                    pinned: cut.generation(),
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared")
+            .field("sql", &self.sql())
+            .field("validity", &self.inner.program.validity)
+            .field("description", &self.inner.description)
+            .finish()
+    }
+}
+
+fn describe(statement: &Statement, program: &Program) -> Description {
+    let mut parameters: Vec<ParameterMeta> = (0..statement.layout.arity)
+        .map(|position| ParameterMeta {
+            position,
+            data_type: program
+                .parameter_types
+                .get(position)
+                .and_then(Clone::clone)
+                .or_else(|| statement.layout.declared_type(position).cloned()),
+            kind: BindKind::Positional,
+            occurrences: 0,
+        })
+        .collect();
+    for occurrence in &statement.layout.occurrences {
+        let Some(parameter) = parameters.get_mut(occurrence.slot as usize) else {
+            continue;
+        };
+        parameter.occurrences += 1;
+        // The first occurrence names the slot.
+        if parameter.occurrences == 1 {
+            parameter.kind = match &occurrence.label {
+                BindLabel::Numbered(position) => BindKind::Numbered {
+                    position: *position,
                 },
-            ))
+                BindLabel::Named { spelling, quoted } => BindKind::Named {
+                    name: spelling.clone(),
+                    quoted: *quoted,
+                },
+                BindLabel::Anonymous => BindKind::Positional,
+            };
         }
     }
-
-    /// Whether the catalog the handle was compiled against still matches the
-    /// pinned cut and every recorded object dependency still matches.
-    pub fn validate_cut(
-        &self,
-        bind: &BindKey,
-        engine_id: u64,
-        cut: &CatalogState,
-    ) -> Result<(), DbError> {
-        match self.stale_validity_error(bind, engine_id, cut) {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-}
-
-impl<T: std::fmt::Debug> std::fmt::Debug for PreparedInner<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreparedInner")
-            .field("sql", &self.sql)
-            .field("validity", &self.validity)
-            .field("description", &self.description)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<T: std::fmt::Debug> std::fmt::Debug for Prepared<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Prepared").field("inner", &self.inner).finish()
+    Description {
+        parameters,
+        columns: program
+            .output
+            .iter()
+            .cloned()
+            .map(|meta| ResultColumn { meta })
+            .collect(),
+        kind: match &program.command {
+            Command::Query(_) => StatementKind::Query,
+            Command::Mutation(_) if statement.class.returning => StatementKind::MutationReturning,
+            Command::Mutation(_) => StatementKind::Mutation,
+            _ => StatementKind::Command,
+        },
     }
 }
 
 /// Statement reference accepting either raw SQL text or a [`Prepared`] handle.
 #[derive(Debug, Clone, Copy)]
-pub enum StatementRef<'a, T> {
+pub enum StatementRef<'a> {
     Sql(&'a str),
-    Prepared(&'a Prepared<T>),
+    Prepared(&'a Prepared),
 }
 
-impl<'a, T> From<&'a str> for StatementRef<'a, T> {
+impl<'a> From<&'a str> for StatementRef<'a> {
     fn from(sql: &'a str) -> Self {
         Self::Sql(sql)
     }
 }
 
-impl<'a, T> From<&'a String> for StatementRef<'a, T> {
+impl<'a> From<&'a String> for StatementRef<'a> {
     fn from(sql: &'a String) -> Self {
         Self::Sql(sql.as_str())
     }
 }
 
-impl<'a, T> From<&'a Prepared<T>> for StatementRef<'a, T> {
-    fn from(prepared: &'a Prepared<T>) -> Self {
+impl<'a> From<&'a Prepared> for StatementRef<'a> {
+    fn from(prepared: &'a Prepared) -> Self {
         Self::Prepared(prepared)
     }
 }
 
 /// Validate an exact bind vector against a statement arity, including the
-/// engine's finite-FLOAT bind domain.
-pub fn validate_bind_arguments(arity: usize, binds: &[trixdb_core::Value]) -> Result<(), DbError> {
+/// engine's finite-FLOAT bind domain: a value that is not finite takes part in
+/// no comparison and may reach neither storage nor keys.
+pub fn validate_bind_arguments(arity: usize, binds: &[Value]) -> Result<(), DbError> {
     if binds.len() != arity {
         return Err(DbError::TypeMismatch(format!(
             "statement requires exactly {arity} bind values, but {} were supplied",
@@ -312,7 +199,7 @@ pub fn validate_bind_arguments(arity: usize, binds: &[trixdb_core::Value]) -> Re
     }
     if binds
         .iter()
-        .any(|value| matches!(value, trixdb_core::Value::Float64(v) if !v.is_finite()))
+        .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
     {
         return Err(DbError::TypeMismatch(
             "non-finite FLOAT bind values are not supported".to_string(),
@@ -321,40 +208,537 @@ pub fn validate_bind_arguments(arity: usize, binds: &[trixdb_core::Value]) -> Re
     Ok(())
 }
 
+/// Whether one recorded dependency still matches the execution's pinned cut.
 pub fn object_version_matches(object: &ObjectVersion, catalog: &CatalogState) -> bool {
-    match object.object_id {
-        Some(id) => {
-            let present = match object.kind {
-                ObjectKind::Table => catalog
-                    .table(&object.schema, &object.name)
-                    .is_some_and(|table| table.id == id),
-                ObjectKind::View => catalog
-                    .view(&object.schema, &object.name)
-                    .is_some_and(|view| view.id == id),
-                ObjectKind::Sequence => catalog
-                    .sequence(&object.schema, &object.name)
-                    .is_some_and(|sequence| sequence.id == id),
-                ObjectKind::Synonym => catalog.synonym(&object.schema, &object.name).is_some(),
-                ObjectKind::ProgramUnit => catalog
-                    .program_units()
-                    .any(|unit| unit.schema == object.schema && unit.name == object.name),
-            };
-            present
-                && (object.definition_version == 0
-                    || object.definition_version == catalog.generation())
-        }
-        None => match object.kind {
+    let (schema, name) = (&object.schema, &object.name);
+    let Some(id) = object.object_id else {
+        // The name resolved to nothing and still has to.
+        return match object.kind {
             ObjectKind::Table => {
-                catalog.table(&object.schema, &object.name).is_none()
-                    && catalog.view(&object.schema, &object.name).is_none()
-                    && catalog.sequence(&object.schema, &object.name).is_none()
+                catalog.table(schema, name).is_none()
+                    && catalog.view(schema, name).is_none()
+                    && catalog.sequence(schema, name).is_none()
+                    && catalog.synonym(schema, name).is_none()
             }
-            ObjectKind::View => catalog.view(&object.schema, &object.name).is_none(),
-            ObjectKind::Sequence => catalog.sequence(&object.schema, &object.name).is_none(),
-            ObjectKind::Synonym => catalog.synonym(&object.schema, &object.name).is_none(),
+            ObjectKind::View => catalog.view(schema, name).is_none(),
+            ObjectKind::Sequence => catalog.sequence(schema, name).is_none(),
+            ObjectKind::Synonym => catalog.synonym(schema, name).is_none(),
             ObjectKind::ProgramUnit => !catalog
                 .program_units()
-                .any(|unit| unit.schema == object.schema && unit.name == object.name),
+                .any(|unit| unit.schema == *schema && unit.name == *name),
+        };
+    };
+    let present = match object.kind {
+        ObjectKind::Table => catalog.table(schema, name).is_some_and(|table| table.id == id),
+        ObjectKind::View => catalog.view(schema, name).is_some_and(|view| view.id == id),
+        ObjectKind::Sequence => catalog
+            .sequence(schema, name)
+            .is_some_and(|sequence| sequence.id == id),
+        ObjectKind::Synonym => catalog.synonym(schema, name).is_some(),
+        ObjectKind::ProgramUnit => catalog
+            .program_units()
+            .any(|unit| unit.schema == *schema && unit.name == *name),
+    };
+    present
+        && (object.definition_version == 0 || object.definition_version == catalog.generation())
+}
+
+impl Description {
+    /// Validate explicit bind metadata against the parameter layout and the
+    /// inferred column domains; positional, numbered and named slots all use
+    /// one description.
+    pub fn validate(&self, params: &[BoundParam]) -> Result<(), DbError> {
+        self.validate_arity(params.len())?;
+        for (index, (meta, param)) in self.parameters.iter().zip(params).enumerate() {
+            if let Some(domain) = &param.null_domain {
+                if !param.value.is_null() {
+                    return Err(DbError::TypeMismatch(format!(
+                        "bind slot {index} carries a NULL domain but the value is not NULL"
+                    )));
+                }
+                if let Some(expected) = &meta.data_type
+                    && !Domain::from_data_type(expected)?.accepts_null_from(domain)
+                {
+                    return Err(DbError::TypeMismatch(format!(
+                        "typed NULL {domain:?} is not valid for parameter {index} ({expected:?})"
+                    )));
+                }
+            }
+            if matches!(param.value, Value::Float64(value) if !value.is_finite()) {
+                return Err(DbError::TypeMismatch(
+                    "non-finite FLOAT bind values are not supported".into(),
+                ));
+            }
+            let Some(given) = &param.data_type else {
+                continue;
+            };
+            if !matches_declared_type(&param.value, given) {
+                return Err(DbError::TypeMismatch(format!(
+                    "bind slot {index} value {:?} does not match declared bind type {given:?}",
+                    param.value
+                )));
+            }
+            if let Some(expected) = &meta.data_type {
+                // ENUM, JSON and UUID accept text parameters.
+                let textual = matches!(given, DataType::Varchar { .. })
+                    && matches!(
+                        expected,
+                        DataType::Enum { .. } | DataType::Json | DataType::Uuid
+                    );
+                if !textual
+                    && !Domain::from_data_type(expected)?
+                        .accepts_null_from(&Domain::from_data_type(given)?)
+                {
+                    return Err(DbError::TypeMismatch(format!(
+                        "bind type {given:?} is not valid for parameter {index} ({expected:?})"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate explicit binds and produce the cells execution receives.
+    pub fn admit(&self, params: &[BoundParam]) -> Result<Vec<Value>, DbError> {
+        self.validate(params)?;
+        params.iter().map(declared_value).collect()
+    }
+}
+
+/// Validate explicit bind metadata against a description.
+pub fn validate_bound_params(
+    description: &Description,
+    params: &[BoundParam],
+) -> Result<(), DbError> {
+    description.validate(params)
+}
+
+/// The type each parameter declares, by slot.
+fn declared_types(params: &[BoundParam]) -> Vec<Option<DataType>> {
+    params
+        .iter()
+        .map(|param| {
+            param
+                .data_type
+                .clone()
+                .or_else(|| param.null_domain.as_ref().map(domain_data_type))
+        })
+        .collect()
+}
+
+/// The wire type that carries a typed NULL of `domain`.
+fn domain_data_type(domain: &Domain) -> DataType {
+    match domain {
+        Domain::Signed { .. } | Domain::Year { .. } => DataType::Int64,
+        Domain::Unsigned { bits } => DataType::Unsigned { bits: *bits },
+        Domain::Decimal { precision, scale } => DataType::Decimal {
+            precision: *precision,
+            scale: scale.and_then(|scale| scale.try_into().ok()),
+        },
+        Domain::BinaryFloat { .. } => DataType::Float64,
+        Domain::Text { limit, .. } => DataType::Varchar { max_len: *limit },
+        Domain::Binary { .. } => DataType::Bytes,
+        Domain::CalendarDate => DataType::DateOnly,
+        Domain::DateTime { precision, zone } => match zone {
+            ZonePolicy::StoredOffset => DataType::TimestampTz {
+                precision: *precision,
+            },
+            ZonePolicy::Instant => DataType::TimestampLtz {
+                precision: *precision,
+            },
+            _ => DataType::Timestamp {
+                precision: *precision,
+            },
+        },
+        Domain::Time { precision } => DataType::Time {
+            precision: *precision,
+        },
+        Domain::Enum(members) => DataType::Enum {
+            members: members.clone(),
+        },
+        Domain::Json => DataType::Json,
+        Domain::Uuid => DataType::Uuid,
+        Domain::Bool => DataType::Bool,
+        Domain::Interval(IntervalSpec::YearToMonth { year_precision }) => DataType::IntervalYm {
+            precision: *year_precision,
+        },
+        Domain::Interval(IntervalSpec::DayToSecond {
+            day_precision,
+            frac_precision,
+        }) => DataType::IntervalDs {
+            day_precision: *day_precision,
+            fraction_precision: *frac_precision,
         },
     }
+}
+
+/// The cell for one bind under its declared type. Spelling is normalized as
+/// for an assignment (ENUM, UUID); a value the declared width, scale or
+/// temporal precision cannot hold exactly is refused, never rounded.
+fn declared_value(param: &BoundParam) -> Result<Value, DbError> {
+    let Some(data_type) = &param.data_type else {
+        return Ok(param.value.clone());
+    };
+    if !matches_declared_type(&param.value, data_type) {
+        return Err(DbError::TypeMismatch(format!(
+            "bind value {:?} does not match declared bind type {data_type:?}",
+            param.value
+        )));
+    }
+    let value = Domain::from_data_type(data_type)?.normalize_input("bind", param.value.clone())?;
+    // Microseconds per representable step.
+    let step = |precision: u8| 10_i64.pow(6 - u32::from(precision.min(6)));
+    let exact = match (data_type, &value) {
+        (DataType::Date, Value::Timestamp(micros)) => micros % step(0) == 0,
+        (DataType::DateOnly, Value::Timestamp(micros)) => micros % 86_400_000_000 == 0,
+        (
+            DataType::Timestamp { precision } | DataType::TimestampLtz { precision },
+            Value::Timestamp(micros),
+        )
+        | (
+            DataType::TimestampTz { precision },
+            Value::TimestampTz {
+                utc_micros: micros, ..
+            },
+        )
+        | (DataType::Time { precision }, Value::Time(micros)) => micros % step(*precision) == 0,
+        (
+            DataType::IntervalDs {
+                fraction_precision, ..
+            },
+            Value::IntervalDs(micros),
+        ) => micros % step(*fraction_precision) == 0,
+        _ => true,
+    };
+    if !exact {
+        return Err(DbError::TypeMismatch(format!(
+            "bind value {value:?} has more precision than its declared type {data_type:?}"
+        )));
+    }
+    Ok(value)
+}
+
+fn matches_declared_type(value: &Value, data_type: &DataType) -> bool {
+    matches!(
+        (value, data_type),
+        (Value::Null, _)
+            | (Value::Bool(_), DataType::Bool)
+            | (
+                Value::Int64(_),
+                DataType::Int64 | DataType::Unsigned { .. } | DataType::Decimal { .. }
+            )
+            | (
+                Value::Decimal(_),
+                DataType::Decimal { .. } | DataType::Unsigned { .. }
+            )
+            | (Value::Float64(_), DataType::Float64)
+            | (
+                Value::Varchar(_),
+                DataType::Varchar { .. } | DataType::Json | DataType::Uuid | DataType::Enum { .. }
+            )
+            | (Value::Uuid(_), DataType::Uuid)
+            | (
+                Value::Bytes(_),
+                DataType::Bytes | DataType::Blob | DataType::Uuid
+            )
+            | (
+                Value::Timestamp(_),
+                DataType::Date
+                    | DataType::DateOnly
+                    | DataType::Timestamp { .. }
+                    | DataType::TimestampLtz { .. }
+            )
+            | (Value::TimestampTz { .. }, DataType::TimestampTz { .. })
+            | (Value::Time(_), DataType::Time { .. })
+            | (Value::IntervalYm(_), DataType::IntervalYm { .. })
+            | (Value::IntervalDs(_), DataType::IntervalDs { .. })
+    )
+}
+
+impl Session {
+    pub fn prepare(&mut self, sql: &str) -> Result<Prepared, DbError> {
+        self.prepare_declaring(sql, Vec::new())
+    }
+
+    /// Prepare with the bind types the caller will declare, given as sample
+    /// parameters (their values are not read). The description then types every
+    /// column computed from a bind, including a bind projected as it is, which
+    /// has no type of its own.
+    pub fn prepare_typed(
+        &mut self,
+        sql: &str,
+        params: &[BoundParam],
+    ) -> Result<Prepared, DbError> {
+        self.prepare_declaring(sql, declared_types(params))
+    }
+
+    fn prepare_declaring(
+        &mut self,
+        sql: &str,
+        declared: Vec<Option<DataType>>,
+    ) -> Result<Prepared, DbError> {
+        self.core.begin_call();
+        let compiler = Arc::clone(&self.engine.inner.compiler);
+        let source = Source {
+            text: sql,
+            dialect: self.core.language.dialect,
+        };
+        if matches!(
+            compiler.procedural_entry(&source),
+            Some(trixdb_compiler_port::ProceduralEntry::Block { callee: None, .. })
+        ) {
+            return Err(DbError::Unsupported(
+                "PL/SQL blocks are direct-only and cannot be prepared; execute them as text".into(),
+            ));
+        }
+        let statement = self.parse_cached(sql)?;
+        self.compile_handle(&statement, declared)
+    }
+
+    /// Compile a handle for `statement` on the live catalog. Describing a
+    /// statement reveals objects and columns, so it needs the privileges
+    /// running it does, checked before anything is bound.
+    fn compile_handle(
+        &self,
+        statement: &Arc<Statement>,
+        declared: Vec<Option<DataType>>,
+    ) -> Result<Prepared, DbError> {
+        let source = match &statement.action {
+            StatementAction::Compiled(source) if statement.preparable => Arc::clone(source),
+            _ => {
+                return Err(DbError::Unsupported(format!(
+                    "{} statements are direct-only and cannot be prepared; execute them as text",
+                    statement.family
+                )));
+            }
+        };
+        let typed = declared.iter().any(Option::is_some);
+        let statement = if typed {
+            Arc::new(statement.declaring(declared)?)
+        } else {
+            Arc::clone(statement)
+        };
+        let cut = self.engine.inner.catalog.pin();
+        let rights = self.rights_on(&cut);
+        let language = &self.core.language;
+        let input = compile_input(&self.engine, &cut, language, &statement, &rights);
+        if rights.rights.is_restricted() {
+            rights.rights.check_plan(
+                &rights.security,
+                self.engine.inner.compiler.as_ref(),
+                &source.access(&input)?,
+            )?;
+        }
+        let bind = ContextFingerprint::from_config(language).to_bind_key();
+        let known = if typed || self.core.instrumentation.controls.disable_cache {
+            None
+        } else {
+            self.statements
+                .borrow_mut()
+                .program(&statement, |validity| {
+                    is_valid(&self.engine, validity, &bind, &cut)
+                })
+        };
+        let program = match known {
+            Some(program) => program,
+            None => {
+                let program = Arc::new(source.compile(&input)?);
+                let stats = &self.core.instrumentation.stats;
+                stats.count(&stats.program_compiles, 1);
+                if !typed {
+                    self.statements
+                        .borrow_mut()
+                        .store_program(&statement, &program);
+                }
+                program
+            }
+        };
+        Ok(Prepared::new(&self.engine, statement, program))
+    }
+
+    /// Execute a prepared handle with argument values. Engine identity, context
+    /// and catalog generation are validated before any data access; a stale
+    /// handle fails before any side effect and must be prepared and described
+    /// again.
+    pub fn execute_prepared(
+        &mut self,
+        stmt: &Prepared,
+        args: &[Value],
+    ) -> Result<Execution, DbError> {
+        self.begin_request();
+        self.txn_manager.repair_pending_statement()?;
+        self.validate_handle(stmt)?;
+        validate_bind_arguments(stmt.bind_layout().arity, args)?;
+        let statement = &stmt.inner.statement;
+        let output = self.run(&Call {
+            statement,
+            prepared: Some(&stmt.inner.program),
+            binds: args,
+            batch: None,
+        })?;
+        Ok(self.execution_of(statement, output))
+    }
+
+    /// Execute a prepared handle with owned binds. A NULL keeps the domain the
+    /// caller supplied and is checked against the handle's parameter metadata
+    /// before any side effect. The value stored for the cell is still
+    /// [`Value::Null`].
+    pub fn execute_prepared_typed(
+        &mut self,
+        stmt: &Prepared,
+        args: &[OwnedBind],
+    ) -> Result<Execution, DbError> {
+        let params: Vec<BoundParam> = args
+            .iter()
+            .cloned()
+            .map(BoundParam::from_owned_bind)
+            .collect();
+        self.execute_prepared_bound(stmt, &params)
+    }
+
+    /// Execute a prepared handle with explicit bind metadata. Typed NULL
+    /// domains and declared bind types are validated against the parameter
+    /// description, and each value must be exactly representable in its
+    /// declared type, before the ordinary prepared path runs.
+    pub fn execute_prepared_bound(
+        &mut self,
+        stmt: &Prepared,
+        params: &[BoundParam],
+    ) -> Result<Execution, DbError> {
+        let values = stmt.describe().admit(params)?;
+        let declared = declared_types(params);
+        let projects = matches!(
+            stmt.describe().kind,
+            StatementKind::Query | StatementKind::MutationReturning
+        );
+        // A projecting statement must have been bound under exactly the types
+        // the caller declares: an open projected bind otherwise reports its
+        // placeholder type instead of the declared result type.
+        if projects
+            && declared.iter().any(Option::is_some)
+            && declared != stmt.bind_layout().declared
+        {
+            self.begin_request();
+            self.txn_manager.repair_pending_statement()?;
+            self.validate_handle(stmt)?;
+            let typed = self.compile_handle(&stmt.inner.statement, declared)?;
+            return self.execute_prepared(&typed, &values);
+        }
+        self.execute_prepared(stmt, &values)
+    }
+
+    /// Execute a prepared row query and return its cursor directly. A mutation
+    /// or command handle is refused before any effect.
+    pub fn query_prepared_bound(
+        &mut self,
+        stmt: &Prepared,
+        params: &[BoundParam],
+    ) -> Result<QueryCursor, DbError> {
+        if !matches!(stmt.describe().kind, StatementKind::Query) {
+            return Err(DbError::Unsupported(format!(
+                "query() requires a row-producing query; {:?} statements must use execute()",
+                stmt.describe().kind
+            )));
+        }
+        match self.execute_prepared_bound(stmt, params)?.outcome {
+            Outcome::Rows(cursor) => Ok(cursor),
+            _ => Err(DbError::Internal("a query produced no rows".into())),
+        }
+    }
+
+    /// Execute a [`StatementRef`] with explicit bind metadata. Prepared handles
+    /// retain full typed validation; raw SQL with typed metadata is validated
+    /// through a prepared description when the statement is preparable.
+    pub fn execute_statement_ref(
+        &mut self,
+        statement: StatementRef<'_>,
+        params: &[BoundParam],
+    ) -> Result<Execution, DbError> {
+        let sql = match statement {
+            StatementRef::Prepared(stmt) => return self.execute_prepared_bound(stmt, params),
+            StatementRef::Sql(sql) => sql,
+        };
+        if has_bind_metadata(params) {
+            match self.prepare(sql) {
+                Ok(prepared) => return self.execute_prepared_bound(&prepared, params),
+                // Direct-only statements have no description; their declared
+                // types still apply to the values.
+                Err(DbError::Unsupported(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let values = params
+            .iter()
+            .map(declared_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.execute(sql, &values)
+    }
+
+    /// Execute a [`StatementRef`] as a row-only query with explicit bind
+    /// metadata.
+    pub fn query_statement_ref(
+        &mut self,
+        statement: StatementRef<'_>,
+        params: &[BoundParam],
+    ) -> Result<QueryCursor, DbError> {
+        match statement {
+            StatementRef::Prepared(stmt) => self.query_prepared_bound(stmt, params),
+            StatementRef::Sql(sql) if has_bind_metadata(params) => {
+                let prepared = self.prepare(sql)?;
+                self.query_prepared_bound(&prepared, params)
+            }
+            StatementRef::Sql(sql) => {
+                let values: Vec<Value> = params.iter().map(|param| param.value.clone()).collect();
+                self.query(sql, &values)
+            }
+        }
+    }
+
+    /// The checks every prepared execution shares, single or batched: the
+    /// handle belongs to this engine, was compiled under this session's context
+    /// and matches the cut the next statement sees. A failing handle fails
+    /// before any side effect.
+    pub fn validate_handle(&self, stmt: &Prepared) -> Result<(), DbError> {
+        self.validate_handle_identity(stmt)?;
+        self.validate_handle_generation(stmt)
+    }
+
+    /// Whose handle it is: this engine, compiled under this session context.
+    pub(crate) fn validate_handle_identity(&self, stmt: &Prepared) -> Result<(), DbError> {
+        let bind = ContextFingerprint::from_config(&self.core.language).to_bind_key();
+        stmt.check_identity(&self.engine, &bind)
+            .inspect_err(|_| self.count_validation_failure())
+    }
+
+    /// Whether every object the handle resolved is still what it was on the cut
+    /// the transaction (or the next statement's refresh) pins.
+    pub(crate) fn validate_handle_generation(&self, stmt: &Prepared) -> Result<(), DbError> {
+        let refreshes = self.txn_manager.txn.is_some()
+            && self.txn_manager.batch_scope.is_none()
+            && self.core.effective_isolation(&self.txn_manager)
+                == trixdb_core::IsolationLevel::ReadCommitted;
+        let cut = if refreshes {
+            self.engine.inner.catalog.pin()
+        } else {
+            self.current_cut()
+        };
+        let bind = ContextFingerprint::from_config(&self.core.language).to_bind_key();
+        let validity = &stmt.inner.program.validity;
+        if is_valid(&self.engine, validity, &bind, &cut) {
+            return Ok(());
+        }
+        self.count_validation_failure();
+        Err(stale_error(validity, &bind, &cut))
+    }
+
+    fn count_validation_failure(&self) {
+        let stats = &self.core.instrumentation.stats;
+        stats.count(&stats.program_validation_failures, 1);
+    }
+}
+
+fn has_bind_metadata(params: &[BoundParam]) -> bool {
+    params
+        .iter()
+        .any(|param| param.null_domain.is_some() || param.data_type.is_some())
 }

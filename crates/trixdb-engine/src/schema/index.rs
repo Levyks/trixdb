@@ -1,0 +1,292 @@
+//! Index builds: `CREATE INDEX` and the indexes behind unique constraints.
+
+use std::collections::HashSet;
+
+use trixdb_catalog::{
+    ColumnDef, FUNCTION_INDEX_PREFIX, IndexColumnDef, IndexDef, IndexKind, TableDef, TableExtras,
+    persist_table, persist_table_extras,
+};
+use trixdb_compiler_port::schema::{CreateIndex, IndexKey};
+use trixdb_core::cancel::Cancel;
+use trixdb_core::{ConstraintState, DbError, Row, Value};
+use trixdb_executor::{rewrite_visible_payload, scan_table_rows};
+use trixdb_ir::access::AccessPath;
+use trixdb_rowstore::keyutil::{
+    encode_guard_owner, unique_index_guard_key, unique_index_guard_range,
+};
+use trixdb_rowstore::values::coerce_column;
+use trixdb_storage::{FrozenReadView, Transaction, key_codec};
+
+use super::{SchemaEnv, is_rowid, stored_rows, table_partitions};
+
+pub(super) fn create_index(
+    txn: &mut Transaction,
+    env: &SchemaEnv<'_>,
+    create: &CreateIndex,
+) -> Result<(), DbError> {
+    let target = &create.table;
+    let mut table = env
+        .catalog
+        .table(&target.schema, &target.name)
+        .ok_or_else(|| DbError::TableNotFound(format!("{}.{}", target.schema, target.name)))?
+        .as_ref()
+        .clone();
+    if env
+        .catalog
+        .find_index(&target.schema, &create.name.name)
+        .is_some()
+    {
+        if create.if_not_exists {
+            return Ok(());
+        }
+        return Err(DbError::IndexAlreadyExists(format!(
+            "{}.{}",
+            target.schema, create.name.name
+        )));
+    }
+    let mut extras = env
+        .catalog
+        .table_extras(table.id)
+        .cloned()
+        .unwrap_or_default();
+    let mut expressions = create.existing_expressions.clone();
+    let mut names = Vec::with_capacity(create.keys.len());
+    let mut added_expression = false;
+    for (key, desc) in &create.keys {
+        let name = match key {
+            IndexKey::Column(name) => name.clone(),
+            IndexKey::Expression { sql, canonical } => {
+                match expressions.iter().find(|(known, _)| known == canonical) {
+                    Some((_, column)) => column.clone(),
+                    None => {
+                        let column = add_expression_column(txn, env, &mut table, &mut extras, sql)?;
+                        expressions.push((canonical.clone(), column.clone()));
+                        added_expression = true;
+                        column
+                    }
+                }
+            }
+        };
+        names.push((name, *desc));
+    }
+    if added_expression {
+        persist_table_extras(txn, &table.schema, table.id, &extras)?;
+    }
+    let columns = names
+        .iter()
+        .map(|(name, desc)| {
+            let slot = table
+                .column_index(name)
+                .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
+            let column = &table.columns[slot];
+            if column.hidden && !column.name.starts_with(FUNCTION_INDEX_PREFIX) {
+                return Err(DbError::Unsupported(
+                    "indexes on hidden rowid columns are not supported".into(),
+                ));
+            }
+            Ok(IndexColumnDef {
+                column_idx: slot,
+                desc: *desc,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if create.unique {
+        super::table::reject_zoned_key(&table.columns, columns.iter().map(|c| c.column_idx))?;
+    }
+    let index = IndexDef {
+        id: next_index_id(&table),
+        name: create.name.name.clone(),
+        columns,
+        unique: create.unique,
+        kind: IndexKind::Secondary,
+        nulls: env.config.semantics().unique_nulls,
+        spelling: create.name.spelling.clone(),
+        // A standalone CREATE [UNIQUE] INDEX is never a constraint: Oracle and
+        // MySQL agree that only in-table declarations produce constraint rows.
+        constraint: None,
+        state: ConstraintState::ENABLED_VALIDATED,
+    };
+    table.indexes.push(index.clone());
+    build_index(
+        txn,
+        &table,
+        &index,
+        create.unique,
+        env.cancel,
+        env.unique_build_budget,
+    )
+    .map_err(|error| match error {
+        DbError::UniqueViolation(_) => DbError::UniqueViolation(
+            format!("existing rows violate unique index {}", index.name).into(),
+        ),
+        other => other,
+    })?;
+    persist_table(txn, &table)
+}
+
+pub(super) fn next_index_id(table: &TableDef) -> u32 {
+    table.indexes.iter().map(|index| index.id).max().unwrap_or(0) + 1
+}
+
+/// Write the entries of `index` for every stored row of `table`, claiming a
+/// uniqueness guard per key when `guarded`.
+///
+/// Duplicates are found with the exact canonical guard bytes live validation
+/// compares. The guards held at once are bounded by `budget`: a larger build
+/// fails as a whole and publishes nothing.
+pub(super) fn build_index(
+    txn: &mut Transaction,
+    table: &TableDef,
+    index: &IndexDef,
+    guarded: bool,
+    cancel: &Cancel,
+    budget: usize,
+) -> Result<(), DbError> {
+    let partitions = table_partitions(txn, table)?;
+    let rows = scan_table_rows(
+        &FrozenReadView::capture(txn),
+        table,
+        &partitions,
+        &AccessPath::Full,
+        None,
+        None,
+        cancel,
+    )?;
+    let desc: Vec<bool> = index.columns.iter().map(|column| column.desc).collect();
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    for (examined, row) in rows.into_iter().enumerate() {
+        if examined % 256 == 0 {
+            cancel.check()?;
+        }
+        let values = table.index_values(index, &row.values);
+        let key = table.canonical_index(index, &values)?;
+        let primary = table.canonical_pk(&table.pk_values(&row.values))?;
+        if guarded && index.nulls.guard_required(&values) {
+            let guard = unique_index_guard_key(table.id, index.id, &key);
+            if seen.len() >= budget {
+                return Err(DbError::Unsupported(format!(
+                    "unique index {} build exceeds the workspace budget of {budget} guards",
+                    index.name
+                )));
+            }
+            if !seen.insert(guard.clone()) {
+                return Err(DbError::UniqueViolation(
+                    format!("existing rows violate unique constraint {}", index.name).into(),
+                ));
+            }
+            // Guards name their owner exactly like live writes: later claims
+            // are validated against the owner's liveness.
+            let owner = encode_guard_owner(
+                row.partition,
+                0,
+                &key_codec::encode_composite_key(&primary, &[]),
+            );
+            txn.put(0, guard, owner);
+        }
+        txn.put(
+            row.partition,
+            key_codec::index_key(table.id, index.id, &key, &desc, &primary),
+            Vec::new(),
+        );
+    }
+    Ok(())
+}
+
+/// Remove every entry and uniqueness guard of `index`.
+pub(super) fn clear_index(
+    txn: &mut Transaction,
+    table: &TableDef,
+    index: &IndexDef,
+) -> Result<(), DbError> {
+    let (start, end) = key_codec::index_range(table.id, index.id);
+    for partition in table_partitions(txn, table)? {
+        for (key, _) in txn.scan(partition.id, &start, &end)? {
+            txn.delete(partition.id, key);
+        }
+    }
+    let (start, end) = unique_index_guard_range(table.id, index.id);
+    for (key, _) in txn.scan(0, &start, &end)? {
+        txn.delete(0, key);
+    }
+    Ok(())
+}
+
+/// Make room for a column at `at` in every stored slot number.
+pub(super) fn shift_slots(table: &mut TableDef, at: usize) {
+    let shift = |slot: &mut usize| {
+        if *slot >= at {
+            *slot += 1;
+        }
+    };
+    table.primary_key.iter_mut().for_each(shift);
+    for index in &mut table.indexes {
+        index
+            .columns
+            .iter_mut()
+            .for_each(|column| shift(&mut column.column_idx));
+    }
+    for key in &mut table.foreign_keys {
+        key.columns.iter_mut().for_each(shift);
+    }
+    if let Some(spec) = &mut table.partition {
+        shift(&mut spec.column_idx);
+    }
+}
+
+/// Where a new column goes: before the hidden row id, which stays last.
+pub(super) fn insert_position(table: &TableDef) -> usize {
+    match table.columns.last() {
+        Some(last) if is_rowid(last) => table.columns.len() - 1,
+        _ => table.columns.len(),
+    }
+}
+
+/// An indexed expression is a hidden virtual column, recomputed by every
+/// write, under an ordinary secondary index. Adds it and fills it for the
+/// stored rows.
+fn add_expression_column(
+    txn: &mut Transaction,
+    env: &SchemaEnv<'_>,
+    table: &mut TableDef,
+    extras: &mut TableExtras,
+    sql: &str,
+) -> Result<String, DbError> {
+    let creation = env.creation();
+    let data_type = env.bind_row(table, sql, &creation)?.data_type();
+    let name = format!("{FUNCTION_INDEX_PREFIX}{:05}$", table.columns.len() + 1);
+    let column_extras = extras.columns.entry(name.clone()).or_default();
+    column_extras.generated_expr_sql = Some(sql.to_string());
+    column_extras.generated_creation = Some(creation.clone());
+    let at = insert_position(table);
+    shift_slots(table, at);
+    let mut column = ColumnDef::visible(name.clone(), data_type, true)?;
+    column.hidden = true;
+    table.columns.insert(at, column);
+    fill_generated(txn, env, table, at, sql, &creation)?;
+    Ok(name)
+}
+
+/// Compute a new generated column for the rows stored before it existed.
+pub(super) fn fill_generated(
+    txn: &mut Transaction,
+    env: &SchemaEnv<'_>,
+    table: &TableDef,
+    slot: usize,
+    sql: &str,
+    creation: &trixdb_catalog::CreationContext,
+) -> Result<(), DbError> {
+    let rows = stored_rows(txn, table)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let bound = env.bind_row(table, sql, creation)?;
+    for (partition, key, mut values) in rows {
+        values.insert(slot, Value::Null);
+        let row = Row::new(values);
+        let computed = coerce_column(bound.eval(&row)?, &table.columns[slot])?;
+        let mut values = row.values;
+        values[slot] = computed;
+        rewrite_visible_payload(txn, partition, key, &values)?;
+    }
+    Ok(())
+}

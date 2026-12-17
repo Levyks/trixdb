@@ -22,7 +22,7 @@ use crate::lower::{LowerHost, SessionValue};
 use trixdb_ir::expr::{
     AggregateFunc, AggregateSpec, BoundExpr, Builtin, ExprKind, ExtractField, FrameBound,
     ScalarFunc, SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey, WindowSpec,
-    shift_bound_columns, value_to_i64,
+    normalize_literal, shift_bound_columns, typed_bind, value_to_i64,
 };
 use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
 
@@ -186,6 +186,9 @@ struct BoundDefaults(Mutex<Vec<(DefaultSettings, Arc<BoundExpr>)>>);
 /// reads are left as runtime slots, which [`instantiate_default`] fills for
 /// each statement, and MySQL variables are part of the key. A form that folds
 /// any other session value is not kept.
+///
+/// The second value says whether nothing but the binding context decides the
+/// form, so a compiled statement may keep it.
 pub fn bound_default(
     catalog: &CatalogState,
     table: &TableDef,
@@ -193,7 +196,7 @@ pub fn bound_default(
     sql: &str,
     config: &dyn BindConfig,
     frontend: &dyn FrontendOps,
-) -> Result<Arc<BoundExpr>, DbError> {
+) -> Result<(Arc<BoundExpr>, bool), DbError> {
     let version = table.definition_version;
     let parsed = frontend.cached_expression(
         catalog,
@@ -225,6 +228,7 @@ pub fn bound_default(
     let cache = catalog
         .definitions()
         .get_or_try_init(key, || Ok::<_, DbError>(BoundDefaults::default()))?;
+    let reusable = settings.variables.is_empty();
     let stored = cache
         .0
         .lock()
@@ -233,21 +237,41 @@ pub fn bound_default(
         .find(|(known, _)| *known == settings)
         .map(|(_, bound)| Arc::clone(bound));
     if let Some(bound) = stored {
-        return Ok(bound);
+        return Ok((bound, reusable));
     }
-    let mut binder = Binder::new(&[], config, frontend, crate::bind::BindLayout::empty());
-    binder.allow_sequence_refs = true;
-    binder.capture_bind_slots = true;
-    binder.slot_definition_values = true;
-    let bound = Arc::new(binder.bind(&parsed, &Scope::default())?);
-    if !binder.template_uncacheable {
+    let (bound, independent) = bind_default_expr(&parsed, config, frontend)?;
+    let bound = Arc::new(bound);
+    if independent {
         let mut entries = cache.0.lock().unwrap_or_else(|e| e.into_inner());
         if entries.len() >= MAX_DEFAULT_SETTINGS {
             entries.clear();
         }
         entries.push((settings, Arc::clone(&bound)));
     }
-    Ok(bound)
+    Ok((bound, independent && reusable))
+}
+
+/// A column default bound without a cache, for a definition that is not
+/// published yet. The second value is as for [`bound_default`].
+pub fn bind_default(
+    sql: &str,
+    config: &dyn BindConfig,
+    frontend: &dyn FrontendOps,
+) -> Result<(BoundExpr, bool), DbError> {
+    bind_default_expr(&frontend.parse_scalar_expression(sql)?, config, frontend)
+}
+
+fn bind_default_expr(
+    expr: &Expr,
+    config: &dyn BindConfig,
+    frontend: &dyn FrontendOps,
+) -> Result<(BoundExpr, bool), DbError> {
+    let mut binder = Binder::new(&[], config, frontend, crate::bind::BindLayout::empty());
+    binder.allow_sequence_refs = true;
+    binder.capture_bind_slots = true;
+    binder.slot_definition_values = true;
+    let bound = binder.bind(expr, &Scope::default())?;
+    Ok((bound, !binder.template_uncacheable))
 }
 
 /// A bound default with the values of this statement: `clock` is its instant,
@@ -298,18 +322,6 @@ pub struct ScalarSubqueryCapture {
     pub first_row_only: bool,
     /// `IN` evaluation: every row of the single output column is wanted.
     pub list: bool,
-}
-
-/// A bind value under the type its caller declared, when the value alone would
-/// be read as another type.
-pub fn typed_bind(value: Value, declared: Option<&DataType>) -> BoundExpr {
-    let literal = BoundExpr::literal(value);
-    match declared {
-        Some(data_type) if literal.data_type() != *data_type => {
-            BoundExpr::cast(literal, data_type.clone())
-        }
-        _ => literal,
-    }
 }
 
 /// A placeholder compared against something is read as its value alone: the
@@ -378,37 +390,6 @@ fn bind_extract_field(field: &DateTimeField) -> Result<ExtractField, DbError> {
         other => Err(DbError::Unsupported(format!(
             "unsupported EXTRACT field `{other}`"
         ))),
-    }
-}
-
-/// Put a literal compared with `side` into the stored spelling: UUID case, ENUM
-/// member spelling, two-digit YEAR, and MySQL booleans against integers. The
-/// column's domain was resolved when it was defined; nothing is re-derived
-/// here, and no value is padded, narrowed or range-checked, because a
-/// comparison reads the literal as written.
-pub fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
-    let data_type = side.data_type();
-    if let ExprKind::Column { declared, .. } = side.node()
-        && !declared.is_empty()
-        && let Some(value) = literal.literal_mut()
-    {
-        if let Value::Bool(flag) = *value
-            && matches!(data_type, DataType::Int64 | DataType::Unsigned { .. })
-        {
-            *value = Value::Int64(i64::from(flag));
-        }
-        if declared.starts_with("year")
-            && let Ok(domain) = trixdb_core::Domain::year(1901, 2155, true)
-            && let Ok(stored) = domain.normalize_input("", value.clone())
-        {
-            *value = stored;
-        }
-    }
-    if matches!(data_type, DataType::Uuid | DataType::Enum { .. })
-        && let Some(value @ Value::Varchar(_)) = literal.literal_mut()
-        && let Ok(stored) = trixdb_ir::value::coerce_value(value.clone(), &data_type)
-    {
-        *value = stored;
     }
 }
 

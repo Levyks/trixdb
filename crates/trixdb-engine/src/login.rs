@@ -1,18 +1,40 @@
-//! Session side of accounts: login, `ALTER SESSION`, account DDL, the
-//! per-statement privilege check and pool reset.
+//! Login: password verification and the sessions an identity may open.
 
-use crate::security::CatalogPrivileges as _;
+use trixdb_catalog::PrincipalKind;
+use trixdb_compiler_port::account::AccountStatement;
 use trixdb_core::DbError;
 
-use super::*;
+use crate::access::{Access, CatalogPrivileges as _, Subject};
+use crate::config::SessionConfig;
+use crate::engine::Engine;
 use crate::password::{PasswordVerifiers, decode_verifiers, password_key};
-use crate::security::{Access, PrincipalKind, Subject};
-use trixdb_dialect_oracle::account::AccountStatement;
+use crate::session::{Session, SessionIdentity};
 
-impl EngineAuthExt for Engine {
+impl Engine {
+    /// A session of the unrestricted embedded owner. Check
+    /// [`Engine::is_shutdown`] first, or use [`Engine::try_session`]: a session
+    /// of a closed database refuses every statement.
+    pub fn session(&self, config: SessionConfig) -> Session {
+        self.session_as(config, SessionIdentity::Owner)
+    }
+
+    pub fn try_session(&self, config: SessionConfig) -> Result<Session, DbError> {
+        self.ensure_open()?;
+        Ok(self.session(config))
+    }
+
+    fn session_as(&self, mut config: SessionConfig, identity: SessionIdentity) -> Session {
+        if config.user.is_empty() {
+            config.user.clone_from(&config.schema);
+        }
+        Session::open(self, config, identity, self.is_shutdown())
+    }
+}
+
+impl Engine {
     /// The password verifiers of a user made with `CREATE USER ... IDENTIFIED
     /// BY`; `None` for any other name.
-    fn verifiers(&self, user: &str) -> Result<Option<PasswordVerifiers>, DbError> {
+    pub fn verifiers(&self, user: &str) -> Result<Option<PasswordVerifiers>, DbError> {
         let principal = self.catalog().pin().principal(user);
         let Some(principal) = principal.filter(|p| p.kind == PrincipalKind::User) else {
             return Ok(None);
@@ -24,7 +46,7 @@ impl EngineAuthExt for Engine {
     }
 
     /// Whether `password` is that of the database user `user`.
-    fn verify_password(&self, user: &str, password: &str) -> Result<bool, DbError> {
+    pub fn verify_password(&self, user: &str, password: &str) -> Result<bool, DbError> {
         Ok(self
             .verifiers(user)?
             .is_some_and(|verifiers| verifiers.matches(password)))
@@ -38,7 +60,7 @@ impl EngineAuthExt for Engine {
     /// is an error. The ticket is the only thing from which a
     /// [`crate::auth::PrincipalLease`] can be made, and only by verifying a
     /// password or protocol response against it.
-    fn login_ticket(&self, user: &str) -> Result<Option<crate::auth::LoginTicket>, DbError> {
+    pub fn login_ticket(&self, user: &str) -> Result<Option<crate::auth::LoginTicket>, DbError> {
         let catalog = self.inner.catalog.clone();
         let (txn, catalog) = self.inner.storage.begin_with(move || catalog.pin())?;
         let Some(principal) = catalog.principal(user) else {
@@ -64,7 +86,7 @@ impl EngineAuthExt for Engine {
     /// Authenticate a catalog user with a plaintext password, returning an
     /// opaque [`crate::auth::PrincipalLease`] bound to this engine instance,
     /// the stable principal id and the credential version.
-    fn authenticate(
+    pub fn authenticate(
         &self,
         user: &str,
         password: &str,
@@ -79,7 +101,7 @@ impl EngineAuthExt for Engine {
     /// A catalog identity is opened by [`Engine::open_authenticated`]; a
     /// development identity by [`Engine::open_development`]. Neither ever
     /// becomes the other.
-    fn open_session(
+    pub fn open_session(
         &self,
         identity: crate::auth::AuthenticatedIdentity,
         config: SessionConfig,
@@ -109,7 +131,7 @@ impl EngineAuthExt for Engine {
     /// (also after another user took the name). Rotating the password affects
     /// only sessions opened afterwards; open ones continue. History visible
     /// through a pinned snapshot is read with the live grants.
-    fn open_authenticated(
+    pub fn open_authenticated(
         &self,
         lease: crate::auth::PrincipalLease,
         mut config: SessionConfig,
@@ -119,16 +141,13 @@ impl EngineAuthExt for Engine {
         if config.schema.is_empty() {
             config.schema = lease.name;
         }
-        let mut session = self.session(config);
-        session.core.identity = SessionIdentity::Principal(lease.id);
-        session.refresh_user_id();
-        Ok(session)
+        Ok(self.session_as(config, SessionIdentity::Principal(lease.id)))
     }
 
     /// Whether `lease` may open a session now: the checks of
     /// [`Engine::open_authenticated`], for a listener that must refuse the
     /// login itself and opens the session later.
-    fn check_lease(&self, lease: &crate::auth::PrincipalLease) -> Result<(), DbError> {
+    pub fn check_lease(&self, lease: &crate::auth::PrincipalLease) -> Result<(), DbError> {
         self.ensure_open()?;
         if lease.engine_id != self.inner.engine_id {
             return Err(DbError::WrongEngine(
@@ -166,13 +185,13 @@ impl EngineAuthExt for Engine {
     /// authentication is refused instead of being given that user's rights
     /// (or, for a role, an owner session). The check and the session are one
     /// step under shared schema admission, which account creation excludes.
-    fn open_development(
+    pub fn open_development(
         &self,
         user: &str,
         mut config: SessionConfig,
     ) -> Result<Session, DbError> {
         self.ensure_open()?;
-        let name = crate::dialect::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
+        let name = crate::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
         let _admission = self.inner.schema_admission.clone().read_owned();
         if self.catalog().pin().grantee_id(&name).is_some() {
             return Err(DbError::Identity(
@@ -182,10 +201,7 @@ impl EngineAuthExt for Engine {
             ));
         }
         config.user = name;
-        let mut session = self.session(config);
-        session.core.identity = SessionIdentity::Development;
-        session.refresh_user_id();
-        Ok(session)
+        Ok(self.session_as(config, SessionIdentity::Development))
     }
 
     /// Atomically and idempotently create the user `user` with `DBA` if no
@@ -195,7 +211,7 @@ impl EngineAuthExt for Engine {
     /// exactly as it is; a role of that name is a `NameConflict`. Concurrent
     /// initializers are serialized by the exclusive schema admission and
     /// exactly one creates.
-    fn ensure_bootstrap_admin(&self, user: &str, password: &str) -> Result<(), DbError> {
+    pub fn ensure_bootstrap_admin(&self, user: &str, password: &str) -> Result<(), DbError> {
         let trimmed = user.trim();
         if trimmed.is_empty() {
             return Err(DbError::Syntax(
@@ -207,15 +223,13 @@ impl EngineAuthExt for Engine {
                 "bootstrap admin password cannot be empty".into(),
             ));
         }
-        let name = crate::dialect::fold_unquoted(trimmed, trixdb_core::Dialect::Oracle);
+        let name = crate::fold_unquoted(trimmed, trixdb_core::Dialect::Oracle);
         let mut owner = self.session(SessionConfig::oracle());
-        let _permit = owner.admit(trixdb_frontend_support::classify::Effects::schema())?;
-        owner.execute_account(
-            &AccountStatement::BootstrapAdmin {
-                name,
-                password: trixdb_core::Password::new(password.to_string()),
-            },
-        )
+        owner.admit(trixdb_compiler_port::Effects::schema())?;
+        owner.execute_account(&AccountStatement::BootstrapAdmin {
+            name,
+            password: trixdb_core::Password::new(password.to_string()),
+        })
     }
 
     /// Open a session for the user named by `config.schema`, for trusted
@@ -225,19 +239,21 @@ impl EngineAuthExt for Engine {
     /// checked before every statement as the principal found here. Network
     /// listeners never use this: they open the identity they verified with
     /// [`Engine::open_session`].
-    fn login(&self, config: SessionConfig) -> Result<Session, DbError> {
-        let mut session = self.try_session(config)?;
+    pub fn login(&self, config: SessionConfig) -> Result<Session, DbError> {
+        self.ensure_open()?;
         let catalog = self.catalog().pin();
-        let user = session.core.language.user.clone();
-        if let Some(access) = Access::of(&catalog, &user) {
-            if !access.has_system("CREATE SESSION") {
+        let user = if config.user.is_empty() {
+            config.schema.clone()
+        } else {
+            config.user.clone()
+        };
+        let identity = match Access::of(&catalog, &user) {
+            Some(access) if !access.has_system("CREATE SESSION") => {
                 return Err(DbError::CreateSessionDenied(user));
             }
-            session.core.identity = SessionIdentity::Principal(access.id());
-            session.refresh_user_id();
-        }
-        Ok(session)
+            Some(access) => SessionIdentity::Principal(access.id()),
+            None => SessionIdentity::Owner,
+        };
+        Ok(self.session_as(config, identity))
     }
 }
-
-
