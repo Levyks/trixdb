@@ -8,13 +8,14 @@ mod index;
 mod objects;
 mod table;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use trixdb_catalog::{CatalogState, CreationContext, TableDef, scan_partitions};
-use trixdb_compiler_port::schema::{DropKind, SchemaCommand};
+use trixdb_compiler_port::schema::{DropKind, DropObjects, SchemaCommand};
 use trixdb_compiler_port::{Compiler, DefinitionExpr, DefinitionRole};
 use trixdb_core::cancel::Cancel;
-use trixdb_core::{DbError, PartitionMeta, Value};
+use trixdb_core::{DbError, ObjectKind, PartitionMeta, Value};
 use trixdb_ir::expr::BoundExpr;
 use trixdb_storage::{LockMode, LockWait, Storage, Transaction, key_codec};
 
@@ -32,6 +33,9 @@ pub struct SchemaEnv<'a> {
     pub cancel: &'a Cancel,
     /// Guards a unique index build may hold at once.
     pub unique_build_budget: usize,
+    /// The session's temporary tables, which definitions never enter the
+    /// shared catalog.
+    pub(crate) session_temporaries: &'a RefCell<crate::session::SessionTempTables>,
 }
 
 impl SchemaEnv<'_> {
@@ -69,6 +73,18 @@ pub fn execute(
     env: &SchemaEnv<'_>,
     command: &SchemaCommand,
 ) -> Result<SchemaReceipt, DbError> {
+    match command {
+        SchemaCommand::CreateTable(create) if create.session_temporary => {
+            table::create_session_temporary(txn, env, create)?;
+            return Ok(SchemaReceipt::default());
+        }
+        SchemaCommand::DropObjects(drop) if drop.session_temporary => {
+            drop_session_temporary(env, drop)?;
+            return Ok(SchemaReceipt::default());
+        }
+        _ => {}
+    }
+    reject_persistent_change_of_temporary(env.catalog, command)?;
     let catalog = env.catalog.as_ref();
     claim_tables(txn, &changed_tables(catalog, command))?;
     match command {
@@ -141,6 +157,109 @@ pub fn execute(
         } => objects::comment_on_column(txn, catalog, table, column, comment)?,
     }
     Ok(SchemaReceipt::default())
+}
+
+fn drop_session_temporary(env: &SchemaEnv<'_>, drop: &DropObjects) -> Result<(), DbError> {
+    let mut temporaries = env.session_temporaries.borrow_mut();
+    for target in &drop.targets {
+        if !temporaries.contains(&target.schema, &target.name) {
+            if drop.if_exists {
+                continue;
+            }
+            return Err(DbError::DropTargetMissing {
+                kind: ObjectKind::Table,
+                name: format!("{}.{}", target.schema, target.name),
+            });
+        }
+    }
+    for target in &drop.targets {
+        temporaries.remove(&target.schema, &target.name);
+    }
+    Ok(())
+}
+
+/// Persistent catalog changes must never address a session-local temporary
+/// table: its id has no catalog record and its name can shadow a permanent
+/// table. Operations on temporary tables are either handled above or refused.
+fn reject_persistent_change_of_temporary(
+    catalog: &CatalogState,
+    command: &SchemaCommand,
+) -> Result<(), DbError> {
+    let is_temporary = |schema: &str, name: &str| {
+        catalog
+            .table(schema, name)
+            .is_some_and(|table| catalog.is_session_temporary(table.id))
+    };
+    let refused = |what: &str| {
+        Err(DbError::Unsupported(format!(
+            "{what} on a temporary table is not supported"
+        )))
+    };
+    match command {
+        SchemaCommand::CreateTable(_) => Ok(()),
+        SchemaCommand::CreateIndex(create) => {
+            if is_temporary(&create.table.schema, &create.table.name) {
+                return refused("CREATE INDEX");
+            }
+            Ok(())
+        }
+        SchemaCommand::AlterTable(alter) => {
+            if is_temporary(&alter.table.schema, &alter.table.name) {
+                return refused("ALTER TABLE");
+            }
+            Ok(())
+        }
+        SchemaCommand::Truncate(truncate) => {
+            if is_temporary(&truncate.schema, &truncate.name) {
+                return refused("TRUNCATE");
+            }
+            Ok(())
+        }
+        SchemaCommand::DropPartitions { table, .. } => {
+            if is_temporary(&table.schema, &table.name) {
+                return refused("DROP PARTITION");
+            }
+            Ok(())
+        }
+        SchemaCommand::RenameTables(renames) => {
+            if renames
+                .iter()
+                .any(|rename| is_temporary(&rename.old_schema, &rename.old_name))
+            {
+                return refused("RENAME TABLE");
+            }
+            Ok(())
+        }
+        SchemaCommand::CommentOnTable { target, .. } => {
+            if is_temporary(&target.schema, &target.name) {
+                return refused("COMMENT ON TABLE");
+            }
+            Ok(())
+        }
+        SchemaCommand::CommentOnColumn { table, .. } => {
+            if is_temporary(&table.schema, &table.name) {
+                return refused("COMMENT ON COLUMN");
+            }
+            Ok(())
+        }
+        SchemaCommand::DropObjects(drop) => {
+            if drop.targets.iter().any(|target| match drop.kind {
+                DropKind::Table | DropKind::MaterializedView => {
+                    is_temporary(&target.schema, &target.name)
+                }
+                DropKind::Index => catalog
+                    .table(&target.schema, &target.name)
+                    .is_some_and(|table| catalog.is_session_temporary(table.id)),
+                DropKind::View | DropKind::Sequence => false,
+            }) {
+                return Err(DbError::Unsupported(
+                    "DROP TABLE mixing temporary and permanent tables is not supported".into(),
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The existing tables a command changes or removes.

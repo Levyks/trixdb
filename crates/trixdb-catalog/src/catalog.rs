@@ -1237,6 +1237,12 @@ pub struct CatalogState {
     /// Additive per-table / per-column Oracle DDL metadata (GTT scope,
     /// identity columns, DEFAULT ON NULL, virtual generated columns).
     table_extras: Arc<BTreeMap<u32, Arc<TableExtras>>>,
+    /// Session-local temporary tables overlaid on this cut. They shadow a
+    /// persistent table of the same name only for the session that owns them
+    /// and are never persisted into the base catalog.
+    session_tables: Arc<BTreeMap<(String, String), Arc<TableDef>>>,
+    /// Extras of `session_tables`, keyed by their table ids.
+    session_table_extras: Arc<BTreeMap<u32, Arc<TableExtras>>>,
     /// Monotonic committed-catalog version. SQL plan caches key on this
     /// generation so DDL and interval-partition publication invalidate cached
     /// object shapes without every read paying a catalog reload. Never
@@ -1301,6 +1307,8 @@ impl CatalogState {
                     .collect(),
             ),
             table_extras: self.table_extras.clone(),
+            session_tables: self.session_tables.clone(),
+            session_table_extras: self.session_table_extras.clone(),
             generation: self.generation,
             statistics: Arc::new(self.statistics.fork_snapshot()),
             unit_index: Arc::default(),
@@ -1360,6 +1368,8 @@ impl CatalogState {
             synonyms: self.synonyms.clone(),
             program_units: self.program_units.clone(),
             table_extras: self.table_extras.clone(),
+            session_tables: self.session_tables.clone(),
+            session_table_extras: self.session_table_extras.clone(),
             generation: self.generation,
             statistics: Arc::clone(&self.statistics),
             unit_index: Arc::clone(&self.unit_index),
@@ -1367,11 +1377,56 @@ impl CatalogState {
         })
     }
 
+    /// Overlay a session's temporary tables on this cut. They shadow a
+    /// persistent table of the same name and are looked up by their ids too.
+    pub fn with_session_temporaries(
+        &self,
+        tables: Arc<BTreeMap<(String, String), Arc<TableDef>>>,
+        extras: Arc<BTreeMap<u32, Arc<TableExtras>>>,
+        generation: u64,
+    ) -> CatalogState {
+        CatalogState {
+            tables: self.tables.clone(),
+            views: self.views.clone(),
+            sequences: self.sequences.clone(),
+            partitions: self.partitions.clone(),
+            namespaces: self.namespaces.clone(),
+            principals: self.principals.clone(),
+            grants: self.grants.clone(),
+            comments: self.comments.clone(),
+            synonyms: self.synonyms.clone(),
+            program_units: self.program_units.clone(),
+            table_extras: self.table_extras.clone(),
+            session_tables: tables,
+            session_table_extras: extras,
+            generation,
+            statistics: Arc::clone(&self.statistics),
+            unit_index: Arc::clone(&self.unit_index),
+            definitions: Arc::clone(&self.definitions),
+        }
+    }
+
+    /// Whether `table_id` is one of this cut's session-local temporary tables.
+    pub fn is_session_temporary(&self, table_id: u32) -> bool {
+        self.session_tables.values().any(|table| table.id == table_id)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     pub fn table(&self, schema: &str, name: &str) -> Option<Arc<TableDef>> {
+        let key = (schema.to_string(), name.to_string());
+        self.session_tables
+            .get(&key)
+            .cloned()
+            .or_else(|| self.tables.get(&key).cloned())
+    }
+
+    /// The persistent table `schema.name`, ignoring any session temporary
+    /// table that shadows it. Used when a new definition checks the names it
+    /// takes in the shared catalog.
+    pub fn persistent_table(&self, schema: &str, name: &str) -> Option<Arc<TableDef>> {
         self.tables
             .get(&(schema.to_string(), name.to_string()))
             .cloned()
@@ -1381,7 +1436,11 @@ impl CatalogState {
     /// operators carry table ids, so execution resolves them against the
     /// pinned cut through this lookup rather than trusting a name.
     pub fn table_by_id(&self, id: u32) -> Option<Arc<TableDef>> {
-        self.tables.values().find(|table| table.id == id).cloned()
+        self.session_tables
+            .values()
+            .chain(self.tables.values())
+            .find(|table| table.id == id)
+            .cloned()
     }
 
     /// Stable user id for a registered namespace, if present.
@@ -1403,6 +1462,8 @@ impl CatalogState {
             synonyms: self.synonyms.clone(),
             program_units: self.program_units.clone(),
             table_extras: self.table_extras.clone(),
+            session_tables: self.session_tables.clone(),
+            session_table_extras: self.session_table_extras.clone(),
             generation: self.generation,
             statistics: Arc::clone(&self.statistics),
             unit_index: Arc::clone(&self.unit_index),
@@ -1461,11 +1522,21 @@ impl CatalogState {
     }
 
     pub fn tables(&self) -> impl Iterator<Item = &Arc<TableDef>> + '_ {
-        self.tables.values()
+        let shadowed = &self.session_tables;
+        self.session_tables.values().chain(
+            self.tables
+                .iter()
+                .filter_map(move |(key, table)| (!shadowed.contains_key(key)).then_some(table)),
+        )
     }
 
     pub fn table_count(&self) -> usize {
-        self.tables.len()
+        self.tables.len() + self.session_tables.len()
+            - self
+                .session_tables
+                .keys()
+                .filter(|key| self.tables.contains_key(*key))
+                .count()
     }
 
     pub fn views(&self) -> impl Iterator<Item = &Arc<ViewDef>> + '_ {
@@ -1484,8 +1555,7 @@ impl CatalogState {
     }
 
     pub fn find_index(&self, schema: &str, index_name: &str) -> Option<(Arc<TableDef>, IndexDef)> {
-        self.tables
-            .values()
+        self.tables()
             .filter(|table| table.schema == schema)
             .find_map(|table| {
                 table
@@ -1611,29 +1681,32 @@ impl CatalogState {
         (schema.to_string(), name.to_string())
     }
 
-    /// Every global temporary table with its commit behaviour.
+    /// Every temporary table with its commit behaviour, including this cut's
+    /// session-local temporary tables.
     pub fn temporary_tables(&self) -> impl Iterator<Item = (u32, TempTableScope)> + '_ {
         self.table_extras
             .iter()
+            .chain(self.session_table_extras.iter())
             .filter_map(|(id, extras)| Some((*id, extras.temporary?)))
     }
 
     /// Extended Oracle DDL metadata for `table_id`, if any.
     pub fn table_extras(&self, table_id: u32) -> Option<&TableExtras> {
-        self.table_extras.get(&table_id).map(Arc::as_ref)
+        self.session_table_extras
+            .get(&table_id)
+            .or_else(|| self.table_extras.get(&table_id))
+            .map(Arc::as_ref)
     }
 
-    /// Global temporary table commit scope for `table_id`, if temporary.
+    /// Temporary table commit scope for `table_id`, if temporary.
     pub fn temporary_scope(&self, table_id: u32) -> Option<TempTableScope> {
-        self.table_extras
-            .get(&table_id)
+        self.table_extras(table_id)
             .and_then(|extras| extras.temporary)
     }
 
     /// Extended column metadata for `(table_id, column_name)`, if any.
     pub fn column_extras(&self, table_id: u32, column_name: &str) -> Option<&ColumnExtras> {
-        self.table_extras
-            .get(&table_id)
+        self.table_extras(table_id)
             .and_then(|extras| extras.columns.get(column_name))
     }
 
@@ -1801,6 +1874,8 @@ impl Catalog {
             synonyms: Arc::new(synonyms),
             program_units: Arc::new(program_units),
             table_extras: Arc::new(table_extras),
+            session_tables: Arc::default(),
+            session_table_extras: Arc::default(),
             generation: 0,
             statistics: Arc::default(),
             unit_index: Arc::default(),
@@ -1836,6 +1911,13 @@ impl Catalog {
         self.pin().generation()
     }
 
+    /// A unique generation token for a cut built outside publication, such as
+    /// a session's temporary-table overlay. Later publications skip it, so a
+    /// plan compiled on the overlay never validates against the base catalog.
+    pub fn allocate_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::AcqRel)
+    }
+
     /// Test-fixture injection: publish a new immutable state with this table
     /// added. Production publication goes through the commit-completion diff
     /// path; this exists so planner unit fixtures can build catalogs without
@@ -1858,6 +1940,8 @@ impl Catalog {
             synonyms: current.synonyms.clone(),
             program_units: current.program_units.clone(),
             table_extras: current.table_extras.clone(),
+            session_tables: current.session_tables.clone(),
+            session_table_extras: current.session_table_extras.clone(),
             generation,
             statistics: Arc::clone(&current.statistics),
             unit_index: Arc::clone(&current.unit_index),
@@ -3323,6 +3407,8 @@ impl CatalogDiff {
             synonyms,
             program_units,
             table_extras,
+            session_tables: base.session_tables.clone(),
+            session_table_extras: base.session_table_extras.clone(),
             generation,
             statistics: Arc::clone(&base.statistics),
             unit_index,

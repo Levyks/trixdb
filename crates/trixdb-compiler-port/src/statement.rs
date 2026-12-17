@@ -18,6 +18,10 @@ pub struct StatementClass {
     pub effects: Effects,
     /// Defines, alters or drops a definition, or gathers statistics.
     pub ddl: bool,
+    /// Defines or drops a session-local temporary table. It is DDL for
+    /// privilege and trigger rules but neither implicitly commits nor runs in
+    /// a private DDL transaction.
+    pub temporary_ddl: bool,
     /// Controls transaction boundaries.
     pub tx_control: bool,
     /// Mutates session-wide state.
@@ -99,6 +103,16 @@ pub trait StatementSource: Send + Sync {
 
     /// The relations the statement names, resolved on the cut.
     fn relations(&self, input: &CompileInput<'_>) -> Vec<(String, String)>;
+
+    /// Whether the statement's definition change addresses session-local
+    /// temporary tables only and therefore must not implicitly commit.
+    fn temporary_ddl(
+        &self,
+        _catalog: &trixdb_catalog::CatalogState,
+        _config: &dyn crate::BindConfig,
+    ) -> bool {
+        false
+    }
 }
 
 /// A parsed statement. It is immutable, independent of session and catalog,

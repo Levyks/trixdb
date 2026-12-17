@@ -19,6 +19,8 @@ pub struct Classification {
     pub effects: Effects,
     /// Defines, alters or drops a definition, or gathers statistics.
     pub ddl: bool,
+    /// Defines or drops a session-local temporary table.
+    pub temporary_ddl: bool,
     /// Controls transaction boundaries.
     pub tx_control: bool,
     /// Mutates session-wide state.
@@ -48,6 +50,7 @@ impl Classification {
                     | Statement::Truncate(_)
                     | Statement::Analyze(_)
             ),
+            temporary_ddl: false,
             tx_control: matches!(
                 statement,
                 Statement::Commit { .. }

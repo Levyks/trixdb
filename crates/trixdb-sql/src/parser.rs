@@ -95,6 +95,11 @@ impl ParsedStatement {
         self.class.ddl
     }
 
+    /// Whether the statement defines or drops a session-local temporary table.
+    pub fn is_temporary_ddl(&self) -> bool {
+        self.class.temporary_ddl
+    }
+
     /// Whether the statement controls transaction boundaries (`COMMIT`, `ROLLBACK`,
     /// `START TRANSACTION`, `SET TRANSACTION`, `SAVEPOINT`, `RELEASE SAVEPOINT`).
     pub fn is_tx_control(&self) -> bool {

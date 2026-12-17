@@ -118,24 +118,44 @@ pub(crate) fn lower(
             if_exists,
             names,
             cascade,
+            temporary,
             ..
-        } => SchemaCommand::DropObjects(DropObjects {
-            kind: match object_type {
-                ObjectType::Table => DropKind::Table,
-                ObjectType::MaterializedView => DropKind::MaterializedView,
-                ObjectType::View => DropKind::View,
-                ObjectType::Index => DropKind::Index,
-                ObjectType::Sequence => DropKind::Sequence,
-                other => {
-                    return Err(DbError::Unsupported(format!(
-                        "DROP {other} is not supported"
-                    )));
-                }
-            },
-            targets: lowering.targets(names)?,
-            if_exists: *if_exists,
-            cascade: *cascade,
-        }),
+        } => {
+            let targets = lowering.targets(names)?;
+            let mysql = lowering.config.dialect() == trixdb_core::Dialect::MySql;
+            let table = matches!(object_type, ObjectType::Table);
+            let session_temporary = mysql
+                && table
+                && (*temporary
+                    || (!targets.is_empty()
+                        && targets.iter().all(|target| {
+                            lowering
+                                .input
+                                .catalog
+                                .table(&target.schema, &target.name)
+                                .is_some_and(|table| {
+                                    lowering.input.catalog.is_session_temporary(table.id)
+                                })
+                        })));
+            SchemaCommand::DropObjects(DropObjects {
+                kind: match object_type {
+                    ObjectType::Table => DropKind::Table,
+                    ObjectType::MaterializedView => DropKind::MaterializedView,
+                    ObjectType::View => DropKind::View,
+                    ObjectType::Index => DropKind::Index,
+                    ObjectType::Sequence => DropKind::Sequence,
+                    other => {
+                        return Err(DbError::Unsupported(format!(
+                            "DROP {other} is not supported"
+                        )));
+                    }
+                },
+                targets,
+                if_exists: *if_exists,
+                cascade: *cascade,
+                session_temporary,
+            })
+        }
         Statement::RenameTable(renames) => SchemaCommand::RenameTables(
             renames
                 .iter()
@@ -549,10 +569,23 @@ impl Lowering<'_> {
             specs.push(self.frontend.lower_constraint(constraint)?);
         }
         apply_constraint_states(&mut specs, hints);
+        let session_temporary =
+            create.temporary && self.config.dialect() == trixdb_core::Dialect::MySql;
+        let temporary = if session_temporary {
+            if create.on_commit.is_some() {
+                return Err(DbError::Unsupported(
+                    "ON COMMIT is not MySQL temporary-table syntax".into(),
+                ));
+            }
+            Some(TempTableScope::PreserveRows)
+        } else {
+            temporary_scope(create)?
+        };
         Ok(CreateTable {
             name: self.new_object(&create.name)?,
             if_not_exists: create.if_not_exists,
-            temporary: temporary_scope(create)?,
+            temporary,
+            session_temporary,
             columns,
             constraints: specs
                 .into_iter()
@@ -628,6 +661,7 @@ impl Lowering<'_> {
             name: self.new_object(&create.name)?,
             if_not_exists: false,
             temporary: None,
+            session_temporary: false,
             columns: Vec::new(),
             constraints: Vec::new(),
             partitioning: None,

@@ -191,13 +191,21 @@ impl Session {
         let mut result = self.run_batch_rows(permit, stmt, rows);
 
         self.txn_manager.batch_scope = None;
+        let temporary: Vec<u32> = if read_committed {
+            self.current_cut()
+                .temporary_tables()
+                .map(|(table_id, _)| table_id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         txn.set_suppress_statement_undo(false);
         let mut overtaken = false;
         if txn.take_overtaken() && read_committed && restarts < MAX_READ_COMMITTED_RESTARTS {
             overtaken = true;
         } else if read_committed && result.is_ok() {
-            match lock_new_writes(txn, &self.engine.inner, frame) {
+            match lock_new_writes(txn, &self.engine.inner, &temporary, frame) {
                 Ok(false) => {}
                 Ok(true) if restarts < MAX_READ_COMMITTED_RESTARTS => overtaken = true,
                 Ok(true) => result = Err(whole(DbError::SerializationConflict)),

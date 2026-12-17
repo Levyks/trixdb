@@ -145,6 +145,7 @@ fn described(parsed: &ParsedStatement, family: &'static str, action: StatementAc
         class: StatementClass {
             effects: parsed.effects(),
             ddl: parsed.is_ddl(),
+            temporary_ddl: parsed.is_temporary_ddl(),
             tx_control: parsed.is_tx_control(),
             session_state: parsed.is_session_state(),
             dml: parsed.is_dml(),
@@ -550,6 +551,33 @@ impl StatementSource for SqlStatement {
             .iter()
             .filter_map(|name| names::resolved(name, input.config, input.catalog).ok())
             .collect()
+    }
+
+    fn temporary_ddl(
+        &self,
+        catalog: &trixdb_catalog::CatalogState,
+        config: &dyn BindConfig,
+    ) -> bool {
+        if self.parsed.is_temporary_ddl() {
+            return true;
+        }
+        let Ast::Drop {
+            object_type: sqlparser::ast::ObjectType::Table,
+            names,
+            temporary: false,
+            ..
+        } = &self.parsed.statement
+        else {
+            return false;
+        };
+        config.dialect() == Dialect::MySql
+            && !names.is_empty()
+            && names.iter().all(|name| {
+                names::object(name, config)
+                    .ok()
+                    .and_then(|(schema, name)| catalog.table(&schema, &name))
+                    .is_some_and(|table| catalog.is_session_temporary(table.id))
+            })
     }
 }
 

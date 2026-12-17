@@ -688,6 +688,7 @@ pub fn drop_owned_objects(
                 // An identity sequence goes with its table.
                 if_exists: true,
                 cascade: true,
+                session_temporary: false,
             },
         )?);
     }

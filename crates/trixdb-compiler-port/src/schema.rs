@@ -140,6 +140,9 @@ pub struct CreateTable {
     pub name: NewObject,
     pub if_not_exists: bool,
     pub temporary: Option<TempTableScope>,
+    /// The table is a session-local temporary table, not a definition in the
+    /// shared catalog.
+    pub session_temporary: bool,
     pub columns: Vec<TableColumn>,
     pub constraints: Vec<TableConstraint>,
     pub partitioning: Option<Partitioning>,
@@ -335,6 +338,8 @@ pub struct DropObjects {
     pub if_exists: bool,
     /// Drop the foreign keys other tables hold on a dropped table.
     pub cascade: bool,
+    /// Drop session-local temporary tables, not shared catalog definitions.
+    pub session_temporary: bool,
 }
 
 /// A bound `ALTER SEQUENCE` option.

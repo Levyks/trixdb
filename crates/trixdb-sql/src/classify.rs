@@ -46,7 +46,7 @@ pub fn classify_for_guard(sql: &str, dialect: Dialect) -> Result<GuardSqlClass, 
     if parsed.is_session_state() {
         return Ok(GuardSqlClass::SessionState);
     }
-    if parsed.account.is_some() || parsed.is_ddl() {
+    if parsed.account.is_some() || (parsed.is_ddl() && !parsed.is_temporary_ddl()) {
         return Ok(GuardSqlClass::ImplicitCommitDdl);
     }
     Ok(GuardSqlClass::Ordinary)
