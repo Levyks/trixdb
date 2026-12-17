@@ -725,10 +725,9 @@ impl SessionCore {
                 }
                 if let Some(read_only) = read_only {
                     txn_manager.session_read_only = read_only;
-                    self.language.variables.record(
-                        "transaction_read_only",
-                        Value::Int64(i64::from(read_only)),
-                    );
+                    self.language
+                        .variables
+                        .record("transaction_read_only", Value::Int64(i64::from(read_only)));
                 }
                 Ok(())
             }
@@ -1323,11 +1322,11 @@ impl Session {
             .iter()
             .any(|word| first.eq_ignore_ascii_case(word))
             || first.eq_ignore_ascii_case("SHOW")
-            && words.take(2).any(|word| {
-                ["WARNINGS", "ERRORS"]
-                    .iter()
-                    .any(|w| word.eq_ignore_ascii_case(w))
-            });
+                && words.take(2).any(|word| {
+                    ["WARNINGS", "ERRORS"]
+                        .iter()
+                        .any(|w| word.eq_ignore_ascii_case(w))
+                });
         if !reads {
             self.start_diagnostics();
         }
@@ -1624,7 +1623,7 @@ impl Session {
                 vec![Row::new(vec![Value::Int64(total as i64)])],
             );
         }
-        let text = |len| DataType::Text {
+        let text = |len| DataType::Collated {
             max_len: Some(len),
             collation: CollationId::UTF8MB4_0900_AI_CI,
         };
@@ -1640,8 +1639,7 @@ impl Session {
             .skip(skip as usize)
             .take(limit.map_or(usize::MAX, |limit| limit as usize))
             .map(|condition| {
-                let (code, message) =
-                    self.engine.inner.compiler.mysql_condition(&condition.error);
+                let (code, message) = self.engine.inner.compiler.mysql_condition(&condition.error);
                 Row::new(vec![
                     Value::Varchar(condition.level.name().to_string()),
                     Value::Int64(i64::from(code)),

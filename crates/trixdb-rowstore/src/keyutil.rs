@@ -266,7 +266,7 @@ fn skip_key_component(
         | DataType::Bytes
         | DataType::Blob
         | DataType::Json
-        | DataType::Text { .. }
+        | DataType::Collated { .. }
         | DataType::Geometry { .. } => skip_terminated(key, pos, desc),
     }
 }
@@ -398,7 +398,7 @@ pub fn decode_exact_key_component(
         | DataType::Float32
         | DataType::TimestampTz { .. }
         | DataType::Json
-        | DataType::Text { .. }
+        | DataType::Collated { .. }
         | DataType::Enum { .. }
         | DataType::Set { .. }
         | DataType::Geometry { .. } => {

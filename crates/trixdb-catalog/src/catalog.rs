@@ -76,10 +76,10 @@ impl ColumnDef {
         match (&self.data_type, &self.domain) {
             (DataType::Bool, Domain::Signed { .. } | Domain::Unsigned { .. })
             | (DataType::Year, _) => DataType::Int64,
-            (DataType::Text { collation, .. }, _) if collation.key_is_text() => {
+            (DataType::Collated { collation, .. }, _) if collation.key_is_text() => {
                 DataType::Varchar { max_len: None }
             }
-            (DataType::Text { .. } | DataType::Geometry { .. }, _) => DataType::Bytes,
+            (DataType::Collated { .. } | DataType::Geometry { .. }, _) => DataType::Bytes,
             (DataType::Enum { .. } | DataType::Set { .. } | DataType::Bit { .. }, _) => {
                 DataType::Unsigned { bits: 64 }
             }
@@ -92,7 +92,7 @@ impl ColumnDef {
     /// of text and numbers of members cannot stand for what was stored.
     pub fn key_holds_value(&self) -> bool {
         match &self.data_type {
-            DataType::Text { collation, .. } => collation.key_is_text(),
+            DataType::Collated { collation, .. } => collation.key_is_text(),
             DataType::Enum { .. } | DataType::Set { .. } => false,
             _ => true,
         }

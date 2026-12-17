@@ -335,7 +335,7 @@ impl KeyDomain {
 
     /// The domain of keys of `data_type`.
     pub fn of(data_type: &DataType) -> Self {
-        if let DataType::Text { collation, .. } = data_type
+        if let DataType::Collated { collation, .. } = data_type
             && !collation.key_is_text()
         {
             return Self::Text(*collation);

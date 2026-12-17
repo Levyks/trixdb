@@ -46,7 +46,9 @@ impl DdlRules for Rules {
 
 pub fn column(column: &ColumnDef) -> Result<ColumnSpec, DbError> {
     let mut plain = column.clone();
-    plain.options.retain(|option| !names_charset(&option.option));
+    plain
+        .options
+        .retain(|option| !names_charset(&option.option));
     let mut spec =
         lower_column(&Rules, &plain).map_err(|error| named(error, &column.name.value))?;
     let options = column.options.iter().map(|option| &option.option);
@@ -72,7 +74,7 @@ pub fn change<'a>(
             .filter(|option| !names_charset(option)),
         default_on_null,
     )
-        .map_err(|error| named(error, &column.value))?;
+    .map_err(|error| named(error, &column.value))?;
     if let Some(data_type) = &mut change.data_type {
         apply_charset(data_type, options, &mut change.declared_type)?;
     }
@@ -152,7 +154,7 @@ fn apply_charset<'a>(
     let Some(chosen) = collation(options)? else {
         return Ok(());
     };
-    if let DataType::Text { collation, .. } = data_type {
+    if let DataType::Collated { collation, .. } = data_type {
         if chosen == CollationId::BINARY {
             *data_type = DataType::Bytes;
             if let Some(declared) = declared {

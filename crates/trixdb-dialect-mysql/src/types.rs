@@ -46,7 +46,7 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
             }
             text(Some(len))
         }
-        Nvarchar(length) => DataType::Text {
+        Nvarchar(length) => DataType::Collated {
             max_len: character_len(*length),
             collation: CollationId::UTF8MB3_GENERAL_CI,
         },
@@ -116,7 +116,7 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
                 return Err(DbError::Unsupported(format!("unsupported type `{ast}`")));
             };
             match crate::naming::normalize_ident(ident).as_str() {
-                "NCHAR" => DataType::Text {
+                "NCHAR" => DataType::Collated {
                     max_len: custom_length(modifiers).or(Some(1)),
                     collation: CollationId::UTF8MB3_GENERAL_CI,
                 },
@@ -171,7 +171,7 @@ fn custom_length(modifiers: &[String]) -> Option<u32> {
 
 /// Text in the collation a column gets when nothing names another.
 fn text(max_len: Option<u32>) -> DataType {
-    DataType::Text {
+    DataType::Collated {
         max_len,
         collation: CollationId::UTF8MB4_0900_AI_CI,
     }

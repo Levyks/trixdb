@@ -441,7 +441,7 @@ fn exact_reconstruction_type(data_type: &trixdb_core::DataType) -> bool {
             | trixdb_core::DataType::Date
             | trixdb_core::DataType::Bool
             | trixdb_core::DataType::Varchar { .. }
-            | trixdb_core::DataType::Text { .. }
+            | trixdb_core::DataType::Collated { .. }
             | trixdb_core::DataType::Year
             | trixdb_core::DataType::Bytes
             | trixdb_core::DataType::Blob

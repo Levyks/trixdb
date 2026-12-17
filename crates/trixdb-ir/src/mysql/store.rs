@@ -373,7 +373,7 @@ pub fn implicit_default(data_type: &DataType) -> Value {
         DataType::Enum { members } => Value::Varchar(members.first().cloned().unwrap_or_default()),
         DataType::Uuid => Value::Uuid([0; 16]),
         DataType::Varchar { .. }
-        | DataType::Text { .. }
+        | DataType::Collated { .. }
         | DataType::Set { .. }
         | DataType::IntervalYm { .. }
         | DataType::IntervalDs { .. } => Value::Varchar(String::new()),
@@ -459,7 +459,7 @@ pub fn assign(value: Value, target: &Target<'_>, env: &Env) -> Result<Value> {
             };
             store_float(number, target, env)?
         }
-        DataType::Text { max_len, collation } => {
+        DataType::Collated { max_len, collation } => {
             store_text(&value, &from, *max_len, *collation, target, env)?
         }
         DataType::Bytes | DataType::Blob => {
@@ -951,7 +951,7 @@ mod tests {
             code(store(text("2024-02-30"), DataType::DateOnly, "date", true).0),
             1292
         );
-        let words = DataType::Text {
+        let words = DataType::Collated {
             max_len: Some(2),
             collation: CollationId::UTF8MB4_0900_AI_CI,
         };

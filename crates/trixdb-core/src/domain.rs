@@ -413,7 +413,7 @@ impl Domain {
             DataType::Enum { members } => Self::enum_domain(members.clone()),
             DataType::Json => Ok(Self::Json),
             DataType::Uuid => Ok(Self::Uuid),
-            DataType::Text { max_len, collation } => {
+            DataType::Collated { max_len, collation } => {
                 Self::text(*max_len, LengthUnit::Characters, Pad::None, *collation)
             }
             DataType::Float32 => Ok(Self::binary_float(FloatWidth::F32, SpecialPolicy::Reject)),
@@ -491,7 +491,7 @@ impl Domain {
             // The TEXT and BLOB families cap the stored byte length.
             "tinytext" | "text" | "mediumtext" | "longtext" if data_type.is_text() => {
                 let collation = match data_type {
-                    DataType::Text { collation, .. } => *collation,
+                    DataType::Collated { collation, .. } => *collation,
                     _ => CollationId::CODE_POINT,
                 };
                 Self::text(
@@ -511,7 +511,7 @@ impl Domain {
                     Pad::None,
                     CollationId::CODE_POINT,
                 ),
-                DataType::Text { .. } => Self::from_data_type(data_type),
+                DataType::Collated { .. } => Self::from_data_type(data_type),
                 _ => {
                     let limit = parse_declared_u32(&lower).or(Some(1));
                     Self::text(
@@ -1335,7 +1335,7 @@ fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
         | DataType::Set { .. }
         | DataType::Geometry { .. }
         | DataType::TimestampLtz { .. } => false,
-        DataType::Text { .. } => matches!(probe, Value::Varchar(_)),
+        DataType::Collated { .. } => matches!(probe, Value::Varchar(_)),
         DataType::Year | DataType::Bit { .. } => {
             matches!(probe, Value::Int64(_) | Value::Decimal(_))
         }

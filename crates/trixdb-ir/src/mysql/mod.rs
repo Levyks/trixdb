@@ -228,7 +228,7 @@ impl Ty {
             Class::Float => DataType::Float32,
             Class::Double => DataType::Float64,
             Class::Str if self.collation == CollationId::BINARY => DataType::Bytes,
-            Class::Str | Class::Enum | Class::Set => DataType::Text {
+            Class::Str | Class::Enum | Class::Set => DataType::Collated {
                 max_len: (self.len != u32::MAX).then_some(self.len),
                 collation: self.collation,
             },
@@ -292,7 +292,7 @@ impl Ty {
                 CollationId::UTF8MB4_0900_AI_CI,
                 coercibility::IMPLICIT,
             )),
-            DataType::Text { max_len, collation } => implicit(Self::text(
+            DataType::Collated { max_len, collation } => implicit(Self::text(
                 max_len.unwrap_or(u32::MAX),
                 *collation,
                 coercibility::IMPLICIT,

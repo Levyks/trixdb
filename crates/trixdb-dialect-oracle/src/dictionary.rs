@@ -254,8 +254,10 @@ fn base_type_name(data_type: &DataType) -> String {
         DataType::Json => "JSON".into(),
         DataType::Uuid => "UUID".into(),
         DataType::Unsigned { .. } => "NUMBER".into(),
-        DataType::Text { max_len: None, .. } => "CLOB".into(),
-        DataType::Enum { .. } | DataType::Set { .. } | DataType::Text { .. } => "VARCHAR2".into(),
+        DataType::Collated { max_len: None, .. } => "CLOB".into(),
+        DataType::Enum { .. } | DataType::Set { .. } | DataType::Collated { .. } => {
+            "VARCHAR2".into()
+        }
         DataType::Year | DataType::Bit { .. } => "NUMBER".into(),
         DataType::Float32 => "BINARY_FLOAT".into(),
         DataType::Geometry { .. } => "BLOB".into(),
@@ -291,12 +293,12 @@ fn oracle_data_length(data_type: &DataType) -> i64 {
         DataType::Json => 4000,
         DataType::Uuid => 36,
         DataType::Unsigned { .. } => 22,
-        DataType::Text {
+        DataType::Collated {
             max_len: Some(len), ..
         } => i64::from(*len),
         DataType::Enum { .. }
         | DataType::Set { .. }
-        | DataType::Text { .. }
+        | DataType::Collated { .. }
         | DataType::Geometry { .. } => 4000,
         DataType::Year | DataType::Bit { .. } => 22,
         DataType::Float32 => 4,

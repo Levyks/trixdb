@@ -55,7 +55,7 @@ fn relation_for_name(name: &str) -> Option<IsTable> {
 }
 
 fn varchar() -> DataType {
-    DataType::Text {
+    DataType::Collated {
         max_len: None,
         collation: CollationId::UTF8MB3_GENERAL_CI,
     }
@@ -198,7 +198,7 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
         },
         DataType::Enum { .. } => "enum",
         DataType::Set { .. } => "set",
-        DataType::Text { .. } => "varchar",
+        DataType::Collated { .. } => "varchar",
         DataType::Float32 => "float",
         DataType::Year => "year",
         DataType::Bit { .. } => "bit",
@@ -240,9 +240,9 @@ fn mysql_column_type(data_type: &DataType) -> String {
             max_len: Some(DataType::CLOB_LENGTH),
         } => "longtext".to_string(),
         DataType::Bit { bits } => format!("bit({bits})"),
-        DataType::Text { max_len: None, .. } => "longtext".to_string(),
+        DataType::Collated { max_len: None, .. } => "longtext".to_string(),
         DataType::Varchar { max_len: Some(len) }
-        | DataType::Text {
+        | DataType::Collated {
             max_len: Some(len), ..
         } => format!("varchar({len})"),
         DataType::Varchar { max_len: None } => "varchar(65535)".to_string(),
@@ -352,7 +352,7 @@ fn build_column_row(
         v(data_type_of(column)),
         match column.data_type {
             DataType::Varchar { max_len: Some(len) }
-            | DataType::Text {
+            | DataType::Collated {
                 max_len: Some(len), ..
             } => Value::Int64(i64::from(len)),
             _ => Value::Null,

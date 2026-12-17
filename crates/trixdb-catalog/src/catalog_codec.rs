@@ -270,12 +270,12 @@ const TYPE_UNSIGNED: u8 = 16;
 const TYPE_ENUM: u8 = 17;
 const TYPE_TIMESTAMP_LTZ: u8 = 18;
 const TYPE_BLOB: u8 = 19;
-const TYPE_TEXT: u8 = 20;
+const TYPE_COLLATED: u8 = 26;
 const TYPE_FLOAT32: u8 = 21;
-const TYPE_YEAR: u8 = 22;
-const TYPE_BIT: u8 = 23;
-const TYPE_SET: u8 = 24;
-const TYPE_GEOMETRY: u8 = 25;
+const TYPE_YEAR: u8 = 27;
+const TYPE_BIT: u8 = 28;
+const TYPE_SET: u8 = 29;
+const TYPE_GEOMETRY: u8 = 30;
 const TYPE_TIMESTAMPTZ: u8 = 10;
 const TYPE_TIME: u8 = 11;
 const TYPE_INTERVAL_YM: u8 = 12;
@@ -345,8 +345,8 @@ pub fn encode_data_type(ty: &DataType) -> Vec<u8> {
         DataType::Json => out.push(TYPE_JSON),
         DataType::Uuid => out.push(TYPE_UUID),
         DataType::Unsigned { bits } => out.extend_from_slice(&[TYPE_UNSIGNED, *bits]),
-        DataType::Text { max_len, collation } => {
-            out.push(TYPE_TEXT);
+        DataType::Collated { max_len, collation } => {
+            out.push(TYPE_COLLATED);
             out.extend_from_slice(&collation.id().to_be_bytes());
             if let Some(len) = max_len {
                 out.extend_from_slice(&len.to_be_bytes());
@@ -482,7 +482,7 @@ fn decode_data_type(data: &[u8]) -> Result<DataType, DbError> {
             [bits] if *bits <= 64 => Ok(DataType::Unsigned { bits: *bits }),
             _ => Err(corrupt("bad unsigned width")),
         },
-        TYPE_TEXT => {
+        TYPE_COLLATED => {
             let (id, rest) = rest
                 .split_first_chunk::<2>()
                 .ok_or_else(|| corrupt("truncated text collation"))?;
@@ -491,7 +491,7 @@ fn decode_data_type(data: &[u8]) -> Result<DataType, DbError> {
                 [a, b, c, d] => Some(u32::from_be_bytes([*a, *b, *c, *d])),
                 _ => return Err(corrupt("bad text length width")),
             };
-            Ok(DataType::Text {
+            Ok(DataType::Collated {
                 max_len,
                 collation: decode_collation(u16::from_be_bytes(*id))?,
             })

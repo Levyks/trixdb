@@ -247,7 +247,7 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             other => return type_err(&other, target),
         },
         // Types only MySQL declares, assigned from the other language.
-        DataType::Text { max_len, .. } => {
+        DataType::Collated { max_len, .. } => {
             return coerce_value(value, &DataType::Varchar { max_len: *max_len });
         }
         DataType::Float32 => match coerce_value(value, &DataType::Float64)? {

@@ -79,7 +79,7 @@ pub(crate) fn column_meta(
             max_len: Some(DataType::CLOB_LENGTH),
         } if caps.lob_locators => tnswire::wire::ColumnMeta::clob(column.name.clone()),
         DataType::Blob if caps.lob_locators => tnswire::wire::ColumnMeta::blob(column.name.clone()),
-        DataType::Varchar { max_len } | DataType::Text { max_len, .. } => {
+        DataType::Varchar { max_len } | DataType::Collated { max_len, .. } => {
             tnswire::wire::ColumnMeta::varchar(
                 column.name.clone(),
                 max_len.unwrap_or(4000).clamp(1, 4000),
@@ -204,7 +204,7 @@ impl ColumnEncoder {
             } if caps.lob_locators => 112,
             DataType::Blob if caps.lob_locators => 113,
             DataType::Varchar { .. }
-            | DataType::Text { .. }
+            | DataType::Collated { .. }
             | DataType::Json
             | DataType::Uuid
             | DataType::Enum { .. }
@@ -294,7 +294,7 @@ impl ColumnEncoder {
                 matches!(value, Value::Bytes(_) | Value::Varchar(_))
             }
             DataType::Varchar { .. }
-            | DataType::Text { .. }
+            | DataType::Collated { .. }
             | DataType::Json
             | DataType::Enum { .. }
             | DataType::Set { .. } => {

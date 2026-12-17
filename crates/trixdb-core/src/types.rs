@@ -67,7 +67,7 @@ pub enum DataType {
     Blob,
     /// Text of a MySQL character set, ordered by its collation. A length is in
     /// characters.
-    Text {
+    Collated {
         max_len: Option<u32>,
         collation: CollationId,
     },
@@ -174,7 +174,7 @@ impl DataType {
 
     /// Whether values are character strings with an order of their own.
     pub fn is_text(&self) -> bool {
-        matches!(self, Self::Varchar { .. } | Self::Text { .. })
+        matches!(self, Self::Varchar { .. } | Self::Collated { .. })
     }
 
     pub fn number() -> Self {

@@ -898,7 +898,7 @@ pub(super) fn type_family(data_type: &DataType) -> u8 {
         DataType::Decimal { .. } | DataType::Int64 | DataType::Unsigned { .. } => 0,
         DataType::Float64 | DataType::Float32 => 1,
         DataType::Varchar { .. }
-        | DataType::Text { .. }
+        | DataType::Collated { .. }
         | DataType::Enum { .. }
         | DataType::Set { .. } => 2,
         DataType::Year => 11,

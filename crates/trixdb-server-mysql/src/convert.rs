@@ -49,7 +49,7 @@ pub(crate) fn column_type(data_type: &DataType) -> (ColumnType, ColumnFlags) {
         DataType::Enum { .. } => (MYSQL_TYPE_STRING, ColumnFlags::ENUM_FLAG),
         DataType::Set { .. } => (MYSQL_TYPE_STRING, ColumnFlags::SET_FLAG),
         // TEXT columns have no declared length.
-        DataType::Text { max_len: None, .. } => (MYSQL_TYPE_BLOB, ColumnFlags::BLOB_FLAG),
+        DataType::Collated { max_len: None, .. } => (MYSQL_TYPE_BLOB, ColumnFlags::BLOB_FLAG),
         _ => (MYSQL_TYPE_VAR_STRING, none),
     }
 }
@@ -72,7 +72,7 @@ pub(crate) fn column(meta: &ColumnMeta) -> Column {
         );
     let (collation, length) = if text {
         let collation = match &meta.data_type {
-            DataType::Text { collation, .. }
+            DataType::Collated { collation, .. }
                 if collation.charset() == CollationId::UTF8MB4_0900_AI_CI.charset() =>
             {
                 *collation

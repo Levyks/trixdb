@@ -61,7 +61,7 @@ pub fn type_name(data_type: &DataType) -> String {
         DataType::Varchar {
             max_len: Some(DataType::CLOB_LENGTH),
         } => "CLOB".into(),
-        DataType::Varchar { max_len } | DataType::Text { max_len, .. } => {
+        DataType::Varchar { max_len } | DataType::Collated { max_len, .. } => {
             max_len.map_or_else(|| "VARCHAR2".into(), |len| format!("VARCHAR2({len})"))
         }
         DataType::Timestamp { precision } => format!("TIMESTAMP({precision})"),
