@@ -6,8 +6,8 @@ use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use trixdb_core::{
-    CollationId, ConstraintState, DataType, DbError, Domain, DomainProvenance, PartitionMeta,
-    PartitionSpec, UniqueNulls,
+    ConstraintState, DataType, DbError, Domain, DomainProvenance, PartitionMeta, PartitionSpec,
+    UniqueNulls,
 };
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
@@ -69,11 +69,32 @@ impl ColumnDef {
 
     /// The canonical type used in ordered key components for this column.
     /// MySQL `BOOLEAN` is reported as [`DataType::Bool`] but declared as
-    /// `tinyint(1)`, whose signed domain stores and keys integers.
+    /// `tinyint(1)`, whose signed domain stores and keys integers. Text with a
+    /// collation is keyed by its weights, a member of an ENUM or SET by its
+    /// number.
     pub fn key_data_type(&self) -> DataType {
         match (&self.data_type, &self.domain) {
-            (DataType::Bool, Domain::Signed { .. } | Domain::Unsigned { .. }) => DataType::Int64,
+            (DataType::Bool, Domain::Signed { .. } | Domain::Unsigned { .. })
+            | (DataType::Year, _) => DataType::Int64,
+            (DataType::Text { collation, .. }, _) if collation.key_is_text() => {
+                DataType::Varchar { max_len: None }
+            }
+            (DataType::Text { .. } | DataType::Geometry { .. }, _) => DataType::Bytes,
+            (DataType::Enum { .. } | DataType::Set { .. } | DataType::Bit { .. }, _) => {
+                DataType::Unsigned { bits: 64 }
+            }
+            (DataType::Float32, _) => DataType::Float64,
             _ => self.data_type.clone(),
+        }
+    }
+
+    /// Whether the column's value can be read back from an index key. Weights
+    /// of text and numbers of members cannot stand for what was stored.
+    pub fn key_holds_value(&self) -> bool {
+        match &self.data_type {
+            DataType::Text { collation, .. } => collation.key_is_text(),
+            DataType::Enum { .. } | DataType::Set { .. } => false,
+            _ => true,
         }
     }
 
@@ -130,21 +151,6 @@ impl ColumnDef {
     /// declaration still carry the canonical effective domain.
     pub fn validate_domain(&self) -> Result<(), DbError> {
         self.domain.validate()?;
-        // Operator keys (group, join, sort) and predicates compare text bytes.
-        // A case-insensitive column would disagree with its own index keys, so
-        // the catalog refuses one until operators carry a collation.
-        if matches!(
-            self.domain,
-            Domain::Text {
-                collation: CollationId::Utf8mb4GeneralCi,
-                ..
-            }
-        ) {
-            return Err(DbError::Unsupported(format!(
-                "column {} uses a case-insensitive collation, which is not supported",
-                self.name
-            )));
-        }
         let expected = if self.declared.trim().is_empty() {
             Domain::from_data_type(&self.data_type)?
         } else {

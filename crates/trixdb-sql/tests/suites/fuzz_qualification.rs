@@ -226,7 +226,7 @@ fn catalog_decoders_never_panic_on_mutated_valid_records() {
         limit: Some(8),
         unit: trixdb_core::LengthUnit::Bytes,
         padding: trixdb_core::domain::Pad::SpaceRight,
-        collation: trixdb_core::domain::CollationId::Binary,
+        collation: trixdb_core::domain::CollationId::CODE_POINT,
     });
     domain[0] = 0xff;
     no_panic("decode_domain invalid", &domain, || {

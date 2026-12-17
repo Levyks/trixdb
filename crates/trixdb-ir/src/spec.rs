@@ -175,6 +175,8 @@ pub enum AggregateFunc {
         first: bool,
         inner: KeepInner,
     },
+    /// An aggregate with MySQL's arithmetic, and the type of its result.
+    MySql(crate::mysql::AggregateKind, crate::mysql::Ty),
 }
 
 /// The aggregates Oracle allows before a `KEEP` clause.

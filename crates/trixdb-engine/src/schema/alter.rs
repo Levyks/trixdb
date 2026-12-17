@@ -140,6 +140,7 @@ impl Alteration<'_> {
             && column.identity.is_none()
             && column.generated.is_none()
             && has_rows
+            && env.config.dialect != trixdb_core::Dialect::MySql
         {
             return Err(DbError::Rule(Rule::MandatoryColumnNeedsEmptyTable));
         }
@@ -221,6 +222,7 @@ impl Alteration<'_> {
         };
         let mut currval = SequenceCurrval::new();
         let empty = Row::new(Vec::new());
+        let mysql = env.mysql();
         for (partition, key, mut values) in stored_rows(txn, &self.table)? {
             let value = match &bound {
                 Some(DefaultSource::Expression(expr)) => {
@@ -230,9 +232,12 @@ impl Alteration<'_> {
                 Some(DefaultSource::NewIdentity(sequence)) => {
                     Value::Int64(trixdb_catalog::next_sequence_value_in_txn(txn, sequence)?)
                 }
+                None if !column.nullable && mysql.is_some() => {
+                    trixdb_ir::mysql::implicit_default(&column.data_type)
+                }
                 None => Value::Null,
             };
-            values.insert(slot, coerce_column(value, column)?);
+            values.insert(slot, coerce_column(value, column, mysql.as_deref())?);
             rewrite_visible_payload(txn, &self.table, partition, key, &values)?;
         }
         Ok(())
@@ -1167,7 +1172,12 @@ impl Alteration<'_> {
             ));
         }
         let mut rows = stored_rows(txn, &self.table)?;
-        if !rows.is_empty() && type_family(&current.data_type) != type_family(&data_type) {
+        let mysql = self.env.mysql();
+        // MySQL converts every type to every other.
+        if mysql.is_none()
+            && !rows.is_empty()
+            && type_family(&current.data_type) != type_family(&data_type)
+        {
             return Err(DbError::Rule(Rule::ModifyTypeNeedsEmptyColumn));
         }
         let mut target = current.clone();
@@ -1175,7 +1185,7 @@ impl Alteration<'_> {
         target.set_data_type(data_type)?;
         let mut changed = false;
         for (_, _, values) in &mut rows {
-            let value = coerce_column(values[slot].clone(), &target)?;
+            let value = coerce_column(values[slot].clone(), &target, mysql.as_deref())?;
             changed |= value != values[slot];
             values[slot] = value;
         }

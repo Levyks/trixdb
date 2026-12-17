@@ -225,9 +225,15 @@ fn skip_key_component(
         | DataType::Time { .. }
         | DataType::IntervalYm { .. }
         | DataType::IntervalDs { .. }
+        | DataType::Year
+        | DataType::Float32
         | DataType::Float64 => take_fixed(key, pos, 8),
         DataType::TimestampLtz { .. } => take_fixed(key, pos, 8),
-        DataType::Decimal { .. } | DataType::Unsigned { .. } => {
+        DataType::Decimal { .. }
+        | DataType::Unsigned { .. }
+        | DataType::Bit { .. }
+        | DataType::Enum { .. }
+        | DataType::Set { .. } => {
             let Some(&first) = key.get(pos) else {
                 return Err(DbError::Storage("truncated decimal key".into()));
             };
@@ -260,7 +266,8 @@ fn skip_key_component(
         | DataType::Bytes
         | DataType::Blob
         | DataType::Json
-        | DataType::Enum { .. } => skip_terminated(key, pos, desc),
+        | DataType::Text { .. }
+        | DataType::Geometry { .. } => skip_terminated(key, pos, desc),
     }
 }
 
@@ -348,6 +355,7 @@ pub fn decode_exact_key_component(
             Value::Bool(payload[0] != 0)
         }
         DataType::Int64
+        | DataType::Year
         | DataType::Timestamp { .. }
         | DataType::Date
         | DataType::DateOnly
@@ -362,7 +370,7 @@ pub fn decode_exact_key_component(
             bytes.copy_from_slice(payload);
             let value = (u64::from_be_bytes(bytes) ^ (1u64 << 63)) as i64;
             match data_type {
-                DataType::Int64 => Value::Int64(value),
+                DataType::Int64 | DataType::Year => Value::Int64(value),
                 DataType::Time { .. } => Value::Time(value),
                 DataType::IntervalDs { .. } => Value::IntervalDs(value),
                 DataType::IntervalYm { .. } => Value::IntervalYm(
@@ -377,15 +385,23 @@ pub fn decode_exact_key_component(
                 .try_into()
                 .map_err(|_| DbError::Storage("invalid UUID key".into()))?,
         ),
-        DataType::Varchar { .. } | DataType::Enum { .. } => Value::Varchar(
+        DataType::Varchar { .. } => Value::Varchar(
             String::from_utf8(decode_terminated_key_bytes(payload)?)
                 .map_err(|_| DbError::Storage("varchar key payload is not valid UTF-8".into()))?,
         ),
         DataType::Bytes | DataType::Blob => Value::Bytes(decode_terminated_key_bytes(payload)?),
-        DataType::Decimal { .. } | DataType::Unsigned { .. } => {
+        DataType::Decimal { .. } | DataType::Unsigned { .. } | DataType::Bit { .. } => {
             return decode_canonical_key_component(key, pos, data_type, desc);
         }
-        DataType::Float64 | DataType::TimestampTz { .. } | DataType::Json => {
+        // Collated text and members are keyed by what they compare as.
+        DataType::Float64
+        | DataType::Float32
+        | DataType::TimestampTz { .. }
+        | DataType::Json
+        | DataType::Text { .. }
+        | DataType::Enum { .. }
+        | DataType::Set { .. }
+        | DataType::Geometry { .. } => {
             return Err(DbError::Internal(
                 "lossy key representation cannot reconstruct exact SQL value".into(),
             ));

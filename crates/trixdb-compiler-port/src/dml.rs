@@ -282,6 +282,9 @@ pub trait DmlTriggerHost {
 
 /// The triggers defined on one table, already resolved for this catalog cut.
 pub trait DmlTableTriggers {
+    /// The environment of the firing MySQL statement.
+    fn mysql(&self) -> Option<&trixdb_ir::mysql::Env>;
+
     fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval);
 
     fn statement(

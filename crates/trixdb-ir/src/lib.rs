@@ -12,6 +12,7 @@ pub mod controls;
 pub mod dialect;
 pub mod expr;
 pub mod json_spec;
+pub mod mysql;
 pub mod scope;
 pub mod spec;
 pub mod spill;
@@ -20,7 +21,6 @@ pub mod zone;
 pub use scope::{Scope, ScopeColumn};
 pub use spill::SpillPolicy;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,18 @@ pub enum CompareOp {
 }
 
 impl CompareOp {
+    /// This comparison as a binary operator.
+    pub fn binary(self) -> BinaryOp {
+        match self {
+            Self::Eq => BinaryOp::Eq,
+            Self::NotEq => BinaryOp::NotEq,
+            Self::Lt => BinaryOp::Lt,
+            Self::LtEq => BinaryOp::LtEq,
+            Self::Gt => BinaryOp::Gt,
+            Self::GtEq => BinaryOp::GtEq,
+        }
+    }
+
     /// The operator with its operands swapped: `a < b` is `b > a`.
     pub fn flip(self) -> Self {
         match self {
@@ -264,10 +276,10 @@ pub enum RuntimeSlot {
     LastInsertId,
     /// `ROW_COUNT()` value from previous statement.
     PreviousRowCount,
-    /// MySQL session user variable (`@name`).
-    UserVariable(String),
-    /// MySQL system variable (`@@name`).
-    SystemVariable(String),
+    /// `FOUND_ROWS()`: rows of the previous query before its `LIMIT`.
+    FoundRows,
+    /// `CONNECTION_ID()`.
+    ConnectionId,
 }
 
 impl RuntimeSlot {
@@ -276,12 +288,13 @@ impl RuntimeSlot {
         match self {
             Self::User
             | Self::CurrentSchema
-            | Self::SessionTimeZone
-            | Self::UserVariable(_)
-            | Self::SystemVariable(_) => DataType::Varchar { max_len: None },
-            Self::UserId | Self::TimeZoneMinutes | Self::LastInsertId | Self::PreviousRowCount => {
-                DataType::Int64
-            }
+            | Self::SessionTimeZone => DataType::Varchar { max_len: None },
+            Self::UserId
+            | Self::TimeZoneMinutes
+            | Self::LastInsertId
+            | Self::PreviousRowCount
+            | Self::FoundRows
+            | Self::ConnectionId => DataType::Int64,
             Self::ClockMicros => DataType::Timestamp {
                 precision: trixdb_core::DEFAULT_TIMESTAMP_PRECISION,
             },
@@ -314,8 +327,10 @@ pub struct RuntimeSlotFrame {
     pub clock_offset_minutes: i16,
     pub last_insert_id: i64,
     pub previous_row_count: i64,
-    pub user_variables: HashMap<String, Value>,
-    pub system_variables: HashMap<String, Value>,
+    pub found_rows: i64,
+    pub connection_id: i64,
+    /// The evaluation environment of a MySQL statement.
+    pub env: Option<Arc<mysql::Env>>,
 }
 
 impl RuntimeSlotFrame {
@@ -341,16 +356,8 @@ impl RuntimeSlotFrame {
             RuntimeSlot::TimeZoneMinutes => Value::Int64(i64::from(self.time_zone_minutes)),
             RuntimeSlot::LastInsertId => Value::Int64(self.last_insert_id),
             RuntimeSlot::PreviousRowCount => Value::Int64(self.previous_row_count),
-            RuntimeSlot::UserVariable(name) => self
-                .user_variables
-                .get(name)
-                .cloned()
-                .unwrap_or(Value::Null),
-            RuntimeSlot::SystemVariable(name) => self
-                .system_variables
-                .get(name)
-                .cloned()
-                .unwrap_or(Value::Null),
+            RuntimeSlot::FoundRows => Value::Int64(self.found_rows),
+            RuntimeSlot::ConnectionId => Value::Int64(self.connection_id),
         }
     }
 }
@@ -457,7 +464,7 @@ pub struct ObjectVersion {
     pub definition_version: u64,
 }
 
-/// SQL mode bits used while binding (MySQL sql_mode and equivalent policies).
+/// Session policies that affect binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct ModeBits(pub u64);
 
@@ -485,8 +492,10 @@ pub struct BindKey {
     pub language_epoch: u32,
     /// SQL mode / policy bits that affect binding.
     pub modes: ModeBits,
-    /// Collation identity used for string literal and comparison binding.
-    pub collation: u32,
+    /// MySQL's `sql_mode`.
+    pub sql_mode: trixdb_core::SqlModes,
+    /// Collation of MySQL string literals.
+    pub collation: trixdb_core::CollationId,
     /// Prepared descriptor parameter shape. `None` means an open parameter.
     pub bind_types: Vec<Option<DataType>>,
 }
@@ -509,6 +518,7 @@ impl BindKey {
             && self.semantics_version == other.semantics_version
             && self.language_epoch == other.language_epoch
             && self.modes == other.modes
+            && self.sql_mode == other.sql_mode
             && self.collation == other.collation
     }
 }

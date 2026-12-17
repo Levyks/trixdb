@@ -441,6 +441,8 @@ fn exact_reconstruction_type(data_type: &trixdb_core::DataType) -> bool {
             | trixdb_core::DataType::Date
             | trixdb_core::DataType::Bool
             | trixdb_core::DataType::Varchar { .. }
+            | trixdb_core::DataType::Text { .. }
+            | trixdb_core::DataType::Year
             | trixdb_core::DataType::Bytes
             | trixdb_core::DataType::Blob
             | trixdb_core::DataType::Decimal { .. }
@@ -493,7 +495,11 @@ pub(crate) fn analyze_covering(
                     .position(|pk| *pk == position)
                     .map(CoveringSource::Pk)
             })?;
-        let data_type = &table.columns[position].data_type;
+        let column = &table.columns[position];
+        if !column.key_holds_value() {
+            return None;
+        }
+        let data_type = &column.data_type;
         if !exact_reconstruction_type(data_type) && column_output_reachable(position) {
             // Canonical decimal/float reconstruction is scale-shifted;
             // output-sensitive consumption forbids covering this column.

@@ -9,16 +9,28 @@ use trixdb_core::{DataType, DbError, Value};
 
 use super::fold::{fold_node, stored_spelling, typed_bind};
 use super::{AggregateSpec, ScalarFunc, SequenceOp, SubqueryHandle};
+use crate::mysql::Env;
 use crate::{BinaryOp, Quantified, UnaryOp};
 
 /// An owned bound expression. Copies share the nodes, so handing a compiled
 /// expression to the operators of an execution copies none of them.
-#[derive(Clone, PartialEq)]
-pub struct BoundExpr(Arc<Vec<ExprNode>>);
+#[derive(Clone)]
+pub struct BoundExpr {
+    nodes: Arc<Vec<ExprNode>>,
+    /// What MySQL calls in it read of the statement being executed. Not part
+    /// of what the expression is.
+    env: Option<Arc<Env>>,
+}
+
+impl PartialEq for BoundExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes
+    }
+}
 
 /// A borrowed subtree of a [`BoundExpr`].
 #[derive(Clone, Copy)]
-pub struct ExprRef<'a>(&'a [ExprNode]);
+pub struct ExprRef<'a>(&'a [ExprNode], Option<&'a Arc<Env>>);
 
 #[derive(Clone, PartialEq)]
 struct ExprNode {
@@ -143,11 +155,11 @@ pub fn bind_literal(value: Value, slot: &DataType) -> BoundExpr {
 
 /// Finish the operator that ends `out`, whose subtree starts at `start` and
 /// holds a value that was not there when it was compiled.
-fn settle(out: &mut Vec<ExprNode>, start: usize) {
+fn settle(out: &mut Vec<ExprNode>, start: usize, env: Option<&Arc<Env>>) {
     let root = out.len() - 1;
     let mut edits: Vec<(usize, Value)> = Vec::new();
     {
-        let expr = ExprRef(&out[start..]);
+        let expr = ExprRef(&out[start..], env);
         // The root position in `out` of the child at `offset`.
         let literal_at = |offset: u32| {
             let at = root - offset as usize;
@@ -189,7 +201,7 @@ fn settle(out: &mut Vec<ExprNode>, start: usize) {
     for (at, value) in edits {
         out[at].op = Op::Literal(value);
     }
-    if let Some(folded) = fold_node(ExprRef(&out[start..])) {
+    if let Some(folded) = fold_node(ExprRef(&out[start..], env)) {
         out.truncate(start);
         out.extend(folded.into_nodes());
     }
@@ -397,6 +409,7 @@ pub enum ExprKind<'a> {
 pub struct ExprList<'a> {
     nodes: &'a [ExprNode],
     offsets: &'a [u32],
+    env: Option<&'a Arc<Env>>,
 }
 
 impl<'a> ExprList<'a> {
@@ -404,7 +417,13 @@ impl<'a> ExprList<'a> {
     pub const EMPTY: ExprList<'static> = ExprList {
         nodes: &[],
         offsets: &[],
+        env: None,
     };
+
+    /// The environment MySQL calls among the expressions are evaluated in.
+    pub fn env(self) -> Option<&'a Arc<Env>> {
+        self.env
+    }
 
     pub fn len(self) -> usize {
         self.offsets.len()
@@ -416,13 +435,13 @@ impl<'a> ExprList<'a> {
 
     /// The expression at `index`, which must be in bounds.
     pub fn at(self, index: usize) -> ExprRef<'a> {
-        ExprRef(self.nodes).child(self.offsets[index])
+        ExprRef(self.nodes, self.env).child(self.offsets[index])
     }
 
     pub fn get(self, index: usize) -> Option<ExprRef<'a>> {
         self.offsets
             .get(index)
-            .map(|offset| ExprRef(self.nodes).child(*offset))
+            .map(|offset| ExprRef(self.nodes, self.env).child(*offset))
     }
 
     pub fn first(self) -> Option<ExprRef<'a>> {
@@ -438,6 +457,7 @@ impl<'a> ExprList<'a> {
         Self {
             nodes: self.nodes,
             offsets: &self.offsets[range],
+            env: self.env,
         }
     }
 
@@ -445,6 +465,7 @@ impl<'a> ExprList<'a> {
         ExprIter {
             nodes: self.nodes,
             offsets: self.offsets.iter(),
+            env: self.env,
         }
     }
 
@@ -466,6 +487,7 @@ impl<'a> IntoIterator for ExprList<'a> {
 pub struct ExprIter<'a> {
     nodes: &'a [ExprNode],
     offsets: std::slice::Iter<'a, u32>,
+    env: Option<&'a Arc<Env>>,
 }
 
 impl<'a> Iterator for ExprIter<'a> {
@@ -474,7 +496,7 @@ impl<'a> Iterator for ExprIter<'a> {
     fn next(&mut self) -> Option<ExprRef<'a>> {
         self.offsets
             .next()
-            .map(|offset| ExprRef(self.nodes).child(*offset))
+            .map(|offset| ExprRef(self.nodes, self.env).child(*offset))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -486,7 +508,7 @@ impl DoubleEndedIterator for ExprIter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         self.offsets
             .next_back()
-            .map(|offset| ExprRef(self.nodes).child(*offset))
+            .map(|offset| ExprRef(self.nodes, self.env).child(*offset))
     }
 }
 
@@ -503,6 +525,7 @@ impl std::fmt::Debug for ExprList<'_> {
 pub struct Arms<'a> {
     nodes: &'a [ExprNode],
     offsets: &'a [(u32, u32)],
+    env: Option<&'a Arc<Env>>,
 }
 
 impl<'a> Arms<'a> {
@@ -518,7 +541,7 @@ impl<'a> Arms<'a> {
         self,
     ) -> impl DoubleEndedIterator<Item = (ExprRef<'a>, ExprRef<'a>)> + ExactSizeIterator + Clone
     {
-        let parent = ExprRef(self.nodes);
+        let parent = ExprRef(self.nodes, self.env);
         self.offsets
             .iter()
             .map(move |(condition, result)| (parent.child(*condition), parent.child(*result)))
@@ -544,18 +567,32 @@ impl std::fmt::Debug for Arms<'_> {
 impl<'a> ExprRef<'a> {
     fn child(self, offset: u32) -> ExprRef<'a> {
         let end = self.0.len() - offset as usize;
-        ExprRef(&self.0[end - self.0[end - 1].size as usize..end])
+        ExprRef(&self.0[end - self.0[end - 1].size as usize..end], self.1)
     }
 
     /// Copy this subtree into its own arena.
     pub fn to_expr(self) -> BoundExpr {
-        BoundExpr(Arc::new(self.0.to_vec()))
+        BoundExpr {
+            nodes: Arc::new(self.0.to_vec()),
+            env: self.1.cloned(),
+        }
+    }
+
+    /// The environment MySQL calls below this node are evaluated in.
+    pub fn env(self) -> Option<&'a Arc<Env>> {
+        self.1
+    }
+
+    /// A number that tells this node from every other one alive.
+    pub fn address(self) -> usize {
+        self.0.as_ptr_range().end as usize
     }
 
     pub fn node(self) -> ExprKind<'a> {
         let list = |offsets: &'a [u32]| ExprList {
             nodes: self.0,
             offsets,
+            env: self.1,
         };
         match &self.0[self.0.len() - 1].op {
             Op::Literal(value) => ExprKind::Literal(value),
@@ -675,6 +712,7 @@ impl<'a> ExprRef<'a> {
                 conditions: Arms {
                     nodes: self.0,
                     offsets: conditions,
+                    env: self.1,
                 },
                 else_result: else_result.map(|offset| self.child(offset)),
             },
@@ -709,13 +747,13 @@ impl<'a> ExprRef<'a> {
 
 impl<'a> From<&'a BoundExpr> for ExprRef<'a> {
     fn from(expr: &'a BoundExpr) -> Self {
-        Self(&expr.0)
+        expr.as_ref()
     }
 }
 
 impl<'a> From<&'a Box<BoundExpr>> for ExprRef<'a> {
     fn from(expr: &'a Box<BoundExpr>) -> Self {
-        Self(&expr.0)
+        BoundExpr::as_ref(expr)
     }
 }
 
@@ -757,9 +795,11 @@ impl BoundExpr {
         let Some(first) = children.next() else {
             return Self::leaf(op);
         };
+        let mut env = first.env.clone();
         let mut nodes = first.into_nodes();
         let mut roots = vec![nodes.len() - 1];
         for child in children {
+            env = env.or_else(|| child.env.clone());
             nodes.append(&mut child.into_nodes());
             roots.push(nodes.len() - 1);
         }
@@ -772,20 +812,51 @@ impl BoundExpr {
         });
         let size = u32::try_from(at + 1).expect("expression too large");
         nodes.push(ExprNode { op, size });
-        Self(Arc::new(nodes))
+        Self {
+            nodes: Arc::new(nodes),
+            env,
+        }
     }
 
     fn into_nodes(self) -> Vec<ExprNode> {
-        Arc::try_unwrap(self.0).unwrap_or_else(|shared| shared.as_ref().clone())
+        Arc::try_unwrap(self.nodes).unwrap_or_else(|shared| shared.as_ref().clone())
     }
 
     fn leaf(op: Op) -> Self {
-        Self(Arc::new(vec![ExprNode { op, size: 1 }]))
+        Self {
+            nodes: Arc::new(vec![ExprNode { op, size: 1 }]),
+            env: None,
+        }
     }
 
     /// Whether the expression reads a value only an execution supplies.
     pub fn has_slots(&self) -> bool {
-        self.0.iter().any(|node| node.op.is_slot())
+        self.nodes.iter().any(|node| node.op.is_slot())
+    }
+
+    /// Whether evaluation depends on the statement's environment: a MySQL call
+    /// does, and a comparison whose values turn out to be of unlike types.
+    pub fn needs_env(&self) -> bool {
+        self.nodes.iter().any(|node| {
+            matches!(
+                node.op,
+                Op::Scalar {
+                    func: ScalarFunc::MySql(_),
+                    ..
+                } | Op::Binary { .. }
+                    | Op::Between { .. }
+                    | Op::InList { .. }
+                    | Op::InSubquery { .. }
+                    | Op::Case { .. }
+                    | Op::Aggregate(_)
+            )
+        })
+    }
+
+    /// The same expression evaluated in `env`.
+    pub fn with_env(mut self, env: Option<Arc<Env>>) -> Self {
+        self.env = env;
+        self
     }
 
     /// The expression with every slot replaced by its value for one execution.
@@ -799,7 +870,7 @@ impl BoundExpr {
         if !self.has_slots() {
             return Ok(self.clone());
         }
-        let nodes = self.0.as_slice();
+        let nodes = self.nodes.as_slice();
         #[cfg(feature = "test-support")]
         super::work::filled(nodes.len());
         let mut out: Vec<ExprNode> = Vec::with_capacity(nodes.len() + 4);
@@ -839,16 +910,19 @@ impl BoundExpr {
                 size: root - start + 1,
             });
             if changed {
-                settle(&mut out, start as usize);
+                settle(&mut out, start as usize, self.env.as_ref());
             }
             placed.push((start, out.len() as u32 - 1, changed));
         }
-        Ok(Self(Arc::new(out)))
+        Ok(Self {
+            nodes: Arc::new(out),
+            env: self.env.clone(),
+        })
     }
 
     #[allow(clippy::should_implement_trait)]
     pub fn as_ref(&self) -> ExprRef<'_> {
-        ExprRef(&self.0)
+        ExprRef(&self.nodes, self.env.as_ref())
     }
 
     pub fn node(&self) -> ExprKind<'_> {
@@ -857,7 +931,7 @@ impl BoundExpr {
 
     /// The value of a literal expression, for rewriting it in place.
     pub fn literal_mut(&mut self) -> Option<&mut Value> {
-        match Arc::make_mut(&mut self.0)
+        match Arc::make_mut(&mut self.nodes)
             .last_mut()
             .map(|node| &mut node.op)
         {
@@ -868,7 +942,7 @@ impl BoundExpr {
 
     /// The declared type of a bind placeholder, for retyping it in place.
     pub fn bind_slot_type_mut(&mut self) -> Option<&mut DataType> {
-        match Arc::make_mut(&mut self.0)
+        match Arc::make_mut(&mut self.nodes)
             .last_mut()
             .map(|node| &mut node.op)
         {

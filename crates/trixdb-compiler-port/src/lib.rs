@@ -40,20 +40,17 @@ pub use dml::Mutation;
 pub use effects::Effects;
 pub use frame::Frame;
 pub use plsql::{PlsqlOutBind, VarValue};
-pub use policy::{
-    DISPLAY_PARAMETER_DEFAULTS, MysqlSessionValues, display_parameter_default,
-    is_display_parameter, mysql_system_variable,
-};
+pub use policy::{DISPLAY_PARAMETER_DEFAULTS, display_parameter_default, is_display_parameter};
 pub use procedure::{ProceduralHost, ProceduralRuntime, TriggerRun};
 pub use profile::{
     AnalyzeTable, Command, CreateSequence, DialectPolicy, DialectPolicyOp, DialectPolicyResult,
-    RenameTable, SessionChange, TruncateTable, TxnAction,
+    RenameTable, SessionChange, Target, TruncateTable, TxnAction, VariableScope,
 };
 pub use query::{QueryContext, QueryOutput, QueryProgram, SnapshotRead};
 pub use schema::{LockTables, SchemaCommand};
 pub use scope::{CatalogScope, DefinitionNotes};
 pub use statement::{
-    NormalizedText, ProceduralEntry, SessionStatement, Statement, StatementAction, StatementClass,
-    StatementSource,
+    Assigned, NormalizedText, ProceduralEntry, SessionStatement, Statement, StatementAction,
+    StatementClass, StatementSource,
 };
 pub use trigger::{CompiledTrigger, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerTiming};

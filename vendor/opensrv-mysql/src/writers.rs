@@ -20,7 +20,7 @@ use crate::myc::constants::{CapabilityFlags, StatusFlags};
 use crate::myc::io::WriteMysqlExt;
 //use crate::packet::PacketWriter;
 use crate::packet_writer::PacketWriter;
-use crate::{Column, ErrorKind, OkResponse};
+use crate::{Column, ErrorCode, OkResponse};
 
 pub(crate) async fn write_eof_packet<W: AsyncWrite + Unpin>(
     w: &mut PacketWriter<W>,
@@ -62,14 +62,15 @@ pub(crate) async fn write_ok_packet<W: AsyncWrite + Unpin>(
 }
 
 pub async fn write_err<W: AsyncWrite + Unpin>(
-    err: ErrorKind,
+    err: impl Into<ErrorCode>,
     msg: &[u8],
     w: &mut PacketWriter<W>,
 ) -> io::Result<()> {
+    let err = err.into();
     w.write_u8(0xFF)?;
-    w.write_u16::<LittleEndian>(err as u16)?;
+    w.write_u16::<LittleEndian>(err.code)?;
     w.write_u8(b'#')?;
-    w.write_all(err.sqlstate())?;
+    w.write_all(&err.state)?;
     w.write_all(msg)?;
     w.end_packet().await
 }
@@ -142,7 +143,6 @@ where
     W: AsyncWrite + Unpin,
 {
     for c in i {
-        use crate::myc::constants::UTF8_GENERAL_CI;
         w.write_lenenc_str(b"def")?;
         w.write_lenenc_str(b"")?;
         w.write_lenenc_str(c.table.as_bytes())?;
@@ -150,18 +150,8 @@ where
         w.write_lenenc_str(c.column.as_bytes())?;
         w.write_lenenc_str(b"")?;
         w.write_lenenc_int(0xC)?;
-        // Binary-flagged columns use the binary character set (63), not the
-        // connection's UTF-8 collation.
-        let charset = if c
-            .colflags
-            .contains(crate::myc::constants::ColumnFlags::BINARY_FLAG)
-        {
-            63
-        } else {
-            UTF8_GENERAL_CI
-        };
-        w.write_u16::<LittleEndian>(charset)?;
-        w.write_u32::<LittleEndian>(1024)?;
+        w.write_u16::<LittleEndian>(c.collation)?;
+        w.write_u32::<LittleEndian>(c.length)?;
         w.write_u8(c.coltype as u8)?;
         w.write_u16::<LittleEndian>(c.colflags.bits())?;
         w.write_all(&[c.decimals])?;

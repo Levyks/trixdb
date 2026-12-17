@@ -11,6 +11,7 @@ use trixdb_core::Value;
 pub(crate) fn literals(
     sql: &str,
     dialect: trixdb_core::Dialect,
+    modes: trixdb_core::SqlModes,
     empty_string_as_null: bool,
 ) -> Option<(String, Vec<Value>)> {
     if sql.len() > 8192 {
@@ -106,7 +107,9 @@ pub(crate) fn literals(
             i += 1; // consume closing '\''
             if expect_rhs_literal
                 && in_where
-                && !(crate::dialect::semantics_for(dialect).backslash_escapes && has_backslash)
+                && !(crate::dialect::semantics_for(dialect).backslash_escapes
+                    && !modes.has(trixdb_core::SqlModes::NO_BACKSLASH_ESCAPES)
+                    && has_backslash)
                 && next_is_conj_or_end(i)
             {
                 let raw = &sql[start + 1..content_end];

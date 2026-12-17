@@ -12,6 +12,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 use trixdb_compiler_port::policy;
 use trixdb_core::{DbError, Dialect, Value};
+use trixdb_ir::mysql::{Diagnostics, Env, UserVariables, Zone};
+
+use crate::variables::Variables;
 
 /// A binding configuration built from a persisted creation context. The
 /// frontend is selected by the context's dialect and the caller merges its
@@ -19,13 +22,25 @@ use trixdb_core::{DbError, Dialect, Value};
 #[derive(Debug, Clone)]
 pub struct CreationBinding {
     context: trixdb_catalog::CreationContext,
+    variables: Variables,
 }
 
 impl CreationBinding {
     pub fn new(context: &trixdb_catalog::CreationContext) -> Self {
+        let mut variables = Variables::default();
+        variables.set_language(context.mysql.modes, context.mysql.collation);
         Self {
             context: context.clone(),
+            variables,
         }
+    }
+}
+
+impl CreationBinding {
+    fn set_language(&mut self, language: trixdb_catalog::DefinitionLanguage) {
+        self.context.set_language(language);
+        self.variables
+            .set_language(language.mysql.modes, language.mysql.collation);
     }
 }
 
@@ -34,7 +49,8 @@ pub fn creation_binding(context: &trixdb_catalog::CreationContext) -> CreationBi
     CreationBinding::new(context)
 }
 
-static EMPTY_VALUES: LazyLock<BTreeMap<String, Value>> = LazyLock::new(BTreeMap::new);
+static NO_VARIABLES: LazyLock<Arc<UserVariables>> = LazyLock::new(Arc::default);
+static NO_CONDITIONS: LazyLock<Arc<Diagnostics>> = LazyLock::new(Arc::default);
 static EMPTY_STRINGS: LazyLock<BTreeMap<String, String>> = LazyLock::new(BTreeMap::new);
 
 impl BindConfig for CreationBinding {
@@ -48,6 +64,18 @@ impl BindConfig for CreationBinding {
 
     fn semantics(&self) -> DialectSemantics {
         semantics_for(self.context.dialect)
+    }
+
+    fn mysql(&self) -> &trixdb_ir::mysql::Settings {
+        self.variables.settings()
+    }
+
+    fn user_variables(&self) -> &Arc<UserVariables> {
+        &NO_VARIABLES
+    }
+
+    fn diagnostics(&self) -> &Arc<Diagnostics> {
+        &NO_CONDITIONS
     }
 
     fn offset_at(&self, utc_micros: i64) -> i16 {
@@ -108,26 +136,11 @@ impl BindConfig for CreationBinding {
     }
 
     fn system_variable(&self, name: &str) -> Result<Value, DbError> {
-        policy::mysql_system_variable(
-            &policy::MysqlSessionValues {
-                assigned: &EMPTY_VALUES,
-                autocommit: false,
-                last_insert_id: 0,
-            },
-            name,
-        )
+        self.variables.read(name)
     }
 
-    fn user_variable(&self, _name: &str) -> Value {
-        Value::Null
-    }
-
-    fn user_variables(&self) -> &BTreeMap<String, Value> {
-        &EMPTY_VALUES
-    }
-
-    fn system_variables(&self) -> &BTreeMap<String, Value> {
-        &EMPTY_VALUES
+    fn system_variables(&self, global: bool) -> Vec<(String, String)> {
+        self.variables.list(global)
     }
 
     fn display_params(&self) -> &BTreeMap<String, String> {
@@ -169,8 +182,16 @@ impl BindConfig for CreationBinding {
             clock_offset_minutes: self.offset_at(clock_micros),
             last_insert_id: 0,
             previous_row_count: -1,
-            user_variables: std::collections::HashMap::new(),
-            system_variables: std::collections::HashMap::new(),
+            found_rows: 0,
+            connection_id: 0,
+            env: (self.context.dialect == Dialect::MySql).then(|| {
+                let zone = match &self.context.settings.time_zone_region {
+                    Some(region) => Zone::Region(region.clone()),
+                    None => Zone::Offset(minutes),
+                };
+                let settings = Arc::clone(self.variables.settings());
+                Arc::new(Env::new(settings, zone, clock_micros, Arc::default()))
+            }),
         }
     }
 
@@ -180,7 +201,7 @@ impl BindConfig for CreationBinding {
 
     fn view_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig> {
         let mut binding = self.clone();
-        binding.context.set_language(creation.language());
+        binding.set_language(creation.language());
         binding.context.schema = creation.schema.clone();
         binding.context.owner_id = creation.owner_id;
         Arc::new(binding)
@@ -188,7 +209,7 @@ impl BindConfig for CreationBinding {
 
     fn caller_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig> {
         let mut binding = self.clone();
-        binding.context.set_language(creation.language());
+        binding.set_language(creation.language());
         binding.context.schema = creation.schema.clone();
         binding.context.settings.date_format = self.context.settings.date_format.clone();
         binding.context.settings.timestamp_format = self.context.settings.timestamp_format.clone();
@@ -210,7 +231,7 @@ impl BindConfig for CreationBinding {
     ) -> Arc<dyn BindConfig> {
         let mut binding = self.clone();
         if let Some(language) = language {
-            binding.context.set_language(language);
+            binding.set_language(language);
         }
         if let Some(schema) = schema {
             binding.context.schema = schema.to_string();

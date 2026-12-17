@@ -72,6 +72,10 @@ fn fold_call(func: ScalarFunc, call: ExprRef<'_>) -> Option<BoundExpr> {
     let ExprKind::Scalar { args, .. } = call.node() else {
         return None;
     };
+    // What a MySQL call returns, and whether it warns, depends on the statement.
+    if matches!(func, ScalarFunc::MySql(_)) {
+        return None;
+    }
     let effects = func.effects();
     if effects.draws_entropy || effects.reads_clock {
         return None;

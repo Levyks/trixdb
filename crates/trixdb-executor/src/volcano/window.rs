@@ -1785,7 +1785,7 @@ fn evaluate_spilled_aggregate<E: VolcanoExpr>(
     if (aggregate.distinct && aggregate.arg.is_some())
         || matches!(
             aggregate.func,
-            AggregateFunc::ListAgg | AggregateFunc::Percentile { .. }
+            AggregateFunc::ListAgg | AggregateFunc::MySql(..) | AggregateFunc::Percentile { .. }
         )
     {
         return Err(DbError::ResourceExceeded(

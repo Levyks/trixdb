@@ -7,10 +7,9 @@ use trixdb_core::{ColumnMeta, DbError, Decimal, Domain, Row, Value};
 
 use crate::spill::{SpillFile, SpillReader, SpillScope, SpillWriter, encoded_record_size};
 use crate::volcano::{
-    Executor, FxHashMap, OperatorLimits, RowBuf, coerce_key_row, compare_keys_for_sort,
+    Executor, FxHashMap, KeyDomain, OperatorLimits, RowBuf, coerce_key_row, compare_keys_for_sort,
     estimate_row_bytes, hash_key_row, key_domains_for_types, key_rows_equal, sort_domain,
 };
-use trixdb_core::numeric::NumericDomain;
 use trixdb_ir::spec::{FetchCount, FetchWindow};
 
 pub struct DistinctExec {
@@ -18,7 +17,7 @@ pub struct DistinctExec {
     schema: Vec<ColumnMeta>,
     seen_keys: Vec<Vec<Value>>,
     seen_buckets: FxHashMap<u64, Vec<usize>>,
-    key_domains: Vec<Option<NumericDomain>>,
+    key_domains: Vec<KeyDomain>,
     distinct_width: Option<usize>,
     limits: OperatorLimits,
     examined: u64,
@@ -306,7 +305,7 @@ pub struct SetOpExec {
     right_buckets: FxHashMap<u64, Vec<usize>>,
     seen_left: Vec<Vec<Value>>,
     left_buckets: FxHashMap<u64, Vec<usize>>,
-    key_domains: Vec<Option<NumericDomain>>,
+    key_domains: Vec<KeyDomain>,
     right_done: bool,
     limits: OperatorLimits,
     examined: u64,

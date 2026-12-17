@@ -33,6 +33,10 @@ impl VolcanoExpr for BoundExpr {
         BoundExpr::data_type(self)
     }
 
+    fn env(&self) -> Option<std::sync::Arc<trixdb_ir::mysql::Env>> {
+        self.as_ref().env().cloned()
+    }
+
     type Shape<'a> = ExprRef<'a>;
 
     fn shape(&self) -> ExprRef<'_> {

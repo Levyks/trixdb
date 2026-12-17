@@ -5,13 +5,15 @@ use std::sync::Arc;
 use trixdb_catalog::{
     commit_metadata_mutation, delete_namespace_in_txn, ensure_namespace_registered,
 };
-use trixdb_compiler_port::{Effects, SessionChange, TxnAction};
+use trixdb_compiler_port::{Effects, SessionChange, Target, TxnAction, VariableScope};
 use trixdb_core::{DbError, Value};
+use trixdb_ir::mysql::Ty;
 
 use crate::admission::AdmissionEvent;
 use crate::engine::Engine;
 use crate::session::{Session, SessionCore};
 use crate::transaction::TransactionManager;
+use crate::variables::Consequence;
 
 impl SessionCore {
     /// Refresh a READ COMMITTED statement snapshot and pinned catalog cut.
@@ -90,25 +92,7 @@ impl SessionCore {
             SessionChange::SetAutocommit(enabled) => {
                 self.apply_txn_action(engine, txn_manager, TxnAction::SetAutocommit(enabled))
             }
-            SessionChange::SetUserVariable { name, value } => {
-                self.language.set_user_variable(&name, value);
-                Ok(())
-            }
-            SessionChange::SetSystemVariable { name, value } => {
-                self.language.set_system_variable(&name, value);
-                Ok(())
-            }
-            SessionChange::SetNames => {
-                for name in [
-                    "CHARACTER_SET_CLIENT",
-                    "CHARACTER_SET_CONNECTION",
-                    "CHARACTER_SET_RESULTS",
-                ] {
-                    self.language
-                        .set_system_variable(name, Value::Varchar("utf8mb4".into()));
-                }
-                Ok(())
-            }
+            SessionChange::Assign(assignments) => self.assign(engine, txn_manager, assignments),
             SessionChange::UseSchema(schema) => {
                 if !self.mysql_database_exists(engine, &schema) {
                     return Err(DbError::UnknownSchema(schema));
@@ -122,6 +106,62 @@ impl SessionCore {
                 DbError::Internal("database commands are not session settings".into()),
             ),
         }
+    }
+
+    /// Run a `SET`: nothing changes unless every assignment is accepted.
+    fn assign(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        assignments: Vec<(Target, Option<(Value, Ty)>)>,
+    ) -> Result<(), DbError> {
+        let mut variables = self.language.variables.clone();
+        let diagnostics = Arc::clone(&self.language.diagnostics);
+        let mut consequences = Vec::new();
+        let mut assigned = Vec::new();
+        let text = |value: &Option<(Value, Ty)>| match value {
+            Some((Value::Varchar(text), _)) => Some(text.clone()),
+            _ => None,
+        };
+        // A global value is stored at once, so those wait until the session's
+        // own are known to be good.
+        let (global, session): (Vec<_>, Vec<_>) =
+            assignments.into_iter().partition(|(target, _)| {
+                matches!(target, Target::System { scope: VariableScope::Global, .. })
+            });
+        for (target, value) in session.into_iter().chain(global) {
+            match target {
+                Target::User(name) => {
+                    assigned.push((name, value.unwrap_or((Value::Null, Ty::NULL))));
+                }
+                Target::System { scope, name } => {
+                    let value = value.as_ref().map(|(value, _)| value);
+                    consequences.push(variables.assign(scope, &name, value, &diagnostics)?);
+                }
+                Target::Names(collation) => {
+                    variables.set_names(text(&value).as_deref(), collation.as_deref(), &diagnostics)?;
+                }
+                Target::CharacterSet => {
+                    variables.set_character_set(text(&value).as_deref(), &diagnostics)?;
+                }
+            }
+        }
+        self.language.variables = variables;
+        for (name, (value, ty)) in assigned {
+            self.language.user_variables.set(&name, value, ty);
+        }
+        for consequence in consequences {
+            match consequence {
+                Consequence::None => {}
+                Consequence::Autocommit(enabled) => {
+                    self.apply_txn_action(engine, txn_manager, TxnAction::SetAutocommit(enabled))?;
+                }
+                Consequence::Isolation(isolation) => txn_manager.session_isolation = isolation,
+                Consequence::TimeZone(zone) => self.language.set_zone(zone),
+                Consequence::InsertId(id) => self.language.last_insert_id = id,
+            }
+        }
+        Ok(())
     }
 
     /// MySQL database names as `SHOW DATABASES` reports them.

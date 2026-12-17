@@ -3,7 +3,7 @@
 use sqlparser::ast::{
     CharacterLength, DataType as AstDataType, EnumMember, ExactNumberInfo, ObjectNamePart,
 };
-use trixdb_core::{DataType, DbError};
+use trixdb_core::{CollationId, DataType, DbError, GeometryShape};
 
 /// The canonical type `ast` declares.
 pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
@@ -14,25 +14,52 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
         }
         Int2(_) | SmallInt(_) | TinyInt(_) | MediumInt(_) | Int(_) | Int4(_) | Int8(_)
         | Integer(_) | BigInt(_) | Signed | SignedInteger => DataType::Int64,
-        Float(_) | Real | Float4 | Float32 | Float64 | Float8 | Double(_) | DoublePrecision => {
-            DataType::Float64
+        DecimalUnsigned(info) | DecUnsigned(info) => decimal(*info)?,
+        // A single precision up to 24 digits is a FLOAT.
+        Float(ExactNumberInfo::Precision(digits)) | FloatUnsigned(ExactNumberInfo::Precision(digits)) => {
+            match digits {
+                0..=24 => DataType::Float32,
+                25..=53 => DataType::Float64,
+                _ => return Err(incorrect_specifier()),
+            }
         }
-        Character(length)
-        | Char(length)
-        | CharacterVarying(length)
-        | CharVarying(length)
-        | Varchar(length)
-        | Nvarchar(length) => DataType::Varchar {
+        Float(_) | FloatUnsigned(_) | Float4 | Float32 => DataType::Float32,
+        Real | RealUnsigned | Float64 | Float8 | Double(_) | DoubleUnsigned(_) | DoublePrecision
+        | DoublePrecisionUnsigned => DataType::Float64,
+        Character(length) | Char(length) => {
+            let len = character_len(*length).unwrap_or(1);
+            if len > 255 {
+                return Err(too_long(255));
+            }
+            text(Some(len))
+        }
+        CharacterVarying(length) | CharVarying(length) | Varchar(length) => {
+            let len = character_len(*length)
+                .ok_or_else(|| DbError::Syntax("VARCHAR needs a length".into()))?;
+            if len > 65_535 {
+                return Err(too_long(16_383));
+            }
+            text(Some(len))
+        }
+        Nvarchar(length) => DataType::Text {
             max_len: character_len(*length),
+            collation: CollationId::UTF8MB3_GENERAL_CI,
         },
-        Clob(_)
-        | CharacterLargeObject(_)
-        | CharLargeObject(_)
-        | Text
-        | TinyText
-        | MediumText
-        | LongText
-        | String(_) => DataType::Varchar { max_len: None },
+        Clob(_) | CharacterLargeObject(_) | CharLargeObject(_) | Text | TinyText | MediumText
+        | LongText | String(_) => text(None),
+        Bit(bits) => match bits.unwrap_or(1) {
+            bits @ 1..=64 => DataType::Bit { bits: bits as u8 },
+            0 => return Err(my(3013, "Invalid size for column 'bit'.")),
+            _ => return Err(my(1439, "Display width out of range for column 'bit' (max = 64)")),
+        },
+        Set(members) => {
+            if members.len() > 64 {
+                return Err(my(1097, "Too many strings for column and SET"));
+            }
+            DataType::Set {
+                members: trimmed(members.iter()),
+            }
+        }
         // MySQL DATE is a calendar date only.
         Date => DataType::DateOnly,
         // MySQL TIMESTAMP has no stored offset.
@@ -64,33 +91,34 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
             DataType::Unsigned { bits: 64 }
         }
         Enum(members, _) => DataType::Enum {
-            members: members
-                .iter()
-                .map(|member| match member {
-                    EnumMember::Name(name) | EnumMember::NamedValue(name, _) => name.clone(),
-                })
-                .collect(),
+            members: trimmed(members.iter().map(|member| match member {
+                EnumMember::Name(name) | EnumMember::NamedValue(name, _) => name,
+            })),
         },
         Custom(name, modifiers) => {
             let Some(ObjectNamePart::Identifier(ident)) = name.0.first() else {
                 return Err(DbError::Unsupported(format!("unsupported type `{ast}`")));
             };
             match crate::naming::normalize_ident(ident).as_str() {
-                "NUMBER" => number(modifiers)?,
-                "VARCHAR2" | "NVARCHAR2" | "NVARCHAR" => DataType::Varchar {
-                    max_len: custom_length(modifiers),
-                },
-                "CHAR" | "NCHAR" => DataType::Varchar {
+                "NCHAR" => DataType::Text {
                     max_len: custom_length(modifiers).or(Some(1)),
+                    collation: CollationId::UTF8MB3_GENERAL_CI,
                 },
-                "CLOB" | "NCLOB" | "LONG" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
-                    DataType::Varchar { max_len: None }
-                }
-                "RAW" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => DataType::Bytes,
-                "BINARY_DOUBLE" | "BINARY_FLOAT" => DataType::Float64,
+                "LONG" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => text(None),
+                "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => DataType::Bytes,
                 "JSON" => DataType::Json,
                 "UUID" => DataType::Uuid,
-                "INTEGER" | "INT" | "TINYINT" | "MEDIUMINT" | "YEAR" => DataType::Int64,
+                "INTEGER" | "INT" | "TINYINT" | "MEDIUMINT" => DataType::Int64,
+                "YEAR" => match custom_length(modifiers) {
+                    None | Some(4) => DataType::Year,
+                    Some(_) => {
+                        return Err(my(1818, "Supports only YEAR or YEAR(4) column."));
+                    }
+                },
+                name if GeometryShape::from_name(name).is_some() => DataType::Geometry {
+                    shape: GeometryShape::from_name(name).unwrap_or(GeometryShape::Any),
+                    srid: None,
+                },
                 _ => return Err(DbError::Unsupported(format!("unsupported type `{ast}`"))),
             }
         }
@@ -120,23 +148,42 @@ fn character_len(length: Option<CharacterLength>) -> Option<u32> {
     }
 }
 
-/// `VARCHAR2(n)` and `CHAR(n)` spelled as custom types.
+/// The length of a type the grammar reads as a custom one.
 fn custom_length(modifiers: &[String]) -> Option<u32> {
     modifiers.first().and_then(|v| v.parse::<u32>().ok())
 }
 
-fn number(modifiers: &[String]) -> Result<DataType, DbError> {
-    let parse = |index: usize| {
-        modifiers
-            .get(index)
-            .filter(|v| v.as_str() != "*")
-            .map(|v| {
-                v.parse::<i64>()
-                    .map_err(|_| DbError::Syntax(format!("invalid NUMBER modifier `{v}`")))
-            })
-            .transpose()
-    };
-    DataType::checked_decimal(parse(0)?, parse(1)?)
+/// Text in the collation a column gets when nothing names another.
+fn text(max_len: Option<u32>) -> DataType {
+    DataType::Text {
+        max_len,
+        collation: CollationId::UTF8MB4_0900_AI_CI,
+    }
+}
+
+/// Members lose their trailing spaces.
+fn trimmed<'a>(members: impl Iterator<Item = &'a String>) -> Vec<String> {
+    members
+        .map(|member| member.trim_end_matches(' ').to_string())
+        .collect()
+}
+
+fn my(code: u16, message: &str) -> DbError {
+    DbError::Mysql {
+        code,
+        message: message.to_string(),
+    }
+}
+
+fn incorrect_specifier() -> DbError {
+    my(1063, "Incorrect column specifier for column")
+}
+
+fn too_long(max: u32) -> DbError {
+    my(
+        1074,
+        &format!("Column length too big for column (max = {max}); use BLOB or TEXT instead"),
+    )
 }
 
 fn decimal_parts(info: ExactNumberInfo) -> Result<(Option<i64>, Option<i64>), DbError> {
@@ -178,18 +225,34 @@ mod tests {
 
     #[test]
     fn mysql_type_aliases() {
-        for ty in ["TINYINT", "TINYINT(1)", "MEDIUMINT(9)", "YEAR", "YEAR(4)"] {
+        for ty in ["TINYINT", "TINYINT(1)", "MEDIUMINT(9)"] {
             assert_eq!(column(ty), DataType::Int64);
         }
+        assert_eq!(column("YEAR(4)"), DataType::Year);
         for ty in ["TINYTEXT", "MEDIUMTEXT", "LONGTEXT"] {
-            assert_eq!(column(ty), DataType::Varchar { max_len: None });
+            assert_eq!(column(ty), text(None));
         }
         for ty in ["TINYBLOB", "MEDIUMBLOB", "LONGBLOB"] {
             assert_eq!(column(ty), DataType::Bytes);
         }
+        assert_eq!(column("FLOAT"), DataType::Float32);
+        assert_eq!(column("FLOAT(30)"), DataType::Float64);
+        assert_eq!(column("BIT(5)"), DataType::Bit { bits: 5 });
+        assert_eq!(
+            column("SET('a ','b')"),
+            DataType::Set {
+                members: vec!["a".into(), "b".into()]
+            }
+        );
+        assert_eq!(column("CHAR"), text(Some(1)));
         assert_eq!(custom("tinyint", &["1"]), DataType::Int64);
-        assert_eq!(custom("mediumint", &[]), DataType::Int64);
-        assert_eq!(custom("longtext", &[]), DataType::Varchar { max_len: None });
         assert_eq!(custom("longblob", &[]), DataType::Bytes);
+        assert_eq!(
+            custom("point", &[]),
+            DataType::Geometry {
+                shape: GeometryShape::Point,
+                srid: None
+            }
+        );
     }
 }

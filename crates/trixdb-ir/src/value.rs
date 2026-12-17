@@ -246,6 +246,24 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             Value::Varchar(text) => Value::Varchar(crate::expr::json::canonical(&text)?),
             other => return type_err(&other, target),
         },
+        // Types only MySQL declares, assigned from the other language.
+        DataType::Text { max_len, .. } => {
+            return coerce_value(value, &DataType::Varchar { max_len: *max_len });
+        }
+        DataType::Float32 => match coerce_value(value, &DataType::Float64)? {
+            Value::Float64(v) => Value::Float64(f64::from(v as f32)),
+            other => other,
+        },
+        DataType::Year => coerce_value(value, &DataType::Int64)?,
+        DataType::Bit { .. } => coerce_unsigned(value, 64, target)?,
+        DataType::Set { .. } => match value {
+            Value::Varchar(_) => value,
+            other => return type_err(&other, target),
+        },
+        DataType::Geometry { .. } => match value {
+            Value::Bytes(_) => value,
+            other => return type_err(&other, target),
+        },
         DataType::Uuid => coerce_uuid(value, target)?,
         DataType::Unsigned { bits } => coerce_unsigned(value, *bits, target)?,
         DataType::Enum { members } => {

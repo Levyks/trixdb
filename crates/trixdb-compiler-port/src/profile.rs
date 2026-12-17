@@ -72,6 +72,25 @@ impl std::fmt::Debug for Command {
     }
 }
 
+/// What one assignment of a MySQL `SET` changes. A missing value is `DEFAULT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    User(String),
+    System {
+        scope: VariableScope,
+        name: String,
+    },
+    /// `SET NAMES`: the value is the character set, the field the collation.
+    Names(Option<String>),
+    CharacterSet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariableScope {
+    Session,
+    Global,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionChange {
     SetCurrentSchema(String),
@@ -87,15 +106,9 @@ pub enum SessionChange {
     },
     SetIsolation(IsolationLevel),
     SetAutocommit(bool),
-    SetUserVariable {
-        name: String,
-        value: Value,
-    },
-    SetSystemVariable {
-        name: String,
-        value: Value,
-    },
-    SetNames,
+    /// `SET`: every target, in the order written. All are checked before the
+    /// first is changed.
+    Assign(Vec<(Target, Option<(Value, trixdb_ir::mysql::Ty)>)>),
     UseSchema(String),
     CreateDatabase {
         name: String,

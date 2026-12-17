@@ -61,7 +61,7 @@ fn update(
     // Left to right: a later assignment reads the earlier results.
     for (column, expr) in assignments {
         let value = expr.eval(&combined)?;
-        combined.values[*column] = coerce_column(value, &table.columns[*column])?;
+        combined.values[*column] = coerce_column(value, &table.columns[*column], env.mysql())?;
     }
     let mut new_values = combined.values;
     new_values.truncate(table.columns.len());

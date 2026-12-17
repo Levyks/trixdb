@@ -363,6 +363,11 @@ impl StatementEnv<'_> {
         sequences: &mut SequenceCurrval,
         effect: &mut Effect,
     ) -> Result<Output, DbError> {
+        // What does not fit is an error in a strict mode, for the rows read and
+        // for the rows written.
+        if let Some(mysql) = &self.slots.env {
+            mysql.set_strict_write(mysql.modes.strict());
+        }
         let triggers = StatementTriggers { env: self };
         if let Mutation::View(write) = mutation {
             let affected = triggers.replace_view_write(txn, write, inputs)?;
@@ -927,7 +932,6 @@ impl Session {
             && let Some(mut output) = self.read_committed_snapshot(call, source, &cancel)?
         {
             self.core.language.row_count = -1;
-            self.core.language.warning_count = 0;
             self.attach_cancel(&mut output, &cancel, slot_guard);
             return Ok(output);
         }
@@ -962,10 +966,8 @@ impl Session {
         self.sequences.rewind_keys(keys);
         // A batch row adds to its batch's count; a statement starts its own.
         if call.batch.is_none() {
-            self.sequences.warnings = 0;
-            self.core.language.warning_count = 0;
         }
-        let warnings_before = self.sequences.warnings;
+        let warnings_before = self.core.language.diagnostics.total();
         let mut attempt = 0;
         loop {
             let cut = self.current_cut();
@@ -1016,7 +1018,7 @@ impl Session {
                     self.undo_statement(frame, churn)?;
                     self.core
                         .refresh_read_committed(&self.engine, &mut self.txn_manager)?;
-                    self.sequences.warnings = warnings_before;
+                    self.core.language.diagnostics.truncate(warnings_before);
                     self.sequences.rewind_keys(keys);
                     attempt += 1;
                 }
@@ -1204,7 +1206,9 @@ impl Session {
             if let Some(id) = self.sequences.generated_id {
                 self.core.language.last_insert_id = id;
             }
-            self.core.language.warning_count = self.sequences.warnings;
+            if let Some(id) = self.core.language.diagnostics.insert_id() {
+                self.core.language.last_insert_id = id;
+            }
         }
         if let Command::Query(query) = &program.command {
             retype_bound_columns(query.as_ref(), call.binds, &mut output);
@@ -1338,7 +1342,8 @@ impl Session {
         SessionStatus {
             in_transaction: self.txn_manager.txn.is_some(),
             autocommit: self.core.effective_autocommit(&self.txn_manager),
-            warning_count: self.core.language.warning_count,
+            warning_count: u32::try_from(self.core.language.diagnostics.total())
+                .unwrap_or(u32::MAX),
         }
     }
 

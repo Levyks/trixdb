@@ -25,6 +25,7 @@ use crate::cursor::value_cost;
 pub(crate) struct ParseLanguage {
     dialect: Dialect,
     empty_string_as_null: bool,
+    modes: trixdb_core::SqlModes,
 }
 
 impl ParseLanguage {
@@ -32,6 +33,7 @@ impl ParseLanguage {
         Self {
             dialect: config.dialect,
             empty_string_as_null: config.empty_string_as_null,
+            modes: config.variables.settings().modes.lexical(),
         }
     }
 }
@@ -314,6 +316,7 @@ mod tests {
 
     const LANGUAGE: ParseLanguage = ParseLanguage {
         dialect: Dialect::Oracle,
+        modes: trixdb_core::SqlModes::DEFAULT,
         empty_string_as_null: true,
     };
 
@@ -392,6 +395,7 @@ mod tests {
         cache.store("a", LANGUAGE, &statement("a"));
         let mysql = ParseLanguage {
             dialect: Dialect::MySql,
+            modes: trixdb_core::SqlModes::DEFAULT,
             empty_string_as_null: false,
         };
         assert!(cache.resolve("a", mysql).is_none());

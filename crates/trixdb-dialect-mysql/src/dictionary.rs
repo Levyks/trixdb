@@ -19,7 +19,8 @@ use trixdb_catalog::{
     BoundRequest, CatalogState, ConstraintProvenance, DeleteRule, ObjectClass, ObjectRef,
     RelationCursor, RelationHost, RelationRequest, TableDef, ViewDef, VirtualRelation,
 };
-use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_core::collation::Pad;
+use trixdb_core::{CharsetId, CollationId, ColumnMeta, DataType, DbError, Row, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IsTable {
@@ -30,6 +31,10 @@ enum IsTable {
     TableConstraints,
     KeyColumnUsage,
     Views,
+    CharacterSets,
+    Collations,
+    SessionVariables,
+    GlobalVariables,
 }
 
 fn relation_for_name(name: &str) -> Option<IsTable> {
@@ -41,12 +46,19 @@ fn relation_for_name(name: &str) -> Option<IsTable> {
         "TABLE_CONSTRAINTS" => Some(IsTable::TableConstraints),
         "KEY_COLUMN_USAGE" => Some(IsTable::KeyColumnUsage),
         "VIEWS" => Some(IsTable::Views),
+        "CHARACTER_SETS" => Some(IsTable::CharacterSets),
+        "COLLATIONS" => Some(IsTable::Collations),
+        "SESSION_VARIABLES" => Some(IsTable::SessionVariables),
+        "GLOBAL_VARIABLES" => Some(IsTable::GlobalVariables),
         _ => None,
     }
 }
 
 fn varchar() -> DataType {
-    DataType::Varchar { max_len: None }
+    DataType::Text {
+        max_len: None,
+        collation: CollationId::UTF8MB3_GENERAL_CI,
+    }
 }
 
 fn int() -> DataType {
@@ -134,6 +146,25 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
             meta("CHECK_OPTION", varchar()),
             meta("IS_UPDATABLE", varchar()),
         ],
+        IsTable::CharacterSets => vec![
+            meta("CHARACTER_SET_NAME", varchar()),
+            meta("DEFAULT_COLLATE_NAME", varchar()),
+            meta("DESCRIPTION", varchar()),
+            meta("MAXLEN", int()),
+        ],
+        IsTable::Collations => vec![
+            meta("COLLATION_NAME", varchar()),
+            meta("CHARACTER_SET_NAME", varchar()),
+            meta("ID", int()),
+            meta("IS_DEFAULT", varchar()),
+            meta("IS_COMPILED", varchar()),
+            meta("SORTLEN", int()),
+            meta("PAD_ATTRIBUTE", varchar()),
+        ],
+        IsTable::SessionVariables | IsTable::GlobalVariables => vec![
+            meta("VARIABLE_NAME", varchar()),
+            meta("VARIABLE_VALUE", varchar()),
+        ],
     }
 }
 
@@ -166,6 +197,12 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
             _ => "bigint",
         },
         DataType::Enum { .. } => "enum",
+        DataType::Set { .. } => "set",
+        DataType::Text { .. } => "varchar",
+        DataType::Float32 => "float",
+        DataType::Year => "year",
+        DataType::Bit { .. } => "bit",
+        DataType::Geometry { shape, .. } => shape.name(),
         DataType::TimestampLtz { .. } => "timestamp",
     }
 }
@@ -202,7 +239,12 @@ fn mysql_column_type(data_type: &DataType) -> String {
         DataType::Varchar {
             max_len: Some(DataType::CLOB_LENGTH),
         } => "longtext".to_string(),
-        DataType::Varchar { max_len: Some(len) } => format!("varchar({len})"),
+        DataType::Bit { bits } => format!("bit({bits})"),
+        DataType::Text { max_len: None, .. } => "longtext".to_string(),
+        DataType::Varchar { max_len: Some(len) }
+        | DataType::Text {
+            max_len: Some(len), ..
+        } => format!("varchar({len})"),
         DataType::Varchar { max_len: None } => "varchar(65535)".to_string(),
         DataType::Decimal { precision, scale } => match (precision, scale) {
             (Some(p), Some(s)) => format!("decimal({p},{s})"),
@@ -309,7 +351,10 @@ fn build_column_row(
         v(if column.nullable { "YES" } else { "NO" }),
         v(data_type_of(column)),
         match column.data_type {
-            DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(len)),
+            DataType::Varchar { max_len: Some(len) }
+            | DataType::Text {
+                max_len: Some(len), ..
+            } => Value::Int64(i64::from(len)),
             _ => Value::Null,
         },
         match column.data_type {
@@ -399,6 +444,45 @@ impl MysqlCursor {
             IsTable::Views => {
                 views = visible_views(catalog, host);
             }
+            IsTable::CharacterSets => {
+                static_rows = CharsetId::all()
+                    .filter(|charset| charset.is_supported())
+                    .map(|charset| {
+                        Row::new(vec![
+                            v(charset.name()),
+                            v(charset.default_collation().name()),
+                            v(charset.description()),
+                            Value::Int64(i64::from(charset.max_bytes())),
+                        ])
+                    })
+                    .collect();
+            }
+            IsTable::Collations => {
+                static_rows = CollationId::all()
+                    .filter(|collation| collation.is_supported())
+                    .map(|collation| {
+                        Row::new(vec![
+                            v(collation.name()),
+                            v(collation.charset().name()),
+                            Value::Int64(i64::from(collation.id())),
+                            v(if collation.is_default() { "Yes" } else { "" }),
+                            v("Yes"),
+                            Value::Int64(i64::from(collation.sort_length())),
+                            v(match collation.pad() {
+                                Pad::Space => "PAD SPACE",
+                                Pad::None => "NO PAD",
+                            }),
+                        ])
+                    })
+                    .collect();
+            }
+            IsTable::SessionVariables | IsTable::GlobalVariables => {
+                static_rows = host
+                    .system_variables(table == IsTable::GlobalVariables)
+                    .into_iter()
+                    .map(|(name, value)| Row::new(vec![v(name), v(value)]))
+                    .collect();
+            }
         }
 
         // Schemas the selection cannot accept are dropped before their rows
@@ -437,7 +521,11 @@ impl MysqlCursor {
 
     fn produce(&mut self, catalog: &CatalogState) -> Option<Row> {
         let row = match self.table {
-            IsTable::Schemata => self.static_rows.next(),
+            IsTable::Schemata
+            | IsTable::CharacterSets
+            | IsTable::Collations
+            | IsTable::SessionVariables
+            | IsTable::GlobalVariables => self.static_rows.next(),
             IsTable::Tables => {
                 if self.phase == 0 {
                     if let Some(table) = self.tables.get(self.idx) {

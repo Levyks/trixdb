@@ -6,7 +6,7 @@
 use trixdb_core::DataType;
 
 use super::{
-    AggregateFunc, ConcatMode, ExprKind, ExprRef, ExtremumNullMode, MySqlFunc, OracleFunc,
+    AggregateFunc, ConcatMode, ExprKind, ExprRef, ExtremumNullMode, OracleFunc,
     ScalarFunc, TrimSide, WindowFunc,
 };
 
@@ -133,10 +133,9 @@ impl ScalarFunc {
         let draws_entropy = matches!(
             self,
             Self::Oracle(OracleFunc::SysGuid)
-                | Self::MySql(MySqlFunc::Uuid)
                 | Self::UuidV4
                 | Self::UuidV7
-        );
+        ) || matches!(self, Self::MySql(call) if call.is_volatile());
         let can_fail = !matches!(
             self,
             Self::Nvl
@@ -149,7 +148,8 @@ impl ScalarFunc {
                 | Self::Concat(_)
         );
         Effects {
-            reads_clock: matches!(self, Self::UuidV7),
+            reads_clock: matches!(self, Self::UuidV7)
+                || matches!(self, Self::MySql(call) if call.reads_statement()),
             draws_entropy,
             can_fail,
         }

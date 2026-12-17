@@ -341,7 +341,7 @@ impl ProceduralHost for ReadOnlyHost<'_> {
         // dialect (G13.B/C).
         let frame = Arc::clone(self.frames.current());
         let config = self.frames.config_dyn(self.runtime.config.as_ref());
-        let parsed = crate::parser::parse_statement(sql, config.dialect())?;
+        let parsed = crate::parser::parse_statement(sql, config.dialect(), config.mysql().modes)?;
         let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
             return Err(DbError::DmlInQuery);
         };

@@ -21,7 +21,7 @@ pub use crate::scan::ScanExec;
 pub use crate::volcano::{
     Executor, FxHashMap, FxHasher, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup,
     UsingCoalesceExec, coerce_key_row, collect, compare_keys_for_sort, compare_values_for_sort,
-    estimate_row_bytes, hash_key_position, hash_key_row, key_domains_for_types, key_position_eq,
+    estimate_row_bytes, hash_key_position, hash_key_row, KeyDomain, key_domains_for_types, key_position_eq,
     key_rows_equal, sort_domain,
 };
 

@@ -28,6 +28,8 @@ pub enum SessionValue {
     TimeZone,
     LastInsertId,
     RowCount,
+    FoundRows,
+    ConnectionId,
 }
 
 pub trait LowerHost {
@@ -56,8 +58,22 @@ pub trait LowerHost {
     /// Declare that a value read now is baked into the plan.
     fn mark_unreusable(&mut self);
 
-    /// A session variable (`@name`) or system variable (`@@name`).
-    fn variable(&mut self, name: &str, system: bool) -> Result<BoundExpr, DbError>;
+    /// The value of the system variable `@@name`, which is read now.
+    fn system_variable(&mut self, name: &str) -> Result<Value, DbError>;
+
+    /// The settings of a MySQL session.
+    fn mysql(&self) -> &trixdb_ir::mysql::Settings;
+
+    /// The variables (`@name`) of a MySQL session.
+    fn user_variables(&self) -> &trixdb_ir::mysql::UserVariables;
+
+    /// `MATCH (columns) AGAINST (query)`; `args` are the query and the columns.
+    fn full_text(
+        &mut self,
+        mode: trixdb_ir::mysql::MatchMode,
+        args: Vec<BoundExpr>,
+        scope: &Scope,
+    ) -> Result<BoundExpr, DbError>;
 
     /// `inner` read from the parent row of a hierarchical condition.
     fn prior(&mut self, inner: &Expr) -> Result<BoundExpr, DbError>;

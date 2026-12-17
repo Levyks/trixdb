@@ -553,6 +553,16 @@ pub mod tag_registry {
             name: "strict_vendor",
             note: "byte 1; absent = false",
         },
+        TagDoc {
+            tag: 7,
+            name: "sql_mode",
+            note: "u64 MySQL mode bits; absent = the server default",
+        },
+        TagDoc {
+            tag: 8,
+            name: "collation",
+            note: "u32 MySQL collation of literals; present with sql_mode",
+        },
     ];
 
     pub const BIND_SETTINGS_FIELDS: &[TagDoc] = &[

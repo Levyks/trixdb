@@ -152,7 +152,6 @@ impl Session {
         let autocommit = self.core.effective_autocommit(&self.txn_manager);
         self.sequences.generated_id = None;
         self.sequences.supplied_id = None;
-        self.sequences.warnings = 0;
         // The namespace registers exactly as the statement driver does it:
         // before the cut for the embedded owner, after authorization for a
         // restricted user.
@@ -211,7 +210,6 @@ impl Session {
                 let result = totals.finish();
                 let language = &mut self.core.language;
                 language.row_count = i64::try_from(result.affected).unwrap_or(i64::MAX);
-                language.warning_count = self.sequences.warnings;
                 if let Some(id) = result.generated_id {
                     language.last_insert_id = id;
                 }
@@ -384,6 +382,10 @@ impl Session {
             None => self.core.open_statement_cancel().map_err(whole)?,
         };
         let slots = language.capture_runtime_frame();
+        let mysql = slots.env.clone();
+        if let Some(mysql) = &mysql {
+            mysql.set_strict_write(mysql.modes.strict());
+        }
         let mut constraints = compiled.target.statement(cut);
         let empty = Row::new(Vec::new());
         let mut input: Vec<InputCell> = Vec::with_capacity(template.len());
@@ -446,6 +448,7 @@ impl Session {
                     &mut self.sequences,
                     &mut assignments,
                     &mut row,
+                    mysql.as_deref(),
                 )?;
                 crate::dml::validate_not_null(&table, &row)?;
                 crate::dml::insert_row_effects_parts(

@@ -196,7 +196,11 @@ impl ViewRowSource for Matched {
                 let new = if self.assigned.is_some() {
                     let mut new = old.clone();
                     for (column, value) in assigned.iter().zip(values) {
-                        new[*column] = coerce_column(value, &self.view.columns[*column])?;
+                        new[*column] = coerce_column(
+                        value,
+                        &self.view.columns[*column],
+                        ctx.slots.and_then(|slots| slots.env.as_deref()),
+                    )?;
                     }
                     Some(new)
                 } else {
@@ -300,7 +304,11 @@ impl ViewRowSource for Inserted {
                 }
                 let mut new = vec![Value::Null; self.view.columns.len()];
                 for (column, value) in self.targets.iter().zip(values) {
-                    new[*column] = coerce_column(value, &self.view.columns[*column])?;
+                    new[*column] = coerce_column(
+                        value,
+                        &self.view.columns[*column],
+                        ctx.slots.and_then(|slots| slots.env.as_deref()),
+                    )?;
                 }
                 Ok(ViewRow {
                     old: None,

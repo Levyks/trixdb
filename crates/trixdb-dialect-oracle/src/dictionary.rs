@@ -254,7 +254,11 @@ fn base_type_name(data_type: &DataType) -> String {
         DataType::Json => "JSON".into(),
         DataType::Uuid => "UUID".into(),
         DataType::Unsigned { .. } => "NUMBER".into(),
-        DataType::Enum { .. } => "VARCHAR2".into(),
+        DataType::Text { max_len: None, .. } => "CLOB".into(),
+        DataType::Enum { .. } | DataType::Set { .. } | DataType::Text { .. } => "VARCHAR2".into(),
+        DataType::Year | DataType::Bit { .. } => "NUMBER".into(),
+        DataType::Float32 => "BINARY_FLOAT".into(),
+        DataType::Geometry { .. } => "BLOB".into(),
         DataType::TimestampLtz { precision } => {
             format!("TIMESTAMP({precision}) WITH LOCAL TIME ZONE")
         }
@@ -287,7 +291,15 @@ fn oracle_data_length(data_type: &DataType) -> i64 {
         DataType::Json => 4000,
         DataType::Uuid => 36,
         DataType::Unsigned { .. } => 22,
-        DataType::Enum { .. } => 4000,
+        DataType::Text {
+            max_len: Some(len), ..
+        } => i64::from(*len),
+        DataType::Enum { .. }
+        | DataType::Set { .. }
+        | DataType::Text { .. }
+        | DataType::Geometry { .. } => 4000,
+        DataType::Year | DataType::Bit { .. } => 22,
+        DataType::Float32 => 4,
         DataType::TimestampLtz { .. } => 11,
     }
 }

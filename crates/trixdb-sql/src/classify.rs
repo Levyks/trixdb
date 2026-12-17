@@ -21,7 +21,7 @@ pub enum GuardSqlClass {
 
 /// Classify a SQL statement before executing it inside a guarded transaction (G18.C).
 pub fn classify_for_guard(sql: &str, dialect: Dialect) -> Result<GuardSqlClass, DbError> {
-    let parsed = crate::parser::parse_statement(sql, dialect)?;
+    let parsed = crate::parser::parse_statement(sql, dialect, trixdb_core::SqlModes::DEFAULT)?;
     if parsed.is_tx_control() {
         return Ok(GuardSqlClass::TxControl);
     }

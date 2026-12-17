@@ -270,6 +270,12 @@ const TYPE_UNSIGNED: u8 = 16;
 const TYPE_ENUM: u8 = 17;
 const TYPE_TIMESTAMP_LTZ: u8 = 18;
 const TYPE_BLOB: u8 = 19;
+const TYPE_TEXT: u8 = 20;
+const TYPE_FLOAT32: u8 = 21;
+const TYPE_YEAR: u8 = 22;
+const TYPE_BIT: u8 = 23;
+const TYPE_SET: u8 = 24;
+const TYPE_GEOMETRY: u8 = 25;
 const TYPE_TIMESTAMPTZ: u8 = 10;
 const TYPE_TIME: u8 = 11;
 const TYPE_INTERVAL_YM: u8 = 12;
@@ -339,8 +345,27 @@ pub fn encode_data_type(ty: &DataType) -> Vec<u8> {
         DataType::Json => out.push(TYPE_JSON),
         DataType::Uuid => out.push(TYPE_UUID),
         DataType::Unsigned { bits } => out.extend_from_slice(&[TYPE_UNSIGNED, *bits]),
-        DataType::Enum { members } => {
-            out.push(TYPE_ENUM);
+        DataType::Text { max_len, collation } => {
+            out.push(TYPE_TEXT);
+            out.extend_from_slice(&collation.id().to_be_bytes());
+            if let Some(len) = max_len {
+                out.extend_from_slice(&len.to_be_bytes());
+            }
+        }
+        DataType::Float32 => out.push(TYPE_FLOAT32),
+        DataType::Year => out.push(TYPE_YEAR),
+        DataType::Bit { bits } => out.extend_from_slice(&[TYPE_BIT, *bits]),
+        DataType::Geometry { shape, srid } => {
+            out.extend_from_slice(&[TYPE_GEOMETRY, shape.wkb_type() as u8]);
+            if let Some(srid) = srid {
+                out.extend_from_slice(&srid.to_be_bytes());
+            }
+        }
+        DataType::Enum { members } | DataType::Set { members } => {
+            out.push(match ty {
+                DataType::Set { .. } => TYPE_SET,
+                _ => TYPE_ENUM,
+            });
             for member in members {
                 out.extend_from_slice(&(member.len() as u32).to_be_bytes());
                 out.extend_from_slice(member.as_bytes());
@@ -457,7 +482,45 @@ fn decode_data_type(data: &[u8]) -> Result<DataType, DbError> {
             [bits] if *bits <= 64 => Ok(DataType::Unsigned { bits: *bits }),
             _ => Err(corrupt("bad unsigned width")),
         },
-        TYPE_ENUM => {
+        TYPE_TEXT => {
+            let (id, rest) = rest
+                .split_first_chunk::<2>()
+                .ok_or_else(|| corrupt("truncated text collation"))?;
+            let max_len = match rest {
+                [] => None,
+                [a, b, c, d] => Some(u32::from_be_bytes([*a, *b, *c, *d])),
+                _ => return Err(corrupt("bad text length width")),
+            };
+            Ok(DataType::Text {
+                max_len,
+                collation: decode_collation(u16::from_be_bytes(*id))?,
+            })
+        }
+        TYPE_FLOAT32 => {
+            no_trailing(rest, "float32")?;
+            Ok(DataType::Float32)
+        }
+        TYPE_YEAR => {
+            no_trailing(rest, "year")?;
+            Ok(DataType::Year)
+        }
+        TYPE_BIT => match rest {
+            [bits @ 1..=64] => Ok(DataType::Bit { bits: *bits }),
+            _ => Err(corrupt("bad bit width")),
+        },
+        TYPE_GEOMETRY => {
+            let (shape, srid) = match rest {
+                [shape] => (shape, None),
+                [shape, a, b, c, d] => (shape, Some(u32::from_be_bytes([*a, *b, *c, *d]))),
+                _ => return Err(corrupt("bad geometry width")),
+            };
+            Ok(DataType::Geometry {
+                shape: trixdb_core::GeometryShape::from_wkb_type(u32::from(*shape))
+                    .ok_or_else(|| corrupt("unknown geometry shape"))?,
+                srid,
+            })
+        }
+        TYPE_ENUM | TYPE_SET => {
             let mut members = Vec::new();
             let mut rest = rest;
             while !rest.is_empty() {
@@ -472,13 +535,21 @@ fn decode_data_type(data: &[u8]) -> Result<DataType, DbError> {
                 members.push(text.to_string());
                 rest = &after[length..];
             }
-            Ok(DataType::Enum { members })
+            Ok(if tag == TYPE_SET {
+                DataType::Set { members }
+            } else {
+                DataType::Enum { members }
+            })
         }
         TYPE_TIMESTAMP_LTZ => Ok(DataType::TimestampLtz {
             precision: decode_precision(rest)?,
         }),
         other => Err(corrupt(format!("unknown data type tag {other}"))),
     }
+}
+
+fn decode_collation(id: u16) -> Result<trixdb_core::CollationId, DbError> {
+    trixdb_core::CollationId::from_id(id).ok_or_else(|| corrupt(format!("unknown collation {id}")))
 }
 
 fn decode_precision(rest: &[u8]) -> Result<u8, DbError> {
@@ -527,6 +598,9 @@ pub mod domain_tags {
     pub const DOMAIN_UUID: u8 = 13;
     pub const DOMAIN_BOOL: u8 = 14;
     pub const DOMAIN_INTERVAL: u8 = 15;
+    pub const DOMAIN_BIT: u8 = 16;
+    pub const DOMAIN_SET: u8 = 17;
+    pub const DOMAIN_GEOMETRY: u8 = 18;
 
     pub const FLOAT_F32: u8 = 1;
     pub const FLOAT_F64: u8 = 2;
@@ -537,9 +611,6 @@ pub mod domain_tags {
     pub const PAD_NONE: u8 = 1;
     pub const PAD_SPACE_RIGHT: u8 = 2;
     pub const PAD_ZERO_RIGHT: u8 = 3;
-    pub const COLLATION_BINARY: u8 = 1;
-    pub const COLLATION_UTF8MB4_GENERAL_CI: u8 = 2;
-    pub const COLLATION_UTF8MB4_BIN: u8 = 3;
     pub const ZONE_LOCAL: u8 = 1;
     pub const ZONE_INSTANT: u8 = 2;
     pub const ZONE_STORED_OFFSET: u8 = 3;
@@ -549,9 +620,7 @@ pub mod domain_tags {
 
 pub fn encode_domain(domain: &Domain) -> Vec<u8> {
     use domain_tags::*;
-    use trixdb_core::domain::{
-        CollationId, FloatWidth, IntervalSpec, Pad, SpecialPolicy, ZonePolicy,
-    };
+    use trixdb_core::domain::{FloatWidth, IntervalSpec, Pad, SpecialPolicy, ZonePolicy};
     let mut w = TlvWriter::default();
     match domain {
         Domain::Signed { bits } => {
@@ -613,14 +682,7 @@ pub fn encode_domain(domain: &Domain) -> Vec<u8> {
                     Pad::ZeroRight => PAD_ZERO_RIGHT,
                 },
             );
-            w.u8f(
-                5,
-                match collation {
-                    CollationId::Binary => COLLATION_BINARY,
-                    CollationId::Utf8mb4GeneralCi => COLLATION_UTF8MB4_GENERAL_CI,
-                    CollationId::Utf8mb4Bin => COLLATION_UTF8MB4_BIN,
-                },
-            );
+            w.raw(5, &collation.id().to_be_bytes());
         }
         Domain::Binary { limit, padding } => {
             w.u8f(1, DOMAIN_BINARY);
@@ -661,8 +723,21 @@ pub fn encode_domain(domain: &Domain) -> Vec<u8> {
             w.raw(3, &max.to_be_bytes());
             w.boolf(4, *zero);
         }
-        Domain::Enum(members) => {
-            w.u8f(1, DOMAIN_ENUM);
+        Domain::Bit { bits } => {
+            w.u8f(1, DOMAIN_BIT);
+            w.u8f(2, *bits);
+        }
+        Domain::Geometry => {
+            w.u8f(1, DOMAIN_GEOMETRY);
+        }
+        Domain::Enum(members) | Domain::Set(members) => {
+            w.u8f(
+                1,
+                match domain {
+                    Domain::Set(_) => DOMAIN_SET,
+                    _ => DOMAIN_ENUM,
+                },
+            );
             let mut payload = Vec::new();
             payload.extend_from_slice(&(members.len() as u32).to_be_bytes());
             for member in members {
@@ -703,7 +778,7 @@ pub fn encode_domain(domain: &Domain) -> Vec<u8> {
 
 pub fn decode_domain(data: &[u8]) -> Result<Domain, DbError> {
     use domain_tags::*;
-    use trixdb_core::domain::{CollationId, FloatWidth, IntervalSpec, SpecialPolicy, ZonePolicy};
+    use trixdb_core::domain::{FloatWidth, IntervalSpec, SpecialPolicy, ZonePolicy};
     let r = TlvReader::parse(data)?;
     let tag = r.u8f(1)?;
     let domain = match tag {
@@ -753,11 +828,9 @@ pub fn decode_domain(data: &[u8]) -> Result<Domain, DbError> {
                 other => return Err(corrupt(format!("unknown text length unit tag {other}"))),
             };
             let padding = decode_pad_tag(r.u8f(4)?)?;
-            let collation = match r.u8f(5)? {
-                COLLATION_BINARY => CollationId::Binary,
-                COLLATION_UTF8MB4_GENERAL_CI => CollationId::Utf8mb4GeneralCi,
-                COLLATION_UTF8MB4_BIN => CollationId::Utf8mb4Bin,
-                other => return Err(corrupt(format!("unknown collation tag {other}"))),
+            let collation = match r.required(5)? {
+                [high, low] => decode_collation(u16::from_be_bytes([*high, *low]))?,
+                _ => return Err(corrupt("bad collation width")),
             };
             Domain::text(limit, unit, padding, collation)?
         }
@@ -799,7 +872,15 @@ pub fn decode_domain(data: &[u8]) -> Result<Domain, DbError> {
             let max = u16::from_be_bytes([max_bytes[0], max_bytes[1]]);
             Domain::year(min, max, r.boolf(4)?)?
         }
-        DOMAIN_ENUM => {
+        DOMAIN_BIT => {
+            r.reject_unknown(&[1, 2])?;
+            Domain::bit(r.u8f(2)?)?
+        }
+        DOMAIN_GEOMETRY => {
+            r.reject_unknown(&[1])?;
+            Domain::Geometry
+        }
+        DOMAIN_ENUM | DOMAIN_SET => {
             r.reject_unknown(&[1, 2])?;
             let payload = r.required(2)?;
             if payload.len() < 4 {
@@ -829,7 +910,11 @@ pub fn decode_domain(data: &[u8]) -> Result<Domain, DbError> {
             if pos != payload.len() {
                 return Err(corrupt("trailing bytes after enum members"));
             }
-            Domain::enum_domain(members)?
+            if tag == DOMAIN_SET {
+                Domain::set_domain(members)?
+            } else {
+                Domain::enum_domain(members)?
+            }
         }
         DOMAIN_JSON => {
             r.reject_unknown(&[1])?;
@@ -1245,6 +1330,10 @@ fn encode_creation(creation: &crate::creation::CreationContext) -> Vec<u8> {
     if creation.strict_vendor {
         w.raw(6, &[1]);
     }
+    if creation.mysql != crate::creation::MySqlLanguage::default() {
+        w.u64f(7, creation.mysql.modes.0);
+        w.u32f(8, u32::from(creation.mysql.collation.id()));
+    }
     w.out
 }
 
@@ -1279,7 +1368,7 @@ fn decode_bind_settings(data: &[u8]) -> Result<crate::creation::BindSettings, Db
 
 fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8])?;
     let dialect = match r.required(1)? {
         [1] => trixdb_core::Dialect::Oracle,
         [2] => trixdb_core::Dialect::MySql,
@@ -1304,7 +1393,17 @@ fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbEr
         Some([1]) => true,
         Some(_) => return Err(corrupt("malformed strict vendor byte")),
     };
+    let mysql = match r.opt_u64f(7)? {
+        None => crate::creation::MySqlLanguage::default(),
+        Some(bits) => crate::creation::MySqlLanguage {
+            modes: trixdb_core::SqlModes(bits),
+            collation: decode_collation(
+                u16::try_from(r.u32f(8)?).map_err(|_| corrupt("bad collation number"))?,
+            )?,
+        },
+    };
     Ok(crate::creation::CreationContext {
+        mysql,
         strict_vendor,
         dialect,
         schema: r.strf(2)?,

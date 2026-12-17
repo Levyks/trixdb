@@ -1,6 +1,7 @@
 //! Shared types and structured errors for TrixDB.
 
 pub mod cancel;
+pub mod collation;
 mod constraint;
 pub mod datetime;
 mod dialect;
@@ -10,15 +11,17 @@ mod number;
 pub mod numeric;
 mod partition;
 mod password;
+pub mod sql_mode;
 pub mod sqltext;
 pub mod stage;
 pub mod txn_state;
 mod types;
 
+pub use collation::{CharsetId, CollationId};
 pub use constraint::ConstraintState;
 pub use dialect::{Dialect, UniqueNulls};
 pub use domain::{
-    CoercionPlan, CollationId, Comparison, ComparisonDomain, Domain, DomainProvenance, OwnedBind,
+    CoercionPlan, Comparison, ComparisonDomain, Domain, DomainProvenance, OwnedBind,
     probe_domain_key,
 };
 pub use error::{
@@ -34,7 +37,8 @@ pub use txn_state::{
     ActiveCut, EventKind, IsolationLevel, Scope, ScopeId, StateKind, TransitionEffect,
     TransitionRow, TxnEvent, TxnState, transition_table,
 };
-pub use types::{ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, Row, Value};
+pub use sql_mode::SqlModes;
+pub use types::{ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, GeometryShape, Row, Value};
 
 pub use number::{MAX_DIGITS, Number, NumberError, RoundingStrategy};
 /// The exact decimal carried by `Value::Decimal`.

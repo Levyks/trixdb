@@ -100,12 +100,14 @@ pub fn coerce_numeric(value: &Value, domain: NumericDomain) -> Result<Value, DbE
     match domain {
         NumericDomain::Int => match value {
             Value::Int64(v) => Ok(Value::Int64(*v)),
+            Value::Bool(v) => Ok(Value::Int64(i64::from(*v))),
             other => Err(DbError::TypeMismatch(format!(
                 "comparison domain integer input got {other:?}"
             ))),
         },
         NumericDomain::Decimal => match value {
             Value::Int64(v) => Ok(Value::Decimal(normalize_decimal(Decimal::from(*v)))),
+            Value::Bool(v) => Ok(Value::Decimal(Decimal::from(i64::from(*v)))),
             Value::Decimal(v) => Ok(Value::Decimal(normalize_decimal(*v))),
             other => Err(DbError::TypeMismatch(format!(
                 "comparison domain decimal input got {other:?}"
@@ -113,6 +115,7 @@ pub fn coerce_numeric(value: &Value, domain: NumericDomain) -> Result<Value, DbE
         },
         NumericDomain::Float => match value {
             Value::Int64(v) => finite_float(*v as f64).map(Value::Float64),
+            Value::Bool(v) => Ok(Value::Float64(f64::from(u8::from(*v)))),
             Value::Decimal(v) => finite_float(v.to_f64()).map(Value::Float64),
             Value::Float64(v) => finite_float(*v).map(Value::Float64),
             other => Err(DbError::TypeMismatch(format!(

@@ -67,17 +67,17 @@ pub(crate) fn column_meta(
             scale.unwrap_or(0),
         ),
         DataType::Int64 => tnswire::wire::ColumnMeta::number(column.name.clone(), 38, 0),
-        DataType::Float64 if caps.native_binary_floats => {
+        DataType::Float64 | DataType::Float32 if caps.native_binary_floats => {
             let mut m = tnswire::wire::ColumnMeta::raw(column.name.clone(), 8);
             m.oracle_type = 101;
             m
         }
-        DataType::Float64 => tnswire::wire::ColumnMeta::number(column.name.clone(), 38, 15),
+        DataType::Float64 | DataType::Float32 => tnswire::wire::ColumnMeta::number(column.name.clone(), 38, 15),
         DataType::Varchar {
             max_len: Some(DataType::CLOB_LENGTH),
         } if caps.lob_locators => tnswire::wire::ColumnMeta::clob(column.name.clone()),
         DataType::Blob if caps.lob_locators => tnswire::wire::ColumnMeta::blob(column.name.clone()),
-        DataType::Varchar { max_len } => tnswire::wire::ColumnMeta::varchar(
+        DataType::Varchar { max_len } | DataType::Text { max_len, .. } => tnswire::wire::ColumnMeta::varchar(
             column.name.clone(),
             max_len.unwrap_or(4000).clamp(1, 4000),
         ),
@@ -129,14 +129,14 @@ pub(crate) fn column_meta(
         DataType::IntervalYm { .. } | DataType::IntervalDs { .. } => {
             tnswire::wire::ColumnMeta::varchar(column.name.clone(), 64)
         }
-        DataType::Bytes | DataType::Blob => {
+        DataType::Bytes | DataType::Blob | DataType::Geometry { .. } => {
             tnswire::wire::ColumnMeta::raw(column.name.clone(), 2000)
         }
         DataType::Bool => tnswire::wire::ColumnMeta::number(column.name.clone(), 1, 0),
         DataType::Json => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000),
         DataType::Uuid => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 36),
-        DataType::Unsigned { .. } => tnswire::wire::ColumnMeta::number(column.name.clone(), 20, 0),
-        DataType::Enum { .. } => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000),
+        DataType::Unsigned { .. } | DataType::Bit { .. } | DataType::Year => tnswire::wire::ColumnMeta::number(column.name.clone(), 20, 0),
+        DataType::Enum { .. } | DataType::Set { .. } => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000),
         // Already converted to the session zone; described as a plain
         // timestamp.
         DataType::TimestampLtz { precision } => {
@@ -186,14 +186,21 @@ impl ColumnEncoder {
             DataType::Decimal { .. }
             | DataType::Int64
             | DataType::Bool
+            | DataType::Year
+            | DataType::Bit { .. }
             | DataType::Unsigned { .. } => 2,
-            DataType::Float64 if caps.native_binary_floats => 101,
-            DataType::Float64 => 2,
+            DataType::Float64 | DataType::Float32 if caps.native_binary_floats => 101,
+            DataType::Float64 | DataType::Float32 => 2,
             DataType::Varchar {
                 max_len: Some(DataType::CLOB_LENGTH),
             } if caps.lob_locators => 112,
             DataType::Blob if caps.lob_locators => 113,
-            DataType::Varchar { .. } | DataType::Json | DataType::Uuid | DataType::Enum { .. } => 1,
+            DataType::Varchar { .. }
+            | DataType::Text { .. }
+            | DataType::Json
+            | DataType::Uuid
+            | DataType::Enum { .. }
+            | DataType::Set { .. } => 1,
             DataType::Date | DataType::DateOnly => 12,
             DataType::Timestamp { .. } | DataType::TimestampTz { .. }
                 if caps.native_timestamps && !caps.datetime_as_date =>
@@ -209,7 +216,7 @@ impl ColumnEncoder {
             DataType::IntervalYm { .. } if caps.native_intervals => 182,
             DataType::IntervalDs { .. } if caps.native_intervals => 183,
             DataType::IntervalYm { .. } | DataType::IntervalDs { .. } => 1,
-            DataType::Bytes | DataType::Blob => 23,
+            DataType::Bytes | DataType::Blob | DataType::Geometry { .. } => 23,
             DataType::TimestampLtz { .. } => 180,
         };
         if descriptor.oracle_type != expected {
@@ -275,10 +282,14 @@ impl ColumnEncoder {
             }
         }
         let agrees = match &self.data_type {
-            DataType::Bytes | DataType::Blob => {
+            DataType::Bytes | DataType::Blob | DataType::Geometry { .. } => {
                 matches!(value, Value::Bytes(_) | Value::Varchar(_))
             }
-            DataType::Varchar { .. } | DataType::Json | DataType::Enum { .. } => {
+            DataType::Varchar { .. }
+            | DataType::Text { .. }
+            | DataType::Json
+            | DataType::Enum { .. }
+            | DataType::Set { .. } => {
                 matches!(value, Value::Varchar(_))
             }
             DataType::Date
@@ -296,6 +307,9 @@ impl ColumnEncoder {
             | DataType::Unsigned { .. }
             | DataType::Decimal { .. }
             | DataType::Float64
+            | DataType::Float32
+            | DataType::Year
+            | DataType::Bit { .. }
             | DataType::Bool => matches!(
                 value,
                 Value::Bool(_) | Value::Int64(_) | Value::Float64(_) | Value::Decimal(_)

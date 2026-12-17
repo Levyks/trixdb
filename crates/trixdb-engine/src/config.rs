@@ -1,10 +1,14 @@
 //! Session construction options and mutable runtime language state (G12.A).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub use trixdb_catalog::CreationContext;
 use trixdb_core::{DbError, Dialect, Value};
 pub use trixdb_executor::spill::SpillPolicy;
+use trixdb_ir::mysql::{Diagnostics, Env, Ty, UserVariables, Zone};
+
+use crate::variables::{Consequence, Globals, Variables};
 
 /// Build a [`CreationContext`] from a session's language state or rebuild a
 /// binding-only [`LanguageState`] from a persisted [`CreationContext`] (T3).
@@ -31,6 +35,7 @@ impl CreationContextExt for CreationContext {
                 time_zone_minutes: config.time_zone_minutes,
                 time_zone_region: config.time_zone_region.clone(),
             },
+            mysql: config.mysql_language(),
             // The catalog stamps the owner when the record is persisted.
             owner_id: 0,
         }
@@ -54,6 +59,9 @@ impl CreationContextExt for CreationContext {
         state.time_zone_minutes = self.settings.time_zone_minutes;
         state.time_zone_region = self.settings.time_zone_region.clone();
         state
+            .variables
+            .set_language(self.mysql.modes, self.mysql.collation);
+        state
     }
 
     fn caller_binding_config(&self, caller: &LanguageState) -> LanguageState {
@@ -65,8 +73,14 @@ impl CreationContextExt for CreationContext {
             time_zone_minutes: caller.time_zone_minutes,
             time_zone_region: caller.time_zone_region.clone(),
             display_params: caller.display_params.clone(),
-            user_variables: caller.user_variables.clone(),
-            system_variables: caller.system_variables.clone(),
+            user_variables: Arc::clone(&caller.user_variables),
+            diagnostics: Arc::clone(&caller.diagnostics),
+            connection_id: caller.connection_id,
+            variables: {
+                let mut variables = caller.variables.clone();
+                variables.set_language(self.mysql.modes, self.mysql.collation);
+                variables
+            },
             ..self.binding_config()
         }
     }
@@ -140,18 +154,23 @@ pub struct LanguageState {
     pub last_insert_id: u64,
     /// `ROW_COUNT()`: rows the previous statement changed, `-1` after query.
     pub row_count: i64,
-    /// SQL warning count reported in the next statement status.
-    pub warning_count: u32,
+    /// `FOUND_ROWS()`.
+    pub found_rows: i64,
+    /// `CONNECTION_ID()`.
+    pub connection_id: u64,
+    /// The conditions of the current statement, which stay until another
+    /// statement that can raise some begins.
+    pub diagnostics: Arc<Diagnostics>,
     /// Byte budget for one blocking operator's materialization.
     pub operator_budget_bytes: u64,
     /// Opt-in private spill policy inherited from the opening session config.
     pub spill: Option<SpillPolicy>,
     /// Qualifier of the package whose member is running SQL.
     pub routine_package: Option<String>,
-    /// MySQL user variables (`@name`), typed values keyed by upper-case name.
-    pub user_variables: BTreeMap<String, Value>,
-    /// MySQL system variables explicitly assigned with `SET @@name = value`.
-    pub system_variables: BTreeMap<String, Value>,
+    /// MySQL user variables (`@name`), shared by every scope of the session.
+    pub user_variables: Arc<UserVariables>,
+    /// MySQL system variables.
+    pub variables: Variables,
 }
 
 impl trixdb_compiler_port::BindConfig for LanguageState {
@@ -165,6 +184,18 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
 
     fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics {
         LanguageState::semantics(self)
+    }
+
+    fn mysql(&self) -> &trixdb_ir::mysql::Settings {
+        self.variables.settings()
+    }
+
+    fn user_variables(&self) -> &Arc<UserVariables> {
+        &self.user_variables
+    }
+
+    fn diagnostics(&self) -> &Arc<Diagnostics> {
+        &self.diagnostics
     }
 
     fn offset_at(&self, utc_micros: i64) -> i16 {
@@ -223,16 +254,8 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
         LanguageState::system_variable(self, name)
     }
 
-    fn user_variable(&self, name: &str) -> Value {
-        LanguageState::user_variable(self, name)
-    }
-
-    fn user_variables(&self) -> &BTreeMap<String, Value> {
-        &self.user_variables
-    }
-
-    fn system_variables(&self) -> &BTreeMap<String, Value> {
-        &self.system_variables
+    fn system_variables(&self, global: bool) -> Vec<(String, String)> {
+        self.variables.list(global)
     }
 
     fn display_params(&self) -> &BTreeMap<String, String> {
@@ -273,7 +296,6 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
         state.autocommit = false;
         state.last_insert_id = 0;
         state.row_count = -1;
-        state.warning_count = 0;
         state.operator_budget_bytes = 1 << 30;
         state.spill = None;
         state.routine_package = None;
@@ -317,6 +339,37 @@ impl LanguageState {
         self.dialect = language.dialect;
         self.empty_string_as_null = language.empty_string_as_null;
         self.strict_vendor = language.strict_vendor;
+        self.variables
+            .set_language(language.mysql.modes, language.mysql.collation);
+    }
+
+    pub(crate) fn mysql_language(&self) -> trixdb_catalog::MySqlLanguage {
+        let settings = self.variables.settings();
+        trixdb_catalog::MySqlLanguage {
+            modes: settings.modes,
+            collation: settings.connection_collation,
+        }
+    }
+
+    /// What expressions of a MySQL statement that starts at `clock` read.
+    fn mysql_env(&self, clock: i64) -> Arc<Env> {
+        let zone = match &self.time_zone_region {
+            Some(region) => Zone::Region(region.clone()),
+            None => Zone::Offset(self.time_zone_minutes),
+        };
+        let mut env = Env::new(
+            Arc::clone(self.variables.settings()),
+            zone,
+            clock,
+            Arc::clone(&self.diagnostics),
+        );
+        env.variables = Arc::clone(&self.user_variables);
+        Arc::new(env)
+    }
+
+    /// Start a diagnostics area for a new statement.
+    pub fn clear_diagnostics(&mut self) {
+        self.diagnostics = Arc::new(Diagnostics::new(self.variables.settings().limits));
     }
 
     /// One statement-boundary snapshot of dynamic session values. Prepared
@@ -333,17 +386,10 @@ impl LanguageState {
                 format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
             }
         };
-        let mut user_variables = std::collections::HashMap::new();
-        for (name, value) in &self.user_variables {
-            if let Some(variable) = name.strip_prefix('@') {
-                user_variables.insert(variable.to_string(), value.clone());
-            }
-        }
-        let mut system_variables = std::collections::HashMap::new();
-        for (name, value) in &self.system_variables {
-            system_variables.insert(name.clone(), value.clone());
-        }
-        let clock_micros = trixdb_core::datetime::now_micros();
+        let clock_micros = match (self.dialect, self.variables.clock()) {
+            (Dialect::MySql, Some(fixed)) => fixed,
+            _ => trixdb_core::datetime::now_micros(),
+        };
         trixdb_ir::RuntimeSlotFrame {
             user: self.user.clone(),
             user_id,
@@ -354,21 +400,26 @@ impl LanguageState {
             clock_offset_minutes: self.offset_at(clock_micros),
             last_insert_id: i64::try_from(self.last_insert_id).unwrap_or(i64::MAX),
             previous_row_count: self.row_count,
-            user_variables,
-            system_variables,
+            found_rows: self.found_rows,
+            connection_id: i64::try_from(self.connection_id).unwrap_or(i64::MAX),
+            env: (self.dialect == Dialect::MySql).then(|| self.mysql_env(clock_micros)),
         }
     }
 
-    /// The value of the system variable `name` (upper-case, without `@@`).
+    /// The value of the system variable `name` (without `@@`).
     pub fn system_variable(&self, name: &str) -> Result<Value, DbError> {
-        trixdb_compiler_port::policy::mysql_system_variable(
-            &trixdb_compiler_port::policy::MysqlSessionValues {
-                assigned: &self.system_variables,
-                autocommit: self.autocommit,
-                last_insert_id: self.last_insert_id,
-            },
-            name,
-        )
+        Ok(match name.to_ascii_lowercase().as_str() {
+            "autocommit" | "session.autocommit" | "local.autocommit" => {
+                Value::Int64(i64::from(self.autocommit))
+            }
+            "last_insert_id" | "identity" => {
+                Value::Int64(i64::try_from(self.last_insert_id).unwrap_or(i64::MAX))
+            }
+            "warning_count" => Value::Int64(self.diagnostics.total() as i64),
+            "error_count" => Value::Int64(self.diagnostics.errors() as i64),
+            "pseudo_thread_id" => Value::Int64(self.connection_id as i64),
+            _ => self.variables.read(name)?,
+        })
     }
 
     /// The semantics of the frontend this state speaks.
@@ -394,12 +445,14 @@ impl LanguageState {
             autocommit: config.autocommit,
             last_insert_id: 0,
             row_count: -1,
-            warning_count: 0,
+            found_rows: 0,
+            connection_id: 0,
+            diagnostics: Arc::default(),
             operator_budget_bytes: config.operator_budget_bytes,
             spill: config.spill.clone(),
             routine_package: None,
-            user_variables: BTreeMap::new(),
-            system_variables: BTreeMap::new(),
+            user_variables: Arc::default(),
+            variables: Variables::default(),
         }
     }
 
@@ -439,30 +492,34 @@ impl LanguageState {
             .or_else(|| trixdb_compiler_port::policy::display_parameter_default(name))
     }
 
-    /// Store a typed MySQL user variable; `name` may carry its leading `@`.
+    /// Assign the MySQL user variable `name`.
     pub fn set_user_variable(&mut self, name: &str, value: Value) {
-        let key = format!("@{}", name.trim_start_matches('@').to_uppercase());
-        self.user_variables.insert(key, value);
+        let ty = Ty::of_value(&value);
+        self.user_variables.set(name, value, ty);
     }
 
-    /// Read a typed MySQL user variable, `NULL` when never assigned.
-    pub fn user_variable(&self, name: &str) -> Value {
-        let key = format!("@{}", name.trim_start_matches('@').to_uppercase());
-        self.user_variables
-            .get(&key)
-            .cloned()
-            .unwrap_or(Value::Null)
+    /// Start with the global values of the MySQL variables.
+    /// Returns the transaction isolation they set.
+    pub fn inherit(&mut self, globals: &Arc<Globals>) -> Option<trixdb_core::IsolationLevel> {
+        let (variables, consequences) = Variables::new(Arc::clone(globals));
+        self.variables = variables;
+        let mut isolation = None;
+        for consequence in consequences {
+            match consequence {
+                Consequence::TimeZone(zone) => self.set_zone(zone),
+                Consequence::Isolation(level) => isolation = Some(level),
+                Consequence::Autocommit(enabled) => self.autocommit = enabled,
+                Consequence::None | Consequence::InsertId(_) => {}
+            }
+        }
+        isolation
     }
 
-    /// Assign a typed MySQL system variable (upper-case without `@@`).
-    pub fn set_system_variable(&mut self, name: &str, value: Value) {
-        let key = name
-            .trim_start_matches("@@")
-            .rsplit('.')
-            .next()
-            .unwrap_or(name)
-            .to_uppercase();
-        self.system_variables.insert(key, value);
+    pub(crate) fn set_zone(&mut self, zone: Zone) {
+        (self.time_zone_minutes, self.time_zone_region) = match zone {
+            Zone::Offset(minutes) => (minutes, None),
+            Zone::Region(name) => (0, Some(name)),
+        };
     }
 }
 

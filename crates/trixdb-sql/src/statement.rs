@@ -9,11 +9,11 @@ use sqlparser::ast::{
 };
 use trixdb_compiler_port::dml::Mutation;
 use trixdb_compiler_port::{
-    AccessPlan, Command, CompileInput, Program, SessionChange, SessionStatement, Statement,
+    AccessPlan, Assigned, Command, CompileInput, Program, SessionChange, SessionStatement, Statement,
     StatementAction, StatementClass, StatementSource, TxnAction,
 };
 use trixdb_core::sqltext::skip_leading_comments;
-use trixdb_core::{DbError, Dialect, IsolationLevel};
+use trixdb_core::{DbError, Dialect, IsolationLevel, SqlModes, Value};
 use trixdb_dialect_mysql::session::{SessionCommand, session_command, value_query};
 use trixdb_dialect_oracle::ddl::OracleDdlCommand;
 use trixdb_engine::result::ContextFingerprint;
@@ -27,13 +27,17 @@ use crate::parser::{ParsedStatement, StatementExtension, object_last_name, parse
 use crate::query;
 
 /// Parse the one statement in `sql`.
-pub(crate) fn parse(sql: &str, dialect: Dialect) -> Result<Arc<Statement>, DbError> {
+pub(crate) fn parse(
+    sql: &str,
+    dialect: Dialect,
+    modes: SqlModes,
+) -> Result<Arc<Statement>, DbError> {
     if semantics_for(dialect).session_commands
-        && let Some(command) = session_command(skip_leading_comments(sql))
+        && let Some(command) = session_command(skip_leading_comments(sql), modes)
     {
-        return session_statement(sql, dialect, command).map(Arc::new);
+        return session_statement(sql, dialect, modes, command).map(Arc::new);
     }
-    let parsed = parse_statement(sql, dialect)?;
+    let parsed = parse_statement(sql, dialect, modes)?;
     if let Some(account) = &parsed.account {
         let action = StatementAction::Account(account.as_ref().clone());
         return Ok(Arc::new(described(&parsed, "account", action)));
@@ -102,20 +106,45 @@ fn described(parsed: &ParsedStatement, family: &'static str, action: StatementAc
 fn session_statement(
     sql: &str,
     dialect: Dialect,
+    modes: SqlModes,
     command: SessionCommand,
 ) -> Result<Statement, DbError> {
     let (family, statement) = match command {
-        SessionCommand::Assign { name, value } => {
-            let query = ParsedStatement::synthetic(value_query(&value)?, sql);
-            (
-                "SET",
-                SessionStatement::Assign {
-                    name,
-                    value: Arc::new(compiled(query)),
-                },
-            )
+        SessionCommand::Assign(assignments) => {
+            let assignments = assignments
+                .into_iter()
+                .map(|(target, value)| {
+                    let assigned = match &value {
+                        None => Assigned::Default,
+                        Some(Expr::Value(literal)) => match &literal.value {
+                            AstValue::SingleQuotedString(text)
+                            | AstValue::DoubleQuotedString(text) => {
+                                Assigned::Literal(Value::Varchar(text.clone()))
+                            }
+                            AstValue::Null => Assigned::Literal(Value::Null),
+                            _ => value_of(&value, modes, sql)?,
+                        },
+                        Some(_) => value_of(&value, modes, sql)?,
+                    };
+                    Ok((target, assigned))
+                })
+                .collect::<Result<_, DbError>>()?;
+            ("SET", SessionStatement::Assign(assignments))
         }
-        SessionCommand::SetNames => ("SET", SessionStatement::Change(SessionChange::SetNames)),
+        SessionCommand::ShowConditions {
+            errors,
+            count,
+            skip,
+            limit,
+        } => (
+            "SHOW",
+            SessionStatement::ShowConditions {
+                errors,
+                count,
+                skip,
+                limit,
+            },
+        ),
         SessionCommand::Use(name) => (
             "USE",
             SessionStatement::Change(SessionChange::UseSchema(object_last_name(&name, dialect)?)),
@@ -140,7 +169,7 @@ fn session_statement(
                 if_exists,
             }),
         ),
-        SessionCommand::Describe { statement, .. } => {
+        SessionCommand::Stands(statement) => {
             return Ok(compiled(ParsedStatement::synthetic(*statement, sql)));
         }
         SessionCommand::Refused(error) => return Err(error),
@@ -168,6 +197,15 @@ fn session_statement(
         preparable: false,
         action: StatementAction::Session(statement),
     })
+}
+
+/// The query behind a computed `SET` value.
+fn value_of(value: &Option<Expr>, modes: SqlModes, sql: &str) -> Result<Assigned, DbError> {
+    let Some(value) = value else {
+        return Ok(Assigned::Default);
+    };
+    let query = ParsedStatement::synthetic(value_query(value, modes)?, sql);
+    Ok(Assigned::Query(Arc::new(compiled(query))))
 }
 
 fn transaction_modes(

@@ -3,9 +3,9 @@
 //! adapters in `trixdb-sql` both use these types.
 
 use std::sync::Arc;
-use trixdb_core::numeric::{NumericDomain, coerce_key_value};
+use trixdb_core::numeric::{NumericDomain, coerce_numeric};
 
-use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
+use trixdb_core::{ColumnMeta, CollationId, DataType, DbError, Domain, Row, Value};
 
 use crate::spill::SpillScope;
 
@@ -319,72 +319,105 @@ impl OperatorLimits {
     }
 }
 
+/// How the values at one position of a grouping, distinct or join key compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyDomain {
+    /// As numbers of one kind.
+    Numeric(NumericDomain),
+    /// As text under a collation that takes different texts for equal.
+    Text(CollationId),
+    /// By the values themselves.
+    Opaque,
+}
+
+impl KeyDomain {
+    pub const INT: Self = Self::Numeric(NumericDomain::Int);
+
+    /// The domain of keys of `data_type`.
+    pub fn of(data_type: &DataType) -> Self {
+        if let DataType::Text { collation, .. } = data_type
+            && !collation.key_is_text()
+        {
+            return Self::Text(*collation);
+        }
+        Domain::from_data_type(data_type)
+            .ok()
+            .and_then(|domain| domain.comparison_numeric())
+            .map_or(Self::Opaque, Self::Numeric)
+    }
+
+    /// The domain in which keys of two types meet.
+    pub fn joining(left: &DataType, right: &DataType) -> Self {
+        match (Self::of(left), Self::of(right)) {
+            (Self::Numeric(left), Self::Numeric(right)) => Self::Numeric(left.max(right)),
+            (Self::Text(collation), _) | (_, Self::Text(collation)) => Self::Text(collation),
+            _ => Self::Opaque,
+        }
+    }
+
+    /// The form in which equal values of the key are the same value.
+    pub fn coerce(self, value: &Value) -> Result<Value, DbError> {
+        match (self, value) {
+            (Self::Numeric(domain), _) => coerce_numeric(value, domain),
+            (Self::Text(collation), Value::Varchar(text)) => {
+                Ok(Value::Bytes(collation.group_key(text).into_owned()))
+            }
+            _ => Ok(value.clone()),
+        }
+    }
+}
+
 /// Per-position comparison domains plus the key operations built on them.
 /// Grouping, distinct and join keys share these so every operation compares,
-/// hashes and orders within exactly one numeric domain per key position.
-pub fn key_domains_for_types<'a>(
-    types: impl Iterator<Item = &'a DataType>,
-) -> Vec<Option<NumericDomain>> {
-    types
-        .map(|data_type| {
-            Domain::from_data_type(data_type)
-                .ok()
-                .and_then(|domain| domain.comparison_numeric())
-        })
-        .collect()
+/// hashes and orders within exactly one domain per key position.
+pub fn key_domains_for_types<'a>(types: impl Iterator<Item = &'a DataType>) -> Vec<KeyDomain> {
+    types.map(KeyDomain::of).collect()
 }
 
 /// Coerce every value of a key into its position domain. NULL passes through
 /// so grouping can coalesce NULL keys; joins filter NULL keys beforehand.
-pub fn coerce_key_row(
-    values: &[Value],
-    domains: &[Option<NumericDomain>],
-) -> Result<Vec<Value>, DbError> {
+pub fn coerce_key_row(values: &[Value], domains: &[KeyDomain]) -> Result<Vec<Value>, DbError> {
     values
         .iter()
-        .zip(domains.iter().copied())
-        .map(|(value, domain)| coerce_key_value(value.clone(), domain))
+        .zip(domains)
+        .map(|(value, domain)| domain.coerce(value))
         .collect()
 }
 
-pub fn hash_key_position(
-    value: &Value,
-    domain: Option<NumericDomain>,
-    hasher: &mut impl std::hash::Hasher,
-) {
+pub fn hash_key_position(value: &Value, domain: KeyDomain, hasher: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     if value.is_null() {
         0u8.hash(hasher);
         return;
     }
     // Numeric positions use the transitive comparison domain; every other
-    // position compares and hashes the value itself.
+    // position compares and hashes the coerced value itself.
     match domain {
-        Some(domain) => Domain::from_numeric_comparison(domain).hash_grouped(value),
-        None => trixdb_core::numeric::opaque_key_hash(value),
+        KeyDomain::Numeric(domain) => Domain::from_numeric_comparison(domain).hash_grouped(value),
+        _ => trixdb_core::numeric::opaque_key_hash(value),
     }
     .hash(hasher);
 }
 
-pub fn hash_key_row(values: &[Value], domains: &[Option<NumericDomain>]) -> u64 {
+pub fn hash_key_row(values: &[Value], domains: &[KeyDomain]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = FxHasher::default();
     values.len().hash(&mut hasher);
-    for (value, domain) in values.iter().zip(domains.iter().copied()) {
-        hash_key_position(value, domain, &mut hasher);
+    for (value, domain) in values.iter().zip(domains) {
+        hash_key_position(value, *domain, &mut hasher);
     }
     hasher.finish()
 }
 
-pub fn key_position_eq(a: &Value, b: &Value, domain: Option<NumericDomain>) -> bool {
+pub fn key_position_eq(a: &Value, b: &Value, domain: KeyDomain) -> bool {
     match (a.is_null(), b.is_null()) {
         (true, true) => return true,
         (false, false) => {}
         _ => return false,
     }
     match domain {
-        Some(domain) => Domain::from_numeric_comparison(domain).eq_grouped(a, b),
-        None => trixdb_core::numeric::opaque_key_eq(a, b),
+        KeyDomain::Numeric(domain) => Domain::from_numeric_comparison(domain).eq_grouped(a, b),
+        _ => trixdb_core::numeric::opaque_key_eq(a, b),
     }
 }
 
@@ -428,10 +461,10 @@ pub fn compare_keys_for_sort(
     }
 }
 
-pub fn key_rows_equal(a: &[Value], b: &[Value], domains: &[Option<NumericDomain>]) -> bool {
+pub fn key_rows_equal(a: &[Value], b: &[Value], domains: &[KeyDomain]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
-            .zip(domains.iter().copied())
-            .all(|((a, b), domain)| key_position_eq(a, b, domain))
+            .zip(domains)
+            .all(|((a, b), domain)| key_position_eq(a, b, *domain))
 }

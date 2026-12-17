@@ -61,7 +61,7 @@ fn every_admitted_domain_agrees_across_comparison_order_hash_and_keys() {
             [-1.5f64, -0.0, 2.0, 1e300].map(Value::Float64).to_vec(),
         ),
         (
-            Domain::text(None, LengthUnit::Characters, Pad::None, CollationId::Binary).unwrap(),
+            Domain::text(None, LengthUnit::Characters, Pad::None, CollationId::CODE_POINT).unwrap(),
             ["", "a", "a\0", "a\0b", "ab", "é", "\u{10000}"]
                 .map(|s| Value::Varchar(s.into()))
                 .to_vec(),

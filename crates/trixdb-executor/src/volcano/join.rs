@@ -5,14 +5,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use trixdb_core::numeric::{NumericDomain, domain_value_cmp};
-use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
+use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_ir::spec::JoinType;
 use trixdb_storage::profile::{Phase, timed};
 
 use super::{
     Executor, FxHashMap, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup, VolcanoExpr,
     VolcanoShape, coerce_key_row, estimate_row_bytes, hash_key_row, key_domains_for_types,
-    key_rows_equal,
+    key_rows_equal, KeyDomain,
 };
 use crate::operators::{SpillRun, SpillRunReader, SpillRunWriter};
 use crate::spill::{SpillFile, SpillFileReader};
@@ -327,7 +327,7 @@ pub struct IndexedNestedLoopExec<E: VolcanoExpr> {
     left_keys: Vec<usize>,
     right_keys: Vec<usize>,
     residual: Option<E>,
-    key_domains: Vec<Option<NumericDomain>>,
+    key_domains: Vec<KeyDomain>,
     schema: Vec<ColumnMeta>,
     limits: OperatorLimits,
     left_exhausted: bool,
@@ -427,7 +427,7 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             // coercion passes and Value hashing — grouping cost collapses to
             // one integer lookup per outer row.
             let single_int_key =
-                self.left_keys.len() == 1 && self.key_domains[0] == Some(NumericDomain::Int);
+                self.left_keys.len() == 1 && self.key_domains[0] == KeyDomain::INT;
             if single_int_key {
                 let key_index = self.left_keys[0];
                 let mut int_map: FxHashMap<i64, usize> = FxHashMap::default();
@@ -511,7 +511,7 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
 
     fn key_matches_in(
         right_keys: &[usize],
-        key_domains: &[Option<NumericDomain>],
+        key_domains: &[KeyDomain],
         right: &Row,
         coerced_left: &[Value],
     ) -> Result<bool, DbError> {
@@ -1055,7 +1055,7 @@ impl Executor for SpillRowsExec {
 fn partition_index(
     values: &[Value],
     keys: &[usize],
-    domains: &[Option<NumericDomain>],
+    domains: &[KeyDomain],
     partitions: usize,
 ) -> Result<usize, DbError> {
     let mut key_values = Vec::with_capacity(keys.len());
@@ -1127,7 +1127,7 @@ struct SpillNestedJoinExec<E: VolcanoExpr> {
     right_width: usize,
     left_keys: Vec<usize>,
     right_keys: Vec<usize>,
-    key_domains: Vec<Option<NumericDomain>>,
+    key_domains: Vec<KeyDomain>,
     residual: Option<E>,
     schema: Vec<ColumnMeta>,
     _left_owner: SpillRun,
@@ -1154,7 +1154,7 @@ impl<E: VolcanoExpr> SpillNestedJoinExec<E> {
         right_width: usize,
         left_keys: Vec<usize>,
         right_keys: Vec<usize>,
-        key_domains: Vec<Option<NumericDomain>>,
+        key_domains: Vec<KeyDomain>,
         residual: Option<E>,
         schema: Vec<ColumnMeta>,
         left_run: SpillRun,
@@ -1372,7 +1372,7 @@ pub struct HashJoinExec<E: VolcanoExpr> {
     right_width: usize,
     left_keys: Vec<usize>,
     right_keys: Vec<usize>,
-    key_domains: Vec<Option<NumericDomain>>,
+    key_domains: Vec<KeyDomain>,
     right_keys_coerced: Vec<Option<Vec<Value>>>,
     probe_key_values: Option<Vec<Value>>,
     residual: Option<E>,
@@ -1410,20 +1410,14 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
         let right_width = right.schema().len();
         // One comparison domain per key position, chosen once from the static
         // types of both inputs so hash build and probe always agree.
-        let key_domains: Vec<Option<NumericDomain>> = left_keys
+        let key_domains: Vec<KeyDomain> = left_keys
             .iter()
             .zip(&right_keys)
             .map(|(left_index, right_index)| {
-                let left_domain =
-                    Domain::from_data_type(&left.schema()[*left_index].data_type).ok();
-                let right_domain =
-                    Domain::from_data_type(&right.schema()[*right_index].data_type).ok();
-                left_domain
-                    .zip(right_domain)
-                    .and_then(|(left_domain, right_domain)| {
-                        Domain::join_comparison(&left_domain, &right_domain)
-                    })
-                    .and_then(|domain| domain.comparison_numeric())
+                KeyDomain::joining(
+                    &left.schema()[*left_index].data_type,
+                    &right.schema()[*right_index].data_type,
+                )
             })
             .collect();
         let schema = left
@@ -1432,10 +1426,10 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
             .chain(right.schema())
             .cloned()
             .collect();
-        let hash_index = if left_keys.len() == 1 && key_domains[0] == Some(NumericDomain::Int) {
+        let hash_index = if left_keys.len() == 1 && key_domains[0] == KeyDomain::INT {
             JoinHashIndex::Int(FxHashMap::default())
         } else if left_keys.len() == 1
-            && key_domains[0].is_none()
+            && key_domains[0] == KeyDomain::Opaque
             && matches!(
                 left.schema()[left_keys[0]].data_type,
                 DataType::Varchar { .. }
@@ -1796,7 +1790,7 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
         exact_bucket_match: bool,
         probe_key_values: Option<&[Value]>,
         right_keys_coerced: &[Option<Vec<Value>>],
-        key_domains: &[Option<NumericDomain>],
+        key_domains: &[KeyDomain],
         right_index: usize,
     ) -> bool {
         if exact_bucket_match {
@@ -1824,7 +1818,7 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
     fn probe_row(
         hash_index: &JoinHashIndex,
         left_keys: &[usize],
-        key_domains: &[Option<NumericDomain>],
+        key_domains: &[KeyDomain],
         left: &[Value],
         probe_key_values: &mut Option<Vec<Value>>,
     ) -> Result<u32, DbError> {

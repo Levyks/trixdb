@@ -140,6 +140,9 @@ pub trait TriggerDriver {
         new: Option<Vec<(String, Value)>>,
     ) -> Result<Option<Vec<(String, Value)>>, DbError>;
 
+    /// The environment of the firing MySQL statement.
+    fn mysql(&self) -> Option<&trixdb_ir::mysql::Env>;
+
     /// Make values the firing statement allocated visible to `CURRVAL` in the
     /// bodies run from now on.
     fn observe_sequences(&self, allocated: HashMap<u32, i64>);
@@ -239,6 +242,10 @@ impl<'a> TableTriggers<'a> {
         }))
     }
 
+    pub fn mysql(&self) -> Option<&trixdb_ir::mysql::Env> {
+        self.driver.mysql()
+    }
+
     pub fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval) {
         let allocated = currval.take_fresh();
         if !allocated.is_empty() {
@@ -328,7 +335,7 @@ impl<'a> TableTriggers<'a> {
                         .iter()
                         .position(|column| !column.hidden && column.name.to_uppercase() == name)
                     {
-                        values[index] = coerce_column(value, &table.columns[index])?;
+                        values[index] = coerce_column(value, &table.columns[index], self.mysql())?;
                     }
                 }
             }
@@ -382,6 +389,10 @@ pub fn table_triggers<'a>(
 }
 
 impl DmlTableTriggers for TableTriggers<'_> {
+    fn mysql(&self) -> Option<&trixdb_ir::mysql::Env> {
+        TableTriggers::mysql(self)
+    }
+
     fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval) {
         TableTriggers::observe_sequences(self, currval);
     }

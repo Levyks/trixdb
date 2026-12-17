@@ -42,6 +42,22 @@ pub struct BindSettings {
     pub time_zone_region: Option<String>,
 }
 
+/// The SQL mode and literal collation a MySQL definition was written under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MySqlLanguage {
+    pub modes: trixdb_core::SqlModes,
+    pub collation: trixdb_core::CollationId,
+}
+
+impl Default for MySqlLanguage {
+    fn default() -> Self {
+        Self {
+            modes: trixdb_core::SqlModes::DEFAULT,
+            collation: trixdb_core::CollationId::UTF8MB4_0900_AI_CI,
+        }
+    }
+}
+
 impl BindSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -64,6 +80,9 @@ pub struct CreationContext {
     /// without the field decode to defaults.
     #[serde(default)]
     pub settings: BindSettings,
+    /// What a MySQL session reads text under besides its dialect.
+    #[serde(default)]
+    pub mysql: MySqlLanguage,
     /// Principal id of the user owning the object's schema when the text was
     /// stored, so a user dropped and created again under that name is not the
     /// definer. Zero when the schema had no user principal (the embedded
@@ -86,6 +105,7 @@ impl CreationContext {
             empty_string_as_null,
             strict_vendor: false,
             settings: BindSettings::default(),
+            mysql: MySqlLanguage::default(),
             owner_id: 0,
         }
     }
@@ -98,6 +118,7 @@ pub struct DefinitionLanguage {
     pub dialect: Dialect,
     pub empty_string_as_null: bool,
     pub strict_vendor: bool,
+    pub mysql: MySqlLanguage,
 }
 
 impl CreationContext {
@@ -106,6 +127,7 @@ impl CreationContext {
             dialect: self.dialect,
             empty_string_as_null: self.empty_string_as_null,
             strict_vendor: self.strict_vendor,
+            mysql: self.mysql,
         }
     }
 
@@ -113,6 +135,7 @@ impl CreationContext {
         self.dialect = language.dialect;
         self.empty_string_as_null = language.empty_string_as_null;
         self.strict_vendor = language.strict_vendor;
+        self.mysql = language.mysql;
     }
 }
 
