@@ -176,6 +176,9 @@ impl Alteration<'_> {
         }
         shift_slots(&mut self.table, at);
         self.table.columns.insert(at, def);
+        if column.default.is_some() {
+            env.check_default(&self.table, at)?;
+        }
         if !has_rows {
             return Ok(());
         }
@@ -1108,6 +1111,7 @@ impl Alteration<'_> {
                     let column = &mut self.table.columns[slot];
                     column.default_sql = Some(sql.clone());
                     column.default_creation = Some(creation);
+                    self.env.check_default(&self.table, slot)?;
                 }
                 ColumnEdit::DropDefault => {
                     let column = &mut self.table.columns[slot];

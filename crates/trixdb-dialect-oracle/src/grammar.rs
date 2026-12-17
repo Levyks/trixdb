@@ -34,6 +34,7 @@ pub fn parse_statements<L>(
     } else {
         let sql = normalize_explain_plan_for(sql);
         let sql = json_clause::fold(&preprocess_hidden_rowid(&sql));
+        let sql = blank_cascade_constraints(&sql)?.unwrap_or(sql);
         let (base_sql, partition_clause) = extract_partition_clause(&sql)?;
         let (base_sql, for_update_wait) = extract_for_update_wait(&base_sql)?;
         (base_sql, partition_clause, for_update_wait)
@@ -66,7 +67,12 @@ pub fn parse_statements<L>(
             // retry once. Enforcement-changing states fail inside the
             // neutralizer with an explicit error.
             let head = base_sql.trim_start().to_uppercase();
-            let constraint_text = if head.starts_with("CREATE") || head.starts_with("ALTER") {
+            let table_ddl = head.starts_with("CREATE") || head.starts_with("ALTER");
+            let identity_text = table_ddl
+                .then(|| reorder_identity_options(base_sql))
+                .flatten();
+            let base_sql = identity_text.as_deref().unwrap_or(base_sql);
+            let constraint_text = if table_ddl {
                 neutralize_constraint_states(base_sql)?
             } else {
                 None
@@ -82,6 +88,8 @@ pub fn parse_statements<L>(
             {
                 // Sequence clauses in Oracle's order and spelling.
                 parse_with(&normalized)?
+            } else if identity_text.is_some() {
+                parse_with(base_sql)?
             } else {
                 return Err(first_error);
             }
@@ -1105,9 +1113,21 @@ fn lex_sequence_tokens(sql: &str) -> Vec<SequenceToken> {
                 }
                 i += 1;
             }
+        } else if ch == '\'' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
         } else if ch.is_ascii_alphabetic() || matches!(ch, '_' | '$' | '#') {
             i += 1;
             while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+        } else if !ch.is_ascii() {
+            // Part of a wider character: an identifier or inside no token here.
+            i += 1;
+            while i < bytes.len() && !bytes[i].is_ascii() {
                 i += 1;
             }
         } else if ch.is_ascii_digit() {
@@ -1256,22 +1276,101 @@ fn reorder_start_before_increment(sql: &str) -> Option<String> {
         return None;
     }
     let prefix_end = tokens.get(cursor.wrapping_sub(1))?.end;
+    let clauses = ordered_sequence_clauses(sql, &tokens, cursor, tokens.len())?;
+    Some(format!("{} {clauses}", sql[..prefix_end].trim_end()))
+}
+
+/// The sequence clauses of `tokens[from..to]` in sqlparser's order, or `None`
+/// when there are none or something else is among them.
+fn ordered_sequence_clauses(
+    sql: &str,
+    tokens: &[SequenceToken],
+    from: usize,
+    to: usize,
+) -> Option<String> {
+    let mut cursor = from;
     let mut clauses = Vec::new();
-    while cursor < tokens.len() {
-        let (rank, clause, end) = parse_sequence_clause(sql, &tokens, cursor)?;
+    while cursor < to {
+        let (rank, clause, end) = parse_sequence_clause(sql, tokens, cursor)?;
         clauses.push((rank, clause));
         cursor = end;
     }
-    clauses.sort_by_key(|(rank, _)| *rank);
-    if clauses.is_empty() {
+    if clauses.is_empty() || cursor != to {
         return None;
     }
-    let mut out = sql[..prefix_end].trim_end().to_string();
-    for (_, clause) in clauses.into_iter().filter(|(_, clause)| !clause.is_empty()) {
-        out.push(' ');
-        out.push_str(&clause);
+    clauses.sort_by_key(|(rank, _)| *rank);
+    Some(
+        clauses
+            .into_iter()
+            .filter(|(_, clause)| !clause.is_empty())
+            .map(|(_, clause)| clause)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// The options of `AS IDENTITY (...)` columns in sqlparser's order. They are
+/// the clauses of `CREATE SEQUENCE`, in any order.
+fn reorder_identity_options(sql: &str) -> Option<String> {
+    let tokens = lex_sequence_tokens(sql);
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut cursor = 0;
+    while cursor < tokens.len() {
+        cursor += 1;
+        if !(sequence_token_is(&tokens, cursor - 1, "AS")
+            && sequence_token_is(&tokens, cursor, "IDENTITY")
+            && sequence_token_is(&tokens, cursor + 1, "("))
+        {
+            continue;
+        }
+        let from = cursor + 2;
+        let to = (from..tokens.len()).find(|at| tokens[*at].text == ")")?;
+        if let Some(clauses) = ordered_sequence_clauses(sql, &tokens, from, to) {
+            out.push_str(&sql[copied..tokens[from - 1].end]);
+            out.push_str(&clauses);
+            copied = tokens[to].start;
+        }
+        cursor = to;
     }
-    Some(out)
+    (copied > 0).then(|| out + &sql[copied..])
+}
+
+/// Blank the second word of `DROP TABLE t CASCADE CONSTRAINTS`, which
+/// sqlparser reads as a plain `CASCADE`. Without that word the clause is not
+/// Oracle's, and sqlparser would accept it all the same.
+fn blank_cascade_constraints(sql: &str) -> Result<Option<String>, DbError> {
+    let dropped = sql.trim_start();
+    if !starts_with_word(dropped.as_bytes(), b"DROP") {
+        return Ok(None);
+    }
+    let tokens = lex_sequence_tokens(sql);
+    if !["TABLE", "VIEW"]
+        .iter()
+        .any(|kind| sequence_token_is(&tokens, 1, kind))
+    {
+        return Ok(None);
+    }
+    // From the third token on: the first possible name may be any word.
+    for at in 3..tokens.len() {
+        if sequence_token_is(&tokens, at, "CASCADE") && tokens[at - 1].text != "." {
+            let Some(word) = tokens
+                .get(at + 1)
+                .filter(|token| token.text.eq_ignore_ascii_case("CONSTRAINTS"))
+            else {
+                return Err(DbError::Syntax(
+                    "missing keyword: CASCADE must be followed by CONSTRAINTS".into(),
+                ));
+            };
+            let mut out = sql.to_string();
+            out.replace_range(word.start..word.end, &" ".repeat(word.end - word.start));
+            return Ok(Some(out));
+        }
+        if sequence_token_is(&tokens, at, "RESTRICT") && tokens[at - 1].text != "." {
+            return Err(DbError::Syntax("RESTRICT is not a DROP option".into()));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

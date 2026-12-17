@@ -473,7 +473,9 @@ fn ok_response(
     found_rows: bool,
 ) -> OkResponse {
     let affected_rows = mutation.map_or(0, |m| mutation_affected(m, found_rows));
-    let last_insert_id = mutation.and_then(|m| m.generated_id).unwrap_or(0);
+    let last_insert_id = mutation
+        .and_then(|m| m.generated_id.or(m.supplied_id))
+        .unwrap_or(0);
     let mut info = String::new();
     if let Some(mutation) = mutation {
         if let Some(matched) = mutation.matched {
@@ -1413,7 +1415,7 @@ mod tests {
             matched: Some(7),
             changed: Some(5),
             generated_id: Some(42),
-            outputs: Vec::new(),
+            supplied_id: Some(7),
         };
         let ok = ok_response(status, Some(&mutation), false);
         assert_eq!(

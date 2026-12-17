@@ -490,8 +490,8 @@ impl<'a> TableWriter<'a> {
         }
     }
 
-    /// Run BEFORE INSERT row triggers over a prepared row and revalidate what
-    /// they may have changed.
+    /// Run BEFORE INSERT row triggers over a prepared row, then check that its
+    /// mandatory columns have values: a trigger may supply them.
     pub fn before_insert(
         &self,
         txn: &mut Transaction,
@@ -508,9 +508,8 @@ impl<'a> TableWriter<'a> {
                 Some(&mut *row),
             )?;
             self.target.virtuals.apply(&self.table, row)?;
-            validate_not_null(&self.table, row)?;
         }
-        Ok(())
+        validate_not_null(&self.table, row)
     }
 
     /// Store a row that passed [`Self::before_insert`] and run AFTER INSERT
@@ -1082,6 +1081,7 @@ pub fn insert_tracked(
             }
         }
         writer.insert(txn, env, &row)?;
+        program.report_stored(&row, sequence_currval)?;
         if let Some(out) = returned {
             return_row(out, &returning, &row)?;
         }
@@ -1128,8 +1128,9 @@ pub struct InsertProgram {
     virtuals: VirtualColumns,
     /// The session time zone, for `WITH LOCAL TIME ZONE` columns.
     offset_minutes: i16,
+    /// The identity or `AUTO_INCREMENT` column; a table has at most one.
+    identity: Option<usize>,
     /// The `AUTO_INCREMENT` column and its sequence.
-    identity_columns: Vec<bool>,
     auto: Option<(usize, std::sync::Arc<crate::catalog::SequenceDef>)>,
 }
 
@@ -1246,7 +1247,8 @@ impl InsertProgram {
         Ok(program)
     }
 
-    /// Prepare one physical row from input cells using the compiled default
+    /// Prepare one physical row, whose mandatory columns are not checked yet,
+    /// from input cells using the compiled default
     /// programs: sequences allocate and expressions evaluate at this row's
     /// boundary, exactly as the uncached path did per row.
     pub fn prepare_row(
@@ -1293,6 +1295,7 @@ impl InsertProgram {
         // Build the assignment map once: every non-hidden column is either
         // supplied or omitted. Defaults apply only to omitted columns and the
         // DEFAULT keyword — never to a supplied NULL (Q2.1).
+        sequence_currval.begin_row();
         assignments.clear();
         assignments.resize(table.columns.len(), InputCell::Omitted);
         for (column_idx, cell) in self.target_columns.iter().zip(input) {
@@ -1328,8 +1331,7 @@ impl InsertProgram {
                     let value = localize(value.clone(), &column.data_type, self.offset_minutes)?;
                     row[index] = coerce_column(value, column)?;
                     if let Some((_, sequence)) = auto
-                        && let Some(explicit) = row[index].as_i64_lossless()
-                        && explicit > 0
+                        && let Some(explicit) = counter_past(&row[index])
                     {
                         crate::catalog::advance_sequence_past(storage, sequence, explicit)?;
                     }
@@ -1347,10 +1349,8 @@ impl InsertProgram {
                             .expect("one in one out")
                             .eval(&Row::new(Vec::new()))?;
                         row[index] = coerce_column(value, column)?;
-                        if self.identity_columns[index] && sequence_currval.generated_id.is_none() {
-                            sequence_currval.generated_id = row[index]
-                                .as_i64_lossless()
-                                .and_then(|id| u64::try_from(id).ok());
+                        if self.identity == Some(index) {
+                            sequence_currval.generated(index);
                         }
                     }
                 }
@@ -1363,10 +1363,29 @@ impl InsertProgram {
                 })?);
             }
         }
-        self.virtuals.apply(table, row)?;
-        validate_not_null(table, row)?;
-        Ok(())
+        self.virtuals.apply(table, row)
     }
+
+    /// The prepared row was stored as `row`: report its keys.
+    pub fn report_stored(
+        &self,
+        row: &[Value],
+        sequences: &mut trixdb_executor::seqproj::SequenceCurrval,
+    ) -> Result<(), DbError> {
+        sequences.stored(&self.table, self.identity, self.auto.is_some(), row)
+    }
+}
+
+/// Where an explicit `AUTO_INCREMENT` value leaves the counter. The counter is
+/// signed: an unsigned value above its range exhausts it, so the next
+/// generated value is refused instead of starting over below the row.
+fn counter_past(value: &Value) -> Option<i64> {
+    let explicit = match value {
+        Value::Int64(value) => i128::from(*value),
+        Value::Decimal(value) => value.to_i128()?,
+        _ => return None,
+    };
+    (explicit > 0).then(|| i64::try_from(explicit).unwrap_or(i64::MAX))
 }
 
 pub fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), DbError> {
@@ -1921,11 +1940,10 @@ fn compile_insert_program_for_columns(
             Some((index, sequence))
         });
     Ok(InsertProgram {
-        identity_columns: table
+        identity: table
             .columns
             .iter()
-            .map(|column| identity(column).is_some())
-            .collect(),
+            .position(|column| identity(column).is_some()),
         auto,
         offset_minutes: lowering.config.time_zone_minutes(),
         table,
@@ -2223,6 +2241,7 @@ pub fn merge_tracked(
                 writer.observe_sequences(sequence_currval);
                 writer.before_insert(txn, &mut new_row)?;
                 writer.insert(txn, env, &new_row)?;
+                program.report_stored(&new_row, sequence_currval)?;
                 if let Some(out) = returned {
                     return_row(out, &returning, &new_row)?;
                 }
@@ -2416,6 +2435,7 @@ fn emit_multi_into_row<'a>(
     writer.observe_sequences(sequence_currval);
     writer.before_insert(txn, &mut new_row)?;
     writer.insert(txn, env, &new_row)?;
+    target.program.report_stored(&new_row, sequence_currval)?;
     *counts_by_table.entry(table.id).or_insert(0) += 1;
     *total_affected += 1;
     Ok(())

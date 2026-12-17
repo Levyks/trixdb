@@ -78,7 +78,7 @@ pub use trixdb_core::{IsolationLevel, Scope, ScopeId, TxnState};
 pub use trixdb_engine::{
     AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BoundParam, ChunkedBatch,
     ContextFingerprint, CursorCell, Description, DevCredentials, Engine, EngineOptions, Execution,
-    FetchLimits, FetchedBatch, LanguageState, ListenerAuth, LoginTicket, MutationResult, Outcome,
+    FetchLimits, FetchedBatch, LanguageState, InsertedKeys, KeyColumns, ListenerAuth, LoginTicket, MutationResult, Outcome, Receipts,
     OwnedRowIter, ParameterMeta, Prepared, PrincipalLease, QueryCursor, ResultColumn, Session,
     SessionConfig, SessionStatus, SpillPolicy, StatementKind, StatementRef, SweepReport, VarValue,
     is_literal_loopback, upgrade_database_catalog, validate_bound_params, validate_listener_bind,

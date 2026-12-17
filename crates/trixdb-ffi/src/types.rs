@@ -1,7 +1,7 @@
 use boltffi::data;
 use trixdb::{
     BindKind, BoundParam, ColumnMeta, DataType, Decimal, Description, Dialect, Domain,
-    MutationResult, ParameterMeta, Row, SessionConfig, SessionStatus, StatementKind, TxnState,
+    InsertedKeys, KeyColumns, MutationResult, ParameterMeta, Row, SessionConfig, SessionStatus, StatementKind, TxnState,
     Value,
 };
 
@@ -440,18 +440,63 @@ pub struct MutationOutcome {
     pub affected: u64,
     pub matched: Option<u64>,
     pub changed: Option<u64>,
-    pub generated_id: Option<u64>,
-    pub outputs: Vec<FfiValue>,
+    pub keys: KeyRows,
 }
 
-impl From<MutationResult> for MutationOutcome {
-    fn from(m: MutationResult) -> Self {
+impl MutationOutcome {
+    pub fn new(mutation: &MutationResult, keys: InsertedKeys) -> Self {
         Self {
-            affected: m.affected,
-            matched: m.matched,
-            changed: m.changed,
-            generated_id: m.generated_id,
-            outputs: m.outputs.into_iter().map(FfiValue::from).collect(),
+            affected: mutation.affected,
+            matched: mutation.matched,
+            changed: mutation.changed,
+            keys: KeyRows::from(keys),
+        }
+    }
+}
+
+/// Which columns of the rows a statement inserts the caller wants back.
+#[data]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyRequest {
+    None,
+    /// The identity or `AUTO_INCREMENT` column.
+    Identity,
+    Named { columns: Vec<String> },
+    /// Positions in the table, from one.
+    Positions { columns: Vec<u32> },
+}
+
+impl KeyRequest {
+    pub(crate) fn into_columns(self) -> Option<KeyColumns> {
+        match self {
+            Self::None => None,
+            Self::Identity => Some(KeyColumns::Identity),
+            Self::Named { columns } => Some(KeyColumns::Named(columns)),
+            Self::Positions { columns } => Some(KeyColumns::Positions(columns)),
+        }
+    }
+}
+
+/// The requested columns of every inserted row, as stored. Without columns
+/// nothing was requested, inserted, or the table has no identity column.
+#[data]
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyRows {
+    pub columns: Vec<ColumnDescriptor>,
+    pub rows: Vec<FfiRow>,
+}
+
+impl From<InsertedKeys> for KeyRows {
+    fn from(keys: InsertedKeys) -> Self {
+        Self {
+            columns: keys.columns.iter().map(ColumnDescriptor::from).collect(),
+            rows: keys
+                .rows
+                .into_iter()
+                .map(|values| FfiRow {
+                    values: values.into_iter().map(FfiValue::from).collect(),
+                })
+                .collect(),
         }
     }
 }
@@ -510,6 +555,8 @@ pub struct SessionStateSnapshot {
     pub dialect: SqlDialect,
     pub user: String,
     pub schema: String,
+    /// Whether the client chose `schema`; MySQL has no catalog otherwise.
+    pub schema_selected: bool,
     pub autocommit: bool,
     pub in_transaction: bool,
     pub txn_state: TxnStateKind,
@@ -522,7 +569,7 @@ pub struct SessionStateSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchOutcome {
     pub affected: u64,
-    pub generated_id: Option<u64>,
+    pub keys: KeyRows,
     /// Genuine affected-row count for each submitted command, in input order.
     pub counts: Vec<u64>,
 }

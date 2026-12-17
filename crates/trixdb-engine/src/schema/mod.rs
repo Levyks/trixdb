@@ -188,6 +188,29 @@ impl SchemaEnv<'_> {
             })
             .map_err(|fault| fault.condition)
     }
+
+    /// Bind the default of a column as its inserts will, so that one that can
+    /// never be evaluated is refused with its definition.
+    fn check_default(&self, table: &TableDef, slot: usize) -> Result<(), DbError> {
+        let column = &table.columns[slot];
+        let Some(sql) = &column.default_sql else {
+            return Ok(());
+        };
+        let bound = self
+            .compiler
+            .bind_definition(DefinitionExpr {
+                table,
+                sql,
+                creation: column.default_creation.as_ref().unwrap_or(&table.creation),
+                role: DefinitionRole::Default {
+                    caller: self.config,
+                    clock: trixdb_core::datetime::now_micros(),
+                    identity: false,
+                },
+            })
+            .map_err(|fault| fault.condition)?;
+        trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], self.catalog).map(drop)
+    }
 }
 
 /// The stored partitions of `table`; a plain table is one partition.

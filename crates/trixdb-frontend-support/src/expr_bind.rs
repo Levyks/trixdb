@@ -509,6 +509,24 @@ impl<'a> Binder<'a> {
         BoundExpr::literal(Value::Timestamp(self.statement_instant))
     }
 
+    /// The statement clock cut to `precision` fraction digits.
+    fn truncated_timestamp(&mut self, precision: u8) -> BoundExpr {
+        let data_type = DataType::Timestamp { precision };
+        if self.capture_bind_slots {
+            return BoundExpr::runtime_slot(
+                trixdb_ir::RuntimeSlot::ClockTruncated(precision),
+                data_type,
+            );
+        }
+        self.template_uncacheable = true;
+        BoundExpr::cast(
+            BoundExpr::literal(Value::Timestamp(
+                trixdb_core::datetime::truncate_to_precision(self.statement_instant, precision),
+            )),
+            data_type,
+        )
+    }
+
     /// Oracle describes `DATE` literals, `SYSDATE` and `CURRENT_DATE` as
     /// `DATE`, not `TIMESTAMP`; the value representation is shared.
     fn oracle_date(&self, expr: BoundExpr, is_date: bool) -> BoundExpr {
@@ -1560,6 +1578,7 @@ impl LowerHost for Binder<'_> {
         let literal = |text: String| BoundExpr::literal(Value::Varchar(text));
         match value {
             SessionValue::Clock => self.statement_timestamp(),
+            SessionValue::ClockTruncated(precision) => self.truncated_timestamp(precision),
             SessionValue::UtcZonedClock => self.zoned_timestamp(false),
             SessionValue::SessionZonedClock => self.zoned_timestamp(true),
             SessionValue::LastInsertId => self.last_insert_id(),
@@ -1597,6 +1616,10 @@ impl LowerHost for Binder<'_> {
 
     fn schema_name(&self) -> &str {
         self.config.schema()
+    }
+
+    fn selected_schema(&self) -> Option<&str> {
+        self.config.selected_schema()
     }
 
     fn defining(&self) -> bool {

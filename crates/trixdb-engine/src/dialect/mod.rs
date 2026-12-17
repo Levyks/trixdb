@@ -83,6 +83,10 @@ impl BindConfig for CreationBinding {
         &self.context.schema
     }
 
+    fn selected_schema(&self) -> Option<&str> {
+        Some(&self.context.schema)
+    }
+
     fn empty_string_as_null(&self) -> bool {
         self.context.empty_string_as_null
     }

@@ -88,12 +88,9 @@ fn now_is_one_stable_instant_per_statement() {
     // Within-row repeated occurrences agree as well.
     let result = rows(&mut mysql, "SELECT NOW() = NOW() FROM nwt WHERE id = 1");
     assert_eq!(result, vec![vec![Value::Bool(true)]]);
-    // Unsupported precision is rejected explicitly.
-    let message = err(&mut mysql, "SELECT NOW(3)");
-    assert!(
-        message.contains("wrong number of arguments"),
-        "NOW(3) must fail arity: {message}"
-    );
+    // MySQL keeps at most six fraction digits (error 1426).
+    let message = err(&mut mysql, "SELECT NOW(7)");
+    assert!(message.contains("maximum is 6"), "{message}");
 }
 
 #[test]

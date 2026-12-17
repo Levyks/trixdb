@@ -19,7 +19,9 @@ const SYSTEM_VALUES: [&str; 6] = [
 
 /// Calls lowered apart from the builtin table that read the statement or the
 /// session, and so may not repeat their result.
-const NONDETERMINISTIC_FORMS: [&str; 11] = [
+const NONDETERMINISTIC_FORMS: [&str; 13] = [
+    "NOW",
+    "LOCALTIME",
     "CURDATE",
     "UTC_TIMESTAMP",
     "CURRENT_USER",
@@ -70,16 +72,11 @@ pub fn is_nondeterministic_call(name: &str) -> bool {
 
 fn mysql_only(name: &str) -> Option<BuiltinDef> {
     let scalar = BuiltinDef::scalar;
-    let clock = BuiltinDef::clock;
     match name {
         // IFNULL is the MySQL spelling of the same two-argument null
         // coalescing primitive; the name maps to one primitive once.
         "IFNULL" => Some(scalar(ScalarFunc::Nvl, 2, 2)),
         "IF" => Some(BuiltinDef::new(Builtin::If, 3, 3)),
-        // NOW() is one stable UTC statement instant. Precision arguments
-        // are outside the current timestamp domain and rejected through
-        // the arity contract below.
-        "NOW" => Some(clock()),
         "CONCAT" => Some(scalar(
             ScalarFunc::Concat(ConcatMode::MysqlPropagateNull),
             1,

@@ -8,6 +8,7 @@ use trixdb_compiler_port::dml::{BoundInsertInputs, InsertPlanSource, Mutation, V
 use trixdb_compiler_port::frame::Frame;
 use trixdb_compiler_port::{BindInputs, Command, Program};
 use trixdb_core::{DbError, IsolationLevel, Row, Value};
+use trixdb_executor::seqproj::KeyColumns;
 use trixdb_ir::expr::ExprKind;
 
 use crate::admission::{AdmissionEvent, BatchPath};
@@ -17,7 +18,7 @@ use crate::execution::{
     Authorized, Call, MAX_READ_COMMITTED_RESTARTS, Output, Permit, lock_new_writes,
 };
 use crate::prepared::{Prepared, validate_bind_arguments};
-use crate::result::{BatchMode, BoundParam, MutationResult, StatementKind};
+use crate::result::{BatchMode, BoundParam, MutationResult, Receipts, StatementKind};
 use crate::session::Session;
 use crate::write_program::{CompiledInsert, Lowering, fill_cells};
 
@@ -28,10 +29,17 @@ struct Totals {
     /// Matched and changed rows, for statements that report them.
     counts: Option<(u64, u64)>,
     first_generated: Option<u64>,
+    last_supplied: Option<u64>,
 }
 
 impl Totals {
-    fn add(&mut self, affected: u64, counts: Option<(u64, u64)>, generated: Option<u64>) {
+    fn add(
+        &mut self,
+        affected: u64,
+        counts: Option<(u64, u64)>,
+        generated: Option<u64>,
+        supplied: Option<u64>,
+    ) {
         self.affected = self.affected.saturating_add(affected);
         if let Some((matched, changed)) = counts {
             let total = self.counts.get_or_insert((0, 0));
@@ -39,6 +47,7 @@ impl Totals {
             total.1 = total.1.saturating_add(changed);
         }
         self.first_generated = self.first_generated.or(generated);
+        self.last_supplied = supplied.or(self.last_supplied);
     }
 
     fn finish(self) -> MutationResult {
@@ -48,7 +57,7 @@ impl Totals {
             matched: Some(matched),
             changed: Some(changed),
             generated_id: self.first_generated,
-            outputs: Vec::new(),
+            supplied_id: self.last_supplied,
         }
     }
 }
@@ -101,9 +110,6 @@ impl Session {
         rows: &[Vec<Value>],
     ) -> Result<MutationResult, BatchFailure> {
         self.begin_request();
-        if let Some(counts) = &mut self.batch_counts {
-            counts.clear();
-        }
         stmt.validate_batch_rows(rows)?;
         let whole = |error| BatchFailure::new(0, error);
         if rows.is_empty() {
@@ -114,14 +120,21 @@ impl Session {
         let permit = self
             .admit(stmt.inner.statement.class.effects)
             .map_err(whole)?;
+        // A chunked batch runs several of these into one set of receipts.
+        let counted = self.batch_counts.as_ref().map_or(0, Vec::len);
+        let keys = self.sequences.key_mark();
         let mut restarts = 0;
         loop {
-            match self.attempt_batch(permit, stmt, rows, restarts)? {
+            let attempt = self.attempt_batch(permit, stmt, rows, restarts);
+            if !matches!(attempt, Ok(Some(_))) {
+                self.sequences.rewind_keys(keys);
+            }
+            match attempt? {
                 Some(result) => return Ok(result),
                 None => restarts += 1,
             }
             if let Some(counts) = &mut self.batch_counts {
-                counts.clear();
+                counts.truncate(counted);
             }
         }
     }
@@ -138,6 +151,7 @@ impl Session {
         let whole = |error| BatchFailure::new(0, error);
         let autocommit = self.core.effective_autocommit(&self.txn_manager);
         self.sequences.generated_id = None;
+        self.sequences.supplied_id = None;
         self.sequences.warnings = 0;
         // The namespace registers exactly as the statement driver does it:
         // before the cut for the embedded owner, after authorization for a
@@ -278,6 +292,7 @@ impl Session {
                 )
                 .map_err(|error| BatchFailure::new(index, error))?;
             let generated = self.sequences.generated_id.take();
+            let supplied = self.sequences.supplied_id.take();
             let (affected, counts) = match output {
                 Output::Write {
                     affected,
@@ -286,7 +301,7 @@ impl Session {
                 } => (affected, matched.zip(changed)),
                 _ => (0, None),
             };
-            totals.add(affected, counts, generated);
+            totals.add(affected, counts, generated, supplied);
             self.record_batch_count(affected);
             self.observe_batch_row(BatchPath::PerStatement, index);
         }
@@ -427,6 +442,7 @@ impl Session {
                     &mut assignments,
                     &mut row,
                 )?;
+                crate::dml::validate_not_null(&table, &row)?;
                 crate::dml::insert_row_effects_parts(
                     txn,
                     &inner.storage,
@@ -441,12 +457,14 @@ impl Session {
                     Some(&mut scratch),
                 )?;
                 // Each row of an array insert is its own statement.
-                constraints.verify_written(txn)
+                constraints.verify_written(txn)?;
+                insert.report_stored(&row, &mut self.sequences)
             })();
             written.map_err(|error| BatchFailure::new(index, error))?;
             let generated = self.sequences.generated_id.take();
+            let supplied = self.sequences.supplied_id.take();
             // A plain insert matches and changes every row it writes.
-            totals.add(1, Some((1, 1)), generated);
+            totals.add(1, Some((1, 1)), generated, supplied);
             self.record_batch_count(1);
             self.observe_batch_row(path, index);
             // Interval partitions this row created fold into the transaction's
@@ -471,12 +489,21 @@ impl Session {
     }
 
     /// Run `work`, collecting how many rows each input row of its batches
-    /// affected. Only callers that ask pay for the storage.
-    pub fn with_batch_counts<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> (T, Vec<u64>) {
-        let previous = self.batch_counts.replace(Vec::new());
+    /// affected and the requested key columns of the rows it inserts. Only
+    /// callers that ask pay for the storage.
+    pub fn with_receipts<T>(
+        &mut self,
+        keys: Option<KeyColumns>,
+        work: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Receipts) {
+        let outer_counts = self.batch_counts.replace(Vec::new());
+        let outer_keys = self.sequences.begin_keys(keys);
         let result = work(self);
-        let counts = std::mem::replace(&mut self.batch_counts, previous);
-        (result, counts.unwrap_or_default())
+        let receipts = Receipts {
+            counts: std::mem::replace(&mut self.batch_counts, outer_counts).unwrap_or_default(),
+            keys: self.sequences.finish_keys(outer_keys),
+        };
+        (result, receipts)
     }
 
     /// Execute one mutation shape over a streaming input iterator, buffering it
@@ -538,8 +565,7 @@ impl Session {
                 ),
             ));
         }
-        // Counts of committed chunks survive the next chunk's bookkeeping.
-        let mut counts = Vec::new();
+        let counted = self.batch_counts.as_ref().map_or(0, Vec::len);
         let mut committed = 0usize;
         let mut totals = Totals::default();
         let result = loop {
@@ -566,6 +592,7 @@ impl Session {
             if chunk.is_empty() {
                 break Ok(());
             }
+            let keys = self.sequences.key_mark();
             let executed = self.execute_many(stmt, &chunk).and_then(|result| {
                 if self.in_transaction() || !self.txn_manager.txn_scope.is_idle() {
                     self.commit()
@@ -579,13 +606,12 @@ impl Session {
                         result.affected,
                         result.matched.zip(result.changed),
                         result.generated_id,
+                        result.supplied_id,
                     );
                     committed += chunk.len();
-                    if let Some(chunk_counts) = &mut self.batch_counts {
-                        counts.append(chunk_counts);
-                    }
                 }
                 Err(failure) => {
+                    self.sequences.rewind_keys(keys);
                     // A commit whose outcome is unknown keeps the session
                     // fenced; anything else leaves no transaction behind.
                     if self.in_transaction() {
@@ -596,10 +622,9 @@ impl Session {
                 }
             }
         };
-        if let Some(chunk_counts) = &mut self.batch_counts {
+        if let Some(counts) = &mut self.batch_counts {
             // The receipt names the rows that stayed: those of earlier chunks.
-            counts.truncate(committed);
-            *chunk_counts = counts;
+            counts.truncate(counted + committed);
         }
         result.map(|()| totals.finish())
     }

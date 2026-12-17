@@ -122,6 +122,12 @@ pub fn round_to_precision(micros: i64, precision: u8) -> Result<i64, DbError> {
         .ok_or_else(|| DbError::TypeMismatch("timestamp out of range".into()))
 }
 
+/// Drop the fraction digits past `precision`, towards the past.
+pub fn truncate_to_precision(micros: i64, precision: u8) -> i64 {
+    let step = 10i64.pow(u32::from(6 - precision.min(6)));
+    micros - micros.rem_euclid(step)
+}
+
 const MICROS_PER_SECOND: i64 = 1_000_000;
 /// MySQL's `TIME` bound, `838:59:59`.
 pub const MAX_TIME_MICROS: i64 = (838 * 3600 + 59 * 60 + 59) * MICROS_PER_SECOND;

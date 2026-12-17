@@ -112,6 +112,8 @@ mod input_cells;
 mod leading_comments;
 #[path = "suites/lock_table.rs"]
 mod lock_table;
+#[path = "suites/receipts.rs"]
+mod receipts;
 #[path = "suites/mysql_audit.rs"]
 mod mysql_audit;
 #[path = "suites/oracle_ddl_ext.rs"]

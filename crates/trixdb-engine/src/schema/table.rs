@@ -409,6 +409,11 @@ fn define_table(
     for sql in declared.iter().filter_map(|column| column.generated.as_ref()) {
         check_generated(env, &table, &extras, sql, &creation)?;
     }
+    for (slot, column) in declared.iter().enumerate() {
+        if column.default.is_some() {
+            env.check_default(&table, slot)?;
+        }
+    }
     for constraint in &create.constraints {
         match constraint {
             TableConstraint::Check {

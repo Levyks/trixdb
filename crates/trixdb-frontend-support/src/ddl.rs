@@ -267,7 +267,7 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
                 }
             }
             ColumnOption::DialectSpecific(tokens) if rules.is_auto_increment(tokens) => {
-                if !numeric {
+                if !numeric && !matches!(spec.data_type, Some(DataType::Unsigned { .. })) {
                     return Err(DbError::TypeMismatch(
                         "AUTO_INCREMENT column must have a numeric data type".into(),
                     ));

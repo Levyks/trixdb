@@ -110,6 +110,9 @@ pub struct LanguageState {
     pub strict_vendor: bool,
     /// Current schema used for unqualified object names.
     pub schema: String,
+    /// Whether the client chose `schema`. A session opened on the default
+    /// namespace has none selected until `USE` names one.
+    pub schema_selected: bool,
     /// Authenticated user name (`USER`).
     pub user: String,
     /// Stable catalog id of `user` (`UID`): the principal id of an
@@ -169,6 +172,10 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
 
     fn time_zone_region(&self) -> Option<&str> {
         self.time_zone_region.as_deref()
+    }
+
+    fn selected_schema(&self) -> Option<&str> {
+        self.schema_selected.then_some(self.schema.as_str())
     }
 
     fn last_insert_id(&self) -> u64 {
@@ -393,6 +400,7 @@ impl LanguageState {
             dialect: config.dialect,
             strict_vendor: config.strict_vendor,
             schema: config.schema.clone(),
+            schema_selected: config.schema != "DEFAULT",
             user: config.user.clone(),
             user_id: 0,
             date_format: None,

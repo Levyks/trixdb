@@ -167,6 +167,39 @@ fn call<H: LowerHost + ?Sized>(
     special_arguments(host, function, &name, scope)
 }
 
+/// The names of the statement clock. All read one instant per statement, in
+/// seconds unless the call asks for fraction digits.
+const STATEMENT_CLOCKS: [&str; 5] = [
+    "NOW",
+    "CURRENT_TIMESTAMP",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "UTC_TIMESTAMP",
+];
+
+/// The fraction digits of `NOW(3)`: an integer literal from 0 to 6.
+fn clock_digits(argument: &Expr) -> Result<u8, DbError> {
+    let Expr::Value(value) = argument else {
+        return Err(DbError::Syntax(format!(
+            "`{argument}` is not a fractional seconds precision"
+        )));
+    };
+    match &value.value {
+        sqlparser::ast::Value::Number(digits, _) => digits
+            .parse()
+            .ok()
+            .filter(|digits| *digits <= 6)
+            .ok_or_else(|| {
+                DbError::TypeMismatch(format!(
+                    "too-big precision {digits} specified; maximum is 6"
+                ))
+            }),
+        other => Err(DbError::Syntax(format!(
+            "`{other}` is not a fractional seconds precision"
+        ))),
+    }
+}
+
 /// The calls whose arguments are not plain values, plus the statement clock
 /// and session readings. `None` leaves the call to the builtin table.
 fn special_arguments<H: LowerHost + ?Sized>(
@@ -190,24 +223,29 @@ fn special_arguments<H: LowerHost + ?Sized>(
     let call =
         |func: MySqlFunc, args: Vec<BoundExpr>| BoundExpr::scalar(ScalarFunc::MySql(func), args);
     Ok(Some(match (name, args.len()) {
-        ("CURDATE", 0) if host.defining() => {
+        (clock, 0 | 1) if STATEMENT_CLOCKS.contains(&clock) => {
+            let digits = match args.first() {
+                Some(digits) => clock_digits(digits)?,
+                None => 0,
+            };
+            host.session_value(SessionValue::ClockTruncated(digits))
+        }
+        ("CURDATE" | "CURRENT_DATE", 0) if host.defining() => {
             let now = host.session_value(SessionValue::Clock);
             call(MySqlFunc::Basic(MySqlBasic::Date), vec![now])
         }
-        ("CURDATE", 0) => {
+        ("CURDATE" | "CURRENT_DATE", 0) => {
             let instant = host.baked_instant();
             BoundExpr::literal(Value::Timestamp(
                 instant - instant.rem_euclid(86_400_000_000),
             ))
         }
-        ("UTC_TIMESTAMP", 0) => host.session_value(SessionValue::Clock),
-        ("DATABASE" | "SCHEMA", 0) => BoundExpr::literal(if host.schema_name() == "DEFAULT" {
-            // No database selected: tables still live in the default
-            // namespace, but the client never chose one.
-            Value::Null
-        } else {
-            Value::Varchar(host.schema_name().to_lowercase())
-        }),
+        // Without a selection tables live in the default namespace, but the
+        // client never chose it.
+        ("DATABASE" | "SCHEMA", 0) => BoundExpr::literal(
+            host.selected_schema()
+                .map_or(Value::Null, |schema| Value::Varchar(schema.to_lowercase())),
+        ),
         ("VERSION", 0) => string_literal(crate::variables::SERVER_VERSION),
         ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) if host.defining() => {
             BoundExpr::scalar(

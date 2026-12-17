@@ -16,6 +16,8 @@ use trixdb_ir::expr::{BoundExpr, JsonFunc, ScalarFunc, WindowOrderKey};
 pub enum SessionValue {
     /// The statement clock as a timestamp without zone.
     Clock,
+    /// The same, cut to this many fraction digits.
+    ClockTruncated(u8),
     /// The statement clock in UTC with its zone.
     UtcZonedClock,
     /// The statement clock in the session zone.
@@ -39,6 +41,9 @@ pub trait LowerHost {
 
     /// The current schema, for a value composed at bind time.
     fn schema_name(&self) -> &str;
+
+    /// The current schema when the client chose one.
+    fn selected_schema(&self) -> Option<&str>;
 
     /// Whether the text is a stored column default, whose compiled form is
     /// reused by later statements and other sessions.

@@ -88,6 +88,19 @@ pub fn session_command(sql: &str) -> Option<SessionCommand> {
             }
         }
         Statement::Set(Set::SetNames { .. } | Set::SetNamesDefault {}) => SessionCommand::SetNames,
+        // sqlparser reads any word here; DEFAULT is reserved and names a
+        // database only when it is quoted.
+        Statement::Use(Use::Object(name))
+            if name.0.iter().any(|part| {
+                part.as_ident().is_some_and(|ident| {
+                    ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("DEFAULT")
+                })
+            }) =>
+        {
+            SessionCommand::Refused(DbError::Syntax(
+                "DEFAULT is a reserved word; quote it to select that database".into(),
+            ))
+        }
         Statement::Use(Use::Object(name) | Use::Database(name) | Use::Schema(name)) => {
             SessionCommand::Use(name)
         }

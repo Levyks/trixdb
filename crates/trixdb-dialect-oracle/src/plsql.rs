@@ -5821,6 +5821,11 @@ mod staged {
                 }
                 PlsqlExpr::Field(rec_name, col_name) => {
                     let Some(slot) = self.lookup_var(rec_name) else {
+                        // A sequence is read in an expression as in a query.
+                        if matches!(col_name.as_str(), "NEXTVAL" | "CURRVAL") {
+                            let sequence = rec_name.replace('"', "\"\"");
+                            return self.eval_sql_fallback(&format!("\"{sequence}\".{col_name}"));
+                        }
                         return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
                             "identifier `{rec_name}` must be declared"
                         ))));

@@ -63,12 +63,13 @@ pub use engine::{
 pub use prepared::{Prepared, StatementRef, validate_bound_params};
 pub use result::{
     BatchMode, BindKind, BoundParam, ContextFingerprint, Description, Execution, MutationResult,
-    Outcome, ParameterMeta, ResultColumn, SessionStatus, StatementKind,
+    Outcome, ParameterMeta, Receipts, ResultColumn, SessionStatus, StatementKind,
 };
 pub use session::{CancelSlotGuard, Session, SessionCore, SessionIdentity, TempRows};
 pub use statement_cache::CacheStats;
 pub use transaction::{CommitSettlement, TransactionManager};
 pub use trixdb_compiler_port as compiler_port;
+pub use trixdb_executor::seqproj::{InsertedKeys, KeyColumns};
 pub use trixdb_executor::spill::SpillPolicy;
 
 /// One OUT value of a procedural block, with the session's cursor type.

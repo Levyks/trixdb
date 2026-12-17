@@ -183,6 +183,8 @@ impl Description {
 pub struct ContextFingerprint {
     pub dialect: Dialect,
     pub schema: String,
+    /// Whether the client chose `schema`: `DATABASE()` is NULL otherwise.
+    pub schema_selected: bool,
     pub empty_string_as_null: bool,
     pub strict_vendor: bool,
     pub nls_date_format: Option<String>,
@@ -200,6 +202,7 @@ impl ContextFingerprint {
         Self::from_parts(
             config.dialect,
             config.schema.clone(),
+            config.schema_selected,
             config.empty_string_as_null,
             config.strict_vendor,
             config.date_format.clone(),
@@ -215,6 +218,7 @@ impl ContextFingerprint {
     pub fn from_parts(
         dialect: Dialect,
         schema: String,
+        schema_selected: bool,
         empty_string_as_null: bool,
         strict_vendor: bool,
         nls_date_format: Option<String>,
@@ -226,6 +230,7 @@ impl ContextFingerprint {
         Self {
             dialect,
             schema,
+            schema_selected,
             empty_string_as_null,
             strict_vendor,
             nls_date_format,
@@ -243,6 +248,7 @@ impl ContextFingerprint {
         Self::from_parts(
             config.dialect(),
             config.schema().to_string(),
+            config.selected_schema().is_some(),
             config.empty_string_as_null(),
             config.strict_vendor(),
             config.date_format().map(str::to_string),
@@ -267,11 +273,15 @@ impl ContextFingerprint {
             routine_package: self.routine_package.clone(),
             semantics_version: self.semantics_version,
             language_epoch: 1,
-            modes: trixdb_ir::ModeBits(if self.strict_vendor {
-                u64::from(trixdb_ir::ModeBits::STRICT_VENDOR)
-            } else {
-                0
-            }),
+            modes: trixdb_ir::ModeBits(
+                [
+                    (self.strict_vendor, trixdb_ir::ModeBits::STRICT_VENDOR),
+                    (self.schema_selected, trixdb_ir::ModeBits::SCHEMA_SELECTED),
+                ]
+                .into_iter()
+                .filter(|(set, _)| *set)
+                .fold(0, |modes, (_, bit)| modes | u64::from(bit)),
+            ),
             collation: 0,
             bind_types: Vec::new(),
         }
@@ -320,8 +330,22 @@ pub struct MutationResult {
     pub affected: u64,
     pub matched: Option<u64>,
     pub changed: Option<u64>,
+    /// The first identity value generated for a row that was stored.
     pub generated_id: Option<u64>,
-    pub outputs: Vec<Value>,
+    /// The last value the statement supplied for an `AUTO_INCREMENT` column.
+    /// MySQL reports it to the client when nothing was generated, while
+    /// `LAST_INSERT_ID()` keeps its earlier value.
+    pub supplied_id: Option<u64>,
+}
+
+/// What the rows of one call did, collected on request.
+#[derive(Debug, Clone, Default)]
+pub struct Receipts {
+    /// How many rows each executed input row of a batch affected. After a
+    /// failure these are the inputs that ran before it.
+    pub counts: Vec<u64>,
+    /// The requested key columns of the rows that were inserted and kept.
+    pub keys: trixdb_executor::seqproj::InsertedKeys,
 }
 
 /// Session state reported alongside every execution.

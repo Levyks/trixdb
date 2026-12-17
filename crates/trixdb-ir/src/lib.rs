@@ -213,6 +213,8 @@ pub enum RuntimeSlot {
     CurrentSchema,
     /// Statement-boundary UTC clock in microseconds since Unix epoch.
     ClockMicros,
+    /// The statement clock cut to this many fraction digits (`NOW(3)`).
+    ClockTruncated(u8),
     /// The statement clock as a zoned timestamp at offset zero.
     ClockUtcZoned,
     /// The statement clock as a zoned timestamp at the session zone's offset
@@ -246,6 +248,9 @@ impl RuntimeSlot {
             }
             Self::ClockMicros => DataType::Timestamp {
                 precision: trixdb_core::DEFAULT_TIMESTAMP_PRECISION,
+            },
+            Self::ClockTruncated(precision) => DataType::Timestamp {
+                precision: *precision,
             },
             Self::ClockUtcZoned | Self::ClockSessionZoned => DataType::TimestampTz {
                 precision: trixdb_core::DEFAULT_TIMESTAMP_PRECISION,
@@ -285,6 +290,9 @@ impl RuntimeSlotFrame {
             RuntimeSlot::UserId => Value::Int64(self.user_id),
             RuntimeSlot::CurrentSchema => Value::Varchar(self.current_schema.clone()),
             RuntimeSlot::ClockMicros => Value::Timestamp(self.clock_micros),
+            RuntimeSlot::ClockTruncated(precision) => Value::Timestamp(
+                trixdb_core::datetime::truncate_to_precision(self.clock_micros, *precision),
+            ),
             RuntimeSlot::ClockUtcZoned => Value::TimestampTz {
                 utc_micros: self.clock_micros,
                 offset_minutes: 0,
@@ -419,6 +427,8 @@ pub struct ModeBits(pub u64);
 
 impl ModeBits {
     pub const STRICT_VENDOR: u32 = 1;
+    /// The client chose the current schema, so `DATABASE()` names it.
+    pub const SCHEMA_SELECTED: u32 = 2;
 }
 
 /// Immutable binding environment key shared by prepared handles and plan caches (G05.B).

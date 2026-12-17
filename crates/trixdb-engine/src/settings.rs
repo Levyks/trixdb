@@ -114,6 +114,7 @@ impl SessionCore {
                     return Err(DbError::UnknownSchema(schema));
                 }
                 self.language.schema = schema;
+                self.language.schema_selected = true;
                 self.namespace_ensured = None;
                 Ok(())
             }
@@ -125,7 +126,8 @@ impl SessionCore {
 
     /// MySQL database names as `SHOW DATABASES` reports them.
     pub fn mysql_database_names(&self, engine: &Engine) -> Vec<String> {
-        let mut names: Vec<String> = vec!["information_schema".into()];
+        // The default namespace always exists and can always be selected.
+        let mut names: Vec<String> = vec!["information_schema".into(), "default".into()];
         let state = engine.inner.catalog.pin();
         for (schema, _) in state.namespaces() {
             let shown = schema.to_lowercase();
@@ -133,9 +135,8 @@ impl SessionCore {
                 names.push(shown);
             }
         }
-        names.retain(|name| name != "default");
         let current = self.language.schema.to_lowercase();
-        if current != "default" && !names.contains(&current) {
+        if !names.contains(&current) {
             names.push(current);
         }
         names.sort();
@@ -143,12 +144,9 @@ impl SessionCore {
     }
 
     pub fn mysql_database_exists(&self, engine: &Engine, schema: &str) -> bool {
-        schema.eq_ignore_ascii_case("DEFAULT") || schema.eq_ignore_ascii_case("information_schema")
-            || schema.eq_ignore_ascii_case(&self.language.schema)
-            || self
-                .mysql_database_names(engine)
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(schema))
+        self.mysql_database_names(engine)
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(schema))
     }
 }
 
@@ -230,6 +228,7 @@ impl Session {
         // Dropping the selected database leaves none selected.
         if self.core.language.schema == name {
             self.core.language.schema = "DEFAULT".into();
+            self.core.language.schema_selected = false;
             self.core.namespace_ensured = None;
         }
         self.observe(AdmissionEvent::Executed);

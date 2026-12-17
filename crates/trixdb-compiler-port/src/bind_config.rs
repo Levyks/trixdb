@@ -22,6 +22,9 @@ pub trait BindConfig: std::fmt::Debug + Send + Sync {
     fn user(&self) -> &str;
     fn user_id(&self) -> u64;
     fn schema(&self) -> &str;
+    /// The current schema when the client chose it, `None` while the session
+    /// is on the default namespace without having selected it.
+    fn selected_schema(&self) -> Option<&str>;
     fn empty_string_as_null(&self) -> bool;
     fn operator_budget_bytes(&self) -> u64;
     fn routine_package(&self) -> Option<&str>;
