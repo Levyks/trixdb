@@ -368,13 +368,18 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         DbError::UniqueViolation(key) => match (&key.table, key.values.is_empty()) {
             (Some(table), false) => {
                 let index = key.index.as_deref().unwrap_or("PRIMARY");
+                let index = if index.eq_ignore_ascii_case("PRIMARY") {
+                    "PRIMARY".to_string()
+                } else {
+                    index.to_lowercase()
+                };
                 (
                     1062,
                     format!(
                         "Duplicate entry '{}' for key '{}.{}'",
                         key.values.join("-"),
                         table.to_lowercase(),
-                        index.to_lowercase()
+                        index
                     ),
                 )
             }

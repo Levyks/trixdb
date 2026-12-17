@@ -473,8 +473,10 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         }
         let logical = match op {
             Op::And => Some(BinaryOp::And),
-            // In default MySQL mode `||` is a synonym for logical OR.
-            Op::Or | Op::StringConcat => Some(BinaryOp::Or),
+            Op::Or => Some(BinaryOp::Or),
+            // In default MySQL mode `||` is a synonym for logical OR;
+            // PIPES_AS_CONCAT keeps it as string concatenation below.
+            Op::StringConcat if !pipes => Some(BinaryOp::Or),
             _ => None,
         };
         if let Some(logical) = logical {

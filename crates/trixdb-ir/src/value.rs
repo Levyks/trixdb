@@ -311,7 +311,13 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             Value::Float64(v) => Value::Float64(f64::from(v as f32)),
             other => other,
         },
-        DataType::Year => coerce_value(value, &DataType::Int64)?,
+        DataType::Year => match coerce_value(value, &DataType::Int64)? {
+            // YEAR input accepts two-digit spellings: 1..=69 becomes 2001..=2069
+            // and 70..=99 becomes 1970..=1999, matching assignment.
+            Value::Int64(v @ 1..=69) => Value::Int64(2000 + v),
+            Value::Int64(v @ 70..=99) => Value::Int64(1900 + v),
+            other => other,
+        },
         DataType::Bit { .. } => coerce_unsigned(value, 64, target)?,
         DataType::Set { .. } => match value {
             Value::Varchar(_) => value,

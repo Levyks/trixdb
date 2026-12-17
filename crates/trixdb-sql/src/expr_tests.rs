@@ -142,9 +142,10 @@ mod builtin_tests {
             eval_sql(Dialect::Oracle, "SELECT CHR(65) FROM dual").unwrap(),
             Value::Varchar("A".into())
         );
+        // MySQL CHAR() returns a binary string.
         assert_eq!(
             eval_sql(Dialect::MySql, "SELECT CHAR(72, 105)").unwrap(),
-            Value::Varchar("Hi".into())
+            Value::Bytes(vec![72, 105])
         );
         assert_eq!(
             eval_sql(

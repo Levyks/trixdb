@@ -238,11 +238,16 @@ fn every_assignment_path_enforces_the_declared_bounds() {
         s.execute("ALTER TABLE w MODIFY COLUMN n TINYINT", &[])
             .is_err()
     );
-    // A session setting never weakens the stored domain.
+    // In non-strict mode MySQL clamps to the stored domain with a warning;
+    // the stored value still cannot leave the domain.
     run(&mut s, "SET sql_mode = ''");
-    assert!(
-        s.execute("INSERT INTO t (id, n) VALUES (300, 128)", &[])
-            .is_err()
+    let clamped = s
+        .execute("INSERT INTO t (id, n) VALUES (300, 128)", &[])
+        .unwrap();
+    assert!(clamped.status.warning_count > 0);
+    assert_eq!(
+        column(&mut s, "SELECT n FROM t WHERE id = 300"),
+        vec![Value::Int64(127)]
     );
 }
 

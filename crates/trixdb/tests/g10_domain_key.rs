@@ -41,6 +41,13 @@ fn mysql_year_comparison_uses_the_assignment_domain() {
     assert_eq!(by_full.len(), 1);
     let by_short = rows(&mut session, "SELECT id FROM y WHERE yr = 99");
     assert_eq!(by_short.len(), 1);
+    let by_bound = session
+        .execute("SELECT id FROM y WHERE yr = ?", &[Value::Int64(99)])
+        .unwrap();
+    let trixdb::Outcome::Rows(cursor) = by_bound.outcome else {
+        panic!("query returns a cursor");
+    };
+    assert_eq!(cursor.into_rows().unwrap().len(), 1);
 }
 
 #[test]
