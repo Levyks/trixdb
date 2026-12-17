@@ -22,10 +22,11 @@ pub use domain::{
     probe_domain_key,
 };
 pub use error::{
-    ConstraintAction, DbError, DefinitionFrame, DevelopmentRefusal, Diagnostic, Fault,
-    FaultContext, ForeignKeyRef, FunctionFault, IdentityFault, LengthUnit, MAX_DEFINITION_FRAMES,
-    NotNullColumn, ObjectKind, Phase, RangeDomain, ReferencedTarget, Retry, Rule, SequenceFault,
-    Span, StaleReason, TemporalFault, UniqueKey, Vendor, WriteKind, definition_suffix,
+    ConstraintAction, DatetimeFault, DbError, DefinitionFrame, DevelopmentRefusal, Diagnostic,
+    Fault, FaultContext, ForeignKeyRef, FunctionFault, IdentityFault, LengthUnit,
+    MAX_DEFINITION_FRAMES, NotNullColumn, ObjectKind, Phase, RangeDomain, ReferencedTarget, Retry,
+    Rule, SequenceFault, Span, StaleReason, TemporalFault, UniqueKey, Vendor, WriteKind,
+    definition_suffix,
 };
 pub use partition::{IntervalUnit, PartitionId, PartitionMeta, PartitionSpec};
 pub use password::Password;

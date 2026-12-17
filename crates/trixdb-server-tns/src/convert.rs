@@ -6,7 +6,8 @@ use tnswire::error::{Error, Result};
 use tnswire::wire::{self, BindValue};
 use trixdb_core::{DataType, Decimal, TextKind, Value};
 
-/// The character-set form of national text.
+/// The character-set form of national text, which travels as UTF-16 whatever
+/// the database character set is.
 const NATIONAL_FORM: u8 = 2;
 
 pub(crate) fn bind_to_value(bind: &BindValue) -> Result<Value> {
@@ -87,15 +88,20 @@ pub(crate) fn column_meta(
         DataType::BinaryDecimal { bits } => {
             tnswire::wire::ColumnMeta::number(column.name.clone(), *bits as i8, -127)
         }
+        // The LOB transport serves UTF-8, so a national large object is
+        // announced in the database character set its bytes are in.
         DataType::Text(text) if text.kind == TextKind::Nclob && caps.lob_locators => {
-            let mut m = tnswire::wire::ColumnMeta::clob(column.name.clone());
-            m.charset_form = NATIONAL_FORM;
-            m
+            tnswire::wire::ColumnMeta::clob(column.name.clone())
         }
         DataType::Text(text) => {
             let mut m = tnswire::wire::ColumnMeta::varchar(
                 column.name.clone(),
-                text.max_len.unwrap_or(4000).clamp(1, 32767),
+                text.max_len
+                    .map_or(4000, |len| {
+                        // A UTF-16 unit takes two bytes.
+                        len.saturating_mul(if text.is_national() { 2 } else { 1 })
+                    })
+                    .clamp(1, 32767),
             );
             m.oracle_type = match text.kind {
                 TextKind::Char | TextKind::Nchar => 96,
@@ -213,6 +219,8 @@ fn interval_meta(
 pub(crate) struct ColumnEncoder {
     oracle_type: u8,
     oci: bool,
+    /// Text goes out as UTF-16, as the descriptor announces it.
+    national: bool,
     data_type: DataType,
     heading: String,
 }
@@ -274,6 +282,7 @@ impl ColumnEncoder {
         Ok(Self {
             oracle_type: expected,
             oci: caps.oci,
+            national: descriptor.charset_form == NATIONAL_FORM,
             data_type: column.data_type.clone(),
             heading: descriptor.name,
         })
@@ -290,6 +299,24 @@ impl ColumnEncoder {
     }
 
     pub(crate) fn encode(&self, value: &Value) -> Result<Option<Vec<u8>>> {
+        let bytes = self.encode_in_database_charset(value)?;
+        if !self.national {
+            return Ok(bytes);
+        }
+        bytes
+            .map(|bytes| {
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    Error::DataConversionError(format!(
+                        "national column {} holds text that is not UTF-8",
+                        self.heading
+                    ))
+                })?;
+                Ok(text.encode_utf16().flat_map(u16::to_be_bytes).collect())
+            })
+            .transpose()
+    }
+
+    fn encode_in_database_charset(&self, value: &Value) -> Result<Option<Vec<u8>>> {
         if value.is_null() {
             return Ok(None);
         }
@@ -521,6 +548,36 @@ mod tests {
         let wire = encode_value(&value, 181, false).unwrap().unwrap();
         // Century/year 119/170, 00:00:01 UTC, then hour -3 and minute -30.
         assert_eq!(wire, [119, 170, 1, 1, 1, 1, 2, 0, 0, 0, 0, 17, 30]);
+    }
+
+    // A client decodes a column by the character-set form of its descriptor.
+    #[test]
+    fn national_text_is_sent_in_the_charset_it_is_described_with() {
+        use trixdb_core::TextType;
+        let caps = DescribeCaps {
+            lob_locators: true,
+            ..DescribeCaps::LENIENT
+        };
+        let column = |kind| {
+            let data_type = DataType::Text(TextType::new(kind, Some(3), false));
+            trixdb_core::ColumnMeta::new("c", data_type, true)
+        };
+        let text = Value::Varchar("a\u{e9}".into());
+        for kind in [TextKind::Nvarchar2, TextKind::Nchar] {
+            let column = column(kind);
+            let described = column_meta(&column, 1, caps);
+            assert_eq!(described.charset_form, 2);
+            assert_eq!(described.max_size, 6);
+            let encoder = ColumnEncoder::new(&column, caps).unwrap();
+            assert_eq!(encoder.encode(&text).unwrap().unwrap(), [0, b'a', 0, 0xe9]);
+        }
+        for kind in [TextKind::Varchar2, TextKind::Char, TextKind::Nclob] {
+            let column = column(kind);
+            assert_eq!(column_meta(&column, 1, caps).charset_form, 1, "{kind:?}");
+            let encoder = ColumnEncoder::new(&column, caps).unwrap();
+            let sent = encoder.encode(&text).unwrap().unwrap();
+            assert_eq!(sent, "a\u{e9}".as_bytes(), "{kind:?}");
+        }
     }
 
     #[test]

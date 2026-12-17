@@ -281,6 +281,7 @@ fn embedded_cell(value: &Value, data_type: &DataType, dialect: Dialect) -> Cell 
         Value::Null => Cell::Null,
         Value::Bool(b) => Cell::Bool(*b),
         Value::Int64(v) => Cell::Exact(Decimal::from_i64(*v)),
+        Value::Float64(v) if *data_type == DataType::Float32 => Cell::Float(Float::f32(*v as f32)),
         Value::Float64(v) => Cell::Float(Float::f64(*v)),
         Value::Decimal(n) => Cell::Exact(embedded_decimal(n, data_type, dialect)),
         Value::Uuid(id) => Cell::Text(trixdb_core::Uuid::from_bytes(*id).to_string()),
@@ -817,6 +818,9 @@ fn wire_bind(bind: &Bind) -> WireValue {
     }
 }
 
+/// The character-set form of a column in the national character set.
+const NATIONAL_FORM: u8 = 2;
+
 /// The type class of an oracle-rs column type, by the driver's variant name;
 /// empty for a type this harness has no model of.
 fn wire_class(debug: &str) -> &'static str {
@@ -975,7 +979,11 @@ impl Wire {
             .iter()
             .map(|c| {
                 let native = format!("{:?}", c.oracle_type);
-                let class = wire_class(&native);
+                let class = match (wire_class(&native), c.csfrm) {
+                    ("VARCHAR2", NATIONAL_FORM) => "NVARCHAR2",
+                    ("CHAR", NATIONAL_FORM) => "NCHAR",
+                    (class, _) => class,
+                };
                 let mut d =
                     Descriptor::new(&c.name, class_family(class), &native).with_class(class);
                 // Only a constrained NUMBER reports a precision and scale.

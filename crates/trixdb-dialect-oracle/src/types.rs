@@ -4,7 +4,12 @@ use sqlparser::ast::{
     CharLengthUnits, CharacterLength, DataType as AstDataType, ExactNumberInfo, IntervalFields,
     ObjectNamePart, TimezoneInfo,
 };
-use trixdb_core::sqltext::{INTERVAL_DS_TYPE, INTERVAL_YM_TYPE, LOCAL_TIMESTAMP_TYPE};
+use trixdb_core::sqltext::{
+    INTERVAL_DS_TYPE, INTERVAL_YM_TYPE, LOCAL_TIMESTAMP_TYPE, LONG_RAW_TYPE, NEGATIVE_SCALE_TYPE,
+    STAR_NUMBER_TYPE,
+};
+
+use crate::raise;
 use trixdb_core::{
     DEFAULT_TIMESTAMP_PRECISION, DataType, DbError, MAX_PRECISION, TextKind, TextType,
 };
@@ -16,7 +21,7 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
         Numeric(info) | Decimal(info) | Dec(info) | BigNumeric(info) | BigDecimal(info) => {
             // A negative scale, or one above the precision, is legal.
             let (precision, scale) = decimal_parts(*info)?;
-            DataType::checked_decimal(precision, scale)?
+            checked_number(precision, scale)?
         }
         Int2(_) | SmallInt(_) | TinyInt(_) | MediumInt(_) | Int(_) | Int4(_) | Int8(_)
         | Integer(_) | BigInt(_) | Signed | SignedInteger => integer_type(),
@@ -67,6 +72,9 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
             let type_name = crate::naming::normalize_ident(ident);
             match type_name.as_str() {
                 "NUMBER" => number(modifiers)?,
+                STAR_NUMBER_TYPE | NEGATIVE_SCALE_TYPE => {
+                    marked_number(type_name == NEGATIVE_SCALE_TYPE, modifiers)?
+                }
                 "VARCHAR2" => varchar2(custom_length(modifiers), !character_unit(modifiers)),
                 "NVARCHAR2" | "NVARCHAR" => {
                     text(TextKind::Nvarchar2, custom_length(modifiers), false)
@@ -115,6 +123,7 @@ fn integer_type() -> DataType {
 
 fn timestamp(precision: Option<u64>, zoned: bool) -> Result<DataType, DbError> {
     DataType::checked_timestamp(precision, DEFAULT_TIMESTAMP_PRECISION, 9, zoned)
+        .map_err(|_| raise::datetime_precision_out_of_range())
 }
 
 /// An `INTERVAL` column the grammar pass spelled as a marker type, with its
@@ -144,7 +153,7 @@ fn interval_type(
         u8::try_from(value.unwrap_or(default))
             .ok()
             .filter(|v| *v <= 9)
-            .ok_or_else(|| DbError::TypeMismatch("interval precision is out of range".into()))
+            .ok_or_else(raise::datetime_precision_out_of_range)
     };
     match fields {
         Some(IntervalFields::YearToMonth) => Ok(DataType::IntervalYm {
@@ -159,9 +168,6 @@ fn interval_type(
         )),
     }
 }
-
-/// The grammar pass spells `LONG RAW` as this one word.
-pub const LONG_RAW_TYPE: &str = "TRIXDB_LONG_RAW";
 
 fn text(kind: TextKind, max_len: Option<u32>, bytes: bool) -> DataType {
     DataType::Text(TextType::new(kind, max_len, bytes))
@@ -181,9 +187,7 @@ fn float_type(precision: Option<u64>) -> Result<DataType, DbError> {
     let bits = precision.unwrap_or(126);
     match u8::try_from(bits) {
         Ok(bits @ 1..=126) => Ok(DataType::BinaryDecimal { bits }),
-        _ => Err(DbError::TypeMismatch(format!(
-            "floating point precision {bits} is out of range (1 to 126)"
-        ))),
+        _ => Err(raise::float_precision_out_of_range()),
     }
 }
 
@@ -226,7 +230,34 @@ fn number(modifiers: &[String]) -> Result<DataType, DbError> {
             })
             .transpose()
     };
-    DataType::checked_decimal(parse(0)?, parse(1)?)
+    checked_number(parse(0)?, parse(1)?)
+}
+
+/// A `NUMBER` the grammar pass respelled: a zero precision stands for `*`, and
+/// the scale may be negative.
+fn marked_number(negative: bool, modifiers: &[String]) -> Result<DataType, DbError> {
+    let digits = |index: usize| modifiers.get(index).and_then(|v| v.parse::<i64>().ok());
+    let scale = digits(1).map(|scale| if negative { -scale } else { scale });
+    match digits(0) {
+        // `*` leaves the precision undeclared and keeps the scale.
+        None | Some(0) => {
+            let DataType::Decimal { scale, .. } = checked_number(None, scale)? else {
+                unreachable!("a checked number is a decimal");
+            };
+            Ok(DataType::Decimal {
+                precision: None,
+                scale,
+            })
+        }
+        precision => checked_number(precision, scale),
+    }
+}
+
+fn checked_number(precision: Option<i64>, scale: Option<i64>) -> Result<DataType, DbError> {
+    if precision.is_some_and(|p| !(1..=i64::from(MAX_PRECISION)).contains(&p)) {
+        return Err(raise::number_precision_out_of_range());
+    }
+    DataType::checked_decimal(precision, scale).map_err(|_| raise::number_scale_out_of_range())
 }
 
 fn decimal_parts(info: ExactNumberInfo) -> Result<(Option<i64>, Option<i64>), DbError> {

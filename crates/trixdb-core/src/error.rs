@@ -296,9 +296,102 @@ pub enum DbError {
     Function(FunctionFault),
 }
 
+/// What is wrong with a datetime, its format model or an interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatetimeFault {
+    Year,
+    Month,
+    Day,
+    DayOfMonth,
+    DayOfYear,
+    Julian,
+    DayOfWeek,
+    WeekdayConflict,
+    Hour12,
+    Hour24,
+    Minute,
+    Second,
+    SecondOfDay,
+    Meridian,
+    Era,
+    MeridianWithHour24,
+    EraWithSignedYear,
+    ElementTwice,
+    YearTwice,
+    HourTwice,
+    MonthTwice,
+    OutputOnly,
+    Model,
+    TextLeft,
+    TooShort,
+    NonNumeric,
+    Literal,
+    NumericLength,
+    Interval,
+    ZoneHour,
+    ZoneMinute,
+    NewTimeZone,
+    ExtractField,
+}
+
+impl std::fmt::Display for DatetimeFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Year => "(full) year must be between -4713 and +9999, and not be 0",
+            Self::Month => "not a valid month",
+            Self::Day => "day of month must be between 1 and last day of month",
+            Self::DayOfMonth => "date not valid for month specified",
+            Self::DayOfYear => "day of year must be between 1 and 365 (366 for leap year)",
+            Self::Julian => "julian date must be between 1 and 5373484",
+            Self::DayOfWeek => "not a valid day of the week",
+            Self::WeekdayConflict => "day of week conflicts with Julian date",
+            Self::Hour12 => "hour must be between 1 and 12",
+            Self::Hour24 => "hour must be between 0 and 23",
+            Self::Minute => "minutes must be between 0 and 59",
+            Self::Second => "seconds must be between 0 and 59",
+            Self::SecondOfDay => "seconds in day must be between 0 and 86399",
+            Self::Meridian => "AM/A.M. or PM/P.M. required",
+            Self::Era => "BC/B.C. or AD/A.D. required",
+            Self::MeridianWithHour24 => "'HH24' precludes use of meridian indicator",
+            Self::EraWithSignedYear => "signed year precludes use of BC/AD",
+            Self::ElementTwice => "format code appears twice",
+            Self::YearTwice => "year may only be specified once",
+            Self::HourTwice => "hour may only be specified once",
+            Self::MonthTwice => "month may only be specified once",
+            Self::OutputOnly => "format code cannot appear in date input format",
+            Self::Model => "date format not recognized",
+            Self::TextLeft => "date format picture ends before converting entire input string",
+            Self::TooShort => "input value not long enough for date format",
+            Self::NonNumeric => "a non-numeric character was found where a numeric was expected",
+            Self::Literal => "literal does not match format string",
+            Self::NumericLength => "the numeric value does not match the length of the format item",
+            Self::Interval => "the interval is invalid",
+            Self::ZoneHour => "time zone hour must be between -15 and 15",
+            Self::ZoneMinute => "time zone minute must be between -59 and 59",
+            Self::NewTimeZone => "not a valid time zone",
+            Self::ExtractField => "invalid extract field for extract source",
+        })
+    }
+}
+
 /// Why a built-in value function failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunctionFault {
+    /// A datetime, its model or an interval.
+    Datetime(DatetimeFault),
+    /// The argument's value lies outside the function's domain.
+    ArgumentValue(String),
+    RegexBracket,
+    RegexReference,
+    RegexRange,
+    RegexClass,
+    RegexCollation,
+    RegexInterval,
+    RegexTooLong,
+    UnicodeEscape,
+    HashMethod,
+    NlsParameter,
+    BucketCount,
     IllegalArgument,
     NotDayOfWeek,
     YearOutOfRange,
@@ -326,6 +419,23 @@ pub enum FunctionFault {
 impl std::fmt::Display for FunctionFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Datetime(fault) => fault.fmt(f),
+            Self::ArgumentValue(value) => write!(f, "argument '{value}' is out of range"),
+            Self::RegexBracket => f.write_str("unmatched bracket in regular expression"),
+            Self::RegexReference => f.write_str("invalid back reference in regular expression"),
+            Self::RegexRange => f.write_str("invalid range in regular expression"),
+            Self::RegexClass => f.write_str("invalid character class in regular expression"),
+            Self::RegexCollation => f.write_str("invalid collation class in regular expression"),
+            Self::RegexInterval => f.write_str("invalid interval value in regular expression"),
+            Self::RegexTooLong => f.write_str("regular expression too long"),
+            Self::UnicodeEscape => {
+                f.write_str("'\\' must be followed by four hexadecimal characters or another '\\'")
+            }
+            Self::HashMethod => f.write_str("invalid argument for STANDARD_HASH function"),
+            Self::NlsParameter => f.write_str("invalid NLS parameter string used in SQL function"),
+            Self::BucketCount => {
+                f.write_str("the number of buckets of WIDTH_BUCKET is NULL or invalid")
+            }
             Self::IllegalArgument => f.write_str("illegal argument for function"),
             Self::NotDayOfWeek => f.write_str("not a valid day of the week"),
             Self::YearOutOfRange => f.write_str("(full) year must be between -4713 and +9999"),

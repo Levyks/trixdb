@@ -14,6 +14,27 @@ SELECT a, b, c, d FROM ty_chr
 -- differential
 -- end
 
+-- case: national_text_keeps_every_character
+-- setup: CREATE TABLE ty_nat (c NCHAR(3), d NVARCHAR2(5), e VARCHAR2(20))
+-- setup: INSERT INTO ty_nat VALUES (N'é', N'añ€日', 'añ€日')
+SELECT c, d, e FROM ty_nat
+-- differential
+-- end
+
+-- case: national_column_filled_from_plain_text
+-- setup: CREATE TABLE ty_nat2 (c NCHAR(3), d NVARCHAR2(5), e VARCHAR2(20))
+-- setup: INSERT INTO ty_nat2 VALUES ('é', 'añ€日', 'añ€日')
+SELECT c, d, e FROM ty_nat2
+-- differential
+-- end
+
+-- case: national_lob_keeps_every_character
+-- setup: CREATE TABLE ty_nclob (id NUMBER, n NCLOB, l CLOB)
+-- setup: INSERT INTO ty_nclob VALUES (1, N'añ€日', 'añ€日')
+SELECT n, l FROM ty_nclob
+-- differential
+-- end
+
 -- case: numeric_columns_describe_their_own_type
 -- setup: CREATE TABLE ty_num (f BINARY_FLOAT, g BINARY_DOUBLE, h FLOAT, j NUMBER(5,2), k NUMBER)
 -- setup: INSERT INTO ty_num VALUES (1.5, 1.5, 1.5, 1.5, 1.5)
@@ -60,7 +81,7 @@ SELECT i, w FROM ty_flt
 -- end
 
 -- case: float_precision_out_of_range
-CREATE TABLE ty_badflt (i FLOAT(127))
+SELECT CAST(1 AS FLOAT(127)) FROM DUAL
 -- differential
 -- end
 
@@ -146,5 +167,33 @@ INSERT INTO ty_null VALUES (NULL, 1)
 -- setup: CREATE TABLE ty_src (a NUMBER PRIMARY KEY, b NUMBER NOT NULL, c NUMBER)
 -- setup: CREATE TABLE ty_copy AS SELECT * FROM ty_src
 SELECT column_name, nullable FROM user_tab_columns WHERE table_name = 'TY_COPY' ORDER BY column_id
+-- differential
+-- end
+
+-- case: number_with_star_precision
+-- setup: CREATE TABLE ty_star (a NUMBER(*), b NUMBER(*,2), c NUMBER(*,-2))
+-- setup: INSERT INTO ty_star VALUES (1.555, 1.555, 12350)
+SELECT a, b, c FROM ty_star
+-- differential
+-- end
+
+-- case: number_precision_declaration_out_of_range
+SELECT CAST(1 AS NUMBER(39)) FROM DUAL
+-- differential
+-- end
+
+-- case: number_scale_declaration_out_of_range
+SELECT CAST(1 AS NUMBER(5,128)) FROM DUAL
+-- differential
+-- end
+
+-- case: timestamp_precision_declaration_out_of_range
+SELECT CAST(SYSDATE AS TIMESTAMP(10)) FROM DUAL
+-- differential
+-- end
+
+-- case: long_raw_column_is_described
+-- setup: CREATE TABLE ty_lr (a NUMBER, b LONG RAW)
+SELECT column_name, data_type, data_length FROM user_tab_columns WHERE table_name = 'TY_LR' ORDER BY column_id
 -- differential
 -- end
