@@ -65,6 +65,32 @@ fn table_roundtrip_is_exact() {
 }
 
 #[test]
+fn fulltext_index_kind_roundtrips() {
+    let mut table = fixture_table();
+    table.indexes.push(IndexDef {
+        id: 2,
+        name: "FT_BODY".into(),
+        spelling: String::new(),
+        columns: vec![IndexColumnDef {
+            column_idx: 1,
+            desc: false,
+            prefix: None,
+        }],
+        unique: false,
+        kind: trixdb_sql::catalog::IndexKind::Fulltext,
+        nulls: trixdb_core::UniqueNulls::ExemptAllNull,
+        constraint: None,
+        state: trixdb_core::ConstraintState::ENABLED_VALIDATED,
+        attributes: Default::default(),
+        key_index: None,
+    });
+    let decoded = decode_table(&encode_table(&table)).unwrap();
+    assert_eq!(decoded, table);
+    assert!(decoded.indexes[1].is_fulltext());
+    assert!(!decoded.indexes[1].is_physical_secondary());
+}
+
+#[test]
 fn table_with_partition_roundtrip() {
     let mut table = fixture_table();
     table.partition = Some(PartitionSpec {

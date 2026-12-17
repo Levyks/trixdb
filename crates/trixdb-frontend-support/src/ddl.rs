@@ -10,7 +10,7 @@ use sqlparser::ast::{
     SequenceOptions, TableConstraint, Value as AstValue,
 };
 use sqlparser::tokenizer::Token;
-use trixdb_catalog::{IndexAttributes, Label};
+use trixdb_catalog::{IndexAttributes, IndexKind, Label};
 use trixdb_compiler_port::schema::ColumnOptions;
 use trixdb_core::{ConstraintState, DataType, DbError, Rule};
 
@@ -142,6 +142,7 @@ pub enum ConstraintSpec {
 #[derive(Debug, Clone)]
 pub struct IndexSpec {
     pub name: Option<Label>,
+    pub kind: IndexKind,
     pub unique: bool,
     /// The index was declared by a `UNIQUE` constraint inside a table
     /// definition and so also has a constraint row.
@@ -354,6 +355,7 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
             ColumnOption::Unique(_) if rules.unique_is_index() => {
                 spec.constraints.push(ConstraintSpec::Index(Box::new(IndexSpec {
                     name: named(None),
+                    kind: IndexKind::Secondary,
                     unique: true,
                     declared_constraint: true,
                     keys: vec![(
@@ -420,6 +422,7 @@ pub fn lower_constraint(
             check_characteristics(unique.characteristics.as_ref())?;
             ConstraintSpec::Index(Box::new(IndexSpec {
                 name: name(unique.index_name.as_ref().or(unique.name.as_ref())),
+                kind: IndexKind::Secondary,
                 unique: true,
                 declared_constraint: true,
                 keys: index_keys(rules, &unique.columns)?,
@@ -436,11 +439,27 @@ pub fn lower_constraint(
         }
         TableConstraint::Index(index) => ConstraintSpec::Index(Box::new(IndexSpec {
             name: name(index.name.as_ref()),
+            kind: IndexKind::Secondary,
             unique: false,
             declared_constraint: false,
             keys: index_keys(rules, &index.columns)?,
             attributes: index_attributes(&index.index_options),
         })),
+        TableConstraint::FulltextOrSpatial(index) => {
+            if !index.fulltext {
+                return Err(DbError::Unsupported(
+                    "SPATIAL indexes are not supported".into(),
+                ));
+            }
+            ConstraintSpec::Index(Box::new(IndexSpec {
+                name: name(index.opt_index_name.as_ref()),
+                kind: IndexKind::Fulltext,
+                unique: false,
+                declared_constraint: false,
+                keys: index_keys(rules, &index.columns)?,
+                attributes: IndexAttributes::default(),
+            }))
+        }
         TableConstraint::Check(check) => ConstraintSpec::Check {
             name: name(check.name.as_ref()),
             column: None,

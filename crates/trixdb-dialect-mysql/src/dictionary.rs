@@ -766,6 +766,7 @@ impl MysqlCursor {
             let seq = self.sub_sub_idx as i64 + 1;
             self.sub_sub_idx += 1;
             let column = &table.columns[index_column.column_idx];
+            let fulltext = index.is_fulltext();
             return Some(Row::new(vec![
                 v("def"),
                 v(shown(&table.schema)),
@@ -775,12 +776,16 @@ impl MysqlCursor {
                 v(index_display_name(index)),
                 Value::Int64(seq),
                 v(column.display_spelling()),
-                v(if index_column.desc { "D" } else { "A" }),
+                if fulltext {
+                    Value::Null
+                } else {
+                    v(if index_column.desc { "D" } else { "A" })
+                },
                 Value::Null,
                 index_column.prefix.map(|p| Value::Int64(i64::from(p))).unwrap_or(Value::Null),
                 Value::Null,
                 v(if column.nullable { "YES" } else { "" }),
-                v("BTREE"),
+                v(if fulltext { "FULLTEXT" } else { "BTREE" }),
                 v(""),
                 v(""),
                 v("YES"),
@@ -1474,12 +1479,13 @@ pub fn execute_show(
                 }
             }
             // Secondary indexes render exactly as MySQL reports them:
-            // UNIQUE KEY for unique indexes, KEY for non-unique — declared
+            // UNIQUE KEY for unique indexes, KEY for non-unique - declared
             // constraints and bare indexes alike, since index visibility is
-            // provenance-independent. The primary-key alias is row-key
-            // backed and never a secondary entry.
+            // provenance-independent. FULLTEXT indexes render with their own
+            // keyword. The primary-key alias is row-key backed and never a
+            // secondary entry.
             for index in &table.indexes {
-                if !index.is_physical_secondary() {
+                if !index.is_physical_secondary() && !index.is_fulltext() {
                     continue;
                 }
                 let cols: Vec<String> = index
@@ -1492,7 +1498,13 @@ pub fn execute_show(
                         )
                     })
                     .collect();
-                let keyword = if index.unique { "UNIQUE KEY" } else { "KEY" };
+                let keyword = if index.is_fulltext() {
+                    "FULLTEXT KEY"
+                } else if index.unique {
+                    "UNIQUE KEY"
+                } else {
+                    "KEY"
+                };
                 let display = if index.spelling.is_empty() {
                     &index.name
                 } else {
@@ -1624,13 +1636,18 @@ pub fn execute_show_command(
             for index in &found.indexes {
                 for (seq, index_column) in index.columns.iter().enumerate() {
                     let column = &found.columns[index_column.column_idx];
+                    let fulltext = index.is_fulltext();
                     rows.push(Row::new(vec![
                         v(found.display_spelling()),
                         Value::Int64(if index.unique { 0 } else { 1 }),
                         v(index_display_name(index)),
                         Value::Int64(seq as i64 + 1),
                         v(column.display_spelling()),
-                        v(if index_column.desc { "D" } else { "A" }),
+                        if fulltext {
+                            Value::Null
+                        } else {
+                            v(if index_column.desc { "D" } else { "A" })
+                        },
                         cardinality.clone(),
                         index_column
                             .prefix
@@ -1638,7 +1655,7 @@ pub fn execute_show_command(
                             .unwrap_or(Value::Null),
                         Value::Null,
                         v(if column.nullable { "YES" } else { "" }),
-                        v("BTREE"),
+                        v(if fulltext { "FULLTEXT" } else { "BTREE" }),
                         v(""),
                         v(""),
                         v(if index.attributes.invisible { "NO" } else { "YES" }),

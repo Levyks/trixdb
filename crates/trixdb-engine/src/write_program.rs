@@ -452,6 +452,7 @@ fn source_scope(headings: &[ColumnMeta], qualifier: Option<&str>) -> trixdb_ir::
                 )
             })
             .collect(),
+        fulltext_indexes: Vec::new(),
     }
 }
 

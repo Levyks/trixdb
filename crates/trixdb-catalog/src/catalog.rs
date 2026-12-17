@@ -336,6 +336,10 @@ pub struct IndexAttributes {
 pub enum IndexKind {
     PrimaryAlias,
     Secondary,
+    /// A MySQL FULLTEXT index: a logical inverted index over textual columns.
+    /// It has no physical ordered secondary entries; MATCH reads the table's
+    /// rows through the table full-text evaluator.
+    Fulltext,
 }
 
 /// Whether an index backs a declared constraint — and therefore appears in
@@ -438,6 +442,11 @@ impl IndexDef {
     /// and are eligible for secondary scan paths.
     pub fn is_physical_secondary(&self) -> bool {
         self.kind == IndexKind::Secondary
+    }
+
+    /// Whether this is a text-search index.
+    pub fn is_fulltext(&self) -> bool {
+        self.kind == IndexKind::Fulltext
     }
 }
 

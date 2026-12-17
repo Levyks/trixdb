@@ -1199,6 +1199,7 @@ fn decode_index_column(data: &[u8]) -> Result<IndexColumnDef, DbError> {
 
 const INDEX_KIND_PRIMARY_ALIAS: u8 = 1;
 const INDEX_KIND_SECONDARY: u8 = 2;
+const INDEX_KIND_FULLTEXT: u8 = 3;
 
 fn encode_index(index: &IndexDef) -> Vec<u8> {
     let mut w = TlvWriter::default();
@@ -1212,6 +1213,7 @@ fn encode_index(index: &IndexDef) -> Vec<u8> {
         match index.kind {
             crate::catalog::IndexKind::PrimaryAlias => INDEX_KIND_PRIMARY_ALIAS,
             crate::catalog::IndexKind::Secondary => INDEX_KIND_SECONDARY,
+            crate::catalog::IndexKind::Fulltext => INDEX_KIND_FULLTEXT,
         },
     );
     w.u8f(
@@ -1266,6 +1268,7 @@ fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
         Some(_) => match r.u8f(5)? {
             INDEX_KIND_PRIMARY_ALIAS => crate::catalog::IndexKind::PrimaryAlias,
             INDEX_KIND_SECONDARY => crate::catalog::IndexKind::Secondary,
+            INDEX_KIND_FULLTEXT => crate::catalog::IndexKind::Fulltext,
             other => return Err(corrupt(format!("unknown index kind tag {other}"))),
         },
     };

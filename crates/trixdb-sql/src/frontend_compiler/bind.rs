@@ -2377,11 +2377,13 @@ fn wrap_connect_by(
         .unwrap_or(relation.scope.columns.len());
     let scan_scope = Scope {
         columns: relation.scope.columns[..scan_width].to_vec(),
+        fulltext_indexes: relation.scope.fulltext_indexes.clone(),
     };
     let mut child_columns = scan_scope.columns.clone();
     child_columns.push(ScopeColumn::new("LEVEL", None, DataType::Int64, true));
     let child_scope = Scope {
         columns: child_columns,
+        fulltext_indexes: scan_scope.fulltext_indexes.clone(),
     };
 
     let start_bound = start_with
@@ -4129,6 +4131,7 @@ fn bind_table_factor<'t>(
                     .with_nullable(column.nullable)
                 })
                 .collect(),
+            fulltext_indexes: Vec::new(),
         };
         if mode.needs_rownum {
             scope
@@ -4460,6 +4463,7 @@ fn scope_from_meta(meta: &[ColumnMeta]) -> Scope {
                     .with_nullable(column.nullable)
             })
             .collect(),
+        fulltext_indexes: Vec::new(),
     }
 }
 

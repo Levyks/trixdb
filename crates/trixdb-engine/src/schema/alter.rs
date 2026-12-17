@@ -30,7 +30,7 @@ use super::index::{
 use super::table::{
     backing_foreign_key_index, column_def, constraint_name, create_identity, define_check,
     define_foreign_key, has_constraint,
-    key_columns, reject_zoned_key, type_family,
+    key_columns, reject_zoned_key, type_family, validate_fulltext_columns,
 };
 use super::{RawRow, SchemaEnv, is_rowid, rowid_slot, stored_rows, visible_column};
 use crate::constraints::{referencing, validate_foreign_key_rows};
@@ -661,10 +661,79 @@ impl Alteration<'_> {
                 self.table.foreign_keys.push(key);
                 Ok(())
             }
+            TableConstraint::Index(spec) if spec.kind == IndexKind::Fulltext => {
+                self.add_fulltext_index(spec)
+            }
             TableConstraint::Index(_) => Err(DbError::Unsupported(
                 "index constraints are not supported in ALTER TABLE".into(),
             )),
         }
+    }
+
+    fn add_fulltext_index(
+        &mut self,
+        spec: &trixdb_compiler_port::schema::NewIndex,
+    ) -> Result<(), DbError> {
+        if spec.unique {
+            return Err(DbError::Unsupported(
+                "FULLTEXT indexes cannot be unique".into(),
+            ));
+        }
+        let mut columns = Vec::with_capacity(spec.keys.len());
+        for (key, desc) in &spec.keys {
+            let trixdb_compiler_port::schema::IndexKey::Column { name, prefix } = key else {
+                return Err(DbError::Unsupported(
+                    "expression keys are not supported in FULLTEXT indexes".into(),
+                ));
+            };
+            let slot = super::visible_column(&self.table, name)?;
+            columns.push(trixdb_catalog::IndexColumnDef {
+                column_idx: slot,
+                desc: *desc,
+                prefix: *prefix,
+            });
+        }
+        validate_fulltext_columns(&self.table.columns, &columns)?;
+        let fallback = spec
+            .keys
+            .first()
+            .and_then(|(key, _)| match key {
+                trixdb_compiler_port::schema::IndexKey::Column { name, .. } => {
+                    Some(name.clone())
+                }
+                trixdb_compiler_port::schema::IndexKey::Expression { .. } => None,
+            })
+            .unwrap_or_else(|| format!("IX_{}_{}", self.table.id, self.table.indexes.len()));
+        let spelling = spec
+            .name
+            .as_ref()
+            .map(|label| label.spelling.clone())
+            .unwrap_or_default();
+        let name = spec
+            .name
+            .as_ref()
+            .map(|label| label.key.clone())
+            .unwrap_or(fallback);
+        if self.table.indexes.iter().any(|index| index.name == name) {
+            return Err(DbError::IndexAlreadyExists(format!(
+                "{}.{}",
+                self.table.schema, name
+            )));
+        }
+        self.table.indexes.push(IndexDef {
+            id: next_index_id(&self.table),
+            name,
+            columns,
+            unique: false,
+            kind: IndexKind::Fulltext,
+            nulls: self.env.config.semantics().unique_nulls,
+            spelling,
+            constraint: None,
+            state: ConstraintState::ENABLED_VALIDATED,
+            attributes: spec.attributes.clone(),
+            key_index: None,
+        });
+        Ok(())
     }
 
     fn key_slots(&self, columns: &[String]) -> Result<Vec<usize>, DbError> {

@@ -1034,11 +1034,22 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
             env.diagnostics.set_insert_id(id.unwrap_or(0) as u64);
             id.map_or(Value::Null, int_value)
         }
-        Match(_) => {
-            return Err(error(
-                1191,
-                "Can't find FULLTEXT index matching the column list",
-            ));
+        Match { mode, table, index } => {
+            let source = env.fulltext_source().ok_or_else(|| {
+                DbError::Unsupported("MATCH ... AGAINST requires a read context".into())
+            })?;
+            let corpus = source.corpus(table, index)?;
+            let query = args.text(0)?;
+            let mut columns = Vec::with_capacity(args.len().saturating_sub(1));
+            for at in 1..args.len() {
+                columns.push(args.text(at)?.unwrap_or_default());
+            }
+            Value::Float64(super::fulltext::evaluate(
+                mode,
+                &corpus,
+                query.as_deref(),
+                &columns,
+            ))
         }
         JsonArray
         | JsonObject

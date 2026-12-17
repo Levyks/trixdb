@@ -15,8 +15,8 @@ use sqlparser::ast::{
     ReferentialAction, RenameTableNameKind, SequenceOptions, Statement, visit_expressions,
 };
 use trixdb_catalog::{
-    ColumnDef, DeleteRule, FUNCTION_INDEX_PREFIX, IdentityGeneration, Label, ProgramUnitKind,
-    RightsPolicy, TableDef, TempTableScope, ViewAlgorithm, ViewCheckOption,
+    ColumnDef, DeleteRule, FUNCTION_INDEX_PREFIX, IdentityGeneration, IndexKind, Label,
+    ProgramUnitKind, RightsPolicy, TableDef, TempTableScope, ViewAlgorithm, ViewCheckOption,
 };
 use trixdb_compiler_port::schema::{
     AlterOperation, AlterTable, ColumnChange, ColumnEdit, ColumnPosition, ColumnRedefinition,
@@ -237,6 +237,7 @@ impl Lowering<'_> {
             .collect::<Result<Vec<_>, DbError>>()?;
         Ok(NewIndex {
             name: spec.name,
+            kind: spec.kind,
             unique: spec.unique,
             declared_constraint: spec.declared_constraint,
             keys,
@@ -911,6 +912,7 @@ impl Lowering<'_> {
             if_not_exists: create.if_not_exists,
             index: NewIndex {
                 name: Some(self.label(ident)),
+                kind: IndexKind::Secondary,
                 unique: create.unique,
                 declared_constraint: false,
                 keys,

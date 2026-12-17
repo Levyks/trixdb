@@ -253,6 +253,20 @@ impl<'a, 't> ReadContext<'a, 't> {
     where
         't: 'a,
     {
+        let catalog = ctx
+            .catalog_pin
+            .clone()
+            .unwrap_or_else(|| std::sync::Arc::new(ctx.catalog.clone()));
+        if let Some(env) = ctx.slots.and_then(|slots| slots.env.as_ref()) {
+            env.install_fulltext_source(std::sync::Arc::new(
+                crate::fulltext::SqlFulltextSource::new(
+                    ctx.storage.clone(),
+                    catalog,
+                    std::sync::Arc::clone(ctx.frozen),
+                    ctx.cancel.clone(),
+                ),
+            ));
+        }
         Self {
             instr: ctx.instr.clone(),
             storage: ctx.storage.clone(),

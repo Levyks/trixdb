@@ -1386,7 +1386,7 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 };
                 return Ok(call(func, result, args));
             }
-            Func::Match(_) => func,
+            Func::Match { .. } => func,
             other => other,
         };
         let mut result = self.resolved(func, &lower, args)?;
