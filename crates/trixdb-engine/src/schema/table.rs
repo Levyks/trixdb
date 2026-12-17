@@ -63,10 +63,14 @@ pub(super) fn create_table(
             materialized,
         } => {
             let (headings, rows) = source_rows(txn, env, query)?;
+            let key_declares_not_null = env.config.semantics().key_declares_not_null;
             let (columns, leading) = if *merge_by_name {
-                merged_columns(create, &headings, *fold_names)?
+                merged_columns(create, &headings, *fold_names, key_declares_not_null)?
             } else {
-                (derived_columns(create, &headings, *fold_names)?, 0)
+                (
+                    derived_columns(create, &headings, *fold_names, key_declares_not_null)?,
+                    0,
+                )
             };
             check_ctas_indexes(create)?;
             let (table, _, partitions) =
@@ -121,10 +125,14 @@ pub(super) fn create_session_temporary(
             materialized,
         } => {
             let (headings, rows) = source_rows(txn, env, query)?;
+            let key_declares_not_null = env.config.semantics().key_declares_not_null;
             let (columns, leading) = if *merge_by_name {
-                merged_columns(create, &headings, *fold_names)?
+                merged_columns(create, &headings, *fold_names, key_declares_not_null)?
             } else {
-                (derived_columns(create, &headings, *fold_names)?, 0)
+                (
+                    derived_columns(create, &headings, *fold_names, key_declares_not_null)?,
+                    0,
+                )
             };
             check_ctas_indexes(create)?;
             let (table, extras, partitions) =
@@ -174,6 +182,7 @@ fn derived_columns(
     create: &CreateTable,
     headings: &[ColumnMeta],
     fold_names: bool,
+    key_declares_not_null: bool,
 ) -> Result<Vec<TableColumn>, DbError> {
     if headings.is_empty() {
         return Err(DbError::Syntax(
@@ -211,12 +220,20 @@ fn derived_columns(
             if name.is_empty() {
                 return Err(DbError::Rule(Rule::ViewColumnNeedsAlias));
             }
+            // A dialect decides whether a key-implied NOT NULL is the
+            // column's own (MySQL copies it) or only the key's (Oracle copies
+            // only an explicitly declared NOT NULL).
+            let nullable = if heading.not_null_from_key && !key_declares_not_null {
+                true
+            } else {
+                heading.nullable
+            };
             Ok(TableColumn {
                 name,
                 spelling: heading.name.clone(),
                 data_type: Some(heading.data_type.clone()),
                 declared_type: None,
-                nullable: heading.nullable,
+                nullable,
                 default: None,
                 default_on_null: false,
                 generated: None,
@@ -233,12 +250,13 @@ fn merged_columns(
     create: &CreateTable,
     headings: &[ColumnMeta],
     fold_names: bool,
+    key_declares_not_null: bool,
 ) -> Result<(Vec<TableColumn>, usize), DbError> {
     let undeclared = CreateTable {
         columns: Vec::new(),
         ..create.clone()
     };
-    let derived = derived_columns(&undeclared, headings, fold_names)?;
+    let derived = derived_columns(&undeclared, headings, fold_names, key_declares_not_null)?;
     let supplied = |column: &TableColumn| derived.iter().any(|other| other.name == column.name);
     let mut columns = Vec::with_capacity(create.columns.len() + derived.len());
     for column in &create.columns {

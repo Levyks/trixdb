@@ -529,3 +529,30 @@ fn spatial_buffer_srid_and_geometry_type_column() {
         ]]
     );
 }
+
+#[test]
+fn mysql_ctas_copies_key_implied_not_null() {
+    let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE m_src (a INT PRIMARY KEY, b INT NOT NULL, c INT)",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("CREATE TABLE m_copy AS SELECT * FROM m_src", &[])
+        .unwrap();
+    let rows = rows_of(
+        &mut session,
+        "SELECT COLUMN_NAME, IS_NULLABLE FROM information_schema.columns \
+         WHERE table_name = 'm_copy' ORDER BY ordinal_position",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Varchar("a".into()), Value::Varchar("NO".into())],
+            vec![Value::Varchar("b".into()), Value::Varchar("NO".into())],
+            vec![Value::Varchar("c".into()), Value::Varchar("YES".into())],
+        ]
+    );
+}

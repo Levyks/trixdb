@@ -188,13 +188,7 @@ impl SubqueryRunner for AstSubqueryRunner {
         );
         if let Some(simple) = &spec.simple_plan
             && simple.catalog_generation == self.runtime.catalog.generation()
-        {
-            let row_limit = if spec.first_row_only {
-                Some(1)
-            } else {
-                Some(2)
-            };
-            let (_, rows) = crate::frontend_compiler::direct::execute_with_outer(
+            && let Some((_, rows)) = crate::frontend_compiler::direct::execute_with_outer(
                 simple,
                 txn,
                 &self.runtime.frozen,
@@ -202,9 +196,14 @@ impl SubqueryRunner for AstSubqueryRunner {
                 self.runtime.config.as_ref(),
                 &self.runtime.binds,
                 Some(&outer_values),
-                row_limit,
+                if spec.first_row_only {
+                    Some(1)
+                } else {
+                    Some(2)
+                },
                 &self.runtime.cancel,
-            )?;
+            )?
+        {
             return match rows.len() {
                 0 => Ok(Value::Null),
                 1 if spec.first_row_only => Ok(Value::Int64(1)),
@@ -714,9 +713,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             trixdb_ir::value::coerce_value(value, &spec.data_type)?
         } else if let Some(simple) = &spec.simple_plan
             && simple.catalog_generation == self.catalog_pin.generation()
-        {
-            let row_limit = Some(if spec.first_row_only { 1 } else { 2 });
-            let (_, rows) = crate::frontend_compiler::direct::execute_with_outer(
+            && let Some((_, rows)) = crate::frontend_compiler::direct::execute_with_outer(
                 simple,
                 txn,
                 self.frozen,
@@ -724,9 +721,10 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 self.config,
                 self.binds,
                 Some(&outer_values),
-                row_limit,
+                Some(if spec.first_row_only { 1 } else { 2 }),
                 self.cancel,
-            )?;
+            )?
+        {
             match rows.len() {
                 0 => Value::Null,
                 1 => {
