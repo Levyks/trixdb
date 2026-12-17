@@ -52,8 +52,8 @@ const USAGE: &str = "difftest [options]
                    (mariadb:11.8, mariadb:11.8.9, mariadb:12.3, mysql:8.4; never pulled) and
                    compare against it. Needs TRIXDB_MYSQL_DISPOSABLE=1.
   --managed-oracle IMAGE
-                   oracle dialect: the same for gvenzl/oracle-xe:11 (Oracle 11g) or
-                   gvenzl/oracle-free:23 | :23-slim (Oracle Free). Needs --ojdbc-jar and
+                   oracle dialect: the same for gvenzl/oracle-xe:11 | :11-full
+                   (Oracle 11g) or gvenzl/oracle-free:23 | :23-slim | :23-slim-faststart. Needs --ojdbc-jar and
                    TRIXDB_ORACLE_DISPOSABLE=1. One real reference per invocation.
   --ojdbc-jar PATH absolute path of the JDBC thin jar (no environment fallback)
   --corpus DIR     case files (default: the crate's corpus/)
@@ -1190,8 +1190,10 @@ mod config_tests {
         // Both Oracle product lines are accepted.
         for image in [
             "gvenzl/oracle-xe:11",
+            "gvenzl/oracle-xe:11-full",
             "gvenzl/oracle-free:23",
             "gvenzl/oracle-free:23-slim",
+            "gvenzl/oracle-free:23-slim-faststart",
         ] {
             assert!(
                 parse(
