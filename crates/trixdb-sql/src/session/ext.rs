@@ -1022,6 +1022,10 @@ impl SessionRuntime for Session {
         )
     }
 
+    fn restricted(&self) -> bool {
+        self.core.restricted()
+    }
+
     /// The identity privilege checks are made for: the user name together
     /// with the stable principal id the session was opened for. `None` for
     /// the unrestricted owner.

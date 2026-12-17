@@ -12,6 +12,7 @@ use trixdb_compiler_port::{Command, Effects, Program, QueryContext, SessionChang
 use trixdb_core::{DbError, IsolationLevel, StaleReason, TxnEvent, Value};
 use trixdb_executor::operators::collect;
 use trixdb_ir::PlanRights;
+use trixdb_storage::Transaction;
 
 use crate::catalog::CatalogState;
 use crate::cursor::{CursorCancelGuard, QueryCursor};
