@@ -79,7 +79,8 @@ fn classify(error: &DbError) -> (u32, String) {
             ObjectKind::Procedure
             | ObjectKind::Function
             | ObjectKind::Package
-            | ObjectKind::PackageBody => 4043,
+            | ObjectKind::PackageBody
+            | ObjectKind::Type => 4043,
         }),
         DbError::ReferencedKeyInUse { target, .. } => plain(match target {
             ReferencedTarget::Table => 2449,

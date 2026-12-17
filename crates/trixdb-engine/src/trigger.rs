@@ -16,7 +16,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use trixdb_compiler_port::{
-    CompiledTrigger, RowFire, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerTiming,
+    CompiledTrigger, RowFire, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerPhase,
+    TriggerTiming,
 };
 use trixdb_core::{DbError, Fault, Value};
 use trixdb_storage::Transaction;
@@ -136,6 +137,7 @@ pub trait TriggerDriver {
         unit: &ProgramUnitDef,
         trigger: &CompiledTrigger,
         event: TriggerEvent,
+        phase: TriggerPhase,
         old: Option<Vec<(String, Value)>>,
         new: Option<Vec<(String, Value)>>,
     ) -> Result<Option<Vec<(String, Value)>>, DbError>;
@@ -281,13 +283,16 @@ impl<'a> TableTriggers<'a> {
         event: TriggerEvent,
         changed: &[usize],
     ) -> Result<(), DbError> {
+        let phase = match timing {
+            TriggerTiming::Before => TriggerPhase::BeforeStatement,
+            TriggerTiming::After => TriggerPhase::AfterStatement,
+            TriggerTiming::InsteadOf => return Ok(()),
+        };
         for (header, unit) in self.list.iter() {
-            if !header.for_each_row
-                && header.timing == timing
-                && Self::matches(header, table, event, changed)
-            {
+            if header.fires(phase) && Self::matches(header, table, event, changed) {
                 let trigger = body(unit, self.compiler)?;
-                self.driver.run(txn, unit, &trigger, event, None, None)?;
+                self.driver
+                    .run(txn, unit, &trigger, event, phase, None, None)?;
             }
         }
         Ok(())
@@ -304,9 +309,13 @@ impl<'a> TableTriggers<'a> {
         mut new: Option<&mut Vec<Value>>,
     ) -> Result<(), DbError> {
         let before = fire.timing == TriggerTiming::Before;
+        let phase = match fire.timing {
+            TriggerTiming::Before => TriggerPhase::BeforeRow,
+            TriggerTiming::After => TriggerPhase::AfterRow,
+            TriggerTiming::InsteadOf => return Ok(()),
+        };
         for (header, unit) in self.list.iter() {
-            if !header.for_each_row
-                || header.timing != fire.timing
+            if !header.fires(phase)
                 || (fire.cascaded && !header.rules.fires_on_cascade)
                 || !Self::matches(header, table, fire.event, fire.changed)
             {
@@ -337,7 +346,7 @@ impl<'a> TableTriggers<'a> {
             let trigger = body(unit, self.compiler)?;
             let result = self
                 .driver
-                .run(txn, unit, &trigger, fire.event, old_image, new_image)?;
+                .run(txn, unit, &trigger, fire.event, phase, old_image, new_image)?;
             // Only a BEFORE trigger's edits to NEW reach the row.
             if before && let (Some(result), Some(values)) = (result, new.as_deref_mut()) {
                 for (name, value) in result {

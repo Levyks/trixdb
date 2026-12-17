@@ -176,6 +176,8 @@ pub struct LanguageState {
     pub routine_package: Option<String>,
     /// MySQL user variables (`@name`), shared by every scope of the session.
     pub user_variables: Arc<UserVariables>,
+    /// Oracle package-level variables, per session and reset with it.
+    pub package_state: Arc<trixdb_compiler_port::PackageState>,
     /// MySQL system variables.
     pub variables: Variables,
 }
@@ -301,6 +303,10 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
 
     fn snapshot(&self) -> std::sync::Arc<dyn trixdb_compiler_port::BindConfig> {
         std::sync::Arc::new(self.clone())
+    }
+
+    fn package_state(&self) -> Option<std::sync::Arc<trixdb_compiler_port::PackageState>> {
+        Some(std::sync::Arc::clone(&self.package_state))
     }
 
     fn view_binding(
@@ -513,6 +519,7 @@ impl LanguageState {
             spill: config.spill.clone(),
             routine_package: None,
             user_variables: Arc::default(),
+            package_state: Arc::default(),
             variables: Variables::default(),
         }
     }

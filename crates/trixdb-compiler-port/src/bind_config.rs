@@ -51,6 +51,10 @@ pub trait BindConfig: std::fmt::Debug + Send + Sync {
         None
     }
     fn snapshot(&self) -> Arc<dyn BindConfig>;
+    /// The session's package-level variable state, when it has one.
+    fn package_state(&self) -> Option<Arc<crate::procedure::PackageState>> {
+        None
+    }
     fn view_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig>;
     fn caller_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig>;
     fn with_dialect(&self, dialect: Dialect) -> Arc<dyn BindConfig>;

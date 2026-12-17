@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use trixdb_compiler_port::diagnostics::Condition;
 use trixdb_compiler_port::procedure::{
-    HostOutcome, OutputBuffer, ProceduralHost, StoredCode, UnitIdentity, resolve_callable,
+    HostOutcome, OutputBuffer, PackageState, ProceduralHost, StoredCode, UnitIdentity,
+    resolve_callable,
 };
 use trixdb_compiler_port::{
     Effects, HostCursor, PlsqlOutBind, SessionChange, Statement, Target, VarValue,
@@ -417,6 +418,10 @@ impl ProceduralHost for SessionHost<'_> {
 
     fn enter_package(&mut self, package: Option<String>) -> Option<String> {
         std::mem::replace(&mut self.session.core.language.routine_package, package)
+    }
+
+    fn package_state(&self) -> Option<Arc<PackageState>> {
+        Some(Arc::clone(&self.session.core.language.package_state))
     }
 
     fn stored_subprogram(&mut self, name: &str) -> Result<Option<StoredCode>, DbError> {

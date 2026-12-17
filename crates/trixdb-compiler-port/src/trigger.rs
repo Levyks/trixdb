@@ -30,6 +30,55 @@ pub enum TriggerTiming {
     InsteadOf,
 }
 
+/// One timing point of a trigger firing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TriggerPhase {
+    BeforeStatement,
+    AfterStatement,
+    BeforeRow,
+    AfterRow,
+}
+
+impl TriggerPhase {
+    pub fn timing(self) -> TriggerTiming {
+        match self {
+            Self::BeforeStatement | Self::BeforeRow => TriggerTiming::Before,
+            Self::AfterStatement | Self::AfterRow => TriggerTiming::After,
+        }
+    }
+
+    pub fn for_each_row(self) -> bool {
+        matches!(self, Self::BeforeRow | Self::AfterRow)
+    }
+}
+
+/// The timing points a compound trigger declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CompoundTriggerSections {
+    pub before_statement: bool,
+    pub after_statement: bool,
+    pub before_each_row: bool,
+    pub after_each_row: bool,
+}
+
+impl CompoundTriggerSections {
+    pub fn has(self, phase: TriggerPhase) -> bool {
+        match phase {
+            TriggerPhase::BeforeStatement => self.before_statement,
+            TriggerPhase::AfterStatement => self.after_statement,
+            TriggerPhase::BeforeRow => self.before_each_row,
+            TriggerPhase::AfterRow => self.after_each_row,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        !self.before_statement
+            && !self.after_statement
+            && !self.before_each_row
+            && !self.after_each_row
+    }
+}
+
 /// Compiled trigger header supplied by the definition-language compiler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriggerHeader {
@@ -39,6 +88,8 @@ pub struct TriggerHeader {
     pub events: Vec<(TriggerEvent, Vec<String>)>,
     pub timing: TriggerTiming,
     pub for_each_row: bool,
+    /// Present for a `COMPOUND TRIGGER`, listing its declared timing points.
+    pub compound: Option<CompoundTriggerSections>,
     pub old_alias: String,
     pub new_alias: String,
     pub when: Option<String>,
@@ -90,6 +141,14 @@ impl TriggerHeader {
     pub fn replaces(&self, event: TriggerEvent) -> bool {
         self.timing == TriggerTiming::InsteadOf
             && self.events.iter().any(|(wanted, _)| *wanted == event)
+    }
+
+    /// Whether this trigger declares the timing point `phase`.
+    pub fn fires(&self, phase: TriggerPhase) -> bool {
+        match self.compound {
+            Some(sections) => sections.has(phase),
+            None => self.for_each_row == phase.for_each_row() && self.timing == phase.timing(),
+        }
     }
 }
 

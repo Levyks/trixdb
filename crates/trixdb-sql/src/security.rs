@@ -444,6 +444,7 @@ fn unit_privileges(kind: ProgramUnitKind) -> (&'static str, &'static str, &'stat
             "DROP ANY PROCEDURE",
         ),
         ProgramUnitKind::Trigger => ("CREATE TRIGGER", "CREATE ANY TRIGGER", "DROP ANY TRIGGER"),
+        ProgramUnitKind::Type => ("CREATE TYPE", "CREATE ANY TYPE", "DROP ANY TYPE"),
         // An event is stored code without parameters; no privilege of its own
         // exists in the shared set.
         ProgramUnitKind::Event => (

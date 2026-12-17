@@ -27,10 +27,17 @@ pub struct RelationSubject<'a> {
 /// What a dictionary shows about one stored trigger.
 #[derive(Debug, Clone)]
 pub struct TriggerSummary {
-    /// `BEFORE`, `AFTER` or `INSTEAD OF`.
+    /// `BEFORE`, `AFTER` or `INSTEAD OF`; compound triggers show `COMPOUND`
+    /// through `compound`.
     pub timing: &'static str,
     pub instead_of: bool,
     pub for_each_row: bool,
+    pub compound: bool,
+    pub before_statement: bool,
+    pub before_row: bool,
+    pub after_row: bool,
+    pub after_statement: bool,
+    pub fire_once: bool,
     /// `INSERT`, `UPDATE`, `DELETE` in declaration order.
     pub events: Vec<&'static str>,
     /// The `ON` object name parts.

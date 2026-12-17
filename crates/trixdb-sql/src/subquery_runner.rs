@@ -555,6 +555,10 @@ impl ProceduralHost for ReadOnlyHost<'_> {
         ))
     }
 
+    fn package_state(&self) -> Option<std::sync::Arc<trixdb_compiler_port::procedure::PackageState>> {
+        self.runtime.config.package_state()
+    }
+
     fn enter_routine(&mut self, unit: &UnitIdentity) -> Result<(), DbError> {
         self.frames.enter(unit)
     }
