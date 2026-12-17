@@ -270,8 +270,7 @@ fn write_row_and_indexes_scratch_impl(
     row: &[Value],
     scratch: &mut super::WriteScratch,
 ) -> Result<(), DbError> {
-    txn.lock_relation(table.id, trixdb_storage::LockMode::WriteIntent,
-        trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)))?;
+    txn.intend_write(table.id)?;
     super::encode_row_key_scratch(table, row, scratch)?;
     if txn.contains_key(partition, &scratch.key_buf)? {
         return Err(unique_violation(table, None, row));
@@ -340,8 +339,7 @@ fn write_row_and_indexes_impl(
     partition: PartitionId,
     row: &[Value],
 ) -> Result<(), DbError> {
-    txn.lock_relation(table.id, trixdb_storage::LockMode::WriteIntent,
-        trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)))?;
+    txn.intend_write(table.id)?;
     let (row_key, index_keys) = row_and_index_keys(table, row)?;
     if txn.contains_key(partition, &row_key)? {
         return Err(unique_violation(table, None, row));
@@ -536,8 +534,7 @@ pub fn delete_row_and_indexes(
     row_key: Vec<u8>,
     row: &[Value],
 ) -> Result<(), DbError> {
-    txn.lock_relation(table.id, trixdb_storage::LockMode::WriteIntent,
-        trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)))?;
+    txn.intend_write(table.id)?;
     let (_, index_keys) = row_and_index_keys(table, row)?;
     delete_constraint_guards(txn, table, row)?;
     for (index_key, _) in index_keys {

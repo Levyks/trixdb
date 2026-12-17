@@ -13,10 +13,10 @@ use trixdb_compiler_port::schema::{
     AlterOperation, AlterTable, ColumnChange, ColumnEdit, NewObject, TableColumn, TableConstraint,
 };
 use trixdb_compiler_port::{DefinitionExpr, DefinitionRole};
-use trixdb_core::{
-    ConstraintAction, ConstraintState, DbError, ReferencedTarget, Row, Rule, Value,
+use trixdb_core::{ConstraintAction, ConstraintState, DbError, ReferencedTarget, Row, Rule, Value};
+use trixdb_executor::seqproj::{
+    SequenceCurrval, allocate_for_row_exprs, resolve_dml_sequence_refs,
 };
-use trixdb_executor::seqproj::{SequenceCurrval, allocate_for_row_exprs, resolve_dml_sequence_refs};
 use trixdb_executor::{publish_visible_row, remove_visible_row, rewrite_visible_payload};
 use trixdb_ir::expr::{BoundExpr, collect_expr_columns};
 use trixdb_rowstore::values::coerce_column;
@@ -26,8 +26,8 @@ use super::index::{
     build_index, clear_index, fill_generated, insert_position, next_index_id, shift_slots,
 };
 use super::table::{
-    column_def, constraint_name, create_identity, define_check, define_foreign_key,
-    has_constraint, key_columns, reject_zoned_key, type_family,
+    column_def, constraint_name, create_identity, define_check, define_foreign_key, has_constraint,
+    key_columns, reject_zoned_key, type_family,
 };
 use super::{RawRow, SchemaEnv, is_rowid, rowid_slot, stored_rows, visible_column};
 use crate::constraints::{referencing, validate_foreign_key_rows};
@@ -68,11 +68,7 @@ struct Alteration<'a> {
 }
 
 impl Alteration<'_> {
-    fn apply(
-        &mut self,
-        txn: &mut Transaction,
-        operation: &AlterOperation,
-    ) -> Result<(), DbError> {
+    fn apply(&mut self, txn: &mut Transaction, operation: &AlterOperation) -> Result<(), DbError> {
         match operation {
             AlterOperation::AddColumn {
                 column,
@@ -149,8 +145,14 @@ impl Alteration<'_> {
         }
         let at = insert_position(&self.table);
         if let Some(identity) = &column.identity {
-            let (identity, default) =
-                create_identity(txn, env.storage, identity, &self.table.schema, self.table.id, at)?;
+            let (identity, default) = create_identity(
+                txn,
+                env.storage,
+                identity,
+                &self.table.schema,
+                self.table.id,
+                at,
+            )?;
             def.default_sql = Some(default);
             def.default_creation = Some(creation.clone());
             self.extras
@@ -222,13 +224,13 @@ impl Alteration<'_> {
                     allocate_for_row_exprs(env.storage, env.catalog, expr, &mut currval)?[0]
                         .eval(&empty)?
                 }
-                Some(DefaultSource::NewIdentity(sequence)) => Value::Int64(
-                    trixdb_catalog::next_sequence_value_in_txn(txn, sequence)?,
-                ),
+                Some(DefaultSource::NewIdentity(sequence)) => {
+                    Value::Int64(trixdb_catalog::next_sequence_value_in_txn(txn, sequence)?)
+                }
                 None => Value::Null,
             };
             values.insert(slot, coerce_column(value, column)?);
-            rewrite_visible_payload(txn, partition, key, &values)?;
+            rewrite_visible_payload(txn, &self.table, partition, key, &values)?;
         }
         Ok(())
     }
@@ -291,8 +293,7 @@ impl Alteration<'_> {
                 let state = state.normalized();
                 let key = self.key_slots(columns)?;
                 reject_zoned_key(&self.table.columns, key.iter().copied())?;
-                let name =
-                    self.key_name(name, |table| format!("SYS_C{}_PK", table.id))?;
+                let name = self.key_name(name, |table| format!("SYS_C{}_PK", table.id))?;
                 if !state.enabled {
                     let index = index(
                         &self.table,
@@ -353,8 +354,7 @@ impl Alteration<'_> {
                 sql,
                 state,
             } => {
-                let check =
-                    define_check(env, &self.table, name, column.as_deref(), sql, *state)?;
+                let check = define_check(env, &self.table, name, column.as_deref(), sql, *state)?;
                 if check.state.enabled && check.state.validated {
                     self.validate_check(txn, &check.name, sql)?;
                 }
@@ -394,15 +394,12 @@ impl Alteration<'_> {
         {
             return Err(DbError::ConstraintNameInUse(name.clone()));
         }
-        constraint_name(self.env.catalog, &self.table, name, || generated(&self.table))
+        constraint_name(self.env.catalog, &self.table, name, || {
+            generated(&self.table)
+        })
     }
 
-    fn build(
-        &self,
-        txn: &mut Transaction,
-        index: &IndexDef,
-        guarded: bool,
-    ) -> Result<(), DbError> {
+    fn build(&self, txn: &mut Transaction, index: &IndexDef, guarded: bool) -> Result<(), DbError> {
         build_index(
             txn,
             &self.table,
@@ -504,7 +501,13 @@ impl Alteration<'_> {
             .iter()
             .find(|index| index.constraint.is_some() && index.name == name)
             .map(|index| index.state)
-            .or_else(|| table.checks.iter().find(|c| c.name == name).map(|c| c.state))
+            .or_else(|| {
+                table
+                    .checks
+                    .iter()
+                    .find(|c| c.name == name)
+                    .map(|c| c.state)
+            })
             .or_else(|| {
                 table
                     .foreign_keys
@@ -548,18 +551,29 @@ impl Alteration<'_> {
                 Ok(())
             };
         }
-        if let Some(at) = self.table.checks.iter().position(|check| check.name == name) {
+        if let Some(at) = self
+            .table
+            .checks
+            .iter()
+            .position(|check| check.name == name)
+        {
             if checked {
                 let sql = self.table.checks[at].expr_sql.clone();
-                self.validate_check(txn, name, &sql).map_err(|error| match error {
-                    DbError::CheckViolation { .. } => DbError::Rule(Rule::EnableCheckViolation),
-                    other => other,
-                })?;
+                self.validate_check(txn, name, &sql)
+                    .map_err(|error| match error {
+                        DbError::CheckViolation { .. } => DbError::Rule(Rule::EnableCheckViolation),
+                        other => other,
+                    })?;
             }
             self.table.checks[at].state = state;
             return Ok(());
         }
-        if let Some(at) = self.table.foreign_keys.iter().position(|key| key.name == name) {
+        if let Some(at) = self
+            .table
+            .foreign_keys
+            .iter()
+            .position(|key| key.name == name)
+        {
             if checked {
                 let rows = row_values(stored_rows(txn, &self.table)?);
                 let key = self.table.foreign_keys[at].clone();
@@ -713,7 +727,11 @@ impl Alteration<'_> {
             return Ok(());
         };
         let index = self.table.indexes[at].clone();
-        let key: Vec<usize> = index.columns.iter().map(|column| column.column_idx).collect();
+        let key: Vec<usize> = index
+            .columns
+            .iter()
+            .map(|column| column.column_idx)
+            .collect();
         self.release_references(txn, cascade, |foreign| {
             (foreign.parent_columns == key).then(|| (ReferencedTarget::Key, name.to_string()))
         })?;
@@ -996,7 +1014,12 @@ impl Alteration<'_> {
             .collect::<Result<HashSet<_>, _>>()?;
         self.refuse_dropping_all(&slots)?;
         self.refuse_generated_readers(&slots)?;
-        if self.table.primary_key.iter().any(|slot| slots.contains(slot)) {
+        if self
+            .table
+            .primary_key
+            .iter()
+            .any(|slot| slots.contains(slot))
+        {
             return Err(DbError::Rule(Rule::UnusedPrimaryKeyColumn));
         }
         if self
@@ -1167,7 +1190,7 @@ impl Alteration<'_> {
             self.write_rows(txn, rows)?;
         } else if changed {
             for (partition, key, values) in rows {
-                rewrite_visible_payload(txn, partition, key, &values)?;
+                rewrite_visible_payload(txn, &self.table, partition, key, &values)?;
             }
         }
         Ok(())
@@ -1221,8 +1244,7 @@ impl Alteration<'_> {
             return Ok(());
         }
         let schema = self.table.schema.clone();
-        if catalog.table(&schema, &to.name).is_some() || catalog.view(&schema, &to.name).is_some()
-        {
+        if catalog.table(&schema, &to.name).is_some() || catalog.view(&schema, &to.name).is_some() {
             return Err(DbError::TableAlreadyExists(format!(
                 "object {schema}.{} already exists",
                 to.name

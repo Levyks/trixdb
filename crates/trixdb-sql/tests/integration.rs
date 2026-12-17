@@ -110,6 +110,8 @@ mod independent;
 mod input_cells;
 #[path = "suites/leading_comments.rs"]
 mod leading_comments;
+#[path = "suites/lock_table.rs"]
+mod lock_table;
 #[path = "suites/mysql_audit.rs"]
 mod mysql_audit;
 #[path = "suites/oracle_ddl_ext.rs"]
@@ -170,6 +172,8 @@ mod release_p0;
 mod retention;
 #[path = "suites/scalar_subquery.rs"]
 mod scalar_subquery;
+#[path = "suites/scan_forms.rs"]
+mod scan_forms;
 #[path = "suites/sequence_pseudocolumns.rs"]
 mod sequence_pseudocolumns;
 #[path = "suites/setops.rs"]
@@ -198,5 +202,3 @@ mod txn_state_machine;
 mod unique_build;
 #[path = "suites/unique_nulls.rs"]
 mod unique_nulls;
-#[path = "suites/z_ablation.rs"]
-mod z_ablation;

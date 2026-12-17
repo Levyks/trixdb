@@ -6,7 +6,7 @@
 //! concrete session type so the facade tests and the server-crate tests
 //! (which include this file with `#[path]`) share one copy:
 //!
-//! ```ignore
+//! ```text
 //! let mut owner = db.session()?;
 //! accounts::provision_developer(&mut |sql| { owner.execute(sql, &[]).unwrap(); });
 //! ```
@@ -81,6 +81,3 @@ pub mod matrix {
         exec(&format!("CREATE ROLE {ROLE}"));
     }
 }
-
-
-

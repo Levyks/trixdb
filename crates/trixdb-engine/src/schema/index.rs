@@ -125,7 +125,13 @@ pub(super) fn create_index(
 }
 
 pub(super) fn next_index_id(table: &TableDef) -> u32 {
-    table.indexes.iter().map(|index| index.id).max().unwrap_or(0) + 1
+    table
+        .indexes
+        .iter()
+        .map(|index| index.id)
+        .max()
+        .unwrap_or(0)
+        + 1
 }
 
 /// Write the entries of `index` for every stored row of `table`, claiming a
@@ -286,7 +292,7 @@ pub(super) fn fill_generated(
         let computed = coerce_column(bound.eval(&row)?, &table.columns[slot])?;
         let mut values = row.values;
         values[slot] = computed;
-        rewrite_visible_payload(txn, partition, key, &values)?;
+        rewrite_visible_payload(txn, table, partition, key, &values)?;
     }
     Ok(())
 }

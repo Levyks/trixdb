@@ -1,13 +1,13 @@
-//! Scan cost ablation probe (P3.2): measures each layer of the scan stack
-//! over the SAME 100k-row table in the memory backend, pinning exactly where
-//! per-row cost enters. Run with:
-//!   cargo test -p trixdb-sql --release --test z_ablation -- --nocapture --test-threads=1
+//! Cost of each layer of the scan stack over one 100k-row table in memory,
+//! showing where per-row cost enters. `tests/suites/scan_forms.rs` checks that
+//! the layers agree; this only times them:
+//!   cargo run --release -p trixdb-sql --example scan_ablation
 
-#[allow(unused_imports)]
 use std::time::Instant;
 use trixdb_core::{DataType, Row, Value};
 use trixdb_executor::LazyScan;
 use trixdb_ir::access::AccessPath;
+use trixdb_sql::EngineExt as _;
 use trixdb_sql::catalog::{Catalog, ColumnDef, TableDef};
 use trixdb_sql::config::CreationContextExt as _;
 use trixdb_sql::rowstore::write_row_and_indexes;
@@ -57,12 +57,7 @@ macro_rules! time_min {
     }};
 }
 
-// Measurement harness, not a correctness gate: ignored in workspace runs.
-// Run explicitly with:
-//   cargo test -p trixdb-sql --release --test z_ablation -- --nocapture --test-threads=1 -- --ignored
-#[ignore]
-#[test]
-fn scan_ablation() {
+fn main() {
     let storage = Storage::in_memory().unwrap();
     let catalog = Catalog::default();
     let big = table(
@@ -284,7 +279,7 @@ fn scan_ablation() {
     println!("G scan_each + Row clone per row: {} ns/row", per_row(best));
 
     // Layer H: full SQL COUNT(*) through an engine session on the SAME table
-    // shape (fresh engine, same row sizes) Ã¢â‚¬â€ the end-to-end reference.
+    // shape (fresh engine, same row sizes) - the end-to-end reference.
     let engine = trixdb_sql::Engine::new(Storage::in_memory().unwrap()).unwrap();
     let mut session = engine.session(trixdb_sql::SessionConfig::oracle());
     session
@@ -316,7 +311,7 @@ fn scan_ablation() {
     });
     println!("H SQL COUNT(*) end-to-end: {} ns/row", per_row(best));
 
-    // Layer K: filtered COUNT Ã¢â‚¬â€ exercises the FilterExec drain pass-through
+    // Layer K: filtered COUNT - exercises the FilterExec drain pass-through
     // when the residual predicate wraps the scan.
     let best = time_min!({
         let outcome = session
@@ -326,7 +321,7 @@ fn scan_ablation() {
     });
     println!("K SQL COUNT(*) WHERE amount>0: {} ns/row", per_row(best));
 
-    // Layer L: filtered SUM Ã¢â‚¬â€ filter + typed aggregate over the drain chain.
+    // Layer L: filtered SUM - filter + typed aggregate over the drain chain.
     let best = time_min!({
         let outcome = session
             .execute("SELECT SUM(amount) FROM big2 WHERE amount > 0", &[])
@@ -345,7 +340,7 @@ fn scan_ablation() {
     println!("I SQL SUM(amount) end-to-end: {} ns/row", per_row(best));
 
     // Layer J: the scan-only machinery with FULL width decode of all three
-    // columns Ã¢â‚¬â€ how much of H/I is decode width?
+    // columns - how much of H/I is decode width?
     let best = time_min!({
         let txn = storage.begin().unwrap();
         let mut scan = LazyScan::new(
@@ -370,6 +365,3 @@ fn scan_ablation() {
     });
     println!("J scan_each full-width decode: {} ns/row", per_row(best));
 }
-
-
-use trixdb_sql::EngineExt as _;

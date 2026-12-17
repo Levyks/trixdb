@@ -30,3 +30,7 @@ join-profile = []
 
 [dev-dependencies]
 tempfile = "3"
+
+[[example]]
+name = "storage_layouts"
+required-features = ["redb"]

@@ -1,10 +1,8 @@
 //! INSERT, UPDATE, and DELETE execution.
 
-use trixdb_core::{ColumnMeta, DbError, NotNullColumn, Row, Value};
 use trixdb_compiler_port::frame::Frame;
-use trixdb_compiler_port::{
-    BindConfig, BindInputs, ColumnDefault, Compiler, DefinitionNotes,
-};
+use trixdb_compiler_port::{BindConfig, BindInputs, ColumnDefault, Compiler, DefinitionNotes};
+use trixdb_core::{ColumnMeta, DbError, NotNullColumn, Row, Value};
 use trixdb_storage::FrozenReadView;
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
@@ -17,13 +15,13 @@ use crate::write_program::{
     CompiledInsert, CompiledInsertAll, CompiledMerge, CompiledWrite, InsertAllBody, InsertAllPlan,
     InsertAllTarget, Lowering, MergeBody, MergeClause, fill_cells,
 };
+pub use trixdb_compiler_port::dml::*;
 use trixdb_compiler_port::{TriggerEvent, TriggerTiming};
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
 use trixdb_executor::{
     publish_visible_row as write_row_and_indexes_visible,
     remove_visible_row as delete_row_and_indexes,
 };
-pub use trixdb_compiler_port::dml::*;
 use trixdb_ir::access::AccessPath;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_rowstore::values::{coerce_column, localize};
@@ -296,7 +294,7 @@ fn update_row_effects(
     constraints.row_written(new_values)?;
     constraints.row_replaced(old_values);
     if in_place {
-        trixdb_executor::rewrite_visible_payload(txn, partition, key.to_vec(), new_values)?;
+        trixdb_executor::rewrite_visible_payload(txn, table, partition, key.to_vec(), new_values)?;
         return Ok(());
     }
     if let Some(deferred) = deferred {
@@ -379,7 +377,9 @@ impl CompiledTarget {
             constraints: std::sync::Arc::new(crate::constraints::TableConstraints::bind(
                 catalog, &table, output, compiler,
             )?),
-            virtuals: std::sync::Arc::new(VirtualColumns::compile(catalog, &table, output, compiler)?),
+            virtuals: std::sync::Arc::new(VirtualColumns::compile(
+                catalog, &table, output, compiler,
+            )?),
             dependencies: std::sync::Arc::new(update_dependency_columns(&table)),
             table,
         })
@@ -924,9 +924,7 @@ fn admits(
     row: &Row,
 ) -> Result<bool, DbError> {
     match condition {
-        Some(condition) => {
-            Ok(evaluate(txn, subq_eval, condition, row)?.truthy() == Some(true))
-        }
+        Some(condition) => Ok(evaluate(txn, subq_eval, condition, row)?.truthy() == Some(true)),
         None => Ok(true),
     }
 }
@@ -1410,8 +1408,7 @@ pub fn update_tracked(
     let catalog = env.catalog;
     let binds = inputs.values;
     let returned = env.collector(source.returning_requested())?;
-    let program =
-        CompiledWrite::update(env.compiled, &env.lowering(config, inputs), source)?;
+    let program = CompiledWrite::update(env.compiled, &env.lowering(config, inputs), source)?;
     let frame = Frame::new(binds, config, Some(env.slots));
     let exprs = program.instantiate(&frame)?;
     let WriteExprs {
@@ -1597,8 +1594,7 @@ pub fn delete_tracked(
     let cancel = &env.cancel;
     let binds = inputs.values;
     let returned = env.collector(source.returning_requested())?;
-    let program =
-        CompiledWrite::delete(env.compiled, &env.lowering(config, inputs), source)?;
+    let program = CompiledWrite::delete(env.compiled, &env.lowering(config, inputs), source)?;
     let frame = Frame::new(binds, config, Some(env.slots));
     let exprs = program.instantiate(&frame)?;
     let WriteExprs {
@@ -1925,7 +1921,11 @@ fn compile_insert_program_for_columns(
             Some((index, sequence))
         });
     Ok(InsertProgram {
-        identity_columns: table.columns.iter().map(|column| identity(column).is_some()).collect(),
+        identity_columns: table
+            .columns
+            .iter()
+            .map(|column| identity(column).is_some())
+            .collect(),
         auto,
         offset_minutes: lowering.config.time_zone_minutes(),
         table,

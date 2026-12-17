@@ -178,9 +178,14 @@ impl StatementEnv<'_> {
         effect: &mut Effect,
     ) -> Result<Output, DbError> {
         match &program.command {
-            Command::Query(query) => {
-                self.query(txn, query.as_ref(), &program.validity, layout, binds, sequences)
-            }
+            Command::Query(query) => self.query(
+                txn,
+                query.as_ref(),
+                &program.validity,
+                layout,
+                binds,
+                sequences,
+            ),
             Command::Mutation(mutation) => self.mutate(
                 txn,
                 mutation,
@@ -259,8 +264,7 @@ impl StatementEnv<'_> {
     ) -> Result<Output, DbError> {
         let Some(wait_secs) = program.row_locks() else {
             let frozen = Arc::new(FrozenReadView::capture(txn));
-            let output =
-                program.open(&self.query_context(txn, &frozen, layout, binds, None))?;
+            let output = program.open(&self.query_context(txn, &frozen, layout, binds, None))?;
             return self.finish_query(output, sequences);
         };
         // A row lock also announces a writer, so `LOCK TABLE` excludes it.
@@ -369,12 +373,7 @@ impl StatementEnv<'_> {
             });
         }
         // Taken, so that the statements triggers run do not add to it.
-        let returned = self
-            .nested
-            .borrow_mut()
-            .returning
-            .take()
-            .map(RefCell::new);
+        let returned = self.nested.borrow_mut().returning.take().map(RefCell::new);
         let returning_schema = RefCell::new(Vec::new());
         let services = WriteServices(Arc::clone(&self.rights));
         let engine = &self.engine.inner;
@@ -413,8 +412,14 @@ impl StatementEnv<'_> {
                 dml::merge_tracked(txn, &env, self.config, inputs, source.as_ref(), sequences)?
             }
             Mutation::InsertAll(source) => {
-                let (churn, affected) =
-                    dml::insert_all_tracked(txn, &env, self.config, inputs, source.as_ref(), sequences)?;
+                let (churn, affected) = dml::insert_all_tracked(
+                    txn,
+                    &env,
+                    self.config,
+                    inputs,
+                    source.as_ref(),
+                    sequences,
+                )?;
                 effect.churn = churn;
                 return Ok(Output::Write {
                     affected,
@@ -719,22 +724,21 @@ impl Session {
             &authorized.rights,
             &self.core.instrumentation,
         );
-        if inherited.is_none()
-            && authorized.rights.rights.is_restricted() {
-                let resolved;
-                let plan = match &known {
-                    Some(program) => &program.access,
-                    None => {
-                        resolved = source.access(&input)?;
-                        &resolved
-                    }
-                };
-                authorized.rights.rights.check_plan(
-                    &authorized.rights.security,
-                    engine.inner.compiler.as_ref(),
-                    plan,
-                )?;
-            }
+        if inherited.is_none() && authorized.rights.rights.is_restricted() {
+            let resolved;
+            let plan = match &known {
+                Some(program) => &program.access,
+                None => {
+                    resolved = source.access(&input)?;
+                    &resolved
+                }
+            };
+            authorized.rights.rights.check_plan(
+                &authorized.rights.security,
+                engine.inner.compiler.as_ref(),
+                plan,
+            )?;
+        }
         let program = match known {
             Some(program) => program,
             None => {
@@ -776,9 +780,11 @@ impl Session {
                 StatementAction::Compiled(source) => source.access(&input)?,
                 _ => program.access.clone(),
             };
-            rights
-                .rights
-                .check_plan(&rights.security, self.engine.inner.compiler.as_ref(), &plan)?;
+            rights.rights.check_plan(
+                &rights.security,
+                self.engine.inner.compiler.as_ref(),
+                &plan,
+            )?;
         }
         self.observe(crate::admission::AdmissionEvent::Authorized);
         Ok(Authorized {
@@ -1054,6 +1060,7 @@ impl Session {
         let instr = self.statement_instrumentation();
         let mut effect = Effect::default();
         let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
+        txn.set_cancel(cancel.clone());
         let frame = txn.push_statement_frame();
         self.txn_manager.pending_statement_frame = Some(frame);
         let env = StatementEnv {
@@ -1212,7 +1219,10 @@ impl Session {
         if let Output::Stream { cancel: guard, .. } = output
             && let Some(flag) = cancel.flag_arc()
         {
-            *guard = Some(CursorCancelGuard::new(self.core.cancel_handle.clone(), flag));
+            *guard = Some(CursorCancelGuard::new(
+                self.core.cancel_handle.clone(),
+                flag,
+            ));
             slot_guard.disarm();
         }
     }

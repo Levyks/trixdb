@@ -12,6 +12,7 @@ type KvVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), DbError> + 'a;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use trixdb_core::cancel::Cancel;
 use trixdb_core::stage::{self, Counter, Stage};
 use trixdb_core::{DbError, PartitionId};
 
@@ -251,6 +252,32 @@ pub struct TxnContext {
     pub savepoints: Vec<Savepoint>,
     /// Lock acquisitions/upgrades recorded for savepoint & statement undo.
     pub(crate) lock_log: Vec<(ConflictKey, Option<LockMode>)>,
+    /// The relation locks this transaction holds, so that a write to a table
+    /// it has announced already does not visit the shared lock table.
+    relations: Vec<(u32, LockMode)>,
+}
+
+/// How long a writer waits for an explicit table lock to go away.
+pub const WRITE_INTENT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How often a lock wait looks at its statement's cancellation.
+#[cfg(not(target_arch = "wasm32"))]
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The lock-table key of a relation. No row or metadata key starts like it.
+const RELATION_LOCK: [u8; 2] = [0xFE, b'L'];
+
+fn relation_lock_key(id: u32) -> ConflictKey {
+    let mut key = RELATION_LOCK.to_vec();
+    key.extend_from_slice(&id.to_be_bytes());
+    (0, key)
+}
+
+fn locked_relation((partition, key): &ConflictKey) -> Option<u32> {
+    let id = key.strip_prefix(&RELATION_LOCK)?;
+    (*partition == 0)
+        .then(|| id.try_into().ok().map(u32::from_be_bytes))
+        .flatten()
 }
 
 /// Shared leaf lock manager for row locks, upgrade tracking, and wait-for
@@ -282,7 +309,8 @@ impl LockTableState {
                     return None;
                 }
                 match (mode, held_mode) {
-                    (LockMode::Shared, LockMode::Shared) | (LockMode::WriteIntent, LockMode::WriteIntent) => None,
+                    (LockMode::Shared, LockMode::Shared)
+                    | (LockMode::WriteIntent, LockMode::WriteIntent) => None,
                     _ => Some(holder),
                 }
             })
@@ -316,6 +344,7 @@ impl LockTable {
         key: ConflictKey,
         mode: LockMode,
         wait: LockWait,
+        cancel: &Cancel,
     ) -> Result<(bool, Option<Option<LockMode>>), DbError> {
         if key.0 == SIGNAL_PUBLISH || key.0 == SIGNAL_CHECK {
             return Ok((true, None));
@@ -332,15 +361,17 @@ impl LockTable {
                 .keys
                 .get(&key)
                 .and_then(|holders| holders.get(&txn_id).copied());
-            if current_mode == Some(LockMode::Exclusive)
-                || current_mode == Some(mode)
-            {
+            if current_mode == Some(LockMode::Exclusive) || current_mode == Some(mode) {
                 guard.waiting_for.remove(&txn_id);
                 return Ok((true, None));
             }
             // Owning both a shared table lock and write intent excludes both
             // other readers of the table lock and other writers.
-            let mode = if current_mode.is_some() { LockMode::Exclusive } else { mode };
+            let mode = if current_mode.is_some() {
+                LockMode::Exclusive
+            } else {
+                mode
+            };
             let blockers = guard.blockers(&key, txn_id, mode);
             if blockers.is_empty() {
                 guard.waiting_for.remove(&txn_id);
@@ -385,13 +416,18 @@ impl LockTable {
                         guard.waiting_for.insert(txn_id, blockers);
                         let (next_guard, timeout_res) = self
                             .cvar
-                            .wait_timeout(guard, remaining)
+                            .wait_timeout(guard, remaining.min(CANCEL_POLL))
                             .unwrap_or_else(|e| e.into_inner());
                         guard = next_guard;
-                        if timeout_res.timed_out() && !guard.blockers(&key, txn_id, mode).is_empty()
+                        // A lock that is free now is taken even if the
+                        // statement was cancelled meanwhile; the statement
+                        // notices at its next poll.
+                        if timeout_res.timed_out()
+                            && !guard.blockers(&key, txn_id, mode).is_empty()
+                            && let Err(cancelled) = cancel.check()
                         {
                             guard.waiting_for.remove(&txn_id);
-                            return Err(DbError::LockWaitTimeout);
+                            return Err(cancelled);
                         }
                     }
                 }
@@ -1412,6 +1448,7 @@ impl Storage {
                     conflict_keys: Vec::new(),
                     savepoints: Vec::new(),
                     lock_log: Vec::new(),
+                    relations: Vec::new(),
                 },
                 submit: match &self.inner.strategy {
                     CommitStrategy::Group { commit_tx, .. } => {
@@ -1423,6 +1460,7 @@ impl Storage {
                 lock_table: self.inner.locks.clone(),
                 finished: false,
                 suppress_statement_undo: false,
+                cancel: Cancel::never(),
             },
             captured,
         ))
@@ -1549,6 +1587,7 @@ pub struct TxnLockHandle {
     txn_id: TxnId,
     lock_table: SharedLockTable,
     acquired: Arc<Mutex<LockUndoLog>>,
+    cancel: Cancel,
 }
 
 impl TxnLockHandle {
@@ -1562,9 +1601,9 @@ impl TxnLockHandle {
         mode: LockMode,
         wait: LockWait,
     ) -> Result<bool, DbError> {
-        let (acquired, prev) = self
-            .lock_table
-            .acquire(self.txn_id, key.clone(), mode, wait)?;
+        let (acquired, prev) =
+            self.lock_table
+                .acquire(self.txn_id, key.clone(), mode, wait, &self.cancel)?;
         if let Some(prev_mode) = prev {
             self.acquired
                 .lock()
@@ -1592,6 +1631,8 @@ pub struct Transaction {
     lock_table: SharedLockTable,
     finished: bool,
     suppress_statement_undo: bool,
+    /// Ends a lock wait of the statement running in this transaction.
+    cancel: Cancel,
 }
 
 impl Transaction {
@@ -1616,6 +1657,7 @@ impl Transaction {
             txn_id: self.txn_id,
             lock_table: self.lock_table.clone(),
             acquired: Arc::new(Mutex::new(Vec::new())),
+            cancel: self.cancel.clone(),
         }
     }
 
@@ -1696,28 +1738,80 @@ impl Transaction {
         mode: LockMode,
         wait: LockWait,
     ) -> Result<bool, DbError> {
-        let (acquired, prev) = self
-            .lock_table
-            .acquire(self.txn_id, key.clone(), mode, wait)?;
+        let (acquired, prev) =
+            self.lock_table
+                .acquire(self.txn_id, key.clone(), mode, wait, &self.cancel)?;
         if let Some(prev_mode) = prev {
             self.ctx.lock_log.push((key, prev_mode));
         }
         Ok(acquired)
     }
 
-    pub fn lock_relation(&mut self, id: u32, mode: LockMode, wait: LockWait) -> Result<bool, DbError> {
-        let mut key = vec![0xFE, b'L'];
-        key.extend_from_slice(&id.to_be_bytes());
-        self.lock_key((0, key), mode, wait)
+    /// Lock a whole relation. Writers of its rows hold
+    /// [`LockMode::WriteIntent`], so an explicit table lock excludes them
+    /// whether or not the table has rows.
+    pub fn lock_relation(
+        &mut self,
+        id: u32,
+        mode: LockMode,
+        wait: LockWait,
+    ) -> Result<bool, DbError> {
+        if self.ctx.relations.iter().any(|(held, held_mode)| {
+            *held == id && (*held_mode == mode || *held_mode == LockMode::Exclusive)
+        }) {
+            return Ok(true);
+        }
+        let key = relation_lock_key(id);
+        let (acquired, prev) =
+            self.lock_table
+                .acquire(self.txn_id, key.clone(), mode, wait, &self.cancel)?;
+        if let Some(prev) = prev {
+            // Holding a second kind of lock is held as an exclusive one.
+            let held = if prev.is_some() {
+                LockMode::Exclusive
+            } else {
+                mode
+            };
+            self.ctx.lock_log.push((key, prev));
+            self.note_relation(id, Some(held));
+        }
+        Ok(acquired)
+    }
+
+    /// Announce a write to rows of `table`.
+    pub fn intend_write(&mut self, table: u32) -> Result<(), DbError> {
+        self.lock_relation(
+            table,
+            LockMode::WriteIntent,
+            LockWait::Wait(WRITE_INTENT_WAIT),
+        )
+        .map(|_| ())
+    }
+
+    /// The cancellation of the statement about to run, which also ends its
+    /// lock waits.
+    pub fn set_cancel(&mut self, cancel: Cancel) {
+        self.cancel = cancel;
+    }
+
+    fn note_relation(&mut self, id: u32, mode: Option<LockMode>) {
+        self.ctx.relations.retain(|(held, _)| *held != id);
+        if let Some(mode) = mode {
+            self.ctx.relations.push((id, mode));
+        }
     }
 
     fn restore_locks_to(&mut self, len: usize) {
         while self.ctx.lock_log.len() > len {
             if let Some((key, prev)) = self.ctx.lock_log.pop() {
                 self.lock_table.restore(self.txn_id, &key, prev);
+                if let Some(id) = locked_relation(&key) {
+                    self.note_relation(id, prev);
+                }
             }
         }
     }
+
     /// Immutable access to the underlying transaction context for executors
     /// that need write-buffer/savepoint metadata.
     pub fn context(&self) -> &TxnContext {

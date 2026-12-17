@@ -11,12 +11,12 @@ mod table;
 use std::sync::Arc;
 
 use trixdb_catalog::{CatalogState, CreationContext, TableDef, scan_partitions};
-use trixdb_compiler_port::schema::SchemaCommand;
+use trixdb_compiler_port::schema::{DropKind, SchemaCommand};
 use trixdb_compiler_port::{Compiler, DefinitionExpr, DefinitionRole};
 use trixdb_core::cancel::Cancel;
 use trixdb_core::{DbError, PartitionMeta, Value};
 use trixdb_ir::expr::BoundExpr;
-use trixdb_storage::{Storage, Transaction, key_codec};
+use trixdb_storage::{LockMode, LockWait, Storage, Transaction, key_codec};
 
 use crate::config::{CreationContextExt as _, LanguageState};
 
@@ -59,6 +59,7 @@ pub fn execute(
     command: &SchemaCommand,
 ) -> Result<SchemaReceipt, DbError> {
     let catalog = env.catalog.as_ref();
+    claim_tables(txn, &changed_tables(catalog, command))?;
     match command {
         SchemaCommand::AlreadyExists => {}
         SchemaCommand::CreateTable(create) => {
@@ -123,6 +124,49 @@ pub fn execute(
     Ok(SchemaReceipt::default())
 }
 
+/// The existing tables a command changes or removes.
+fn changed_tables(catalog: &CatalogState, command: &SchemaCommand) -> Vec<u32> {
+    let id = |schema: &str, name: &str| catalog.table(schema, name).map(|table| table.id);
+    match command {
+        SchemaCommand::CreateIndex(create) => {
+            Vec::from_iter(id(&create.table.schema, &create.table.name))
+        }
+        SchemaCommand::AlterTable(alter) => {
+            Vec::from_iter(id(&alter.table.schema, &alter.table.name))
+        }
+        SchemaCommand::DropPartitions { table, .. } => {
+            Vec::from_iter(id(&table.schema, &table.name))
+        }
+        SchemaCommand::Truncate(truncate) => Vec::from_iter(id(&truncate.schema, &truncate.name)),
+        SchemaCommand::RenameTables(renames) => renames
+            .iter()
+            .filter_map(|rename| id(&rename.old_schema, &rename.old_name))
+            .collect(),
+        SchemaCommand::DropObjects(drop) => drop
+            .targets
+            .iter()
+            .filter_map(|target| match drop.kind {
+                DropKind::Table | DropKind::MaterializedView => id(&target.schema, &target.name),
+                DropKind::Index => catalog
+                    .find_index(&target.schema, &target.name)
+                    .map(|(table, _)| table.id),
+                DropKind::View | DropKind::Sequence => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Refuse to change a table another transaction locked with `LOCK TABLE`.
+/// Nothing waits: the command holds exclusive schema admission, which the
+/// owner of the lock needs to finish.
+fn claim_tables(txn: &mut Transaction, tables: &[u32]) -> Result<(), DbError> {
+    for table in tables {
+        txn.lock_relation(*table, LockMode::WriteIntent, LockWait::NoWait)?;
+    }
+    Ok(())
+}
+
 impl SchemaEnv<'_> {
     fn creation(&self) -> CreationContext {
         CreationContext::capture(self.config)
@@ -179,7 +223,9 @@ fn rowid_slot(table: &mut TableDef) -> usize {
     if let Some(slot) = table.columns.iter().position(is_rowid) {
         return slot;
     }
-    table.columns.push(trixdb_catalog::ColumnDef::hidden_rowid());
+    table
+        .columns
+        .push(trixdb_catalog::ColumnDef::hidden_rowid());
     table.columns.len() - 1
 }
 
