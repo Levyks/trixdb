@@ -516,6 +516,13 @@ impl Plan<'_> {
                     self.own_or(&table.name, "DROP ANY TABLE")?;
                 }
             }
+            Statement::LockTables { .. } => {
+                self.require(AccessRequirement::Owner {
+                    schema: self.config.schema().to_string(),
+                    any: "LOCK ANY TABLE",
+                });
+            }
+            Statement::UnlockTables => {}
             Statement::Analyze(analyze) => match &analyze.table_name {
                 // Same rule and same refusal as DBMS_STATS.GATHER_TABLE_STATS.
                 Some(name) => {

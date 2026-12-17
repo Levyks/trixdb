@@ -624,6 +624,21 @@ impl Executor for ConcatExec {
     }
 }
 
+/// Gap/next-key interval a locking read takes on encoded row keys.
+#[derive(Debug, Clone)]
+pub enum LockRangeSpec {
+    /// Exact primary-key probe: lock the gap around the key when no row exists.
+    Point {
+        key: Vec<u8>,
+    },
+    /// Half-open encoded row-key interval `[start, end)` visited by a range
+    /// scan; the interval covers the gaps between the bounds.
+    Interval {
+        start: Vec<u8>,
+        end: Vec<u8>,
+    },
+}
+
 /// The rows of one base table a locking read holds, found again in the rows
 /// the query makes of them.
 pub struct LockTarget {
@@ -634,6 +649,8 @@ pub struct LockTarget {
     pub primary_key: Vec<usize>,
     pub mode: trixdb_storage::LockMode,
     pub wait: trixdb_storage::LockWait,
+    /// Gap/next-key intervals of the driving key scan, when applicable.
+    pub ranges: Vec<LockRangeSpec>,
 }
 
 /// Locks the table rows every input row was made from before passing it on.
@@ -642,6 +659,7 @@ pub struct LockRowsExec {
     targets: Vec<LockTarget>,
     frozen: std::sync::Arc<trixdb_storage::FrozenReadView>,
     runtime: crate::ForUpdateRuntime,
+    ranges_acquired: bool,
 }
 
 impl LockRowsExec {
@@ -656,7 +674,81 @@ impl LockRowsExec {
             targets,
             frozen,
             runtime,
+            ranges_acquired: false,
         }
+    }
+
+    /// Take the driving scan's gap/next-key interval locks before rows are
+    /// visited, so a missing-key equality probe still locks its gap.
+    fn acquire_ranges(&self) -> Result<(), DbError> {
+        if !self.runtime.range_locks {
+            return Ok(());
+        }
+        for target in &self.targets {
+            for range in &target.ranges {
+                match range {
+                    LockRangeSpec::Interval { start, end } => {
+                        if start >= end {
+                            continue;
+                        }
+                        for &partition in &target.partitions {
+                            self.runtime.lock_handle.lock_range(
+                                partition,
+                                start,
+                                end,
+                                target.mode,
+                                target.wait,
+                            )?;
+                        }
+                    }
+                    LockRangeSpec::Point { key } => {
+                        for &partition in &target.partitions {
+                            if self.frozen.get(partition, key)?.is_some() {
+                                continue;
+                            }
+                            let table_prefix =
+                                trixdb_storage::key_codec::row_prefix(target.table.id);
+                            let table_end =
+                                trixdb_storage::key_codec::row_prefix_end(target.table.id);
+                            let mut prev: Option<Vec<u8>> = None;
+                            let mut previous =
+                                |found: &[u8], _value: &[u8]| -> Result<trixdb_storage::Visit, DbError> {
+                                    prev = Some(found.to_vec());
+                                    Ok(trixdb_storage::Visit::Stop)
+                                };
+                            self.frozen.scan_visit_reverse(
+                                partition,
+                                &table_prefix,
+                                key,
+                                &mut previous,
+                            )?;
+                            let mut next: Option<Vec<u8>> = None;
+                            let mut following =
+                                |found: &[u8], _value: &[u8]| -> Result<trixdb_storage::Visit, DbError> {
+                                    if found == key.as_slice() {
+                                        return Ok(trixdb_storage::Visit::Continue);
+                                    }
+                                    next = Some(found.to_vec());
+                                    Ok(trixdb_storage::Visit::Stop)
+                                };
+                            self.frozen.scan_visit(partition, key, &table_end, &mut following)?;
+                            let start = prev.unwrap_or(table_prefix);
+                            let end = next.unwrap_or(table_end);
+                            if start < end {
+                                self.runtime.lock_handle.lock_range(
+                                    partition,
+                                    &start,
+                                    &end,
+                                    target.mode,
+                                    target.wait,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether the row of `target` in `row` is held now. A side an outer join
@@ -723,6 +815,10 @@ impl Executor for LockRowsExec {
     }
 
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        if !self.ranges_acquired {
+            self.ranges_acquired = true;
+            self.acquire_ranges()?;
+        }
         'rows: while self.inner.next_into(out)? {
             for target in &self.targets {
                 // SKIP LOCKED drops the row.

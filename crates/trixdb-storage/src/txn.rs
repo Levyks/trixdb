@@ -289,35 +289,128 @@ struct LockTable {
     cvar: std::sync::Condvar,
 }
 
+/// A held interval lock over encoded row keys in one partition, used for
+/// gap and next-key locking of locking reads. Intervals are half-open
+/// `[start, end)` in byte order.
+struct RangeHold {
+    partition: PartitionId,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    holders: HashMap<TxnId, LockMode>,
+}
+
 #[derive(Default)]
 struct LockTableState {
     keys: HashMap<ConflictKey, HashMap<TxnId, LockMode>>,
+    ranges: HashMap<ConflictKey, RangeHold>,
     held_by_txn: HashMap<TxnId, HashSet<ConflictKey>>,
     waiting_for: HashMap<TxnId, HashSet<TxnId>>,
+    /// Number of live explicit exclusive relation-lock holds, so plain reads
+    /// can skip the lock-table check on the hot path when none exist.
+    exclusive_relations: usize,
     /// When each signal a live transaction may ask about was last published.
     signals: HashMap<Vec<u8>, u64>,
 }
 
 type SharedLockTable = Arc<LockTable>;
 
+fn lock_modes_conflict(requested: LockMode, held: LockMode) -> bool {
+    !matches!(
+        (requested, held),
+        (LockMode::Shared, LockMode::Shared)
+            | (LockMode::WriteIntent, LockMode::WriteIntent)
+    )
+}
+
+/// The synthetic conflict-key identity of an interval lock. The `[0xFE, 'R']`
+/// prefix cannot collide with catalog, row, index or relation lock keys.
+fn range_lock_key(partition: PartitionId, start: &[u8], end: &[u8]) -> ConflictKey {
+    let mut key = Vec::with_capacity(2 + 4 + start.len() + 4 + end.len());
+    key.extend_from_slice(&[0xFE, b'R']);
+    key.extend_from_slice(&(start.len() as u32).to_be_bytes());
+    key.extend_from_slice(start);
+    key.extend_from_slice(&(end.len() as u32).to_be_bytes());
+    key.extend_from_slice(end);
+    (partition, key)
+}
+
+fn relation_control_key(key: &[u8]) -> bool {
+    key.starts_with(&RELATION_LOCK) || key.starts_with(&[0xFE, b'R'])
+}
+
+#[derive(Clone, Copy)]
+struct RangeRequest<'a> {
+    partition: PartitionId,
+    start: &'a [u8],
+    end: &'a [u8],
+}
+
 impl LockTableState {
-    fn blockers(&self, key: &ConflictKey, txn_id: TxnId, mode: LockMode) -> HashSet<TxnId> {
-        let Some(holders) = self.keys.get(key) else {
-            return HashSet::new();
-        };
-        holders
-            .iter()
-            .filter_map(|(&holder, &held_mode)| {
-                if holder == txn_id {
-                    return None;
+    fn collect_blockers(
+        out: &mut HashSet<TxnId>,
+        holders: &HashMap<TxnId, LockMode>,
+        txn_id: TxnId,
+        mode: LockMode,
+        skip_owner: Option<TxnId>,
+    ) {
+        for (&holder, &held_mode) in holders {
+            if holder == txn_id || Some(holder) == skip_owner {
+                continue;
+            }
+            if lock_modes_conflict(mode, held_mode) {
+                out.insert(holder);
+            }
+        }
+    }
+
+    fn blockers(
+        &self,
+        key: &ConflictKey,
+        range: Option<RangeRequest<'_>>,
+        txn_id: TxnId,
+        mode: LockMode,
+        skip_owner: Option<TxnId>,
+    ) -> HashSet<TxnId> {
+        let mut out = HashSet::new();
+        match range {
+            Some(range) => {
+                for held in self.ranges.values() {
+                    if held.partition == range.partition
+                        && range.start < held.end.as_slice()
+                        && held.start.as_slice() < range.end
+                    {
+                        Self::collect_blockers(
+                            &mut out, &held.holders, txn_id, mode, skip_owner,
+                        );
+                    }
                 }
-                match (mode, held_mode) {
-                    (LockMode::Shared, LockMode::Shared)
-                    | (LockMode::WriteIntent, LockMode::WriteIntent) => None,
-                    _ => Some(holder),
+                for (exact_key, holders) in &self.keys {
+                    if exact_key.0 == range.partition
+                        && !relation_control_key(&exact_key.1)
+                        && exact_key.1.as_slice() >= range.start
+                        && exact_key.1.as_slice() < range.end
+                    {
+                        Self::collect_blockers(&mut out, holders, txn_id, mode, skip_owner);
+                    }
                 }
-            })
-            .collect()
+            }
+            None => {
+                if let Some(holders) = self.keys.get(key) {
+                    Self::collect_blockers(&mut out, holders, txn_id, mode, skip_owner);
+                }
+                for held in self.ranges.values() {
+                    if held.partition == key.0
+                        && held.start.as_slice() <= key.1.as_slice()
+                        && key.1.as_slice() < held.end.as_slice()
+                    {
+                        Self::collect_blockers(
+                            &mut out, &held.holders, txn_id, mode, skip_owner,
+                        );
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn has_wait_cycle(&self, blockers: &HashSet<TxnId>, target: TxnId) -> bool {
@@ -364,6 +457,51 @@ impl LockTable {
         mode: LockMode,
         wait: LockWait,
         cancel: &Cancel,
+        skip_owner: Option<TxnId>,
+    ) -> Result<(bool, Option<Option<LockMode>>), DbError> {
+        self.acquire_impl(txn_id, key, None, mode, wait, cancel, skip_owner)
+    }
+
+    /// Acquire an interval lock over encoded row keys, returning the same
+    /// status convention as [`LockTable::acquire`].
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_range(
+        &self,
+        txn_id: TxnId,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        mode: LockMode,
+        wait: LockWait,
+        cancel: &Cancel,
+        skip_owner: Option<TxnId>,
+    ) -> Result<(bool, Option<Option<LockMode>>), DbError> {
+        let key = range_lock_key(partition, start, end);
+        self.acquire_impl(
+            txn_id,
+            key,
+            Some(RangeRequest {
+                partition,
+                start,
+                end,
+            }),
+            mode,
+            wait,
+            cancel,
+            skip_owner,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_impl(
+        &self,
+        txn_id: TxnId,
+        key: ConflictKey,
+        range: Option<RangeRequest<'_>>,
+        mode: LockMode,
+        wait: LockWait,
+        cancel: &Cancel,
+        skip_owner: Option<TxnId>,
     ) -> Result<(bool, Option<Option<LockMode>>), DbError> {
         if key.0 == SIGNAL_PUBLISH {
             return Ok((true, None));
@@ -376,10 +514,16 @@ impl LockTable {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg_attr(target_arch = "wasm32", allow(clippy::never_loop))]
         loop {
-            let current_mode = guard
-                .keys
-                .get(&key)
-                .and_then(|holders| holders.get(&txn_id).copied());
+            let current_mode = match range {
+                Some(_) => guard
+                    .ranges
+                    .get(&key)
+                    .and_then(|held| held.holders.get(&txn_id).copied()),
+                None => guard
+                    .keys
+                    .get(&key)
+                    .and_then(|holders| holders.get(&txn_id).copied()),
+            };
             if current_mode == Some(LockMode::Exclusive) || current_mode == Some(mode) {
                 guard.waiting_for.remove(&txn_id);
                 return Ok((true, None));
@@ -391,14 +535,35 @@ impl LockTable {
             } else {
                 mode
             };
-            let blockers = guard.blockers(&key, txn_id, mode);
+            let blockers = guard.blockers(&key, range, txn_id, mode, skip_owner);
             if blockers.is_empty() {
                 guard.waiting_for.remove(&txn_id);
-                guard
-                    .keys
-                    .entry(key.clone())
-                    .or_default()
-                    .insert(txn_id, mode);
+                match range {
+                    Some(range) => {
+                        let held = guard.ranges.entry(key.clone()).or_insert_with(|| {
+                            RangeHold {
+                                partition: range.partition,
+                                start: range.start.to_vec(),
+                                end: range.end.to_vec(),
+                                holders: HashMap::new(),
+                            }
+                        });
+                        held.holders.insert(txn_id, mode);
+                    }
+                    None => {
+                        if locked_relation(&key).is_some()
+                            && mode == LockMode::Exclusive
+                            && current_mode != Some(LockMode::Exclusive)
+                        {
+                            guard.exclusive_relations += 1;
+                        }
+                        guard
+                            .keys
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(txn_id, mode);
+                    }
+                }
                 guard.held_by_txn.entry(txn_id).or_default().insert(key);
                 return Ok((true, Some(current_mode)));
             }
@@ -442,7 +607,9 @@ impl LockTable {
                         // statement was cancelled meanwhile; the statement
                         // notices at its next poll.
                         if timeout_res.timed_out()
-                            && !guard.blockers(&key, txn_id, mode).is_empty()
+                            && !guard
+                                .blockers(&key, range, txn_id, mode, skip_owner)
+                                .is_empty()
                             && let Err(cancelled) = cancel.check()
                         {
                             guard.waiting_for.remove(&txn_id);
@@ -468,6 +635,14 @@ impl LockTable {
                 .get(key)
                 .is_some_and(|holders| holders.keys().any(|&h| h != txn_id))
             {
+                return false;
+            }
+            if guard.ranges.values().any(|held| {
+                held.partition == key.0
+                    && held.start.as_slice() <= key.1.as_slice()
+                    && key.1.as_slice() < held.end.as_slice()
+                    && held.holders.keys().any(|&h| h != txn_id)
+            }) {
                 return false;
             }
         }
@@ -496,17 +671,49 @@ impl LockTable {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match prev {
             Some(mode) => {
-                if let Some(holders) = guard.keys.get_mut(key)
-                    && holders.contains_key(&txn_id)
-                {
-                    holders.insert(txn_id, mode);
+                if let Some(held) = guard.ranges.get_mut(key) {
+                    if held.holders.contains_key(&txn_id) {
+                        held.holders.insert(txn_id, mode);
+                    }
+                } else {
+                    let mut downgraded = false;
+                    if let Some(holders) = guard.keys.get_mut(key)
+                        && holders.contains_key(&txn_id)
+                    {
+                        let was_exclusive = holders.get(&txn_id) == Some(&LockMode::Exclusive);
+                        downgraded = was_exclusive
+                            && mode != LockMode::Exclusive
+                            && locked_relation(key).is_some();
+                        holders.insert(txn_id, mode);
+                    }
+                    if downgraded {
+                        guard.exclusive_relations = guard.exclusive_relations.saturating_sub(1);
+                    }
                 }
             }
             None => {
-                if let Some(holders) = guard.keys.get_mut(key) {
-                    holders.remove(&txn_id);
-                    if holders.is_empty() {
-                        guard.keys.remove(key);
+                let mut was_range = false;
+                if let Some(held) = guard.ranges.get_mut(key) {
+                    was_range = true;
+                    held.holders.remove(&txn_id);
+                    if held.holders.is_empty() {
+                        guard.ranges.remove(key);
+                    }
+                }
+                if !was_range {
+                    let was_exclusive = guard
+                        .keys
+                        .get(key)
+                        .and_then(|holders| holders.get(&txn_id))
+                        == Some(&LockMode::Exclusive);
+                    if let Some(holders) = guard.keys.get_mut(key) {
+                        holders.remove(&txn_id);
+                        if holders.is_empty() {
+                            guard.keys.remove(key);
+                        }
+                    }
+                    if was_exclusive && locked_relation(key).is_some() {
+                        guard.exclusive_relations = guard.exclusive_relations.saturating_sub(1);
                     }
                 }
                 if let Some(held) = guard.held_by_txn.get_mut(&txn_id) {
@@ -530,14 +737,93 @@ impl LockTable {
             return;
         };
         for key in held {
-            if let Some(holders) = guard.keys.get_mut(&key) {
-                holders.remove(&txn_id);
-                if holders.is_empty() {
-                    guard.keys.remove(&key);
+            if let Some(range) = guard.ranges.get_mut(&key) {
+                range.holders.remove(&txn_id);
+                if range.holders.is_empty() {
+                    guard.ranges.remove(&key);
+                }
+            } else {
+                let was_exclusive = guard
+                    .keys
+                    .get(&key)
+                    .and_then(|holders| holders.get(&txn_id))
+                    == Some(&LockMode::Exclusive);
+                if let Some(holders) = guard.keys.get_mut(&key) {
+                    holders.remove(&txn_id);
+                    if holders.is_empty() {
+                        guard.keys.remove(&key);
+                    }
+                }
+                if was_exclusive && locked_relation(&key).is_some() {
+                    guard.exclusive_relations = guard.exclusive_relations.saturating_sub(1);
                 }
             }
         }
         self.cvar.notify_all();
+    }
+
+    fn has_exclusive_relations(&self) -> bool {
+        self.state().exclusive_relations > 0
+    }
+
+    fn wait_readable(
+        &self,
+        table: u32,
+        skip_owners: &[TxnId],
+        wait: LockWait,
+        cancel: &Cancel,
+    ) -> Result<(), DbError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let deadline = match wait {
+            LockWait::Wait(duration) => Some(std::time::Instant::now() + duration),
+            _ => None,
+        };
+        let key = relation_lock_key(table);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let blocked = guard.keys.get(&key).is_some_and(|holders| {
+                holders.iter().any(|(&holder, &mode)| {
+                    mode == LockMode::Exclusive
+                        && holder != 0
+                        && !skip_owners.contains(&holder)
+                })
+            });
+            if !blocked {
+                return Ok(());
+            }
+            match wait {
+                LockWait::NoWait => {
+                    return Err(DbError::ResourceBusy(format!(
+                        "table {table} is locked by another transaction"
+                    )));
+                }
+                // A skipped reader does not need to wait for the lock.
+                LockWait::SkipLocked => return Ok(()),
+                LockWait::Wait(_) => {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        return Err(DbError::LockWaitTimeout);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let Some(remaining) = deadline
+                            .and_then(|d| d.checked_duration_since(std::time::Instant::now()))
+                        else {
+                            return Err(DbError::LockWaitTimeout);
+                        };
+                        if remaining.is_zero() {
+                            return Err(DbError::LockWaitTimeout);
+                        }
+                        let (next_guard, _) = self
+                            .cvar
+                            .wait_timeout(guard, remaining.min(CANCEL_POLL))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                        cancel.check()?;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1031,6 +1317,9 @@ struct StorageInner {
     leases: SharedLeases,
     locks: SharedLockTable,
     next_txn_id: AtomicU64,
+    /// Session-duration table-lock owners are distinct from transaction ids so
+    /// `LOCK TABLES` survives statements that commit and roll back.
+    next_session_lock_owner: AtomicU64,
 }
 
 impl Drop for StorageInner {
@@ -1228,6 +1517,7 @@ impl Storage {
                     leases,
                     locks,
                     next_txn_id: AtomicU64::new(1),
+                    next_session_lock_owner: AtomicU64::new(1 << 63),
                 }),
             })
         }
@@ -1259,6 +1549,7 @@ impl Storage {
                 leases,
                 locks,
                 next_txn_id: AtomicU64::new(1),
+                next_session_lock_owner: AtomicU64::new(1 << 63),
             }),
         }
     }
@@ -1380,6 +1671,61 @@ impl Storage {
         self.current_seq()
     }
 
+    /// Allocate a lock-table owner id for session-duration table locks.
+    pub fn new_session_lock_owner(&self) -> TxnId {
+        self.inner
+            .next_session_lock_owner
+            .fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Acquire a session-duration relation lock. These locks are held under a
+    /// session owner id, independent of any transaction that commits while
+    /// `LOCK TABLES` remains active.
+    pub fn lock_relation_owner(
+        &self,
+        owner: TxnId,
+        table: u32,
+        mode: LockMode,
+        wait: LockWait,
+        cancel: &Cancel,
+    ) -> Result<bool, DbError> {
+        self.inner
+            .locks
+            .acquire(owner, relation_lock_key(table), mode, wait, cancel, None)
+            .map(|(acquired, _)| acquired)
+    }
+
+    /// Release one relation lock held by `owner`.
+    pub fn unlock_relation_owner(&self, owner: TxnId, table: u32) {
+        self.inner
+            .locks
+            .restore(owner, &relation_lock_key(table), None);
+    }
+
+    /// Release every lock held by `owner`.
+    pub fn release_lock_owner(&self, owner: TxnId) {
+        self.inner.locks.release_all(owner);
+    }
+
+    /// Whether any explicit exclusive relation lock is currently held.
+    pub fn has_exclusive_relation_locks(&self) -> bool {
+        self.inner.locks.has_exclusive_relations()
+    }
+
+    /// Wait until no other transaction or session holds an explicit exclusive
+    /// relation lock on `table`.
+    pub fn wait_relation_readable(
+        &self,
+        table: u32,
+        skip_owners: &[TxnId],
+        wait: LockWait,
+        cancel: &Cancel,
+    ) -> Result<(), DbError> {
+        self.inner
+            .locks
+            .wait_readable(table, skip_owners, wait, cancel)
+    }
+
     pub fn begin(&self) -> Result<Transaction, DbError> {
         let (txn, ()) = self.begin_with(|| ())?;
         Ok(txn)
@@ -1484,6 +1830,7 @@ impl Storage {
                 suppress_statement_undo: false,
                 cancel: Cancel::never(),
                 lock_wait: DEFAULT_LOCK_WAIT,
+                session_lock_owner: None,
             },
             captured,
         ))
@@ -1611,6 +1958,9 @@ pub struct TxnLockHandle {
     lock_table: SharedLockTable,
     acquired: Arc<Mutex<LockUndoLog>>,
     cancel: Cancel,
+    /// Locks held by this transaction's session (`LOCK TABLES`) do not block
+    /// its own statements.
+    session_lock_owner: Option<TxnId>,
 }
 
 impl TxnLockHandle {
@@ -1624,9 +1974,43 @@ impl TxnLockHandle {
         mode: LockMode,
         wait: LockWait,
     ) -> Result<bool, DbError> {
-        let (acquired, prev) =
-            self.lock_table
-                .acquire(self.txn_id, key.clone(), mode, wait, &self.cancel)?;
+        let (acquired, prev) = self.lock_table.acquire(
+            self.txn_id,
+            key.clone(),
+            mode,
+            wait,
+            &self.cancel,
+            self.session_lock_owner,
+        )?;
+        if let Some(prev_mode) = prev {
+            self.acquired
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((key, prev_mode));
+        }
+        Ok(acquired)
+    }
+
+    /// Acquire an interval (gap/next-key) lock over encoded row keys.
+    pub fn lock_range(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        mode: LockMode,
+        wait: LockWait,
+    ) -> Result<bool, DbError> {
+        let key = range_lock_key(partition, start, end);
+        let (acquired, prev) = self.lock_table.acquire_range(
+            self.txn_id,
+            partition,
+            start,
+            end,
+            mode,
+            wait,
+            &self.cancel,
+            self.session_lock_owner,
+        )?;
         if let Some(prev_mode) = prev {
             self.acquired
                 .lock()
@@ -1657,11 +2041,17 @@ pub struct Transaction {
     /// Ends a lock wait of the statement running in this transaction.
     cancel: Cancel,
     lock_wait: std::time::Duration,
+    /// Session table-lock owner whose relation locks this transaction shares.
+    session_lock_owner: Option<TxnId>,
 }
 
 impl Transaction {
     pub fn txn_id(&self) -> TxnId {
         self.txn_id
+    }
+
+    pub fn set_session_lock_owner(&mut self, owner: Option<TxnId>) {
+        self.session_lock_owner = owner;
     }
 
     /// Suppress recording per-key undo entries in statement savepoints for
@@ -1682,6 +2072,7 @@ impl Transaction {
             lock_table: self.lock_table.clone(),
             acquired: Arc::new(Mutex::new(Vec::new())),
             cancel: self.cancel.clone(),
+            session_lock_owner: self.session_lock_owner,
         }
     }
 
@@ -1781,9 +2172,14 @@ impl Transaction {
         mode: LockMode,
         wait: LockWait,
     ) -> Result<bool, DbError> {
-        let (acquired, prev) =
-            self.lock_table
-                .acquire(self.txn_id, key.clone(), mode, wait, &self.cancel)?;
+        let (acquired, prev) = self.lock_table.acquire(
+            self.txn_id,
+            key.clone(),
+            mode,
+            wait,
+            &self.cancel,
+            self.session_lock_owner,
+        )?;
         if let Some(prev_mode) = prev {
             self.ctx.lock_log.push((key, prev_mode));
         }
@@ -1805,9 +2201,14 @@ impl Transaction {
             return Ok(true);
         }
         let key = relation_lock_key(id);
-        let (acquired, prev) =
-            self.lock_table
-                .acquire(self.txn_id, key.clone(), mode, wait, &self.cancel)?;
+        let (acquired, prev) = self.lock_table.acquire(
+            self.txn_id,
+            key.clone(),
+            mode,
+            wait,
+            &self.cancel,
+            self.session_lock_owner,
+        )?;
         if let Some(prev) = prev {
             // Holding a second kind of lock is held as an exclusive one.
             let held = if prev.is_some() {

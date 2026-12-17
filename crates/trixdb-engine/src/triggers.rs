@@ -422,6 +422,7 @@ impl TriggerHost<'_, '_> {
             instr: env.instr,
             view: None,
             session_temporaries: env.session_temporaries,
+            range_locks: env.range_locks,
         };
         // Triggers this statement fires continue from this body's state.
         let before = {

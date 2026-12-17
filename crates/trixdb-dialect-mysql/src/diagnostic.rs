@@ -54,9 +54,10 @@ pub fn code(error: &DbError) -> u16 {
 /// keeps this list and the renderer in step.
 pub const EMITTED_CODES: &[u16] = &[
     1007, 1008, 1010, 1037, 1045, 1048, 1049, 1050, 1051, 1052, 1054, 1055, 1060, 1061, 1062, 1064,
-    1068, 1070, 1089, 1090, 1091, 1105, 1110, 1136, 1138, 1171, 1422, 1141, 1142, 1146, 1191, 1193,
+    1068, 1070, 1089, 1090, 1091, 1099, 1100, 1105, 1110, 1136, 1138, 1171, 1422, 1141, 1142, 1146, 1191, 1193,
     1205, 1213, 1222, 1235, 1241, 1242, 1252, 1264, 1292, 1298, 1305, 1317, 1356, 1360, 1365, 1366,
-    1396, 1406, 1451, 1452, 1526, 1553, 1582, 1615, 1687, 1690, 1701, 1792, 1829, 3105, 3730, 3819,
+    1396, 1397, 1399, 1406, 1451, 1452, 1526, 1553, 1582, 1615, 1687, 1690, 1701, 1792, 1829, 3105,
+    3730, 3819,
 ];
 
 pub use crate::sqlstate::sqlstate;
@@ -322,6 +323,21 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
             Rule::LockTableRepeated(name) => (
                 3569,
                 format!("Table `{name}` appears in multiple locking clauses."),
+            ),
+            // ER_TABLE_NOT_LOCKED / ER_TABLE_NOT_LOCKED_FOR_WRITE.
+            Rule::TableNotLocked(name) => (
+                1100,
+                format!(
+                    "Table '{}' was not locked with LOCK TABLES",
+                    name.to_lowercase()
+                ),
+            ),
+            Rule::TableReadLocked(name) => (
+                1099,
+                format!(
+                    "Table '{}' was locked with a READ lock and can't be updated",
+                    name.to_lowercase()
+                ),
             ),
             // ER_WRONG_FIELD_WITH_GROUP.
             Rule::SelectNotGrouped | Rule::SelectNotSingleGroup => (

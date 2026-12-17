@@ -61,7 +61,7 @@ impl Classification {
                     | Statement::Set(Set::SetTransaction { .. })
             ),
             session_state: match statement {
-                Statement::Use(_) => true,
+                Statement::Use(_) | Statement::LockTables { .. } | Statement::UnlockTables => true,
                 Statement::Set(Set::SingleAssignment { variable, .. }) => variable
                     .0
                     .last()
@@ -98,6 +98,8 @@ pub fn classify(statement: &Statement) -> Effects {
         | Statement::Savepoint { .. }
         | Statement::ReleaseSavepoint { .. }
         | Statement::StartTransaction { .. }
+        | Statement::LockTables { .. }
+        | Statement::UnlockTables
         | Statement::Set(Set::SetTransaction { .. }) => Effects::NONE,
         Statement::Set(Set::SingleAssignment { variable, .. })
             if variable

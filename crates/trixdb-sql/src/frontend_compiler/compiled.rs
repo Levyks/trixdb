@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use trixdb_core::numeric::NumericDomain;
 use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row, Value};
+use trixdb_executor::operators::{LockRangeSpec, LockTarget};
 use trixdb_executor::{
     PhysicalPlan, PhysicalQuery, PhysicalScanSpec, UniqueKey, partitions_for_scan,
 };
@@ -476,10 +477,26 @@ fn open_node(
         Node::LockRows { input, targets } => {
             let child = open_node(input, ctx, frame, reorder)?;
             let timeout = ctx.for_update.as_ref().and_then(|lock| lock.wait_secs);
-            let targets = targets
+            let mut targets = targets
                 .iter()
                 .map(|target| lock_target(target, timeout, ctx, frame))
                 .collect::<Result<Vec<_>, _>>()?;
+            let mut scans = Vec::new();
+            collect_scan_paths(&child.plan, &mut scans);
+            if scans.len() == 1
+                && targets.len() == 1
+                && scans[0].0 == targets[0].table.id
+            {
+                let mut ranges = lock_ranges_for_path(&targets[0].table, &scans[0].1)?;
+                if ranges.is_empty()
+                    && let Some(predicate) =
+                        lock_scan_predicate(&child.plan, targets[0].table.id)
+                {
+                    let path = choose_access(&targets[0].table, Some(predicate), false);
+                    ranges = lock_ranges_for_path(&targets[0].table, &path)?;
+                }
+                targets[0].ranges = ranges;
+            }
             child.wrap(|input| PhysicalPlan::LockRows {
                 output_schema: input.output_schema().to_vec(),
                 input,
@@ -748,7 +765,7 @@ fn lock_target(
     timeout: Option<u64>,
     ctx: &ReadContext<'_, '_>,
     frame: &Frame<'_>,
-) -> Result<trixdb_executor::operators::LockTarget, DbError> {
+) -> Result<LockTarget, DbError> {
     let LogicalLockTarget {
         table,
         columns,
@@ -761,7 +778,7 @@ fn lock_target(
         RowLockWait::NoWait => trixdb_storage::LockWait::NoWait,
         RowLockWait::SkipLocked => trixdb_storage::LockWait::SkipLocked,
     };
-    Ok(trixdb_executor::operators::LockTarget {
+    Ok(LockTarget {
         table: Arc::clone(table),
         partitions: scan_partitions(ctx, frame, table, &[])?
             .iter()
@@ -778,7 +795,120 @@ fn lock_target(
             trixdb_storage::LockMode::Shared
         },
         wait,
+        ranges: Vec::new(),
     })
+}
+
+/// The top filter of a single-table locking scan, when no key path was
+/// precomputed from the scan template (unqualified comparisons and BETWEEN
+/// stay as a filter above the base scan).
+fn lock_scan_predicate<'a>(plan: &'a PhysicalPlan, table_id: u32) -> Option<&'a BoundExpr> {
+    match plan {
+        PhysicalPlan::Filter {
+            input, predicate, ..
+        } => match input.as_ref() {
+            PhysicalPlan::Scan(spec) if spec.table.id == table_id => Some(predicate),
+            _ => lock_scan_predicate(input, table_id),
+        },
+        _ => None,
+    }
+}
+
+/// Collect the base-table scan paths under a locking read's child plan.
+fn collect_scan_paths(plan: &PhysicalPlan, out: &mut Vec<(u32, AccessPath)>) {
+    match plan {
+        PhysicalPlan::Scan(spec) => out.push((spec.table.id, spec.path.clone())),
+        PhysicalPlan::MergeJoin { left, right, .. }
+        | PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::NestedLoopJoin { left, right, .. } => {
+            collect_scan_paths(left, out);
+            collect_scan_paths(right, out);
+        }
+        PhysicalPlan::SetOp { left, right, .. } => {
+            collect_scan_paths(left, out);
+            collect_scan_paths(right, out);
+        }
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::SemiJoin { input, .. }
+        | PhysicalPlan::Rownum { input, .. }
+        | PhysicalPlan::RownumFilter { input, .. }
+        | PhysicalPlan::ConnectBy { input, .. }
+        | PhysicalPlan::IndexedNestedLoop { left: input, .. }
+        | PhysicalPlan::LookupJoin { left: input, .. }
+        | PhysicalPlan::UsingCoalesce { input, .. }
+        | PhysicalPlan::HashAggregate { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::ProjectWithInputCarry { input, .. }
+        | PhysicalPlan::Distinct { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::Window { input, .. }
+        | PhysicalPlan::LockRows { input, .. } => collect_scan_paths(input, out),
+        _ => {}
+    }
+}
+
+fn prefix_successor_or_end(key: &[u8], table_id: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    if trixdb_storage::key_codec::prefix_successor_into(key, &mut out) {
+        out
+    } else {
+        trixdb_storage::key_codec::row_prefix_end(table_id)
+    }
+}
+
+/// The gap/next-key interval of a primary-key equality probe, primary-key
+/// range walk or full primary-key prefix walk. Secondary-index ranges are
+/// left to record locking until index-entry gap conflict detection exists.
+fn lock_ranges_for_path(table: &TableDef, path: &AccessPath) -> Result<Vec<LockRangeSpec>, DbError> {
+    use trixdb_storage::key_codec;
+    match path {
+        AccessPath::Point(keys) => Ok(vec![LockRangeSpec::Point {
+            key: key_codec::row_key(table.id, keys),
+        }]),
+        AccessPath::PrimaryRange {
+            prefix: equality_prefix,
+            lower,
+            upper,
+        } => {
+            let mut base = key_codec::row_prefix(table.id);
+            key_codec::encode_composite_key_into(equality_prefix, &[], &mut base);
+            let start = match lower {
+                Some(bound) => {
+                    let mut key = base.clone();
+                    key_codec::encode_key_component_into(&bound.value, false, &mut key);
+                    if bound.inclusive {
+                        key
+                    } else {
+                        let mut next = Vec::new();
+                        if !key_codec::prefix_successor_into(&key, &mut next) {
+                            return Ok(Vec::new());
+                        }
+                        next
+                    }
+                }
+                None => base.clone(),
+            };
+            let end = match upper {
+                Some(bound) => {
+                    let mut key = base.clone();
+                    key_codec::encode_key_component_into(&bound.value, false, &mut key);
+                    if bound.inclusive {
+                        prefix_successor_or_end(&key, table.id)
+                    } else {
+                        key
+                    }
+                }
+                None if equality_prefix.is_empty() => key_codec::row_prefix_end(table.id),
+                None => prefix_successor_or_end(&base, table.id),
+            };
+            if start >= end {
+                return Ok(Vec::new());
+            }
+            Ok(vec![LockRangeSpec::Interval { start, end }])
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// The partitions of `table` a scan bounded on its partitioning column visits.

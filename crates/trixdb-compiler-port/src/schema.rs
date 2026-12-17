@@ -441,5 +441,21 @@ pub struct LockTables {
     pub nowait: bool,
 }
 
+/// One table named by MySQL `LOCK TABLES`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTableLock {
+    pub schema: String,
+    pub name: String,
+    /// `WRITE` when true, `READ` when false.
+    pub write: bool,
+}
+
+/// MySQL `LOCK TABLES`: session-duration table locks replacing the session's
+/// current table-lock set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLockTables {
+    pub tables: Vec<SessionTableLock>,
+}
+
 /// Tables one stored definition reads, as resolved names.
 pub type DefinitionTables = BTreeSet<(String, String)>;
