@@ -38,9 +38,11 @@ pub fn pin_headings(statement: &mut Statement, sql: &str) {
         // comment, which the lexer drops, or a `q'...'` literal, which is
         // respelled. Anything else heads the same from the expression, and an
         // alias would hide the item from the plan shortcuts that read it bare.
+        let lower = source.to_ascii_lowercase();
         let lossy = source.contains("/*")
             || source.contains("--")
-            || source.to_ascii_lowercase().contains("q'");
+            || lower.contains("q'")
+            || lower.contains("u'");
         if lossy
             && let SelectItem::UnnamedExpr(expr) = item
             && !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))

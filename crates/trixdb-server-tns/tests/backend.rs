@@ -520,4 +520,156 @@ async fn direct_only_statements_run_and_stale_batches_are_prepared_again() {
     assert!(matches!(reply, Reply::Affected(2)));
 }
 
+/// A bind carries its Oracle type into describe: a NUMBER projection reports
+/// NUMBER and exact arithmetic keeps the bound decimal value.
+#[tokio::test]
+async fn typed_number_bind_describes_number_and_keeps_its_value() {
+    let backend = open_typed_backend().await;
+    let typed: &dyn BackendSession = backend.as_ref();
+    let stmt = Statement::new("SELECT :1, :1 + 1 FROM DUAL");
+    let values = [BindValue::Number("42".into())];
+    let reply = typed
+        .execute(typed_request(&stmt, Input::Single(&values), false))
+        .await
+        .unwrap();
+    let Reply::Rows(mut cursor) = reply else {
+        panic!("expected rows");
+    };
+    assert_eq!(cursor.columns().len(), 2);
+    for column in cursor.columns() {
+        assert_eq!(
+            column.oracle_type, 2,
+            "NUMBER descriptor for {:?}",
+            column.name
+        );
+    }
+    let rows = cursor.next_batch(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some(tnswire::wire::encode_oracle_number_i64(42).as_slice())
+    );
+    assert_eq!(
+        rows[0][1].as_deref(),
+        Some(tnswire::wire::encode_oracle_number_i64(43).as_slice())
+    );
+}
+
+/// Native numeric, interval and local-timestamp descriptors are not gated on
+/// compact-thin describe capabilities: JDBC thin decodes the same Oracle
+/// types as the reference server.
+#[tokio::test]
+async fn native_numeric_interval_and_ltz_descriptors_reach_jdbc_clients() {
+    let backend = open_typed_backend().await;
+    run(
+        &backend,
+        "CREATE TABLE wire_types (f BINARY_FLOAT, g BINARY_DOUBLE, \
+         r TIMESTAMP WITH LOCAL TIME ZONE, s INTERVAL YEAR TO MONTH, \
+         t INTERVAL DAY(3) TO SECOND(2))",
+    )
+    .await;
+    let typed: &dyn BackendSession = backend.as_ref();
+    let stmt = Statement::new("SELECT f, g, r, s, t FROM wire_types");
+    let request = Request {
+        statement: &stmt,
+        input: Input::Single(&[]),
+        describe: DescribeCaps::for_client(true, true, false, false),
+        cancel: CancelToken::new(),
+        auto_commit: false,
+    };
+    let reply = typed.execute(request).await.unwrap();
+    let Reply::Rows(cursor) = reply else {
+        panic!("expected rows");
+    };
+    let types: Vec<u8> = cursor.columns().iter().map(|c| c.oracle_type).collect();
+    assert_eq!(types, [100, 101, 231, 182, 183]);
+}
+
+/// A national LOB keeps the NCLOB descriptor (type 112, national character
+/// set form) for clients using the locator transport, with UTF-8 payload.
+#[tokio::test]
+async fn national_lob_describes_as_nclob_for_locator_clients() {
+    let backend = open_typed_backend().await;
+    run(&backend, "CREATE TABLE wire_nclob (n NCLOB, l CLOB)").await;
+    run(
+        &backend,
+        "INSERT INTO wire_nclob VALUES ('a\u{f1}\u{20ac}\u{65e5}', 'a\u{f1}\u{20ac}\u{65e5}')",
+    )
+    .await;
+    let typed: &dyn BackendSession = backend.as_ref();
+    let stmt = Statement::new("SELECT n, l FROM wire_nclob");
+    let request = Request {
+        statement: &stmt,
+        input: Input::Single(&[]),
+        describe: DescribeCaps {
+            lob_locators: true,
+            ..DescribeCaps::LENIENT
+        },
+        cancel: CancelToken::new(),
+        auto_commit: false,
+    };
+    let reply = typed.execute(request).await.unwrap();
+    let Reply::Rows(mut cursor) = reply else {
+        panic!("expected rows");
+    };
+    let columns = cursor.columns();
+    assert_eq!(columns[0].oracle_type, 112);
+    assert_eq!(columns[0].charset_form, 2, "NCLOB national character form");
+    assert_eq!(columns[1].oracle_type, 112);
+    assert_eq!(columns[1].charset_form, 1, "CLOB database character form");
+    let rows = cursor.next_batch(10).await.unwrap();
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("a\u{f1}\u{20ac}\u{65e5}".as_bytes())
+    );
+    assert_eq!(
+        rows[0][1].as_deref(),
+        Some("a\u{f1}\u{20ac}\u{65e5}".as_bytes())
+    );
+}
+
+/// JDBC thin rewrites Oracle national literals to `u'\hhhh'` Unicode escape
+/// literals on the wire; the Oracle frontend accepts them with NCHAR
+/// semantics.
+#[tokio::test]
+async fn unicode_escape_literals_from_jdbc_parse_and_round_trip() {
+    let backend = open_typed_backend().await;
+    run(
+        &backend,
+        "CREATE TABLE wire_nat (c NCHAR(3), d NVARCHAR2(5), e VARCHAR2(20))",
+    )
+    .await;
+    run(
+        &backend,
+        "INSERT INTO wire_nat VALUES (u'\\00e9', u'a\\00f1\\20ac\\65e5', 'a\u{f1}\u{20ac}\u{65e5}')",
+    )
+    .await;
+    let typed: &dyn BackendSession = backend.as_ref();
+    let stmt = Statement::new("SELECT c, d, e FROM wire_nat");
+    let reply = typed
+        .execute(typed_request(&stmt, Input::Single(&[]), false))
+        .await
+        .unwrap();
+    let Reply::Rows(mut cursor) = reply else {
+        panic!("expected rows");
+    };
+    let rows = cursor.next_batch(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    // NCHAR(3) is blank-padded to three characters and sent as UTF-16.
+    let expected_c: Vec<u8> = "\u{e9}  "
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    assert_eq!(rows[0][0].as_deref(), Some(expected_c.as_slice()));
+    let expected_d: Vec<u8> = "a\u{f1}\u{20ac}\u{65e5}"
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    assert_eq!(rows[0][1].as_deref(), Some(expected_d.as_slice()));
+    assert_eq!(
+        rows[0][2].as_deref(),
+        Some("a\u{f1}\u{20ac}\u{65e5}".as_bytes())
+    );
+}
+
 use trixdb_sql::EngineExt as _;

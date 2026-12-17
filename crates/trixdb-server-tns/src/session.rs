@@ -26,7 +26,9 @@ use trixdb_engine::result::Outcome;
 
 use crate::Result;
 use crate::backend::{CancelClaims, TrixdbBackend, TrixdbLimits, execute_batch_cached};
-use crate::convert::{ColumnEncoder, bind_to_value, column_meta, db_error, encode_value, in_phase};
+use crate::convert::{
+    ColumnEncoder, bind_to_param, bind_to_value, column_meta, db_error, encode_value, in_phase,
+};
 use crate::workers::Workers;
 
 fn read_only_error() -> Error {
@@ -505,9 +507,9 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
         match request.input {
             Input::Single(values) => {
                 let client_bind_count = values.len();
-                let values = values[..values.len().min(input_slots)]
+                let params = values[..values.len().min(input_slots)]
                     .iter()
-                    .map(bind_to_value)
+                    .map(bind_to_param)
                     .collect::<Result<Vec<_>>>()?;
                 let runtime_for_reply = runtime.clone();
                 let claims_for_reply = Arc::clone(&claims);
@@ -539,7 +541,8 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                         // including DDL, PL/SQL and transaction control that
                         // cannot be prepared.
                         let executed = session.run_cancellable(worker_token.request(), |session| {
-                            session.execute(&sql, &values)
+                            session
+                                .execute_statement_ref(trixdb_sql::StatementRef::Sql(&sql), &params)
                         });
                         let executed = executed.map_err(|error| {
                             crate::convert::db_fault(error, session.last_fault_context())

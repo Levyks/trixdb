@@ -5,26 +5,52 @@ use tnswire::encode;
 use tnswire::error::{Error, Result};
 use tnswire::wire::{self, BindValue};
 use trixdb_core::{DataType, Decimal, TextKind, Value};
+use trixdb_sql::BoundParam;
 
 /// The character-set form of national text, which travels as UTF-16 whatever
 /// the database character set is.
 const NATIONAL_FORM: u8 = 2;
 
-pub(crate) fn bind_to_value(bind: &BindValue) -> Result<Value> {
-    match bind {
-        BindValue::Null => Ok(Value::Null),
-        BindValue::String(v) => Ok(Value::Varchar(v.clone())),
-        BindValue::Number(v) => parse_number(v),
-        BindValue::Bytes(v) => Ok(Value::Bytes(v.clone())),
-        BindValue::Temporal(v) => parse_temporal(v),
-        BindValue::Boolean(v) => Ok(Value::Bool(*v)),
-        BindValue::BinaryDouble(v) => Ok(Value::Float64(*v)),
+/// Convert one wire bind to an engine parameter carrying the Oracle bind type
+/// the engine needs for describe and expression typing.
+///
+/// tnswire's `BindValue::Temporal` collapses Oracle's 7-byte DATE (type 12)
+/// and 11-byte TIMESTAMP (type 180) into the same `TIMESTAMP '...'` text, so
+/// the two cannot be distinguished here; a true TIMESTAMP bind with zero
+/// fractional seconds would be misclassified if this guessed DATE. The typed
+/// DATE bind therefore needs a tnswire contract that preserves the bind type.
+pub(crate) fn bind_to_param(bind: &BindValue) -> Result<BoundParam> {
+    let (value, data_type) = match bind {
+        BindValue::Null => (Value::Null, None),
+        BindValue::String(v) => (
+            Value::Varchar(v.clone()),
+            Some(DataType::Varchar { max_len: None }),
+        ),
+        BindValue::Number(v) => (
+            parse_number(v)?,
+            Some(DataType::Decimal {
+                precision: None,
+                scale: None,
+            }),
+        ),
+        BindValue::Bytes(v) => (Value::Bytes(v.clone()), Some(DataType::Bytes)),
+        BindValue::Temporal(v) => parse_temporal(v)?,
+        BindValue::Boolean(v) => (Value::Bool(*v), Some(DataType::Bool)),
+        BindValue::BinaryDouble(v) => (Value::Float64(*v), Some(DataType::Float64)),
         // REFCURSOR binds are output channels; their execute-time bytes carry
         // no input meaning. Null preserves positional alignment without
         // inventing data — the PL/SQL idiom that produces real cursor results
         // is engine-side work, not bind conversion.
-        BindValue::RefCursor => Ok(Value::Null),
-    }
+        BindValue::RefCursor => (Value::Null, None),
+    };
+    Ok(match data_type {
+        Some(data_type) => BoundParam::value(value).with_data_type(data_type),
+        None => BoundParam::value(value),
+    })
+}
+
+pub(crate) fn bind_to_value(bind: &BindValue) -> Result<Value> {
+    bind_to_param(bind).map(|param| param.value)
 }
 
 fn parse_number(text: &str) -> Result<Value> {
@@ -38,7 +64,7 @@ fn parse_number(text: &str) -> Result<Value> {
         .map_err(|e| Error::DataConversionError(format!("invalid NUMBER bind {text:?}: {e}")))
 }
 
-fn parse_temporal(text: &str) -> Result<Value> {
+fn parse_temporal(text: &str) -> Result<(Value, Option<DataType>)> {
     let literal = wire::temporal_bind_text(text)?;
     if text.starts_with("TIMESTAMPTZ '") {
         // Oracle's wire form carries the UTC reading followed by the offset,
@@ -48,15 +74,21 @@ fn parse_temporal(text: &str) -> Result<Value> {
         })?;
         let offset_minutes = i16::try_from(dt.offset().local_minus_utc() / 60)
             .map_err(|_| Error::DataConversionError("time zone offset out of range".into()))?;
-        return Ok(Value::TimestampTz {
-            utc_micros: dt.naive_local().and_utc().timestamp_micros(),
-            offset_minutes,
-        });
+        return Ok((
+            Value::TimestampTz {
+                utc_micros: dt.naive_local().and_utc().timestamp_micros(),
+                offset_minutes,
+            },
+            Some(DataType::TimestampTz { precision: 6 }),
+        ));
     }
     let dt = NaiveDateTime::parse_from_str(literal, "%Y-%m-%d %H:%M:%S%.f").map_err(|e| {
         Error::DataConversionError(format!("invalid TIMESTAMP bind {literal:?}: {e}"))
     })?;
-    Ok(Value::Timestamp(dt.and_utc().timestamp_micros()))
+    Ok((
+        Value::Timestamp(dt.and_utc().timestamp_micros()),
+        Some(DataType::Timestamp { precision: 6 }),
+    ))
 }
 
 pub(crate) fn column_meta(
@@ -71,27 +103,27 @@ pub(crate) fn column_meta(
             scale.unwrap_or(0),
         ),
         DataType::Int64 => tnswire::wire::ColumnMeta::number(column.name.clone(), 38, 0),
-        DataType::Float64 if caps.native_binary_floats => {
+        DataType::Float64 => {
             let mut m = tnswire::wire::ColumnMeta::raw(column.name.clone(), 8);
             m.oracle_type = 101;
             m
         }
-        DataType::Float32 if caps.native_binary_floats => {
+        DataType::Float32 => {
             let mut m = tnswire::wire::ColumnMeta::raw(column.name.clone(), 4);
             m.oracle_type = 100;
             m
-        }
-        DataType::Float64 | DataType::Float32 => {
-            tnswire::wire::ColumnMeta::number(column.name.clone(), 38, 15)
         }
         // A binary precision is announced with the scale `-127`.
         DataType::BinaryDecimal { bits } => {
             tnswire::wire::ColumnMeta::number(column.name.clone(), *bits as i8, -127)
         }
-        // The LOB transport serves UTF-8, so a national large object is
-        // announced in the database character set its bytes are in.
+        // NCLOB shares the LOB type code with CLOB; the national character
+        // set form is what tells the two apart. The locator transport's
+        // payload stays UTF-8 (see `ColumnEncoder`).
         DataType::Text(text) if text.kind == TextKind::Nclob && caps.lob_locators => {
-            tnswire::wire::ColumnMeta::clob(column.name.clone())
+            let mut m = tnswire::wire::ColumnMeta::clob(column.name.clone());
+            m.charset_form = NATIONAL_FORM;
+            m
         }
         DataType::Text(text) => {
             let mut m = tnswire::wire::ColumnMeta::varchar(
@@ -162,24 +194,19 @@ pub(crate) fn column_meta(
         }
         // Oracle has no TIME type; the value travels as text.
         DataType::Time { .. } => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 17),
-        DataType::IntervalYm { precision } if caps.native_intervals => {
+        DataType::IntervalYm { precision } => {
             interval_meta(&column.name, 182, 5, *precision as i8, 0)
         }
         DataType::IntervalDs {
             day_precision,
             fraction_precision,
-        } if caps.native_intervals => interval_meta(
+        } => interval_meta(
             &column.name,
             183,
             11,
             *day_precision as i8,
             *fraction_precision as i8,
         ),
-        // Clients that cannot decode the native interval types receive the
-        // Oracle text rendering under a character descriptor.
-        DataType::IntervalYm { .. } | DataType::IntervalDs { .. } => {
-            tnswire::wire::ColumnMeta::varchar(column.name.clone(), 64)
-        }
         DataType::Bytes | DataType::Blob | DataType::Geometry { .. } => {
             tnswire::wire::ColumnMeta::raw(column.name.clone(), 2000)
         }
@@ -192,10 +219,18 @@ pub(crate) fn column_meta(
         DataType::Enum { .. } | DataType::Set { .. } => {
             tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000)
         }
-        // Already converted to the session zone; described as a plain
-        // timestamp.
+        // Already converted to the session zone. Oracle's internal type 231
+        // is TIMESTAMP WITH LOCAL TIME ZONE; its 11-byte value is the plain
+        // timestamp form without an offset.
         DataType::TimestampLtz { precision } => {
-            tnswire::wire::ColumnMeta::timestamp(column.name.clone(), *precision as i8)
+            let scale = if caps.timestamp_scale_zero {
+                0
+            } else {
+                *precision as i8
+            };
+            let mut meta = tnswire::wire::ColumnMeta::timestamp(column.name.clone(), scale);
+            meta.oracle_type = 231;
+            meta
         }
     };
     meta.nullable = column.nullable;
@@ -246,9 +281,9 @@ impl ColumnEncoder {
             | DataType::Year
             | DataType::Bit { .. }
             | DataType::Unsigned { .. } => 2,
-            DataType::Float64 if caps.native_binary_floats => 101,
-            DataType::Float32 if caps.native_binary_floats => 100,
-            DataType::Float64 | DataType::Float32 | DataType::BinaryDecimal { .. } => 2,
+            DataType::Float64 => 101,
+            DataType::Float32 => 100,
+            DataType::BinaryDecimal { .. } => 2,
             DataType::Text(text) => match text.kind {
                 TextKind::Nclob if caps.lob_locators => 112,
                 TextKind::Char | TextKind::Nchar => 96,
@@ -280,11 +315,10 @@ impl ColumnEncoder {
             }
             DataType::Timestamp { .. } | DataType::TimestampTz { .. } => 12,
             DataType::Time { .. } => 1,
-            DataType::IntervalYm { .. } if caps.native_intervals => 182,
-            DataType::IntervalDs { .. } if caps.native_intervals => 183,
-            DataType::IntervalYm { .. } | DataType::IntervalDs { .. } => 1,
+            DataType::IntervalYm { .. } => 182,
+            DataType::IntervalDs { .. } => 183,
             DataType::Bytes | DataType::Blob | DataType::Geometry { .. } => 23,
-            DataType::TimestampLtz { .. } => 180,
+            DataType::TimestampLtz { .. } => 231,
         };
         if descriptor.oracle_type != expected {
             return Err(Error::DataConversionError(format!(
@@ -295,7 +329,9 @@ impl ColumnEncoder {
         Ok(Self {
             oracle_type: expected,
             oci: caps.oci,
-            national: descriptor.charset_form == NATIONAL_FORM,
+            // LOB locator payloads travel as UTF-8 through tnswire's LOB
+            // transport; only the descriptor's character-set form is national.
+            national: descriptor.charset_form == NATIONAL_FORM && !matches!(expected, 112 | 113),
             data_type: column.data_type.clone(),
             heading: descriptor.name,
         })
@@ -368,7 +404,11 @@ impl ColumnEncoder {
             }
         }
         let agrees = match &self.data_type {
-            DataType::Bytes | DataType::Blob | DataType::Raw { .. } | DataType::LongRaw | DataType::Geometry { .. } => {
+            DataType::Bytes
+            | DataType::Blob
+            | DataType::Raw { .. }
+            | DataType::LongRaw
+            | DataType::Geometry { .. } => {
                 matches!(value, Value::Bytes(_) | Value::Varchar(_))
             }
             DataType::Varchar { .. }
@@ -588,13 +628,116 @@ mod tests {
             let encoder = ColumnEncoder::new(&column, caps).unwrap();
             assert_eq!(encoder.encode(&text).unwrap().unwrap(), [0, b'a', 0, 0xe9]);
         }
-        for kind in [TextKind::Varchar2, TextKind::Char, TextKind::Nclob] {
+        for kind in [TextKind::Varchar2, TextKind::Char] {
             let column = column(kind);
             assert_eq!(column_meta(&column, 1, caps).charset_form, 1, "{kind:?}");
             let encoder = ColumnEncoder::new(&column, caps).unwrap();
             let sent = encoder.encode(&text).unwrap().unwrap();
             assert_eq!(sent, "a\u{e9}".as_bytes(), "{kind:?}");
         }
+        // NCLOB is distinguished from CLOB by the descriptor's national form,
+        // while the LOB transport itself serves UTF-8 bytes.
+        let nclob = column(TextKind::Nclob);
+        let described = column_meta(&nclob, 1, caps);
+        assert_eq!(described.oracle_type, 112);
+        assert_eq!(described.charset_form, 2);
+        let encoder = ColumnEncoder::new(&nclob, caps).unwrap();
+        assert_eq!(encoder.oracle_type(), 112);
+        assert_eq!(
+            encoder.encode(&text).unwrap().unwrap(),
+            "a\u{e9}".as_bytes()
+        );
+    }
+
+    #[test]
+    fn jdbc_describes_native_floats_intervals_and_local_timestamps() {
+        use trixdb_core::TextType;
+        let caps = DescribeCaps::for_client(true, true, false, false);
+        let meta = |data_type| trixdb_core::ColumnMeta::new("c", data_type, true);
+        let round_trip = |column: &trixdb_core::ColumnMeta, value: Value, oracle_type: u8| {
+            let described = column_meta(column, 1, caps);
+            assert_eq!(described.oracle_type, oracle_type);
+            let encoder = ColumnEncoder::new(column, caps).unwrap();
+            assert_eq!(encoder.oracle_type(), oracle_type);
+            encoder.encode(&value).unwrap().unwrap()
+        };
+
+        let float = round_trip(&meta(DataType::Float32), Value::Float64(1.5), 100);
+        assert_eq!(float, encode::encode_binary_float(1.5));
+        let double = round_trip(&meta(DataType::Float64), Value::Float64(1.5), 101);
+        assert_eq!(double, encode::encode_binary_double(1.5));
+
+        let ym = round_trip(
+            &meta(DataType::IntervalYm { precision: 2 }),
+            Value::IntervalYm(18),
+            182,
+        );
+        assert_eq!(ym, encode::encode_interval_year_to_month(18));
+        let ds = round_trip(
+            &meta(DataType::IntervalDs {
+                day_precision: 4,
+                fraction_precision: 6,
+            }),
+            Value::IntervalDs(90_000_000),
+            183,
+        );
+        assert_eq!(ds.len(), 11);
+
+        let micros = 1_709_212_455_000_000;
+        let ltz = round_trip(
+            &meta(DataType::TimestampLtz { precision: 6 }),
+            Value::Timestamp(micros),
+            231,
+        );
+        assert_eq!(
+            ltz,
+            encode::encode_oracle_timestamp(timestamp_naive(micros).unwrap(), None)
+        );
+
+        // Text NCHAR still carries UTF-16 under the same caps.
+        let nchar = meta(DataType::Text(TextType::new(
+            TextKind::Nchar,
+            Some(3),
+            false,
+        )));
+        assert_eq!(column_meta(&nchar, 1, caps).charset_form, 2);
+    }
+
+    #[test]
+    fn number_binds_declare_decimal_and_temporal_binds_declare_their_family() {
+        let number = bind_to_param(&BindValue::Number("42".into())).unwrap();
+        assert_eq!(number.value, Value::Int64(42));
+        assert_eq!(
+            number.data_type,
+            Some(DataType::Decimal {
+                precision: None,
+                scale: None,
+            })
+        );
+        let fraction = bind_to_param(&BindValue::Number("4.2".into())).unwrap();
+        assert!(matches!(fraction.value, Value::Decimal(_)));
+        assert_eq!(fraction.data_type, number.data_type);
+        let string = bind_to_param(&BindValue::String("x".into())).unwrap();
+        assert_eq!(string.data_type, Some(DataType::Varchar { max_len: None }));
+        // tnswire's TIMESTAMP literal is the only temporal family channel it
+        // provides; DATE cannot be recovered from it.
+        let timestamp = bind_to_param(&BindValue::Temporal(
+            "TIMESTAMP '2024-02-29 13:14:15'".into(),
+        ))
+        .unwrap();
+        assert_eq!(
+            timestamp.data_type,
+            Some(DataType::Timestamp { precision: 6 })
+        );
+        let zoned = bind_to_param(&BindValue::Temporal(
+            "TIMESTAMPTZ '2024-02-29 13:14:15 +00:00'".into(),
+        ))
+        .unwrap();
+        assert_eq!(
+            zoned.data_type,
+            Some(DataType::TimestampTz { precision: 6 })
+        );
+        assert!(bind_to_param(&BindValue::Null).unwrap().data_type.is_none());
     }
 
     #[test]
