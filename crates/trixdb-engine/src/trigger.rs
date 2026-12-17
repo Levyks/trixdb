@@ -167,7 +167,7 @@ impl TriggerIndex {
         let mut unparsed = Vec::new();
         for unit in catalog
             .program_units()
-            .filter(|unit| unit.kind == ProgramUnitKind::Trigger)
+            .filter(|unit| unit.kind == ProgramUnitKind::Trigger && !unit.attributes.disabled)
         {
             let Ok(header) = header(unit, compiler) else {
                 unparsed.push(Arc::clone(unit));

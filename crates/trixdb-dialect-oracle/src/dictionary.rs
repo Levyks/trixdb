@@ -1547,7 +1547,11 @@ impl OracleCursor {
                         Value::Null,
                         Value::Varchar(referencing),
                         header.when.clone().map_or(Value::Null, Value::Varchar),
-                        Value::Varchar("ENABLED".into()),
+                        Value::Varchar(if unit.attributes.disabled {
+                            "DISABLED".into()
+                        } else {
+                            "ENABLED".into()
+                        }),
                         Value::Varchar(format!("{} {timing} {events}", unit.name)),
                         Value::Varchar("PL/SQL     ".into()),
                         Value::Varchar(header.body.clone()),

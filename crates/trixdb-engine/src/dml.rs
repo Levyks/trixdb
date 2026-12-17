@@ -299,7 +299,7 @@ fn update_row_effects(
 ) -> Result<(), DbError> {
     validate_not_null(table, new_values)?;
     constraints.row_written(new_values)?;
-    constraints.row_replaced(old_values);
+    constraints.row_replaced(old_values, new_values);
     if in_place {
         trixdb_executor::rewrite_visible_payload(txn, table, partition, key.to_vec(), new_values)?;
         return Ok(());
@@ -787,19 +787,131 @@ fn apply_referential_actions<'a>(
             let refused = || {
                 DbError::ForeignKeyChildExists(crate::constraints::fk_ref(&child, &parent, &key))
             };
-            if !removed.replaced.is_empty()
-                && !crate::constraints::orphaned_rows(
+            if !removed.replaced.is_empty() {
+                let old_parent: Vec<Vec<Value>> = removed
+                    .replaced
+                    .iter()
+                    .map(|(old, _)| old.clone())
+                    .collect();
+                let matches = crate::constraints::orphaned_rows(
                     txn,
                     env.catalog,
                     &parent,
                     &child,
                     &key,
-                    &removed.replaced,
+                    &old_parent,
                     &env.cancel,
-                )?
-                .is_empty()
-            {
-                return Err(refused());
+                )?;
+                if !matches.is_empty() {
+                    match key.on_update {
+                        DeleteRule::NoAction | DeleteRule::Restrict => {
+                            return Err(refused());
+                        }
+                        DeleteRule::Cascade => {
+                            let mut writer =
+                                TableWriter::new(env, std::sync::Arc::clone(&child))?;
+                            writer.cascaded = true;
+                            writer.before_statement(txn, TriggerEvent::Update, &key.columns)?;
+                            for row in matches {
+                                env.cancel.check()?;
+                                writer.lock_existing(
+                                    txn,
+                                    env,
+                                    row.partition,
+                                    &row.key,
+                                    &row.values,
+                                )?;
+                                let Some(old) = writer.current_image(
+                                    txn,
+                                    row.partition,
+                                    &row.key,
+                                    row.values.clone(),
+                                )?
+                                else {
+                                    continue;
+                                };
+                                let Some(old_key) = crate::constraints::key_values_for(
+                                    &parent,
+                                    &key.parent_columns,
+                                    &key.columns,
+                                    &old,
+                                )?
+                                else {
+                                    continue;
+                                };
+                                let Some((_, new_parent)) = removed
+                                    .replaced
+                                    .iter()
+                                    .find(|(before, _)| {
+                                        crate::constraints::key_values_for(
+                                            &parent,
+                                            &key.parent_columns,
+                                            &key.parent_columns,
+                                            before,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|values| values == old_key)
+                                    })
+                                else {
+                                    continue;
+                                };
+                                let mut new = old.clone();
+                                for (slot, parent_slot) in
+                                    key.columns.iter().zip(&key.parent_columns)
+                                {
+                                    new[*slot] = new_parent[*parent_slot].clone();
+                                }
+                                writer.update(
+                                    txn,
+                                    env,
+                                    row.partition,
+                                    &row.key,
+                                    &old,
+                                    new,
+                                    &key.columns,
+                                )?;
+                            }
+                            writer.constraints.verify_written(txn)?;
+                            writer.after_statement(txn, TriggerEvent::Update, &key.columns)?;
+                        }
+                        DeleteRule::SetNull => {
+                            let mut writer =
+                                TableWriter::new(env, std::sync::Arc::clone(&child))?;
+                            writer.cascaded = true;
+                            writer.before_statement(txn, TriggerEvent::Update, &key.columns)?;
+                            for row in matches {
+                                env.cancel.check()?;
+                                writer.lock_existing(
+                                    txn,
+                                    env,
+                                    row.partition,
+                                    &row.key,
+                                    &row.values,
+                                )?;
+                                let Some(old) = writer.current_image(
+                                    txn,
+                                    row.partition,
+                                    &row.key,
+                                    row.values.clone(),
+                                )?
+                                else {
+                                    continue;
+                                };
+                                writer.set_null(
+                                    txn,
+                                    env,
+                                    row.partition,
+                                    &row.key,
+                                    &old,
+                                    &key.columns,
+                                )?;
+                            }
+                            writer.constraints.verify_written(txn)?;
+                            writer.after_statement(txn, TriggerEvent::Update, &key.columns)?;
+                        }
+                    }
+                }
             }
             if removed.deleted.is_empty() {
                 continue;
@@ -969,6 +1081,41 @@ fn admits(
     }
 }
 
+/// In a MySQL non-strict write (including `IGNORE`), a supplied NULL for a
+/// mandatory column becomes the type's implicit default with a warning.
+pub fn relax_mysql_nulls(
+    table: &TableDef,
+    row: &mut [Value],
+    mysql: &trixdb_ir::mysql::Env,
+) -> Result<(), DbError> {
+    if mysql.strict_write() {
+        return Ok(());
+    }
+    for (index, column) in table.columns.iter().enumerate() {
+        if column.nullable || !row.get(index).is_some_and(Value::is_null) {
+            continue;
+        }
+        mysql.warn(
+            1048,
+            format!("Column '{}' cannot be null", column.display_spelling()),
+        )?;
+        row[index] = trixdb_ir::mysql::implicit_default(&column.data_type);
+    }
+    Ok(())
+}
+
+/// Row errors MySQL `IGNORE` turns into warnings.
+fn ignorable_ignored_row_error(error: &DbError) -> bool {
+    matches!(
+        error,
+        DbError::UniqueViolation(_)
+            | DbError::NotNullViolation(_)
+            | DbError::OutOfRange { .. }
+            | DbError::InvalidNumber { .. }
+            | DbError::CheckViolation { .. }
+    )
+}
+
 pub fn insert_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
@@ -983,6 +1130,9 @@ pub fn insert_tracked(
     let returned = env.collector(source.returning_requested())?;
     let lowering = env.lowering(config, inputs);
     let compiled = CompiledInsert::resolve(env.compiled, &lowering, source)?;
+    if let Some(mysql) = env.mysql() {
+        mysql.set_strict_write(mysql.modes.strict() && !compiled.ignore);
+    }
     let frame = Frame::new(inputs.values, config, Some(env.slots));
     let program = compiled.program.for_statement(&lowering)?;
     let table = std::sync::Arc::clone(&program.table);
@@ -1096,6 +1246,9 @@ pub fn insert_tracked(
             sequence_currval,
             env.mysql(),
         )?;
+        if let Some(mysql) = env.mysql() {
+            relax_mysql_nulls(&table, &mut row, mysql)?;
+        }
         writer.observe_sequences(sequence_currval);
         writer.before_insert(txn, &mut row, sequence_currval.generated_column())?;
         if let Some(upsert) = &upsert {
@@ -1182,6 +1335,9 @@ pub struct InsertProgram {
     identity: Option<usize>,
     /// The `AUTO_INCREMENT` column and its sequence.
     auto: Option<(usize, std::sync::Arc<crate::catalog::SequenceDef>)>,
+    /// Whether a supplied zero allocates a value (false under
+    /// `NO_AUTO_VALUE_ON_ZERO`).
+    generate_zero: bool,
 }
 
 /// The virtual generated columns of a table, compiled once per statement.
@@ -1381,7 +1537,10 @@ impl InsertProgram {
             }
             let auto = self.auto.as_ref().filter(|(at, _)| *at == index);
             let generates = |value: &Value| match auto {
-                Some(_) => value.is_null() || value.as_i64_lossless() == Some(0),
+                Some(_) => {
+                    value.is_null()
+                        || (self.generate_zero && value.as_i64_lossless() == Some(0))
+                }
                 None => self.on_null[index] && value.is_null(),
             };
             match supplied.filter(|value| !generates(value)) {
@@ -1395,6 +1554,7 @@ impl InsertProgram {
                     }
                 }
                 None => {
+                    let mut applied = false;
                     if let Some((_, sequence)) = auto
                         && let Some((increment, offset)) = sequence_currval.series
                     {
@@ -1402,6 +1562,7 @@ impl InsertProgram {
                             storage, sequence, increment, offset,
                         )?);
                         sequence_currval.generated(index);
+                        applied = true;
                     } else if let Some(bound) = &self.defaults[index] {
                         let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
                             storage,
@@ -1417,6 +1578,21 @@ impl InsertProgram {
                         if self.identity == Some(index) {
                             sequence_currval.generated(index);
                         }
+                        applied = true;
+                    }
+                    if !applied
+                        && !column.nullable
+                        && !column.hidden
+                        && !self.virtuals.contains(index)
+                        && mysql.is_some_and(|env| env.strict_write())
+                    {
+                        return Err(DbError::Mysql {
+                            code: 1364,
+                            message: format!(
+                                "Field '{}' doesn't have a default value",
+                                column.display_spelling()
+                            ),
+                        });
                     }
                 }
             }
@@ -1493,6 +1669,9 @@ pub fn update_tracked(
     let binds = inputs.values;
     let returned = env.collector(source.returning_requested())?;
     let program = CompiledWrite::update(env.compiled, &env.lowering(config, inputs), source)?;
+    if let Some(mysql) = env.mysql() {
+        mysql.set_strict_write(mysql.modes.strict() && !program.ignore);
+    }
     let frame = Frame::new(binds, config, Some(env.slots));
     let exprs = program.instantiate(&frame)?;
     let WriteExprs {
@@ -1630,8 +1809,34 @@ pub fn update_tracked(
                 eval_row.values[*column_idx] = coerced;
             }
         }
+        if new_values != old_values
+            && let Some(mysql) = env.mysql()
+        {
+            let now = mysql.to_local(mysql.clock);
+            for (idx, column) in table.columns.iter().enumerate() {
+                if changed.contains(&idx) {
+                    continue;
+                }
+                let updating = catalog
+                    .column_extras(table.id, &column.name)
+                    .is_some_and(|extra| extra.on_update_now);
+                if !updating {
+                    continue;
+                }
+                let value = localize(
+                    Value::Timestamp(now),
+                    &column.data_type,
+                    config.time_zone_minutes(),
+                )?;
+                new_values[idx] = coerce_column(value, column, Some(mysql))?;
+            }
+        }
+        if let Some(mysql) = env.mysql() {
+            relax_mysql_nulls(&table, &mut new_values, mysql)?;
+        }
         writer.observe_sequences(sequence_currval);
-        let stored = writer.update(
+        let row_frame = program.ignore.then(|| txn.push_statement_frame());
+        let updated = writer.update(
             txn,
             env,
             located.partition,
@@ -1639,7 +1844,31 @@ pub fn update_tracked(
             &old_values,
             new_values,
             &changed,
-        )?;
+        );
+        let stored = match updated {
+            Ok(stored) => {
+                if let Some(token) = row_frame {
+                    txn.commit_statement_frame(token)?;
+                }
+                stored
+            }
+            Err(error) => {
+                if let Some(token) = row_frame {
+                    txn.rollback_statement_frame(token)?;
+                }
+                if program.ignore && ignorable_ignored_row_error(&error) {
+                    if let Some(mysql) = env.mysql() {
+                        mysql.note(
+                            trixdb_ir::mysql::Level::Warning,
+                            1062,
+                            error.to_string(),
+                        );
+                    }
+                    continue;
+                }
+                return Err(error);
+            }
+        };
         if let Some(out) = returned {
             return_row(out, returning, &stored)?;
         }
@@ -2010,6 +2239,15 @@ fn compile_insert_program_for_columns(
             .iter()
             .position(|column| identity(column).is_some()),
         auto,
+        generate_zero: lowering
+            .config
+            .dialect()
+            != trixdb_core::Dialect::MySql
+            || !lowering
+                .config
+                .mysql()
+                .modes
+                .has(trixdb_core::SqlModes::NO_AUTO_VALUE_ON_ZERO),
         offset_minutes: lowering.config.time_zone_minutes(),
         table,
         target_columns,

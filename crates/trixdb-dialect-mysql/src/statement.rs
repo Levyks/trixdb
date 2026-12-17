@@ -137,6 +137,66 @@ fn respell_drops(tokens: &mut [TokenWithSpan]) {
     }
 }
 
+
+/// Syntax the shared parser accepts for other products but MySQL rejects with
+/// errno 1064.
+fn reject_non_mysql_syntax(statement: &Statement, sql: &str) -> Result<(), DbError> {
+    let rejected = match statement {
+        Statement::Merge(_) | Statement::CreateSequence { .. } => true,
+        Statement::Insert(insert) => insert.returning.is_some(),
+        Statement::Update(update) => update.returning.is_some(),
+        Statement::Delete(delete) => delete.returning.is_some(),
+        _ => false,
+    };
+    if rejected {
+        return Err(DbError::Mysql {
+            code: 1064,
+            message: format!(
+                "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{sql}' at line 1"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// MySQL options sqlparser spells differently: `UPDATE IGNORE` is the SQLite
+/// `OR IGNORE` conflict clause, and an invisible index option is carried as a
+/// private comment the lowering recognizes.
+fn rewrite_mysql_tokens(tokens: &mut [TokenWithSpan]) {
+    let word = |token: &TokenWithSpan| match &token.token {
+        Token::Word(word) if word.quote_style.is_none() => {
+            Some(word.value.to_ascii_uppercase())
+        }
+        _ => None,
+    };
+    let significant: Vec<usize> = (0..tokens.len())
+        .filter(|at| !matches!(tokens[*at].token, Token::Whitespace(_)))
+        .collect();
+    if significant.len() >= 2
+        && word(&tokens[significant[0]]).as_deref() == Some("UPDATE")
+        && word(&tokens[significant[1]]).as_deref() == Some("IGNORE")
+    {
+        let at = significant[1];
+        if at > 0 && matches!(tokens[at - 1].token, Token::Whitespace(_)) {
+            tokens[at - 1].token = Token::make_keyword("OR");
+        }
+    }
+    for pair in significant.windows(2).rev() {
+        let (previous, at) = (pair[0], pair[1]);
+        if word(&tokens[at]).as_deref() != Some("INVISIBLE")
+            || !matches!(tokens[previous].token, Token::RParen)
+        {
+            continue;
+        }
+        if at > 0 && matches!(tokens[at - 1].token, Token::Whitespace(_)) {
+            tokens[at - 1].token = Token::make_keyword("COMMENT");
+            tokens[at].token =
+                Token::SingleQuotedString(trixdb_frontend_support::ddl::INVISIBLE_INDEX.to_string());
+        }
+    }
+    let _ = word;
+}
+
 /// Parse the one statement `sql` holds, without leading comments.
 pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
     let dialect = crate::lexical::grammar(modes);
@@ -164,6 +224,9 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
                     name,
                 }));
             }
+            Some(Show::Command(command)) => {
+                return Ok(MysqlStatement::of_command(MysqlCommand::Show(command)));
+            }
             None => {}
         }
     }
@@ -185,6 +248,7 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
             });
         }
         respell_drops(&mut scanned.tokens);
+        rewrite_mysql_tokens(&mut scanned.tokens);
         let statements = shape::parse_with(scanned.tokens, |tokens| {
             Parser::new(dialect)
                 .with_tokens_with_locations(tokens)
@@ -201,6 +265,7 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
         )));
     }
     let mut statement = statements.remove(0);
+    reject_non_mysql_syntax(&statement, sql)?;
     if let Statement::Insert(insert) = &mut statement {
         assignments_as_values(insert, modes)?;
     }

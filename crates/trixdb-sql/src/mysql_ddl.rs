@@ -39,7 +39,7 @@ pub(crate) fn lower(command: &MysqlCommand, input: &CompileInput<'_>) -> Result<
             if_exists,
             name,
         } => lowering.drop_unit(*kind, *if_exists, name)?,
-        MysqlCommand::ShowCreateUnit { .. } => {
+        MysqlCommand::ShowCreateUnit { .. } | MysqlCommand::Show(_) => {
             return Err(DbError::Internal("SHOW is not a definition".into()));
         }
     }))

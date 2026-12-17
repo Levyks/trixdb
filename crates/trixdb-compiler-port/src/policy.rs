@@ -50,4 +50,4 @@ pub fn display_parameter_default(name: &str) -> Option<&'static str> {
 }
 
 /// MySQL's reported server version for this profile.
-pub const MYSQL_SERVER_VERSION: &str = "8.4.0-trixdb";
+pub const MYSQL_SERVER_VERSION: &str = "8.4.13";

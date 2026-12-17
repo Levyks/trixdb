@@ -964,7 +964,11 @@ impl Session {
         // A plain read keeps the view of the transaction's first one.
         let plain_read = class.query
             && !class.effects.locks_rows
-            && self.core.effective_isolation(&self.txn_manager) == IsolationLevel::RepeatableRead;
+            && (self
+                .core
+                .effective_isolation(&self.txn_manager)
+                .keeps_transaction_view()
+                || self.core.effective_isolation(&self.txn_manager) == IsolationLevel::Snapshot);
         let viewed = plain_read && self.txn_manager.current_read_view().is_some();
         // A batch reads one cut, taken when it starts.
         if !idle && read_committed && !viewed && self.txn_manager.batch_scope.is_none() {

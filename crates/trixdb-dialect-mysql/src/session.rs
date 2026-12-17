@@ -42,6 +42,8 @@ pub enum SessionCommand {
     /// Another statement that reads the same: `SHOW COLUMNS` for `DESCRIBE
     /// table`, a query for the lists kept in system tables.
     Stands(Box<Statement>),
+    /// `DO expr, ...`: evaluate expressions and discard their values.
+    Do(Vec<Expr>),
     /// A recognized form that is refused.
     Refused(DbError),
 }
@@ -65,7 +67,7 @@ pub fn session_command(sql: &str, modes: SqlModes) -> Option<SessionCommand> {
     if !database_ddl
         && !matches!(
             keyword.as_str(),
-            "SET" | "USE" | "DESCRIBE" | "DESC" | "SHOW"
+            "SET" | "USE" | "DESCRIBE" | "DESC" | "SHOW" | "DO" | "RESET" | "KILL"
         )
     {
         return None;
@@ -73,11 +75,42 @@ pub fn session_command(sql: &str, modes: SqlModes) -> Option<SessionCommand> {
     let grammar = crate::lexical::grammar(modes);
     let mut parser = Parser::new(grammar).try_with_sql(sql).ok()?;
     match keyword.as_str() {
+        "DO" => {
+            parser.next_token();
+            let expressions = parser.parse_comma_separated(Parser::parse_expr).ok()?;
+            let _ = parser.consume_token(&Token::SemiColon);
+            parser.expect_token(&Token::EOF).ok()?;
+            return Some(SessionCommand::Do(expressions));
+        }
         "SET" => return set(&mut parser),
         "SHOW" => {
             if let Some(command) = show(&mut parser, modes) {
                 return Some(command);
             }
+        }
+        "RESET" => {
+            return Some(SessionCommand::Refused(DbError::Syntax(format!(
+                "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{sql}' at line 1"
+            ))));
+        }
+        "KILL" => {
+            parser.next_token();
+            let modifier = match parser.next_token().token {
+                Token::Word(word) => Some(word.value.to_ascii_uppercase()),
+                _ => return None,
+            };
+            if matches!(modifier.as_deref(), Some("CONNECTION" | "QUERY")) {
+                parser.next_token();
+            } else {
+                parser.prev_token();
+            }
+            let id = parser.parse_literal_uint().ok()?;
+            let _ = parser.consume_token(&Token::SemiColon);
+            parser.expect_token(&Token::EOF).ok()?;
+            return Some(SessionCommand::Refused(DbError::Mysql {
+                code: 1094,
+                message: format!("Unknown thread id: {id}"),
+            }));
         }
         _ => {}
     }

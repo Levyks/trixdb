@@ -1395,6 +1395,13 @@ fn bind_select<'t>(
         || !group_exprs.is_empty();
     let mut input_scope = input_scope;
     let rule = ctx.config.semantics().nullability;
+    let strict_strings = ctx.config.mysql().modes.strict();
+    let enforce_group_by = ctx.config.dialect() != trixdb_core::Dialect::MySql
+        || ctx
+            .config
+            .mysql()
+            .modes
+            .has(trixdb_core::SqlModes::ONLY_FULL_GROUP_BY);
     let grouped = has_aggregates;
     if !ctx.row_locks.is_empty()
         && ctx.config.semantics().locks_by_column
@@ -1432,15 +1439,19 @@ fn bind_select<'t>(
         // their own first: the representative input row, then the aggregates.
         // Input columns keep their positions, which is what the captured
         // subqueries refer to.
-        validate_grouped_references(
-            &output_exprs,
-            raw_having.as_ref(),
-            &group_exprs,
-            input_width,
-        )?;
+        if enforce_group_by {
+            validate_grouped_references(
+                &output_exprs,
+                raw_having.as_ref(),
+                &group_exprs,
+                input_width,
+            )?;
+        }
         for window in &windows {
             for expr in window_exprs(window) {
-                if !grouped_expression_valid(expr, &group_exprs, input_width) {
+                if enforce_group_by
+                    && !grouped_expression_valid(expr, &group_exprs, input_width)
+                {
                     return Err(DbError::Rule(trixdb_core::Rule::SelectNotGrouped));
                 }
             }
@@ -1466,6 +1477,7 @@ fn bind_select<'t>(
             column: &column_nullable,
             aggregates: &specs,
             group_key: &group_key,
+            strict_strings,
         };
         let mut groups = input_scope.clone();
         for (index, column) in groups.columns.iter_mut().enumerate() {
@@ -1536,7 +1548,7 @@ fn bind_select<'t>(
         // The appended columns are real input positions for the projection
         // and for ORDER BY, but invisible to name resolution.
         for (i, spec) in windows.iter().enumerate() {
-            let nullable = nullability_of_window(rule, &input_scope, spec);
+            let nullable = nullability_of_window(rule, strict_strings, &input_scope, spec);
             input_scope.columns.push(
                 ScopeColumn::new(format!("__WINDOW{i}"), None, spec.data_type.clone(), true)
                     .with_nullable(nullable),
@@ -1574,6 +1586,7 @@ fn bind_select<'t>(
         column: &column_nullable,
         aggregates: &[],
         group_key: &group_key,
+        strict_strings,
     };
 
     if projection_has_sequences {
@@ -1600,12 +1613,14 @@ fn bind_select<'t>(
     let projection_snapshot = output_exprs.clone();
     let output_schema: Vec<ColumnMeta>;
     if has_aggregates {
-        validate_grouped_references(
-            &output_exprs,
-            raw_having.as_ref(),
-            &group_exprs,
-            input_width,
-        )?;
+        if enforce_group_by {
+            validate_grouped_references(
+                &output_exprs,
+                raw_having.as_ref(),
+                &group_exprs,
+                input_width,
+            )?;
+        }
         let mut specs: Vec<AggregateSpec> = Vec::new();
         output_exprs = output_exprs
             .iter()
@@ -1778,7 +1793,12 @@ fn window_exprs_mut(window: &mut WindowSpec) -> impl Iterator<Item = &mut BoundE
         )
 }
 
-fn nullability_of_window(rule: NullabilityRule, scope: &Scope, window: &WindowSpec) -> bool {
+fn nullability_of_window(
+    rule: NullabilityRule,
+    strict_strings: bool,
+    scope: &Scope,
+    window: &WindowSpec,
+) -> bool {
     NullabilityInput {
         rule,
         column: &|index| {
@@ -1789,6 +1809,7 @@ fn nullability_of_window(rule: NullabilityRule, scope: &Scope, window: &WindowSp
         },
         aggregates: &[],
         group_key: &|_| false,
+        strict_strings,
     }
     .window(window)
 }

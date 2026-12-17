@@ -66,6 +66,13 @@ pub(crate) fn from_parsed(parsed: ParsedStatement) -> Result<Arc<Statement>, DbE
         let action = StatementAction::Account(account.as_ref().clone());
         return Ok(Arc::new(described(&parsed, "account", action)));
     }
+    if let Some(action) = mysql_account_action(&parsed.statement)? {
+        return Ok(Arc::new(described(
+            &parsed,
+            family(&parsed.statement),
+            StatementAction::Account(action),
+        )));
+    }
     if let Some(action) = transaction_action(&parsed.statement)? {
         return Ok(Arc::new(described(
             &parsed,
@@ -74,6 +81,35 @@ pub(crate) fn from_parsed(parsed: ParsedStatement) -> Result<Arc<Statement>, DbE
         )));
     }
     Ok(Arc::new(compiled(parsed)))
+}
+
+
+/// MySQL account statements sqlparser can read as AST nodes.
+fn mysql_account_action(
+    statement: &Ast,
+) -> Result<Option<trixdb_compiler_port::account::AccountStatement>, DbError> {
+    use trixdb_compiler_port::account::AccountStatement;
+    let role_name = |name: &sqlparser::ast::ObjectName| {
+        name.0
+            .last()
+            .map(|part| {
+                part.to_string()
+                    .trim_matches(['`', '"', '\''])
+                    .to_lowercase()
+            })
+            .unwrap_or_default()
+    };
+    Ok(match statement {
+        Ast::CreateRole(role) if role.names.len() == 1 => {
+            Some(AccountStatement::CreateRole(role_name(&role.names[0])))
+        }
+        Ast::Drop {
+            object_type: sqlparser::ast::ObjectType::Role,
+            names,
+            ..
+        } if names.len() == 1 => Some(AccountStatement::DropRole(role_name(&names[0]))),
+        _ => None,
+    })
 }
 
 /// A statement the engine asks this frontend to compile.
@@ -203,6 +239,14 @@ fn session_statement(
         ),
         SessionCommand::Stands(statement) => {
             return Ok(compiled(ParsedStatement::synthetic(*statement, sql)));
+        }
+        SessionCommand::Do(expressions) => {
+            let mut queries = Vec::with_capacity(expressions.len());
+            for expression in expressions {
+                let statement = value_query(&expression, modes)?;
+                queries.push(Arc::new(compiled(ParsedStatement::synthetic(statement, sql))));
+            }
+            ("DO", SessionStatement::Do(queries))
         }
         SessionCommand::Refused(error) => return Err(error),
     };
@@ -366,6 +410,7 @@ fn command_family(command: &OracleDdlCommand) -> &'static str {
         OracleDdlCommand::LockTable { .. } => "LOCK TABLE",
         OracleDdlCommand::CreateProgramUnit { .. } => "CREATE program unit",
         OracleDdlCommand::DropProgramUnit { .. } => "DROP program unit",
+        OracleDdlCommand::AlterTrigger { .. } => "ALTER TRIGGER",
     }
 }
 
@@ -385,6 +430,11 @@ impl SqlStatement {
                 config,
             ))));
         }
+        if let Some(MysqlCommand::Show(command)) = parsed.command.as_deref() {
+            return Ok(Command::Query(Arc::new(query::MysqlShow::new(
+                command.clone(),
+            ))));
+        }
         if let Some(StatementExtension::InsertAll(insert)) = parsed.extension.as_deref() {
             return Ok(Command::Mutation(Mutation::InsertAll(Arc::new(
                 dml::InsertAllLowering::new(insert.clone(), config),
@@ -401,7 +451,10 @@ impl SqlStatement {
             Ast::Explain { .. } => {
                 Command::Query(Arc::new(query::Explain::compile(Arc::clone(parsed))?))
             }
-            Ast::ShowTables { .. } | Ast::ShowColumns { .. } | Ast::ShowCreate { .. }
+            Ast::ShowTables { .. }
+            | Ast::ShowColumns { .. }
+            | Ast::ShowCreate { .. }
+            | Ast::ShowStatus { .. }
                 if config.semantics().session_commands =>
             {
                 Command::Query(Arc::new(query::Show::new(Arc::clone(parsed))))

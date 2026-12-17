@@ -45,7 +45,7 @@ pub fn fk_ref(child: &TableDef, parent: &TableDef, key: &ForeignKeyDef) -> Box<F
             .collect()
     };
     Box::new(ForeignKeyRef {
-        constraint: key.name.clone(),
+        constraint: key.display_spelling().to_string(),
         child_schema: child.schema.clone(),
         child_table: child.display_spelling().to_string(),
         child_columns: names(child, &key.columns),
@@ -63,7 +63,8 @@ pub type ReferencingKeys = Vec<(Arc<TableDef>, ForeignKeyDef)>;
 #[derive(Default)]
 pub struct Removed {
     pub deleted: Vec<Vec<Value>>,
-    pub replaced: Vec<Vec<Value>>,
+    /// Old and new images of updated rows whose old key may have children.
+    pub replaced: Vec<(Vec<Value>, Vec<Value>)>,
 }
 
 impl Removed {
@@ -329,10 +330,10 @@ impl<'a> Statement<'a> {
         }
     }
 
-    /// The old image of an updated row.
-    pub fn row_replaced(&mut self, row: &[Value]) {
+    /// The old and new images of an updated row.
+    pub fn row_replaced(&mut self, old: &[Value], new: &[Value]) {
         if !self.constraints.referenced_by.is_empty() {
-            self.removed.replaced.push(row.to_vec());
+            self.removed.replaced.push((old.to_vec(), new.to_vec()));
         }
     }
 
@@ -477,4 +478,20 @@ pub fn orphaned_rows(
         }
     }
     Ok(matches)
+}
+
+/// The referenced-key values of a row through `columns` of `parent`,
+/// canonicalized in the parent's key domain. `None` when any component is
+/// NULL.
+pub fn key_values_for(
+    parent: &TableDef,
+    parent_columns: &[usize],
+    columns: &[usize],
+    row: &[Value],
+) -> Result<Option<Vec<Value>>, DbError> {
+    let values: Vec<Value> = columns.iter().map(|slot| row[*slot].clone()).collect();
+    if values.iter().any(Value::is_null) {
+        return Ok(None);
+    }
+    parent.canonical_slots(parent_columns, &values).map(Some)
 }

@@ -390,7 +390,7 @@ impl Session {
         let slots = language.capture_runtime_frame();
         let mysql = slots.env.clone();
         if let Some(mysql) = &mysql {
-            mysql.set_strict_write(mysql.modes.strict());
+            mysql.set_strict_write(mysql.modes.strict() && !compiled.ignore);
         }
         let mut constraints = compiled.target.statement(cut);
         let empty = Row::new(Vec::new());
@@ -456,6 +456,9 @@ impl Session {
                     &mut row,
                     mysql.as_deref(),
                 )?;
+                if let Some(mysql) = &mysql {
+                    crate::dml::relax_mysql_nulls(&table, &mut row, mysql)?;
+                }
                 crate::dml::validate_not_null(&table, &row)?;
                 crate::dml::insert_row_effects_parts(
                     txn,

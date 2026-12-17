@@ -716,8 +716,11 @@ impl SessionCore {
                         "transaction_isolation",
                         Value::Varchar(
                             match isolation {
+                                IsolationLevel::ReadUncommitted => "READ-UNCOMMITTED",
                                 IsolationLevel::ReadCommitted => "READ-COMMITTED",
-                                _ => "REPEATABLE-READ",
+                                IsolationLevel::RepeatableRead => "REPEATABLE-READ",
+                                IsolationLevel::Serializable => "SERIALIZABLE",
+                                IsolationLevel::Snapshot => "SERIALIZABLE",
                             }
                             .into(),
                         ),
@@ -1697,6 +1700,11 @@ impl Session {
                     status: self.status(),
                 });
             }
+            SessionStatement::Do(queries) => {
+                for query in queries {
+                    let _ = self.only_cell(query)?;
+                }
+            }
             SessionStatement::ShowDatabases { pattern } => {
                 let matches = pattern.as_ref().map(|pattern| {
                     BoundExpr::like(
@@ -1717,8 +1725,12 @@ impl Session {
                     }
                     rows.push(row);
                 }
+                let label = match &pattern {
+                    Some(pattern) => format!("Database ({pattern})"),
+                    None => "Database".to_string(),
+                };
                 let schema = vec![ColumnMeta::new(
-                    "Database",
+                    label,
                     DataType::Varchar { max_len: None },
                     false,
                 )];

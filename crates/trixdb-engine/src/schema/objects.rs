@@ -357,6 +357,29 @@ fn unit_object_kind(kind: ProgramUnitKind) -> ObjectKind {
     }
 }
 
+/// Enable or disable a trigger, persisting its new firing state.
+pub(super) fn alter_trigger(
+    txn: &mut Transaction,
+    catalog: &CatalogState,
+    target: &ObjectTarget,
+    disabled: bool,
+) -> Result<(), DbError> {
+    let Some(unit) = catalog.program_unit(&target.schema, ProgramUnitKind::Trigger, &target.name)
+    else {
+        return Err(DbError::DropTargetMissing {
+            kind: ObjectKind::Trigger,
+            name: Qualified(target).to_string(),
+        });
+    };
+    if unit.attributes.disabled == disabled {
+        return Ok(());
+    }
+    let mut unit = (*unit).clone();
+    unit.attributes.disabled = disabled;
+    unit.attributes.altered = trixdb_core::datetime::now_micros();
+    persist_program_unit(txn, &unit)
+}
+
 pub(super) fn drop_program_unit(
     txn: &mut Transaction,
     catalog: &CatalogState,

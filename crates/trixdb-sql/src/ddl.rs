@@ -1290,7 +1290,7 @@ impl Lowering<'_> {
                 source,
             } => {
                 let target = self.target(name)?;
-                let rights = self.check_unit(*kind, &target, source)?;
+                let (rights, disabled) = self.check_unit(*kind, &target, source)?;
                 SchemaCommand::CreateProgramUnit(Box::new(CreateProgramUnit {
                     or_replace: *or_replace,
                     kind: *kind,
@@ -1304,7 +1304,10 @@ impl Lowering<'_> {
                     ),
                     name_scope: self.config.schema().to_string(),
                     exclusive_name: true,
-                    attributes: Default::default(),
+                    attributes: trixdb_catalog::UnitAttributes {
+                        disabled,
+                        ..Default::default()
+                    },
                     reordered: Vec::new(),
                     renamed_from: None,
                 }))
@@ -1314,6 +1317,12 @@ impl Lowering<'_> {
                 target: self.target(name)?,
                 reordered: Vec::new(),
             },
+            OracleDdlCommand::AlterTrigger { name, disabled } => {
+                SchemaCommand::AlterTrigger {
+                    target: self.target(name)?,
+                    disabled: *disabled,
+                }
+            }
         }))
     }
 
@@ -1324,7 +1333,7 @@ impl Lowering<'_> {
         kind: ProgramUnitKind,
         target: &ObjectTarget,
         source: &str,
-    ) -> Result<RightsPolicy, DbError> {
+    ) -> Result<(RightsPolicy, bool), DbError> {
         use trixdb_dialect_oracle::plsql;
         let catalog = self.input.catalog;
         match kind {
@@ -1332,21 +1341,25 @@ impl Lowering<'_> {
                 // Parsing rejects package variables, cursors and
                 // initialisation blocks at creation.
                 plsql::validate_package_body(source)?;
-                catalog
+                let rights = catalog
                     .program_unit(&target.schema, ProgramUnitKind::PackageSpec, &target.name)
                     .map(|specification| specification.rights)
-                    .ok_or_else(|| raise::package_without_specification(&target.name))
+                    .ok_or_else(|| raise::package_without_specification(&target.name))?;
+                Ok((rights, false))
             }
             // AUTHID is honored when it is CURRENT_USER or DEFINER and refused
             // otherwise: a unit does not silently run with other rights than
             // the ones its text asks for.
             ProgramUnitKind::Procedure
             | ProgramUnitKind::Function
-            | ProgramUnitKind::PackageSpec => Ok(if plsql::unit_invoker_rights(source)? {
-                RightsPolicy::CurrentUser
-            } else {
-                RightsPolicy::Definer
-            }),
+            | ProgramUnitKind::PackageSpec => Ok((
+                if plsql::unit_invoker_rights(source)? {
+                    RightsPolicy::CurrentUser
+                } else {
+                    RightsPolicy::Definer
+                },
+                false,
+            )),
             ProgramUnitKind::Event => Err(DbError::Unsupported(
                 "scheduled events are defined in the MySQL dialect".into(),
             )),
@@ -1363,7 +1376,7 @@ impl Lowering<'_> {
                 if on_view != (header.timing == TriggerTiming::InsteadOf) {
                     return Err(raise::trigger_type_for_object(on_view));
                 }
-                Ok(RightsPolicy::Definer)
+                Ok((RightsPolicy::Definer, header.disabled))
             }
         }
     }

@@ -25,12 +25,9 @@ fn level(cursor: &mut Cursor<'_>) -> Result<IsolationLevel, DbError> {
     } else if cursor.take_words(&["READ", "COMMITTED"]) {
         Ok(IsolationLevel::ReadCommitted)
     } else if cursor.take_words(&["READ", "UNCOMMITTED"]) {
-        // Other sessions' uncommitted rows cannot be read here; saying so is
-        // better than a level that silently never shows them.
-        Err(refused("ISOLATION LEVEL READ UNCOMMITTED"))
+        Ok(IsolationLevel::ReadUncommitted)
     } else if cursor.take_word("SERIALIZABLE") {
-        // It makes every plain read take shared row locks.
-        Err(refused("ISOLATION LEVEL SERIALIZABLE"))
+        Ok(IsolationLevel::Serializable)
     } else {
         Err(cursor.error())
     }

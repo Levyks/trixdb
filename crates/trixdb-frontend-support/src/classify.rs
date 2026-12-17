@@ -107,7 +107,12 @@ pub fn classify(statement: &Statement) -> Effects {
         }
         Statement::ShowTables { .. }
         | Statement::ShowColumns { .. }
-        | Statement::ShowCreate { .. } => Effects::read(),
+        | Statement::ShowCreate { .. }
+        | Statement::ShowStatus { .. }
+        | Statement::ShowVariables { .. }
+        | Statement::ShowCollation { .. }
+        | Statement::ShowCharset(_)
+        | Statement::ShowViews { .. } => Effects::read(),
         Statement::Query(_)
         | Statement::Insert(_)
         | Statement::Update(_)

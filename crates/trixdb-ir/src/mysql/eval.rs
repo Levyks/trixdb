@@ -181,7 +181,7 @@ pub fn eval(call: Call, list: ExprList<'_>, row: &Row, ctx: &EvalCtx<'_>) -> Res
 }
 
 fn truth_value(truth: Option<bool>) -> Value {
-    truth.map_or(Value::Null, Value::Bool)
+    truth.map_or(Value::Null, |truth| Value::Int64(i64::from(truth)))
 }
 
 fn real_value(value: f64) -> Result<Value> {
@@ -637,7 +637,7 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
     let env = args.env;
     let ty = args.call.ty;
     Ok(match func {
-        Typed => args.value(0)?,
+        Typed | SystemVariable => args.value(0)?,
         Cast => store::cast(&args.value(0)?, &args.ty(0), &ty, env).and_then(|value| {
             // A member of an ENUM is its number to a numeric type.
             if matches!(args.ty(0).class, Class::Enum | Class::Set)
@@ -674,7 +674,7 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
         Truth => truth_value(args.truth(0)?),
         Not => truth_value(args.truth(0)?.map(|truth| !truth)),
         Xor => match (args.truth(0)?, args.truth(1)?) {
-            (Some(a), Some(b)) => Value::Bool(a != b),
+            (Some(a), Some(b)) => Value::Int64(i64::from(a != b)),
             _ => Value::Null,
         },
         Compare(op, mode) => {
@@ -682,16 +682,16 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
         }
         NullSafeEqual(mode) => {
             let (a, b) = (args.value(0)?.is_null(), args.value(1)?.is_null());
-            Value::Bool(match (a, b) {
+            Value::Int64(i64::from(match (a, b) {
                 (true, true) => true,
                 (false, false) => args.compare(mode, 0, 1)? == Some(Ordering::Equal),
                 _ => false,
-            })
+            }))
         }
         Between { negated, mode } => {
             let low = args.compare(mode, 0, 1)?.map(Ordering::is_ge);
             if low == Some(false) {
-                return Ok(Value::Bool(negated));
+                return Ok(Value::Int64(i64::from(negated)));
             }
             let high = args.compare(mode, 0, 2)?.map(Ordering::is_le);
             truth_value(
@@ -715,7 +715,7 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
                     env.connection_collation,
                 )?;
                 match args.compare(mode, 0, at)? {
-                    Some(Ordering::Equal) => return Ok(Value::Bool(!negated)),
+                    Some(Ordering::Equal) => return Ok(Value::Int64(i64::from(!negated))),
                     None => unknown = true,
                     _ => {}
                 }
@@ -723,7 +723,7 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
             if unknown {
                 Value::Null
             } else {
-                Value::Bool(negated)
+                Value::Int64(i64::from(negated))
             }
         }
         Like {
@@ -732,7 +732,7 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
             collation,
         } => match (args.text(0)?, args.text(1)?) {
             (Some(text), Some(pattern)) => {
-                Value::Bool(like(&text, &pattern, escape, collation) != negated)
+                Value::Int64(i64::from(like(&text, &pattern, escape, collation) != negated))
             }
             _ => Value::Null,
         },
@@ -815,7 +815,7 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
             }
             Value::Int64(count as i64)
         }
-        IsNull => Value::Bool(args.value(0)?.is_null()),
+        IsNull => Value::Int64(i64::from(args.value(0)?.is_null())),
         Elt => match args.int(0)? {
             Some(at) if at >= 1 && at < args.len() as Int => args.branch(at as usize)?,
             _ => Value::Null,

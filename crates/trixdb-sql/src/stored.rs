@@ -48,6 +48,19 @@ impl StatementCompiler for BodySql {
     fn tree(&self, parsed: MysqlStatement, source: &str) -> Result<Arc<Statement>, DbError> {
         crate::statement::from_parsed(ParsedStatement::of_mysql(parsed, Arc::from(source)))
     }
+
+    fn validate_system_variable(&self, name: &str) -> Result<(), DbError> {
+        let bare = name
+            .trim_start_matches("@@")
+            .split_once('.')
+            .map_or(name.trim_start_matches("@@"), |(_, bare)| bare)
+            .to_lowercase();
+        if trixdb_engine::variables::find(&bare).is_some() {
+            Ok(())
+        } else {
+            Err(DbError::UnknownSystemVariable(bare))
+        }
+    }
 }
 
 /// The statement of the stored language `sql` is, if it is one.
@@ -247,6 +260,7 @@ fn mysql_trigger_header(unit: &ProgramUnitDef) -> Result<TriggerHeader, DbError>
         when: None,
         body: definition.body,
         order: unit.attributes.action_order,
+        disabled: unit.attributes.disabled,
         rules: trixdb_compiler_port::TriggerRules {
             reads_own_table: true,
             fires_on_cascade: false,

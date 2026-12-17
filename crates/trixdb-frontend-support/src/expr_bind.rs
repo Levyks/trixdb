@@ -1437,6 +1437,17 @@ impl<'a> Binder<'a> {
                 let declared = crate::bind::BindLayout::decode_internal(text)
                     .and_then(|id| self.layout.occurrence(id))
                     .and_then(|occurrence| self.layout.declared_type(occurrence.slot as usize));
+                if declared.is_none() && self.config.dialect() == Dialect::MySql {
+                    let ty = trixdb_ir::mysql::Ty::of_value(&value);
+                    let literal = typed_bind(value, declared);
+                    return Ok(BoundExpr::scalar(
+                        trixdb_ir::expr::ScalarFunc::MySql(trixdb_ir::mysql::Call::new(
+                            trixdb_ir::mysql::Func::SystemVariable,
+                            ty,
+                        )),
+                        vec![literal],
+                    ));
+                }
                 return Ok(typed_bind(value, declared));
             }
             other => {

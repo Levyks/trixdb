@@ -32,6 +32,10 @@ pub(crate) struct SqlQuery {
     direct: Option<Arc<DirectPlan>>,
     output: Vec<ColumnMeta>,
     bound_columns: Vec<(usize, usize)>,
+    /// MySQL text binds carry their own types: an expression built over an
+    /// undeclared slot must be planned afresh per execution so its result
+    /// descriptor and conversions follow the supplied values.
+    replan_with_binds: bool,
 }
 
 fn query_of(parsed: &ParsedStatement) -> Result<&Query, DbError> {
@@ -66,6 +70,10 @@ impl SqlQuery {
             .and_then(QueryProgram::direct_select)
             .map(Arc::new);
         let bound_columns = bound_columns(query, input.layout);
+        let replan_with_binds = input.config.dialect() == trixdb_core::Dialect::MySql
+            && input.layout.arity > 0
+            && (0..input.layout.arity)
+                .any(|slot| input.layout.declared_type(slot).is_none());
         Ok(Self {
             parsed,
             usage,
@@ -73,6 +81,7 @@ impl SqlQuery {
             direct,
             output,
             bound_columns,
+            replan_with_binds,
         })
     }
 }
@@ -83,6 +92,17 @@ impl QueryPort for SqlQuery {
     }
 
     fn open(&self, ctx: &QueryContext<'_>) -> Result<QueryOutput, DbError> {
+        let read = ReadContext::of_query(ctx);
+        if self.replan_with_binds {
+            if let Some(instr) = &ctx.instr {
+                instr.stats.count(&instr.stats.generic_selects, 1);
+            }
+            return Ok(QueryOutput::Planned(plan_query_with_column_usage(
+                query_of(&self.parsed)?,
+                &read,
+                &self.usage,
+            )?));
+        }
         if let Some(direct) = &self.direct
             && let Some(output) = direct::execute_txn(
                 direct,
@@ -105,7 +125,6 @@ impl QueryPort for SqlQuery {
                 instr.stats.count(&instr.stats.program_uncacheable, 1);
             }
         }
-        let read = ReadContext::of_query(ctx);
         Ok(QueryOutput::Planned(match &self.program {
             Some(program) => program.open(&read)?,
             None => plan_query_with_column_usage(query_of(&self.parsed)?, &read, &self.usage)?,
@@ -113,6 +132,9 @@ impl QueryPort for SqlQuery {
     }
 
     fn open_snapshot(&self, read: &SnapshotRead<'_>) -> Result<Option<QueryOutput>, DbError> {
+        if self.replan_with_binds {
+            return Ok(None);
+        }
         let Some(direct) = &self.direct else {
             return Ok(None);
         };
@@ -582,6 +604,47 @@ impl QueryPort for Show {
         let (schema, rows) = crate::sysrel::with_host(&scan, |host| {
             trixdb_dialect_mysql::dictionary::execute_show(
                 &self.parsed.statement,
+                ctx.catalog,
+                host,
+            )
+        })?;
+        Ok(QueryOutput::Rows { schema, rows })
+    }
+
+    fn retained_bytes(&self) -> usize {
+        256
+    }
+}
+
+
+/// MySQL `SHOW` forms outside sqlparser's tree.
+pub(crate) struct MysqlShow {
+    command: trixdb_dialect_mysql::dictionary::ShowCommand,
+}
+
+impl MysqlShow {
+    pub(crate) fn new(command: trixdb_dialect_mysql::dictionary::ShowCommand) -> Self {
+        Self { command }
+    }
+}
+
+impl QueryPort for MysqlShow {
+    fn output_schema(&self) -> &[ColumnMeta] {
+        &[]
+    }
+
+    fn open(&self, ctx: &QueryContext<'_>) -> Result<QueryOutput, DbError> {
+        let scan = crate::sysrel::ScanContext {
+            catalog: ctx.catalog,
+            txn: ctx.txn,
+            session: ctx.config,
+            catalog_pin: ctx.catalog_pin.clone(),
+            cancel: ctx.cancel.clone(),
+            rights: crate::rights::concrete_plan_rights(&ctx.rights)?,
+        };
+        let (schema, rows) = crate::sysrel::with_host(&scan, |host| {
+            trixdb_dialect_mysql::dictionary::execute_show_command(
+                &self.command,
                 ctx.catalog,
                 host,
             )

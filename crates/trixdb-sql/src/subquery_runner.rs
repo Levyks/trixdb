@@ -430,7 +430,11 @@ impl ProceduralHost for ReadOnlyHost<'_> {
         value: Value,
         column: &trixdb_catalog::ColumnDef,
     ) -> Result<Value, DbError> {
-        trixdb_rowstore::values::coerce_column(value, column, self.runtime.slots.env.as_deref())
+        let env = self.runtime.slots.env.as_deref();
+        if let Some(env) = env {
+            env.set_strict_write(env.modes.strict());
+        }
+        trixdb_rowstore::values::coerce_column(value, column, env)
     }
 
     fn user_variable(&mut self, name: &str) -> Value {

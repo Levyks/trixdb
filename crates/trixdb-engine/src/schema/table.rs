@@ -18,7 +18,8 @@ use trixdb_compiler_port::schema::{
 };
 use trixdb_compiler_port::{DefinitionExpr, DefinitionRole};
 use trixdb_core::{
-    ColumnMeta, ConstraintState, DataType, DbError, PartitionMeta, PartitionSpec, Row, Rule, Value,
+    ColumnMeta, ConstraintState, DataType, DbError, Dialect, PartitionMeta, PartitionSpec, Row,
+    Rule, UniqueNulls, Value,
 };
 use trixdb_executor::publish_visible_row;
 use trixdb_ir::expr::{BoundExpr, collect_expr_columns};
@@ -481,7 +482,13 @@ fn define_table(
                 table.checks.push(check);
             }
             TableConstraint::ForeignKey { .. } => {
-                let key = define_foreign_key(env.catalog, &table, constraint)?;
+                let key = define_foreign_key(env.catalog, env.config.semantics().dialect, &table, constraint)?;
+                backing_foreign_key_index(
+                    &mut table,
+                    env.config.semantics().dialect,
+                    &key,
+                    env.config.semantics().unique_nulls,
+                );
                 table.foreign_keys.push(key);
             }
             _ => {}
@@ -999,8 +1006,51 @@ pub(super) fn type_family(data_type: &DataType) -> u8 {
     }
 }
 
+
+/// MySQL keeps an index behind every foreign key: when none starts with the
+/// child columns, the server creates one named after the constraint. It is a
+/// real index in the catalog, so every scan and dictionary row sees it.
+pub(super) fn backing_foreign_key_index(
+    table: &mut TableDef,
+    dialect: Dialect,
+    key: &ForeignKeyDef,
+    nulls: UniqueNulls,
+) {
+    if dialect != Dialect::MySql
+        || table.indexes.iter().any(|index| index.starts_with(&key.columns))
+    {
+        return;
+    }
+    let auto_constraint = format!(
+        "{}_ibfk_{}",
+        table.display_spelling(),
+        table.foreign_keys.len() + 1
+    );
+    let (name, spelling) = if key.spelling.eq_ignore_ascii_case(&auto_constraint) {
+        let first = &table.columns[key.columns[0]];
+        (first.name.clone(), first.display_spelling().to_string())
+    } else {
+        (key.name.clone(), key.spelling.clone())
+    };
+    let id = table.indexes.iter().map(|index| index.id).max().unwrap_or(0) + 1;
+    table.indexes.push(IndexDef {
+        id,
+        name,
+        columns: key_columns(&key.columns),
+        unique: false,
+        kind: IndexKind::Secondary,
+        nulls,
+        spelling,
+        constraint: None,
+        state: key.state,
+        attributes: Default::default(),
+        key_index: None,
+    });
+}
+
 pub(super) fn define_foreign_key(
     catalog: &CatalogState,
+    dialect: Dialect,
     table: &TableDef,
     constraint: &TableConstraint,
 ) -> Result<ForeignKeyDef, DbError> {
@@ -1017,13 +1067,33 @@ pub(super) fn define_foreign_key(
     else {
         return Err(DbError::Internal("expected a foreign key".into()));
     };
+    let auto = name.is_none().then(|| {
+        if dialect == Dialect::MySql {
+            format!(
+                "{}_ibfk_{}",
+                table.display_spelling(),
+                table.foreign_keys.len() + 1
+            )
+        } else {
+            format!("SYS_C{}_F{}", table.id, table.foreign_keys.len())
+        }
+    });
     let spelling = name
         .as_ref()
         .map(|label| label.spelling.clone())
+        .or_else(|| auto.clone())
         .unwrap_or_default();
-    let name = constraint_name(catalog, table, name, || {
-        format!("SYS_C{}_F{}", table.id, table.foreign_keys.len())
-    })?;
+    let name = match name {
+        Some(label) => constraint_name(catalog, table, name, String::new)?,
+        None => {
+            let spelling = auto.clone().unwrap_or_default();
+            let key = spelling.to_ascii_uppercase();
+            if has_constraint(table, &key) {
+                return Err(DbError::ConstraintNameInUse(key));
+            }
+            key
+        }
+    };
     let columns = columns
         .iter()
         .map(|column| super::visible_column(table, column))

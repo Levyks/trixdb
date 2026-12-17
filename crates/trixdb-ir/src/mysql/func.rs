@@ -336,6 +336,10 @@ pub enum Func {
     JsonItem,
     /// `@name`, the name being the first argument.
     Variable,
+    /// `@@name`, bound to its session value at compile time. The value is
+    /// carried as the first argument while retaining MySQL's nullable result
+    /// metadata.
+    SystemVariable,
     /// `@name := value`.
     AssignVariable,
     /// `LAST_INSERT_ID(value)`.
@@ -354,11 +358,17 @@ impl Func {
         use Func::*;
         match self {
             NullSafeEqual(_) | IsNull | Interval | Pi | Rand | UuidShort | Now | UtcNow
-            | SysDate | CurDate | UtcDate | CurTime | UtcTime | Sleep | Field | Coercibility => {
+            | SysDate | CurDate | UtcDate | CurTime | UtcTime | Sleep | Field | Coercibility
+            | SetInsertId => {
                 Produces::NeverNull
             }
             Coalesce | IfNull => Produces::NullFromAll,
+            // MySQL 8.4 reports comparison and LIKE predicates as nullable
+            // even when both operands are literals.
+            Compare(..) | Like { .. } | LikeEscape { .. } => Produces::Nullable,
+            Cast | ConvertUsing => Produces::NullFromAny,
             Typed
+            | SystemVariable
             | LocalTime
             | Add
             | Sub
@@ -373,14 +383,10 @@ impl Func {
             | Truth
             | Not
             | Xor
-            | Compare(..)
             | Between { .. }
             | In { .. }
-            | Like { .. }
-            | LikeEscape { .. }
             | RegexpLike(_)
             | RegexpInstr
-            | If
             | Greatest(_)
             | Least(_)
             | Abs
@@ -413,8 +419,7 @@ impl Func {
             | UnixTimestamp
             | JsonOverlaps
             | MemberOf
-            | AnyValue
-            | SetInsertId => Produces::NullFromAny,
+            | AnyValue => Produces::NullFromAny,
             _ => Produces::Nullable,
         }
     }
@@ -845,7 +850,7 @@ pub fn result_type(
         ..Ty::int(len)
     };
     Ok(match func {
-        Typed | Cast | ConvertUsing | LocalTime | JsonValue | Geo(_) => Ty::NULL,
+        Typed | SystemVariable | Cast | ConvertUsing | LocalTime | JsonValue | Geo(_) => Ty::NULL,
         Add | Sub | Mul | Div | IntDiv | Mod => arithmetic(
             func,
             &arg(0),
@@ -1039,10 +1044,17 @@ pub fn result_type(
             like(0, len)?
         }
         SubstringIndex => combined(&types[..2], arg(0).len)?,
-        Lpad | Rpad => combined(
-            &[arg(0), arg(2)],
-            constant(1).map_or(u32::MAX, |n| n.clamp(0, i64::from(u32::MAX)) as u32),
-        )?,
+        Lpad | Rpad => {
+            if arg(0).class == Class::Null {
+                // MySQL resolves the padding of a bare NULL to binary.
+                Ty::binary(u32::MAX)
+            } else {
+                combined(
+                    &[arg(0), arg(2)],
+                    constant(1).map_or(u32::MAX, |n| n.clamp(0, i64::from(u32::MAX)) as u32),
+                )?
+            }
+        }
         Repeat => like(
             0,
             constant(1).map_or(u32::MAX, |n| {

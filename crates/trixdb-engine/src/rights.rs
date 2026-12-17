@@ -379,7 +379,11 @@ fn require(
             require_system(access, any)?;
             // A unit runs with the rights of its owner's principal. A schema
             // without one is the unrestricted embedded owner: a restricted
-            // creator may not hand it code to run.
+            // creator may not hand it code to run. A DBA is already
+            // unrestricted, so it may define code in such a schema.
+            if access.is_dba() {
+                return Ok(());
+            }
             match catalog.principal(schema) {
                 Some(principal) if principal.kind == PrincipalKind::User => Ok(()),
                 _ => Err(DbError::UnknownPrincipal(schema.clone())),

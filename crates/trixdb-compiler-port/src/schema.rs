@@ -397,6 +397,11 @@ pub enum SchemaCommand {
         /// See [`CreateProgramUnit::reordered`].
         reordered: Vec<(String, trixdb_catalog::UnitAttributes)>,
     },
+    /// Enable or disable an existing trigger.
+    AlterTrigger {
+        target: ObjectTarget,
+        disabled: bool,
+    },
     CommentOnTable {
         target: ObjectTarget,
         comment: String,

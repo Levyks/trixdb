@@ -485,7 +485,7 @@ impl Env for WireEnv {
                 .ip_or_hostname("127.0.0.1")
                 .tcp_port(address.port())
                 .db_name(Some("corpus"))
-                .user(Some("corpus"))
+                .user(Some(RUNNER_USER))
                 .pass(Some(WIRE_PASSWORD)),
             self.prepared,
         )

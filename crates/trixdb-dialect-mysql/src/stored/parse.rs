@@ -23,6 +23,10 @@ pub trait StatementCompiler {
     fn text(&self, sql: &str) -> Result<Arc<Statement>, DbError>;
     /// A parsed statement whose placeholders are the body's names.
     fn tree(&self, parsed: MysqlStatement, source: &str) -> Result<Arc<Statement>, DbError>;
+    /// Check that a `SET` target names a system variable the build knows.
+    fn validate_system_variable(&self, _name: &str) -> Result<(), DbError> {
+        Ok(())
+    }
 }
 
 /// What the code belongs to, which decides what it may do.
@@ -983,6 +987,9 @@ impl BodyParser<'_> {
         let mut system = false;
         loop {
             let target = self.set_target()?;
+            if let Target::System(name) = &target {
+                self.compiler.validate_system_variable(name)?;
+            }
             if !self.cursor.take(&Token::Eq) && !self.cursor.take(&Token::Assignment) {
                 return Err(self.cursor.error());
             }

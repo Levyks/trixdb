@@ -46,8 +46,14 @@ pub fn select_item_sources(sql: &str) -> Option<Vec<String>> {
     };
     while i < bytes.len() {
         let c = bytes[i];
-        // Comments.
-        if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
+        // Comments. MySQL requires whitespace or a control character after
+        // `--`; otherwise the two minus signs are arithmetic.
+        if c == b'-'
+            && bytes.get(i + 1) == Some(&b'-')
+            && bytes
+                .get(i + 2)
+                .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
             let end = sql[i..].find('\n').map_or(bytes.len(), |n| i + n);
             if in_list && item_start.is_none() {
                 i = end;
@@ -157,9 +163,19 @@ pub fn select_item_sources(sql: &str) -> Option<Vec<String>> {
                 if in_list
                     && depth == 0
                     && (word_at(i, "FROM")
+                        || word_at(i, "WHERE")
+                        || word_at(i, "GROUP")
+                        || word_at(i, "HAVING")
+                        || word_at(i, "ORDER")
+                        || word_at(i, "LIMIT")
+                        || word_at(i, "OFFSET")
+                        || word_at(i, "FETCH")
+                        || word_at(i, "WINDOW")
+                        || word_at(i, "FOR")
                         || word_at(i, "UNION")
                         || word_at(i, "INTERSECT")
-                        || word_at(i, "MINUS"))
+                        || word_at(i, "MINUS")
+                        || word_at(i, "EXCEPT"))
                 {
                     finish(&mut items, item_start.take(), i);
                     return Some(items);

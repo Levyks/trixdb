@@ -519,20 +519,26 @@ pub fn assign(value: Value, target: &Target<'_>, env: &Env) -> Result<Value> {
             let parsed = convert::to_time(&value, &from, &quiet())?;
             match parsed {
                 Some(fields) => {
-                    let usable = match &value {
-                        Value::Varchar(text) => {
-                            temporal::parse_time(text).is_some_and(|p| !p.truncated)
-                        }
-                        _ => true,
-                    };
                     let written = convert::to_text(&value, &from).unwrap_or_default();
-                    if !usable {
-                        target.truncated(env)?;
-                    } else if fields.to_time().abs() == temporal::MAX_TIME
-                        && Fields::from_time(fields.to_time()).text(0) != written.trim()
-                        && !matches!(value, Value::Time(_))
-                    {
-                        target.out_of_range(env)?;
+                    match &value {
+                        Value::Varchar(text) => {
+                            let parsed = temporal::parse_time(text);
+                            if !parsed.as_ref().is_some_and(|p| !p.truncated) {
+                                target.truncated(env)?;
+                            } else if parsed
+                                .as_ref()
+                                .is_some_and(|p| p.fields.to_time().abs() > temporal::MAX_TIME)
+                            {
+                                target.incorrect("time", 1292, &written, env)?;
+                            }
+                        }
+                        _ if fields.to_time().abs() == temporal::MAX_TIME
+                            && Fields::from_time(fields.to_time()).text(0) != written.trim()
+                            && !matches!(value, Value::Time(_)) =>
+                        {
+                            target.out_of_range(env)?;
+                        }
+                        _ => {}
                     }
                     Value::Time(limit_fraction(&fields, *precision, env).to_time())
                 }

@@ -4,6 +4,7 @@ use sqlparser::tokenizer::Token;
 use trixdb_catalog::ProgramUnitKind;
 use trixdb_core::{DbError, SqlModes};
 
+use crate::dictionary::ShowCommand;
 use crate::stored::lex::{Cursor, lex};
 use crate::stored::{self, Characteristics, Definition};
 
@@ -27,12 +28,14 @@ pub enum MysqlCommand {
         kind: ProgramUnitKind,
         name: Vec<String>,
     },
+    /// Other MySQL SHOW forms outside sqlparser's tree.
+    Show(ShowCommand),
 }
 
 impl MysqlCommand {
     /// Whether it returns rows and changes nothing.
     pub fn is_query(&self) -> bool {
-        matches!(self, Self::ShowCreateUnit { .. })
+        matches!(self, Self::ShowCreateUnit { .. } | Self::Show(_))
     }
 
     /// The statement family, for refusals that name it.
@@ -41,7 +44,7 @@ impl MysqlCommand {
             Self::CreateUnit(_) => "CREATE",
             Self::AlterEvent(_) | Self::AlterRoutine { .. } => "ALTER",
             Self::DropUnit { .. } => "DROP",
-            Self::ShowCreateUnit { .. } => "SHOW",
+            Self::ShowCreateUnit { .. } | Self::Show(_) => "SHOW",
         }
     }
 }

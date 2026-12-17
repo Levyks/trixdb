@@ -98,6 +98,25 @@ pub fn execute_truncate(
         }
     }
     catalog.statistics().invalidate(table.id);
+    if let Some(extras) = catalog.table_extras(table.id) {
+        for (column, identity) in &extras.columns {
+            let Some(identity) = &identity.identity else {
+                continue;
+            };
+            if !table.columns.iter().any(|c| &c.name == column) {
+                continue;
+            }
+            if let Some(sequence) =
+                catalog.sequence(&identity.sequence_schema, &identity.sequence_name)
+            {
+                let before = sequence
+                    .start
+                    .checked_sub(sequence.increment)
+                    .ok_or_else(|| DbError::Internal("identity sequence start overflow".into()))?;
+                trixdb_catalog::write_sequence_state(txn, sequence.id, before);
+            }
+        }
+    }
     Ok(affected)
 }
 

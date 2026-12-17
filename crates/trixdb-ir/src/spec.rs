@@ -229,6 +229,8 @@ pub struct OrderedAggregate<E> {
     /// `WITHIN GROUP` ordering. A percentile orders its argument, so only the
     /// direction of its single key is read.
     pub keys: Vec<WindowOrderKey<E>>,
+    /// MySQL `GROUP_CONCAT` takes equal ordering keys in reverse input order.
+    pub reverse_ties: bool,
 }
 
 impl<E> AggregateSpec<E> {

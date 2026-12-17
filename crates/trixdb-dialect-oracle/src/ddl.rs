@@ -127,6 +127,11 @@ pub enum OracleDdlCommand {
         kind: trixdb_catalog::catalog::ProgramUnitKind,
         name: ObjectName,
     },
+    /// `ALTER TRIGGER name ENABLE | DISABLE`.
+    AlterTrigger {
+        name: ObjectName,
+        disabled: bool,
+    },
 }
 
 fn tokenize_non_ws(sql: &str) -> Result<Vec<TokenWithSpan>, DbError> {
@@ -229,6 +234,42 @@ pub fn parse_oracle_ddl_statement(sql: &str) -> Result<Option<OracleDdlCommand>,
         if tok_is_kw(tokens.get(1), Keyword::TABLE) {
             trixdb_frontend_support::shape::refuse_long_chains(&tokens)?;
             return parse_oracle_alter_table(&tokens);
+        }
+        if tok_is_word(tokens.get(1), "TRIGGER") {
+            let mut parser = new_oracle_parser(tokens.to_vec());
+            parser
+                .expect_keyword(Keyword::ALTER)
+                .map_err(|e| DbError::Syntax(e.to_string()))?;
+            let trigger = parser
+                .next_token()
+                .token;
+            if !matches!(&trigger, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("TRIGGER"))
+            {
+                return Err(DbError::Syntax("expected TRIGGER after ALTER".into()));
+            }
+            let name = parser
+                .parse_object_name(false)
+                .map_err(|e| DbError::Syntax(e.to_string()))?;
+            let state = parser.next_token().token;
+            let disabled = match &state {
+                Token::Word(w)
+                    if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("DISABLE") =>
+                {
+                    true
+                }
+                Token::Word(w)
+                    if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("ENABLE") =>
+                {
+                    false
+                }
+                _ => {
+                    return Err(DbError::Syntax(format!(
+                        "expected ENABLE or DISABLE after trigger name, found `{state}`"
+                    )));
+                }
+            };
+            ensure_eof(&mut parser)?;
+            return Ok(Some(OracleDdlCommand::AlterTrigger { name, disabled }));
         }
     }
     Ok(None)

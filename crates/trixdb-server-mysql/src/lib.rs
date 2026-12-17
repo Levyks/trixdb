@@ -105,7 +105,7 @@ impl Default for MysqlOptions {
     fn default() -> Self {
         Self {
             auth: trixdb_sql::ListenerAuth::CatalogOnly,
-            server_version: "8.4.0-trixdb".into(),
+            server_version: "8.4.13".into(),
             event_scheduler: true,
             read_only: false,
             strict_vendor: false,

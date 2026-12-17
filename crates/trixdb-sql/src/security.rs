@@ -302,7 +302,11 @@ impl Plan<'_> {
                 }
                 None => self.require(AccessRequirement::System("ANALYZE ANY")),
             },
-            Statement::ShowTables { .. } => {}
+            Statement::ShowTables { .. }
+            | Statement::ShowStatus { .. }
+            | Statement::ShowVariables { .. }
+            | Statement::ShowCollation { .. }
+            | Statement::ShowCharset(_) => {}
             // `DESCRIBE` and `SHOW COLUMNS` reveal an object's columns, `SHOW
             // CREATE` its definition: any privilege on it for the first,
             // `SELECT` for the second.
@@ -380,6 +384,9 @@ impl Plan<'_> {
             OracleDdlCommand::DropProgramUnit { kind, name } => {
                 self.own_or(name, unit_privileges(*kind).2)?;
             }
+            OracleDdlCommand::AlterTrigger { name, .. } => {
+                self.own_or(name, "ALTER ANY TRIGGER")?;
+            }
             OracleDdlCommand::AlterTable(alter) => {
                 self.own_or(&alter.table_name, "ALTER ANY TABLE")?;
             }
@@ -418,6 +425,7 @@ impl Plan<'_> {
                 schema: schema_of(name),
                 any: unit_privileges(*kind).2,
             },
+            MysqlCommand::Show(_) => return,
         };
         self.require(requirement);
     }

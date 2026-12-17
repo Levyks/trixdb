@@ -78,7 +78,6 @@ const WITHOUT_EFFECT: &[&str] = &[
     "max_execution_time",
     "max_join_size",
     "max_sort_length",
-    "max_sp_recursion_depth",
     "offline_mode",
     "partial_revokes",
     "print_identified_with_as_hex",
@@ -616,6 +615,7 @@ impl Variables {
             "max_allowed_packet" => settings.max_allowed_packet = unsigned,
             "default_week_format" => settings.default_week_format = unsigned as i64,
             "cte_max_recursion_depth" => settings.cte_max_recursion_depth = unsigned,
+            "max_sp_recursion_depth" => settings.max_sp_recursion_depth = unsigned,
             "max_error_count" => settings.limits.entries = unsigned as usize,
             "sql_notes" => settings.limits.notes = unsigned != 0,
             "sql_select_limit" => {
@@ -688,8 +688,10 @@ fn sql_modes(variable: &Variable, value: &Value, diagnostics: &Diagnostics) -> R
 
 fn isolation_named(level: &str) -> Result<IsolationLevel> {
     match level {
+        "READ-UNCOMMITTED" => Ok(IsolationLevel::ReadUncommitted),
         "READ-COMMITTED" => Ok(IsolationLevel::ReadCommitted),
         "REPEATABLE-READ" => Ok(IsolationLevel::RepeatableRead),
+        "SERIALIZABLE" => Ok(IsolationLevel::Serializable),
         other => Err(DbError::Unsupported(format!(
             "transaction isolation {other}"
         ))),

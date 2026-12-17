@@ -622,6 +622,7 @@ pub fn ordered_aggregate<H: LowerHost + ?Sized>(
             separator,
             fraction,
             keys,
+            reverse_ties: false,
         })),
     })
 }

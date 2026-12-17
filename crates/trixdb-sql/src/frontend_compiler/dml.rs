@@ -304,9 +304,16 @@ impl UpdatePlanSource for UpdateLowering {
         self.update().is_ok_and(|update| update.returning.is_some())
     }
 
+    fn ignore(&self) -> bool {
+        self.update().is_ok_and(|update| {
+            update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore)
+        })
+    }
+
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
         let (catalog, config) = (context.catalog, context.config);
         let update = self.update()?;
+        let ignore = update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore);
         let (bound_table, table, scope) = single_write_table(&update.table, catalog, config)?;
         let rowid_alias = match &update.table.relation {
             TableFactor::Table { alias, .. } => alias
@@ -395,6 +402,7 @@ impl UpdatePlanSource for UpdateLowering {
             table: bound_table,
             captures,
             exprs,
+            ignore,
         })
     }
 }
@@ -475,6 +483,7 @@ impl DeletePlanSource for DeleteLowering {
             table: bound_table,
             captures,
             exprs,
+            ignore: false,
         })
     }
 }
@@ -549,6 +558,10 @@ impl InsertLowering {
 impl InsertPlanSource for InsertLowering {
     fn returning_requested(&self) -> bool {
         self.insert().is_ok_and(|insert| insert.returning.is_some())
+    }
+
+    fn ignore(&self) -> bool {
+        self.insert().is_ok_and(|insert| insert.ignore)
     }
 
     fn lower_target(&self, context: &LowerContext<'_>) -> Result<BoundInsertTarget, DbError> {

@@ -56,7 +56,9 @@ fn constant(expr: &BoundExpr) -> Option<&Value> {
             ExprKind::Scalar {
                 func: ScalarFunc::MySql(call),
                 args,
-            } if call.func == Func::Typed => value(args.first()?),
+            } if matches!(call.func, Func::Typed | Func::SystemVariable) => {
+                value(args.first()?)
+            }
             _ => None,
         }
     }
@@ -82,7 +84,7 @@ pub fn identifier<H: LowerHost + ?Sized>(host: &mut H, name: &str) -> Result<Opt
     if let Some(variable) = name.strip_prefix("@@") {
         return host.system_variable(variable).map(|value| {
             let literal = BoundExpr::literal(value);
-            Some(match constant(&literal) {
+            let expr = match constant(&literal) {
                 Some(Value::Varchar(text)) => {
                     let len = text.chars().count() as u32;
                     typed(
@@ -91,7 +93,9 @@ pub fn identifier<H: LowerHost + ?Sized>(host: &mut H, name: &str) -> Result<Opt
                     )
                 }
                 _ => literal,
-            })
+            };
+            let result = ty(&expr);
+            Some(call(Func::SystemVariable, result, vec![expr]))
         });
     }
     let Some(variable) = name.strip_prefix('@').filter(|name| !name.starts_with('@')) else {
@@ -105,11 +109,8 @@ fn user_variable<H: LowerHost + ?Sized>(host: &mut H, name: &str) -> BoundExpr {
     // The type is the one the variable has now.
     host.mark_unreusable();
     let ty = match known.class {
-        Class::Null => Ty::text(
-            u32::MAX,
-            host.mysql().connection_collation,
-            coercibility::IMPLICIT,
-        ),
+        // An unset user variable has the binary type MySQL reports for it.
+        Class::Null => Ty::binary(u32::MAX),
         _ => Ty {
             coercibility: coercibility::IMPLICIT,
             ..known
@@ -126,6 +127,27 @@ pub fn expression<H: LowerHost + ?Sized>(
     expr: &Expr,
     scope: &Scope,
 ) -> Result<Option<BoundExpr>> {
+    if let Expr::CompoundIdentifier(parts) = expr
+        && let Some(first) = parts.first()
+        && first.quote_style.is_none()
+    {
+        if let Some(rest) = first.value.strip_prefix("@@") {
+            let mut name = format!("@@{rest}");
+            for part in &parts[1..] {
+                name.push('.');
+                name.push_str(&part.value);
+            }
+            return identifier(host, &name);
+        }
+        if let Some(rest) = first.value.strip_prefix('@').filter(|name| !name.starts_with('@')) {
+            let mut name = format!("@{rest}");
+            for part in &parts[1..] {
+                name.push('.');
+                name.push_str(&part.value);
+            }
+            return identifier(host, &name);
+        }
+    }
     Binder { host, scope }.lower(expr)
 }
 
@@ -188,6 +210,25 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         };
         let result = match func {
             Func::Geo(geo) => geometry_type(geo, args.len()),
+            Func::UnixTimestamp if args.len() == 1 => match constant(&args[0]) {
+                Some(Value::Varchar(text)) => {
+                    let decimals = text
+                        .rsplit_once('.')
+                        .and_then(|(_, fraction)| {
+                            let digits: String =
+                                fraction.chars().take_while(char::is_ascii_digit).collect();
+                            (!digits.is_empty())
+                                .then(|| digits.len().min(6) as u8)
+                        })
+                        .unwrap_or(0);
+                    if decimals == 0 {
+                        Ty::INT
+                    } else {
+                        Ty::decimal(11 + u32::from(decimals), decimals)
+                    }
+                }
+                _ => result_type(func, name, &types, &integer, &self.context())?,
+            },
             _ => result_type(func, name, &types, &integer, &self.context())?,
         };
         Ok(call(func, result, args))
@@ -1357,13 +1398,14 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             }
             ("CURDATE" | "CURRENT_DATE", 0) => call(Func::CurDate, Ty::DATE, Vec::new()),
             ("UTC_DATE", 0) => call(Func::UtcDate, Ty::DATE, Vec::new()),
-            ("DATABASE" | "SCHEMA", 0) => typed(
-                BoundExpr::literal(
+            ("DATABASE" | "SCHEMA", 0) => call(
+                Func::SystemVariable,
+                text(64),
+                vec![BoundExpr::literal(
                     self.host
                         .selected_schema()
                         .map_or(Value::Null, |schema| Value::Varchar(schema.to_lowercase())),
-                ),
-                text(64),
+                )],
             ),
             ("VERSION", 0) => typed(
                 BoundExpr::literal(Value::Varchar(crate::variables::SERVER_VERSION.into())),
@@ -1372,11 +1414,18 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             ("USER" | "SESSION_USER" | "SYSTEM_USER" | "CURRENT_USER", 0) => {
                 let user = self.host.session_value(SessionValue::UserName);
                 let host = BoundExpr::literal(Value::Varchar("@%".into()));
-                call(Func::Concat, text(288), vec![user, host])
+                // MySQL reports the session identity functions as nullable.
+                call(
+                    Func::SystemVariable,
+                    text(288),
+                    vec![call(Func::Concat, text(288), vec![user, host])],
+                )
             }
-            ("CURRENT_ROLE", 0) => {
-                typed(BoundExpr::literal(Value::Varchar("NONE".into())), text(288))
-            }
+            ("CURRENT_ROLE", 0) => call(
+                Func::SystemVariable,
+                text(288),
+                vec![BoundExpr::literal(Value::Varchar("NONE".into()))],
+            ),
             ("CONNECTION_ID", 0) => self.host.session_value(SessionValue::ConnectionId),
             ("LAST_INSERT_ID", 0) => typed(
                 self.host.session_value(SessionValue::LastInsertId),

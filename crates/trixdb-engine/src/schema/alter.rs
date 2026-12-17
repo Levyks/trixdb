@@ -28,7 +28,8 @@ use super::index::{
     shift_slots,
 };
 use super::table::{
-    column_def, constraint_name, create_identity, define_check, define_foreign_key, has_constraint,
+    backing_foreign_key_index, column_def, constraint_name, create_identity, define_check,
+    define_foreign_key, has_constraint,
     key_columns, reject_zoned_key, type_family,
 };
 use super::{RawRow, SchemaEnv, is_rowid, rowid_slot, stored_rows, visible_column};
@@ -645,11 +646,18 @@ impl Alteration<'_> {
                 Ok(())
             }
             TableConstraint::ForeignKey { .. } => {
-                let key = define_foreign_key(env.catalog, &self.table, constraint)?;
+                let key =
+                    define_foreign_key(env.catalog, env.config.semantics().dialect, &self.table, constraint)?;
                 if key.state.enabled && key.state.validated {
                     let rows = row_values(stored_rows(txn, &self.table)?);
                     self.validate_foreign_key(txn, &key, &rows)?;
                 }
+                backing_foreign_key_index(
+                    &mut self.table,
+                    env.config.semantics().dialect,
+                    &key,
+                    env.config.semantics().unique_nulls,
+                );
                 self.table.foreign_keys.push(key);
                 Ok(())
             }

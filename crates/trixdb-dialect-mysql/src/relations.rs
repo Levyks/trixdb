@@ -22,7 +22,7 @@ pub const VIRTUAL_RELATIONS: &[&str] = &[
 ];
 
 /// The relations of `performance_schema` that hold session settings.
-const SETTINGS: &[&str] = &["SESSION_VARIABLES", "GLOBAL_VARIABLES"];
+const SETTINGS: &[&str] = &["SESSION_VARIABLES", "GLOBAL_VARIABLES", "SETUP_ACTORS"];
 
 /// Resolve already-normalized name parts to the canonical virtual relation
 /// name using MySQL's qualification rules.
@@ -30,6 +30,7 @@ pub fn resolve_virtual_relation(parts: &[String]) -> Option<&'static str> {
     let (relations, name) = match parts {
         [schema, name] if schema == "INFORMATION_SCHEMA" => (VIRTUAL_RELATIONS, name.as_str()),
         [schema, name] if schema == "PERFORMANCE_SCHEMA" => (SETTINGS, name.as_str()),
+        [schema, name] if schema == "SYS" && name == "VERSION" => return Some("VERSION"),
         _ => return None,
     };
     relations

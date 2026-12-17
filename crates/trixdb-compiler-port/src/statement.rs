@@ -48,6 +48,8 @@ pub enum SessionStatement {
         /// Keeps a name when it matches the `LIKE` pattern.
         pattern: Option<String>,
     },
+    /// `DO expr, ...`: each expression is evaluated and its value discarded.
+    Do(Vec<Arc<Statement>>),
 }
 
 /// The right side of one `SET` assignment.

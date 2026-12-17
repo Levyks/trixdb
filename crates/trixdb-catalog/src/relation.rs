@@ -66,6 +66,11 @@ pub trait RelationHost {
     fn check_columns(&self, table: &TableDef, check: &CheckDef) -> Vec<String>;
     /// Partitions visible on the statement's snapshot.
     fn partitions(&self, table: u32) -> Result<Vec<PartitionMeta>, DbError>;
+    /// Exact rows visible in `table` on the statement's snapshot, when the
+    /// host can read them. Dictionary relations use this for table statistics.
+    fn table_row_count(&self, _table: &TableDef) -> Result<Option<u64>, DbError> {
+        Ok(None)
+    }
 }
 
 /// `column IN (values)` implied by the selection, over a character column.

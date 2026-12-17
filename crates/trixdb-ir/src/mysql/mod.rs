@@ -610,6 +610,9 @@ pub struct Settings {
     pub max_allowed_packet: u64,
     pub default_week_format: i64,
     pub cte_max_recursion_depth: u64,
+    /// `max_sp_recursion_depth`: how many nested MySQL stored calls may
+    /// recurse into the same routine.
+    pub max_sp_recursion_depth: u64,
     /// `lc_time_names`.
     pub lc_time_names: String,
     /// `block_encryption_mode`.
@@ -639,6 +642,7 @@ impl Default for Settings {
             max_allowed_packet: 67_108_864,
             default_week_format: 0,
             cte_max_recursion_depth: 1000,
+            max_sp_recursion_depth: 0,
             lc_time_names: "en_US".to_string(),
             block_mode: BlockMode::DEFAULT,
             limits: Limits::default(),

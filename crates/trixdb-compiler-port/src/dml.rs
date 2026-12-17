@@ -61,6 +61,9 @@ pub struct BoundWritePlan {
     pub table: BoundTable,
     pub captures: Option<Arc<dyn DmlSubqueryPlan>>,
     pub exprs: WriteExprs,
+    /// MySQL `UPDATE IGNORE` / `DELETE IGNORE`: row conversion and constraint
+    /// failures become warnings and the row is skipped.
+    pub ignore: bool,
 }
 
 /// Bound `RETURNING` expressions and their output headings.
@@ -355,6 +358,10 @@ impl<'a> LowerContext<'a> {
 pub trait UpdatePlanSource: Send + Sync {
     fn returning_requested(&self) -> bool;
 
+    fn ignore(&self) -> bool {
+        false
+    }
+
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError>;
 }
 
@@ -362,12 +369,20 @@ pub trait UpdatePlanSource: Send + Sync {
 pub trait DeletePlanSource: Send + Sync {
     fn returning_requested(&self) -> bool;
 
+    fn ignore(&self) -> bool {
+        false
+    }
+
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError>;
 }
 
 /// Frontend lowering port for one parsed INSERT.
 pub trait InsertPlanSource: Send + Sync {
     fn returning_requested(&self) -> bool;
+
+    fn ignore(&self) -> bool {
+        false
+    }
 
     fn lower_target(&self, context: &LowerContext<'_>) -> Result<BoundInsertTarget, DbError>;
 

@@ -19,6 +19,12 @@ pub enum IsolationLevel {
     /// with the transaction's own writes over it. Writes and locking reads see
     /// the rows committed now.
     RepeatableRead,
+    /// MySQL `READ UNCOMMITTED`: plain reads see the latest row, including
+    /// other transactions' uncommitted writes.
+    ReadUncommitted,
+    /// MySQL `SERIALIZABLE`: plain reads keep the transaction view and lock
+    /// the rows they read as shared locks.
+    Serializable,
 }
 
 impl IsolationLevel {
@@ -26,6 +32,16 @@ impl IsolationLevel {
     /// waits for the writers before it, instead of failing on a conflict.
     pub fn writes_current_rows(self) -> bool {
         !matches!(self, Self::Snapshot)
+    }
+
+    /// Whether plain reads keep one view for the whole transaction.
+    pub fn keeps_transaction_view(self) -> bool {
+        matches!(self, Self::RepeatableRead | Self::Serializable)
+    }
+
+    /// Whether plain reads see uncommitted writes of other transactions.
+    pub fn sees_uncommitted(self) -> bool {
+        matches!(self, Self::ReadUncommitted)
     }
 }
 
@@ -54,8 +70,10 @@ pub enum ActiveCut {
 impl ActiveCut {
     pub fn for_isolation(isolation: IsolationLevel) -> Self {
         match isolation {
-            IsolationLevel::ReadCommitted => Self::Statement,
-            IsolationLevel::Snapshot | IsolationLevel::RepeatableRead => Self::Transaction,
+            IsolationLevel::ReadCommitted | IsolationLevel::ReadUncommitted => Self::Statement,
+            IsolationLevel::Snapshot
+            | IsolationLevel::RepeatableRead
+            | IsolationLevel::Serializable => Self::Transaction,
         }
     }
 }
@@ -375,7 +393,7 @@ impl TxnState {
             },
             TxnEvent::StatementStart => Ok(match self {
                 Self::Active {
-                    isolation: IsolationLevel::ReadCommitted,
+                    isolation: IsolationLevel::ReadCommitted | IsolationLevel::ReadUncommitted,
                     cut,
                     ..
                 } => {

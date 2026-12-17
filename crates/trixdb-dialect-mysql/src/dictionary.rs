@@ -35,6 +35,8 @@ enum IsTable {
     Collations,
     SessionVariables,
     GlobalVariables,
+    SetupActors,
+    SysVersion,
 }
 
 fn relation_for_name(name: &str) -> Option<IsTable> {
@@ -50,6 +52,8 @@ fn relation_for_name(name: &str) -> Option<IsTable> {
         "COLLATIONS" => Some(IsTable::Collations),
         "SESSION_VARIABLES" => Some(IsTable::SessionVariables),
         "GLOBAL_VARIABLES" => Some(IsTable::GlobalVariables),
+        "SETUP_ACTORS" => Some(IsTable::SetupActors),
+        "VERSION" => Some(IsTable::SysVersion),
         _ => None,
     }
 }
@@ -68,6 +72,10 @@ fn int() -> DataType {
 fn meta(name: &str, data_type: DataType) -> ColumnMeta {
     // information_schema column names are canonically uppercase in MySQL
     // result metadata regardless of how the query spelled them.
+    ColumnMeta::new(name, data_type, false)
+}
+
+fn nullable(name: &str, data_type: DataType) -> ColumnMeta {
     ColumnMeta::new(name, data_type, true)
 }
 
@@ -78,32 +86,36 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
             meta("SCHEMA_NAME", varchar()),
             meta("DEFAULT_CHARACTER_SET_NAME", varchar()),
             meta("DEFAULT_COLLATION_NAME", varchar()),
-            meta("SQL_PATH", varchar()),
+            nullable("SQL_PATH", varchar()),
         ],
         IsTable::Tables => vec![
             meta("TABLE_CATALOG", varchar()),
             meta("TABLE_SCHEMA", varchar()),
             meta("TABLE_NAME", varchar()),
             meta("TABLE_TYPE", varchar()),
-            meta("ENGINE", varchar()),
-            meta("TABLE_ROWS", int()),
+            nullable("ENGINE", varchar()),
+            nullable("TABLE_ROWS", int()),
             meta("CREATE_TIME", DataType::timestamp()),
         ],
         IsTable::Columns => vec![
             meta("TABLE_CATALOG", varchar()),
             meta("TABLE_SCHEMA", varchar()),
             meta("TABLE_NAME", varchar()),
-            meta("COLUMN_NAME", varchar()),
+            nullable("COLUMN_NAME", varchar()),
             meta("ORDINAL_POSITION", int()),
-            meta("COLUMN_DEFAULT", varchar()),
+            nullable("COLUMN_DEFAULT", varchar()),
             meta("IS_NULLABLE", varchar()),
-            meta("DATA_TYPE", varchar()),
-            meta("CHARACTER_MAXIMUM_LENGTH", int()),
-            meta("NUMERIC_PRECISION", int()),
-            meta("NUMERIC_SCALE", int()),
+            nullable("DATA_TYPE", varchar()),
+            nullable("CHARACTER_MAXIMUM_LENGTH", int()),
+            nullable("CHARACTER_OCTET_LENGTH", int()),
+            nullable("NUMERIC_PRECISION", int()),
+            nullable("NUMERIC_SCALE", int()),
+            nullable("DATETIME_PRECISION", int()),
+            nullable("CHARACTER_SET_NAME", varchar()),
+            nullable("COLLATION_NAME", varchar()),
             meta("COLUMN_TYPE", varchar()),
             meta("COLUMN_KEY", varchar()),
-            meta("EXTRA", varchar()),
+            nullable("EXTRA", varchar()),
         ],
         IsTable::Statistics => vec![
             meta("TABLE_CATALOG", varchar()),
@@ -111,40 +123,50 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
             meta("TABLE_NAME", varchar()),
             meta("NON_UNIQUE", int()),
             meta("INDEX_SCHEMA", varchar()),
-            meta("INDEX_NAME", varchar()),
+            nullable("INDEX_NAME", varchar()),
             meta("SEQ_IN_INDEX", int()),
-            meta("COLUMN_NAME", varchar()),
-            meta("COLLATION", varchar()),
+            nullable("COLUMN_NAME", varchar()),
+            nullable("COLLATION", varchar()),
+            nullable("CARDINALITY", int()),
+            nullable("SUB_PART", int()),
+            nullable("PACKED", varchar()),
+            meta("NULLABLE", varchar()),
             meta("INDEX_TYPE", varchar()),
+            meta("COMMENT", varchar()),
+            meta("INDEX_COMMENT", varchar()),
+            meta("IS_VISIBLE", varchar()),
+            nullable("EXPRESSION", varchar()),
         ],
         IsTable::TableConstraints => vec![
             meta("CONSTRAINT_CATALOG", varchar()),
             meta("CONSTRAINT_SCHEMA", varchar()),
-            meta("CONSTRAINT_NAME", varchar()),
+            nullable("CONSTRAINT_NAME", varchar()),
             meta("TABLE_SCHEMA", varchar()),
             meta("TABLE_NAME", varchar()),
             meta("CONSTRAINT_TYPE", varchar()),
+            meta("ENFORCED", varchar()),
         ],
         IsTable::KeyColumnUsage => vec![
             meta("CONSTRAINT_CATALOG", varchar()),
             meta("CONSTRAINT_SCHEMA", varchar()),
-            meta("CONSTRAINT_NAME", varchar()),
+            nullable("CONSTRAINT_NAME", varchar()),
             meta("TABLE_CATALOG", varchar()),
             meta("TABLE_SCHEMA", varchar()),
             meta("TABLE_NAME", varchar()),
-            meta("COLUMN_NAME", varchar()),
+            nullable("COLUMN_NAME", varchar()),
             meta("ORDINAL_POSITION", int()),
-            meta("REFERENCED_TABLE_SCHEMA", varchar()),
-            meta("REFERENCED_TABLE_NAME", varchar()),
-            meta("REFERENCED_COLUMN_NAME", varchar()),
+            nullable("POSITION_IN_UNIQUE_CONSTRAINT", int()),
+            nullable("REFERENCED_TABLE_SCHEMA", varchar()),
+            nullable("REFERENCED_TABLE_NAME", varchar()),
+            nullable("REFERENCED_COLUMN_NAME", varchar()),
         ],
         IsTable::Views => vec![
             meta("TABLE_CATALOG", varchar()),
             meta("TABLE_SCHEMA", varchar()),
             meta("TABLE_NAME", varchar()),
-            meta("VIEW_DEFINITION", varchar()),
-            meta("CHECK_OPTION", varchar()),
-            meta("IS_UPDATABLE", varchar()),
+            nullable("VIEW_DEFINITION", varchar()),
+            nullable("CHECK_OPTION", varchar()),
+            nullable("IS_UPDATABLE", varchar()),
         ],
         IsTable::CharacterSets => vec![
             meta("CHARACTER_SET_NAME", varchar()),
@@ -163,7 +185,18 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
         ],
         IsTable::SessionVariables | IsTable::GlobalVariables => vec![
             meta("VARIABLE_NAME", varchar()),
-            meta("VARIABLE_VALUE", varchar()),
+            nullable("VARIABLE_VALUE", varchar()),
+        ],
+        IsTable::SetupActors => vec![
+            meta("HOST", varchar()),
+            meta("USER", varchar()),
+            meta("ROLE", varchar()),
+            meta("ENABLED", varchar()),
+            meta("HISTORY", varchar()),
+        ],
+        IsTable::SysVersion => vec![
+            meta("sys_version", varchar()),
+            meta("mysql_version", varchar()),
         ],
     }
 }
@@ -361,12 +394,20 @@ fn build_column_row(
 ) -> Row {
     // A declared type says its own digits; another dialect's column shows those
     // of the type it is displayed as.
-    let [_, length, _, precision, scale, ..] = if column.declared.is_empty() {
-        let mut shown = column.clone();
-        shown.declared = mysql_column_type(&column.data_type);
-        crate::stored::dictionary::type_columns(&shown)
-    } else {
-        crate::stored::dictionary::type_columns(column)
+    let [_, length, octets, precision, scale, temporal, _charset, _collation, _declared] =
+        if column.declared.is_empty() {
+            let mut shown = column.clone();
+            shown.declared = mysql_column_type(&column.data_type);
+            crate::stored::dictionary::type_columns(&shown)
+        } else {
+            crate::stored::dictionary::type_columns(column)
+        };
+    let (character_set, collation) = match &column.data_type {
+        DataType::Collated { collation, .. } => (
+            v(collation.charset().name()),
+            v(collation.name()),
+        ),
+        _ => (Value::Null, Value::Null),
     };
     Row::new(vec![
         v("def"),
@@ -382,8 +423,12 @@ fn build_column_row(
         v(if column.nullable { "YES" } else { "NO" }),
         v(data_type_of(column)),
         length,
+        octets,
         precision,
         scale,
+        temporal,
+        character_set,
+        collation,
         v(column_type_of(column)),
         v(key),
         v(if auto_increment { "auto_increment" } else { "" }),
@@ -420,6 +465,7 @@ struct MysqlCursor {
     sub_idx: usize,
     sub_sub_idx: usize,
     ordinal: i64,
+    row_counts: std::collections::BTreeMap<u32, Value>,
     request: BoundRequest,
 }
 
@@ -499,12 +545,38 @@ impl MysqlCursor {
                     .map(|(name, value)| Row::new(vec![v(name), v(value)]))
                     .collect();
             }
+            IsTable::SetupActors => {
+                static_rows = vec![Row::new(vec![
+                    v("%"),
+                    v("%"),
+                    v("%"),
+                    v("YES"),
+                    v("YES"),
+                ])];
+            }
+            IsTable::SysVersion => {
+                static_rows = vec![Row::new(vec![
+                    v("2.1.3"),
+                    v(trixdb_compiler_port::policy::MYSQL_SERVER_VERSION),
+                ])];
+            }
         }
 
         // Schemas the selection cannot accept are dropped before their rows
         // are built.
         tables.retain(|t| request.admits("TABLE_SCHEMA", &shown(&t.schema)));
         views.retain(|v| request.admits("TABLE_SCHEMA", &shown(&v.schema)));
+        let mut row_counts = std::collections::BTreeMap::new();
+        if table == IsTable::Tables {
+            for table in &tables {
+                if !request.needs("TABLE_ROWS") {
+                    continue;
+                }
+                if let Some(count) = host.table_row_count(table)? {
+                    row_counts.insert(table.id, Value::Int64(i64::try_from(count).unwrap_or(i64::MAX)));
+                }
+            }
+        }
 
         Ok(Self {
             table,
@@ -515,6 +587,7 @@ impl MysqlCursor {
             idx: 0,
             sub_idx: 0,
             sub_sub_idx: 0,
+            row_counts,
             ordinal: 0,
             request,
         })
@@ -530,6 +603,7 @@ impl MysqlCursor {
             idx: 0,
             sub_idx: 0,
             sub_sub_idx: 0,
+            row_counts: std::collections::BTreeMap::new(),
             ordinal: 0,
             request,
         }
@@ -541,19 +615,34 @@ impl MysqlCursor {
             | IsTable::CharacterSets
             | IsTable::Collations
             | IsTable::SessionVariables
-            | IsTable::GlobalVariables => self.static_rows.next(),
+            | IsTable::GlobalVariables
+            | IsTable::SetupActors
+            | IsTable::SysVersion => self.static_rows.next(),
             IsTable::Tables => {
                 if self.phase == 0 {
                     if let Some(table) = self.tables.get(self.idx) {
                         self.idx += 1;
+                        let rows = self
+                            .row_counts
+                            .get(&table.id)
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let created = catalog
+                            .table_extras(table.id)
+                            .map(|extras| extras.created)
+                            .filter(|created| *created != 0)
+                            .map(|created| {
+                                Value::Timestamp(created - created.rem_euclid(1_000_000))
+                            })
+                            .unwrap_or(Value::Null);
                         return Some(Row::new(vec![
                             v("def"),
                             v(shown(&table.schema)),
                             v(table.display_spelling()),
                             v("BASE TABLE"),
-                            v("TrixDB"),
-                            Value::Null,
-                            Value::Null,
+                            v("InnoDB"),
+                            rows,
+                            created,
                         ]));
                     }
                     self.phase = 1;
@@ -574,11 +663,13 @@ impl MysqlCursor {
             IsTable::Views => {
                 let view = self.views.get(self.idx)?;
                 self.idx += 1;
+                let definition = canonical_view_definition(&view.query_sql, &view.schema, true)
+                    .unwrap_or_else(|_| view.query_sql.clone());
                 Some(Row::new(vec![
                     v("def"),
                     v(shown(&view.schema)),
                     v(view.display_spelling()),
-                    v(view.query_sql.clone()),
+                    v(definition),
                     v("NONE"),
                     v("YES"),
                 ]))
@@ -608,6 +699,10 @@ impl MysqlCursor {
                             i.unique && i.columns.len() == 1 && i.columns[0].column_idx == col_idx
                         }) {
                             "UNI"
+                        } else if table.indexes.iter().any(|i| {
+                            i.columns.first().is_some_and(|c| c.column_idx == col_idx)
+                        }) {
+                            "MUL"
                         } else {
                             ""
                         };
@@ -681,7 +776,15 @@ impl MysqlCursor {
                 Value::Int64(seq),
                 v(column.display_spelling()),
                 v(if index_column.desc { "D" } else { "A" }),
+                Value::Null,
+                index_column.prefix.map(|p| Value::Int64(i64::from(p))).unwrap_or(Value::Null),
+                Value::Null,
+                v(if column.nullable { "YES" } else { "" }),
                 v("BTREE"),
+                v(""),
+                v(""),
+                v("YES"),
+                Value::Null,
             ]));
         }
     }
@@ -707,6 +810,7 @@ impl MysqlCursor {
                             v(shown(&table.schema)),
                             v(table.display_spelling()),
                             v(constraint_type),
+                            v("YES"),
                         ]));
                     }
                     self.phase = 1;
@@ -722,6 +826,7 @@ impl MysqlCursor {
                             v(shown(&table.schema)),
                             v(table.display_spelling()),
                             v("CHECK"),
+                            v("YES"),
                         ]));
                     }
                     self.phase = 2;
@@ -733,10 +838,11 @@ impl MysqlCursor {
                         return Some(Row::new(vec![
                             v("def"),
                             v(shown(&table.schema)),
-                            v(fk.name.clone()),
+                            v(fk.display_spelling()),
                             v(shown(&table.schema)),
                             v(table.display_spelling()),
                             v("FOREIGN KEY"),
+                            v("YES"),
                         ]));
                     }
                     self.idx += 1;
@@ -782,6 +888,7 @@ impl MysqlCursor {
                     Value::Null,
                     Value::Null,
                     Value::Null,
+                    Value::Null,
                 ]));
             }
             let Some(fk) = table.foreign_keys.get(self.sub_idx) else {
@@ -814,12 +921,13 @@ impl MysqlCursor {
             return Some(Row::new(vec![
                 v("def"),
                 v(shown(&table.schema)),
-                v(fk.name.clone()),
+                v(fk.display_spelling()),
                 v("def"),
                 v(shown(&table.schema)),
                 v(table.display_spelling()),
                 v(column.display_spelling()),
                 Value::Int64(pos),
+                Value::Null,
                 v(shown(&fk.parent_schema)),
                 v(parent_table_spelling),
                 parent_col_spelling,
@@ -894,19 +1002,187 @@ fn like_matches(pattern: &str, text: &str) -> bool {
     inner(&pattern, &text)
 }
 
-fn like_filter(options: &sqlparser::ast::ShowStatementOptions) -> Result<Option<String>, DbError> {
-    use sqlparser::ast::{ShowStatementFilter, ShowStatementFilterPosition};
+fn show_filter(
+    options: &sqlparser::ast::ShowStatementOptions,
+) -> Result<Option<ShowFilter>, DbError> {
+    use sqlparser::ast::ShowStatementFilterPosition;
     let filter = match &options.filter_position {
         None => return Ok(None),
         Some(ShowStatementFilterPosition::Infix(f))
         | Some(ShowStatementFilterPosition::Suffix(f)) => f,
     };
+    filter_from_ast(filter)
+}
+
+pub fn filter_from_ast(
+    filter: &sqlparser::ast::ShowStatementFilter,
+) -> Result<Option<ShowFilter>, DbError> {
+    use sqlparser::ast::ShowStatementFilter;
     match filter {
-        ShowStatementFilter::Like(pattern) => Ok(Some(pattern.clone())),
+        ShowStatementFilter::Like(pattern) => Ok(Some(ShowFilter::Like(pattern.clone()))),
+        ShowStatementFilter::Where(expr) => Ok(Some(ShowFilter::Where(expr.clone()))),
         other => Err(DbError::Unsupported(format!(
-            "SHOW filter form `{other}` is not implemented (LIKE is)"
+            "SHOW filter form `{other}` is not implemented"
         ))),
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum ShowFilter {
+    Like(String),
+    Where(sqlparser::ast::Expr),
+}
+
+/// The SHOW forms outside sqlparser's tree.
+#[derive(Debug, Clone)]
+pub enum ShowCommand {
+    Index { table: String },
+    CreateDatabase { name: String },
+    CreateView { name: String },
+    Engines,
+    TableStatus {
+        schema: Option<String>,
+        filter: Option<ShowFilter>,
+    },
+    Status {
+        global: bool,
+        filter: Option<ShowFilter>,
+    },
+    Grants,
+}
+
+impl ShowFilter {
+    fn like_pattern(&self) -> Option<&str> {
+        match self {
+            Self::Like(pattern) => Some(pattern),
+            Self::Where(_) => None,
+        }
+    }
+
+    fn matches(
+        &self,
+        columns: &[ColumnMeta],
+        row: &Row,
+        like_column: &str,
+    ) -> Result<bool, DbError> {
+        match self {
+            Self::Like(pattern) => {
+                let Some(at) = columns.iter().position(|c| c.name.eq_ignore_ascii_case(like_column)) else {
+                    return Ok(false);
+                };
+                let text = match row.values.get(at) {
+                    Some(Value::Varchar(text)) => text.as_str(),
+                    _ => "",
+                };
+                Ok(like_matches(pattern, text))
+            }
+            Self::Where(expr) => eval_show_expr(expr, columns, row),
+        }
+    }
+}
+
+fn show_value(expr: &sqlparser::ast::Expr, columns: &[ColumnMeta], row: &Row) -> Result<Value, DbError> {
+    use sqlparser::ast::{Expr, Value as AstValue};
+    Ok(match expr {
+        Expr::Identifier(ident) => {
+            let name = ident.value.trim_matches('`');
+            columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(name))
+                .and_then(|at| row.values.get(at).cloned())
+                .unwrap_or(Value::Null)
+        }
+        Expr::CompoundIdentifier(parts) => {
+            let name = parts.last().map_or("", |part| part.value.as_str());
+            columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(name))
+                .and_then(|at| row.values.get(at).cloned())
+                .unwrap_or(Value::Null)
+        }
+        Expr::Value(value) => match &value.value {
+            AstValue::SingleQuotedString(text)
+            | AstValue::DoubleQuotedString(text) => Value::Varchar(text.clone()),
+            AstValue::Number(number, _) => number
+                .parse::<i64>()
+                .map(Value::Int64)
+                .unwrap_or(Value::Null),
+            AstValue::SingleQuotedByteStringLiteral(text) => Value::Varchar(text.clone()),
+            AstValue::Null => Value::Null,
+            _ => Value::Null,
+        },
+        _ => Value::Null,
+    })
+}
+
+fn truth_of(value: &Value) -> bool {
+    match value {
+        Value::Bool(flag) => *flag,
+        Value::Int64(number) => *number != 0,
+        Value::Varchar(text) => !text.is_empty(),
+        _ => false,
+    }
+}
+
+fn compare_show(left: &Value, right: &Value) -> std::cmp::Ordering {
+    match (left, right) {
+        (Value::Int64(a), Value::Int64(b)) => a.cmp(b),
+        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+        (Value::Null, _) => std::cmp::Ordering::Less,
+        (_, Value::Null) => std::cmp::Ordering::Greater,
+        (a, b) => trixdb_ir::value::value_to_display_string(a)
+            .to_lowercase()
+            .cmp(&trixdb_ir::value::value_to_display_string(b).to_lowercase()),
+    }
+}
+
+fn eval_show_expr(
+    expr: &sqlparser::ast::Expr,
+    columns: &[ColumnMeta],
+    row: &Row,
+) -> Result<bool, DbError> {
+    use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator};
+    Ok(match expr {
+        Expr::Nested(inner) => eval_show_expr(inner, columns, row)?,
+        Expr::UnaryOp { op: UnaryOperator::Not, expr } => !eval_show_expr(expr, columns, row)?,
+        Expr::IsNull(inner) => matches!(show_value(inner, columns, row)?, Value::Null),
+        Expr::IsNotNull(inner) => !matches!(show_value(inner, columns, row)?, Value::Null),
+        Expr::Like { negated, expr, pattern, .. } => {
+            let text = show_value(expr, columns, row)?;
+            let pattern = show_value(pattern, columns, row)?;
+            let matched = match (text, pattern) {
+                (Value::Varchar(text), Value::Varchar(pattern)) => like_matches(&pattern, &text),
+                _ => false,
+            };
+            matched != *negated
+        }
+        Expr::BinaryOp { left, op, right } => match op {
+            BinaryOperator::And => {
+                eval_show_expr(left, columns, row)? && eval_show_expr(right, columns, row)?
+            }
+            BinaryOperator::Or => {
+                eval_show_expr(left, columns, row)? || eval_show_expr(right, columns, row)?
+            }
+            _ => {
+                let a = show_value(left, columns, row)?;
+                let b = show_value(right, columns, row)?;
+                let ord = compare_show(&a, &b);
+                match op {
+                    BinaryOperator::Eq => ord.is_eq(),
+                    BinaryOperator::NotEq => ord.is_ne(),
+                    BinaryOperator::Lt => ord.is_lt(),
+                    BinaryOperator::LtEq => ord.is_le(),
+                    BinaryOperator::Gt => ord.is_gt(),
+                    BinaryOperator::GtEq => ord.is_ge(),
+                    _ => return Err(DbError::Unsupported(format!("SHOW WHERE expression `{expr}`"))),
+                }
+            }
+        },
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) => {
+            truth_of(&show_value(expr, columns, row)?)
+        }
+        other => return Err(DbError::Unsupported(format!("SHOW WHERE expression `{other}`"))),
+    })
 }
 
 fn unsupported_show(detail: &str) -> DbError {
@@ -936,6 +1212,20 @@ pub fn execute_show(
     use sqlparser::ast::{ShowCreateObject, Statement};
     let session_schema = host.current_schema();
     match statement {
+        Statement::ShowStatus { filter, global, .. } => {
+            let filter = match filter {
+                Some(filter) => filter_from_ast(filter)?,
+                None => None,
+            };
+            execute_show_command(
+                &ShowCommand::Status {
+                    global: *global,
+                    filter,
+                },
+                catalog,
+                host,
+            )
+        }
         Statement::ShowTables {
             terse,
             history,
@@ -947,9 +1237,12 @@ pub fn execute_show(
             if *terse || *history || *extended || *external {
                 return Err(unsupported_show("TERSE/HISTORY/EXTENDED/EXTERNAL options"));
             }
-            let filter = like_filter(show_options)?;
+            let filter = show_filter(show_options)?;
             let schema = session_schema.to_string();
-            let column_name = format!("Tables_in_{}", shown(&schema));
+            let column_name = match filter.as_ref().and_then(ShowFilter::like_pattern) {
+                Some(pattern) => format!("Tables_in_{} ({pattern})", shown(&schema)),
+                None => format!("Tables_in_{}", shown(&schema)),
+            };
             let mut columns = vec![meta(&column_name, varchar())];
             if *full {
                 columns.push(meta("Table_type", varchar()));
@@ -960,32 +1253,34 @@ pub fn execute_show(
                     continue;
                 }
                 let name = table.display_spelling().to_string();
-                if let Some(pattern) = &filter
-                    && !like_matches(pattern, &name)
-                {
-                    continue;
-                }
                 let mut values = vec![v(name)];
                 if *full {
                     values.push(v("BASE TABLE"));
                 }
-                rows.push(Row::new(values));
+                let row = Row::new(values);
+                if let Some(filter) = &filter
+                    && !filter.matches(&columns, &row, &column_name)?
+                {
+                    continue;
+                }
+                rows.push(row);
             }
             for view in visible_views(catalog, host) {
                 if view.schema != schema {
                     continue;
                 }
                 let name = view.display_spelling().to_string();
-                if let Some(pattern) = &filter
-                    && !like_matches(pattern, &name)
-                {
-                    continue;
-                }
                 let mut values = vec![v(name)];
                 if *full {
                     values.push(v("VIEW"));
                 }
-                rows.push(Row::new(values));
+                let row = Row::new(values);
+                if let Some(filter) = &filter
+                    && !filter.matches(&columns, &row, &column_name)?
+                {
+                    continue;
+                }
+                rows.push(row);
             }
             rows.sort_by(|a, b| {
                 a.values[0]
@@ -999,8 +1294,8 @@ pub fn execute_show(
             full,
             show_options,
         } => {
-            if *extended || *full {
-                return Err(unsupported_show("EXTENDED/FULL SHOW COLUMNS"));
+            if *extended {
+                return Err(unsupported_show("EXTENDED SHOW COLUMNS"));
             }
             let table_name = show_options
                 .show_in
@@ -1010,15 +1305,20 @@ pub fn execute_show(
             let Some(table_key) = table_name.filter(|key| !key.is_empty()) else {
                 return Err(DbError::Syntax("SHOW COLUMNS requires a table name".into()));
             };
-            let filter = like_filter(show_options)?;
-            let columns = vec![
-                meta("Field", varchar()),
-                meta("Type", varchar()),
+            let filter = show_filter(show_options)?;
+            let mut columns = vec![nullable("Field", varchar()), meta("Type", varchar())];
+            if *full {
+                columns.push(nullable("Collation", varchar()));
+            }
+            columns.extend([
                 meta("Null", varchar()),
                 meta("Key", varchar()),
-                meta("Default", varchar()),
-                meta("Extra", varchar()),
-            ];
+                nullable("Default", varchar()),
+                nullable("Extra", varchar()),
+            ]);
+            if *full {
+                columns.extend([nullable("Privileges", varchar()), meta("Comment", varchar())]);
+            }
             let mut rows = Vec::new();
             let visible_table = catalog.table(session_schema, &table_key).filter(|table| {
                 can_see(
@@ -1034,24 +1334,38 @@ pub fn execute_show(
                 .filter(|view| can_see(host, ObjectClass::View, view.id, &view.schema, &view.name));
             if let Some(table) = visible_table {
                 for (idx, column) in table.columns.iter().enumerate().filter(|(_, c)| !c.hidden) {
-                    if let Some(pattern) = &filter
-                        && !like_matches(pattern, column.display_spelling())
-                    {
-                        continue;
-                    }
-                    let key =
-                        if table.primary_key.contains(&idx) {
-                            "PRI"
-                        } else if table.indexes.iter().any(|i| {
-                            i.unique && i.columns.len() == 1 && i.columns[0].column_idx == idx
-                        }) {
-                            "UNI"
-                        } else {
-                            ""
+                    let key = if table.primary_key.contains(&idx) {
+                        "PRI"
+                    } else if table.indexes.iter().any(|i| {
+                        i.unique
+                            && i.columns
+                                .first()
+                                .is_some_and(|c| c.column_idx == idx)
+                    }) {
+                        "UNI"
+                    } else if table.indexes.iter().any(|i| {
+                        i.columns
+                            .first()
+                            .is_some_and(|c| c.column_idx == idx)
+                    }) {
+                        "MUL"
+                    } else {
+                        ""
+                    };
+                    let auto = catalog
+                        .column_identity(table.id, &column.name)
+                        .is_some_and(|id| {
+                            id.generation == trixdb_catalog::IdentityGeneration::AutoIncrement
+                        });
+                    let mut values = vec![v(column.display_spelling()), v(column_type_of(column))];
+                    if *full {
+                        let collation = match &column.data_type {
+                            DataType::Collated { collation, .. } => v(collation.name()),
+                            _ => Value::Null,
                         };
-                    rows.push(Row::new(vec![
-                        v(column.display_spelling()),
-                        v(column_type_of(column)),
+                        values.push(collation);
+                    }
+                    values.extend([
                         v(if column.nullable { "YES" } else { "NO" }),
                         v(key),
                         column
@@ -1059,19 +1373,30 @@ pub fn execute_show(
                             .as_ref()
                             .map(|d| v(d.clone()))
                             .unwrap_or(Value::Null),
-                        v(""),
-                    ]));
-                }
-            } else if let Some(view) = visible_view {
-                for column in &view.columns {
-                    if let Some(pattern) = &filter
-                        && !like_matches(pattern, column.display_spelling())
+                        v(if auto { "auto_increment" } else { "" }),
+                    ]);
+                    if *full {
+                        values.extend([v("select,insert,update,references"), v("")]);
+                    }
+                    let row = Row::new(values);
+                    if let Some(filter) = &filter
+                        && !filter.matches(&columns, &row, "Field")?
                     {
                         continue;
                     }
-                    rows.push(Row::new(vec![
-                        v(column.display_spelling()),
-                        v(column_type_of(column)),
+                    rows.push(row);
+                }
+            } else if let Some(view) = visible_view {
+                for column in &view.columns {
+                    let mut values = vec![v(column.display_spelling()), v(column_type_of(column))];
+                    if *full {
+                        let collation = match &column.data_type {
+                            DataType::Collated { collation, .. } => v(collation.name()),
+                            _ => Value::Null,
+                        };
+                        values.push(collation);
+                    }
+                    values.extend([
                         v(if column.nullable { "YES" } else { "NO" }),
                         v(""),
                         column
@@ -1080,7 +1405,17 @@ pub fn execute_show(
                             .map(|d| v(d.clone()))
                             .unwrap_or(Value::Null),
                         v(""),
-                    ]));
+                    ]);
+                    if *full {
+                        values.extend([v("select,insert,update,references"), v("")]);
+                    }
+                    let row = Row::new(values);
+                    if let Some(filter) = &filter
+                        && !filter.matches(&columns, &row, "Field")?
+                    {
+                        continue;
+                    }
+                    rows.push(row);
                 }
             } else {
                 return Err(DbError::TableNotFound(format!(
@@ -1106,16 +1441,19 @@ pub fn execute_show(
                     )
                 })
                 .ok_or_else(|| DbError::TableNotFound(format!("{session_schema}.{table_key}")))?;
-            let columns = vec![meta("Table", varchar()), meta("Create Table", varchar())];
+            let columns = vec![
+                meta("Table", varchar()),
+                meta("Create Table", varchar()),
+            ];
             let mut ddl = format!("CREATE TABLE `{}` (\n", table.display_spelling());
             let mut lines = Vec::new();
-            for column in table.columns.iter().filter(|c| !c.hidden) {
+            for (idx, column) in table.columns.iter().enumerate().filter(|(_, c)| !c.hidden) {
                 let mut line = format!(
                     "  `{}` {}",
                     column.display_spelling(),
-                    column_type_of(column)
+                    column_type_of(column).to_lowercase()
                 );
-                if !column.nullable {
+                if !column.nullable || table.refuses_null(idx) {
                     line.push_str(" NOT NULL");
                 }
                 if let Some(default) = &column.default_sql {
@@ -1187,7 +1525,7 @@ pub fn execute_show(
                     .collect();
                 let mut line = format!(
                     "  CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                    fk.name,
+                    fk.display_spelling(),
                     cols.join(","),
                     parent_name,
                     parent_cols.join(","),
@@ -1198,6 +1536,12 @@ pub fn execute_show(
                     DeleteRule::SetNull => line.push_str(" ON DELETE SET NULL"),
                     DeleteRule::Restrict => line.push_str(" ON DELETE RESTRICT"),
                 }
+                match fk.on_update {
+                    DeleteRule::NoAction => {}
+                    DeleteRule::Cascade => line.push_str(" ON UPDATE CASCADE"),
+                    DeleteRule::SetNull => line.push_str(" ON UPDATE SET NULL"),
+                    DeleteRule::Restrict => line.push_str(" ON UPDATE RESTRICT"),
+                }
                 lines.push(line);
             }
             for check in &table.checks {
@@ -1207,7 +1551,7 @@ pub fn execute_show(
                 ));
             }
             ddl.push_str(&lines.join(",\n"));
-            ddl.push_str("\n) ENGINE=TrixDB");
+            ddl.push_str("\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci");
             Ok((
                 columns,
                 vec![Row::new(vec![v(table.display_spelling()), v(ddl)])],
@@ -1215,4 +1559,387 @@ pub fn execute_show(
         }
         _ => Err(unsupported_show("unknown SHOW statement")),
     }
+}
+
+/// Execute one SHOW command outside sqlparser's tree.
+pub fn execute_show_command(
+    command: &ShowCommand,
+    catalog: &CatalogState,
+    host: &dyn RelationHost,
+) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
+    let session_schema = host.current_schema();
+    match command {
+        ShowCommand::Engines => {
+            let columns = vec![
+                meta("Engine", varchar()),
+                meta("Support", varchar()),
+                meta("Comment", varchar()),
+                nullable("Transactions", varchar()),
+                nullable("XA", varchar()),
+                nullable("Savepoints", varchar()),
+            ];
+            let rows = ENGINES
+                .iter()
+                .map(|(engine, support, comment, tx, xa, save)| {
+                    Row::new(vec![
+                        v(*engine),
+                        v(*support),
+                        v(*comment),
+                        tx.map(v).unwrap_or(Value::Null),
+                        xa.map(v).unwrap_or(Value::Null),
+                        save.map(v).unwrap_or(Value::Null),
+                    ])
+                })
+                .collect();
+            Ok((columns, rows))
+        }
+        ShowCommand::Index { table } => {
+            let table_key = table.to_uppercase();
+            let found = catalog
+                .table(session_schema, &table_key)
+                .filter(|table| can_see(host, ObjectClass::Table, table.id, &table.schema, &table.name))
+                .ok_or_else(|| DbError::TableNotFound(format!("{session_schema}.{table_key}")))?;
+            let columns = vec![
+                meta("Table", varchar()),
+                meta("Non_unique", int()),
+                nullable("Key_name", varchar()),
+                meta("Seq_in_index", int()),
+                nullable("Column_name", varchar()),
+                nullable("Collation", varchar()),
+                nullable("Cardinality", int()),
+                nullable("Sub_part", int()),
+                nullable("Packed", varchar()),
+                meta("Null", varchar()),
+                meta("Index_type", varchar()),
+                meta("Comment", varchar()),
+                meta("Index_comment", varchar()),
+                meta("Visible", varchar()),
+                nullable("Expression", varchar()),
+            ];
+            let cardinality = host
+                .table_row_count(&found)?
+                .map(|rows| Value::Int64(i64::try_from(rows).unwrap_or(i64::MAX)))
+                .unwrap_or(Value::Null);
+            let mut rows = Vec::new();
+            for index in &found.indexes {
+                for (seq, index_column) in index.columns.iter().enumerate() {
+                    let column = &found.columns[index_column.column_idx];
+                    rows.push(Row::new(vec![
+                        v(found.display_spelling()),
+                        Value::Int64(if index.unique { 0 } else { 1 }),
+                        v(index_display_name(index)),
+                        Value::Int64(seq as i64 + 1),
+                        v(column.display_spelling()),
+                        v(if index_column.desc { "D" } else { "A" }),
+                        cardinality.clone(),
+                        index_column
+                            .prefix
+                            .map(|p| Value::Int64(i64::from(p)))
+                            .unwrap_or(Value::Null),
+                        Value::Null,
+                        v(if column.nullable { "YES" } else { "" }),
+                        v("BTREE"),
+                        v(""),
+                        v(""),
+                        v(if index.attributes.invisible { "NO" } else { "YES" }),
+                        Value::Null,
+                    ]));
+                }
+            }
+            Ok((columns, rows))
+        }
+        ShowCommand::CreateDatabase { name } => {
+            let lower = name.to_lowercase();
+            if !catalog
+                .namespaces()
+                .iter()
+                .any(|(schema, _)| schema.eq_ignore_ascii_case(name))
+                && !matches!(lower.as_str(), "information_schema" | "default")
+            {
+                return Err(DbError::UnknownSchema(name.clone()));
+            }
+            let columns = vec![meta("Database", varchar()), meta("Create Database", varchar())];
+            let ddl = format!(
+                "CREATE DATABASE `{lower}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */"
+            );
+            Ok((columns, vec![Row::new(vec![v(lower), v(ddl)])]))
+        }
+        ShowCommand::Grants => {
+            let user = host.user().to_lowercase();
+            let heading = format!("Grants for {user}@%");
+            let columns = vec![meta(&heading, varchar())];
+            let grant = format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `{user}`@`%`"
+            );
+            let dynamic = format!(
+                "GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `{user}`@`%`"
+            );
+            Ok((
+                columns,
+                vec![Row::new(vec![v(grant)]), Row::new(vec![v(dynamic)])],
+            ))
+        }
+        ShowCommand::Status { global: _, filter } => {
+            let columns = vec![meta("Variable_name", varchar()), nullable("Value", varchar())];
+            let elapsed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let rows = vec![Row::new(vec![v("Uptime"), v(elapsed.to_string())])];
+            let rows = match filter {
+                Some(filter) => rows
+                    .into_iter()
+                    .filter_map(|row| match filter.matches(&columns, &row, "Variable_name") {
+                        Ok(true) => Some(Ok(row)),
+                        Ok(false) => None,
+                        Err(error) => Some(Err(error)),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => rows,
+            };
+            Ok((columns, rows))
+        }
+        ShowCommand::CreateView { name } => {
+            let key = name.to_uppercase();
+            let view = catalog
+                .view(session_schema, &key)
+                .filter(|view| can_see(host, ObjectClass::View, view.id, &view.schema, &view.name))
+                .ok_or_else(|| DbError::TableNotFound(format!("{session_schema}.{key}")))?;
+            let columns = vec![
+                meta("View", varchar()),
+                meta("Create View", varchar()),
+                meta("character_set_client", varchar()),
+                meta("collation_connection", varchar()),
+            ];
+            let definition = canonical_view_definition(&view.query_sql, &view.schema, false)?;
+            let ddl = format!(
+                "CREATE ALGORITHM=UNDEFINED DEFINER=`{}`@`%` SQL SECURITY DEFINER VIEW `{}` AS {}",
+                host.user().to_lowercase(),
+                view.display_spelling(),
+                definition
+            );
+            Ok((
+                columns,
+                vec![Row::new(vec![
+                    v(view.display_spelling()),
+                    v(ddl),
+                    v("utf8mb4"),
+                    v("utf8mb4_general_ci"),
+                ])],
+            ))
+        }
+        ShowCommand::TableStatus { schema, filter } => {
+            let schema_key = schema
+                .clone()
+                .unwrap_or_else(|| session_schema.to_string())
+                .to_uppercase();
+            let columns = table_status_columns();
+            let mut rows = Vec::new();
+            for table in visible_tables(catalog, host) {
+                if table.schema != schema_key {
+                    continue;
+                }
+                let name = table.display_spelling().to_string();
+                let rows_count = host.table_row_count(&table)?;
+                let row = table_status_row(catalog, &table, name, rows_count);
+                if let Some(filter) = filter
+                    && !filter.matches(&columns, &row, "Name")?
+                {
+                    continue;
+                }
+                rows.push(row);
+            }
+            Ok((columns, rows))
+        }
+    }
+}
+
+const ENGINES: &[(&str, &str, &str, Option<&str>, Option<&str>, Option<&str>)] = &[
+    ("ndbcluster", "NO", "Clustered, fault-tolerant tables", None, None, None),
+    ("MEMORY", "YES", "Hash based, stored in memory, useful for temporary tables", Some("NO"), Some("NO"), Some("NO")),
+    ("InnoDB", "DEFAULT", "Supports transactions, row-level locking, and foreign keys", Some("YES"), Some("YES"), Some("YES")),
+    ("PERFORMANCE_SCHEMA", "YES", "Performance Schema", Some("NO"), Some("NO"), Some("NO")),
+    ("MyISAM", "YES", "MyISAM storage engine", Some("NO"), Some("NO"), Some("NO")),
+    ("FEDERATED", "NO", "Federated MySQL storage engine", None, None, None),
+    ("ndbinfo", "NO", "MySQL Cluster system information storage engine", None, None, None),
+    ("MRG_MYISAM", "YES", "Collection of identical MyISAM tables", Some("NO"), Some("NO"), Some("NO")),
+    ("BLACKHOLE", "YES", "/dev/null storage engine (anything you write to it disappears)", Some("NO"), Some("NO"), Some("NO")),
+    ("CSV", "YES", "CSV storage engine", Some("NO"), Some("NO"), Some("NO")),
+    ("ARCHIVE", "YES", "Archive storage engine", Some("NO"), Some("NO"), Some("NO")),
+];
+
+fn table_status_columns() -> Vec<ColumnMeta> {
+    vec![
+        meta("Name", varchar()),
+        nullable("Engine", varchar()),
+        nullable("Version", int()),
+        nullable("Row_format", varchar()),
+        nullable("Rows", int()),
+        nullable("Avg_row_length", int()),
+        nullable("Data_length", int()),
+        nullable("Max_data_length", int()),
+        nullable("Index_length", int()),
+        nullable("Data_free", int()),
+        nullable("Auto_increment", int()),
+        meta("Create_time", DataType::timestamp()),
+        nullable("Update_time", DataType::timestamp()),
+        nullable("Check_time", DataType::timestamp()),
+        nullable("Collation", varchar()),
+        nullable("Checksum", int()),
+        nullable("Create_options", varchar()),
+        nullable("Comment", DataType::Varchar { max_len: None }),
+    ]
+}
+
+fn table_status_row(
+    catalog: &CatalogState,
+    table: &TableDef,
+    name: String,
+    rows_count: Option<u64>,
+) -> Row {
+    let rows_value = rows_count.map(|rows| i64::try_from(rows).unwrap_or(i64::MAX));
+    let data_length = 16384i64;
+    let avg = rows_value
+        .filter(|rows| *rows > 0)
+        .map(|rows| data_length / rows)
+        .unwrap_or(0);
+    let index_length = if table.indexes.iter().any(|index| index.is_physical_secondary()) {
+        16384
+    } else {
+        0
+    };
+    let created = catalog
+        .table_extras(table.id)
+        .map(|extras| extras.created)
+        .filter(|created| *created != 0)
+        .map(|created| Value::Timestamp(created - created.rem_euclid(1_000_000)))
+        .unwrap_or(Value::Timestamp(0));
+    Row::new(vec![
+        v(name),
+        v("InnoDB"),
+        Value::Int64(10),
+        v("Dynamic"),
+        rows_value.map(Value::Int64).unwrap_or(Value::Null),
+        Value::Int64(avg),
+        Value::Int64(data_length),
+        Value::Int64(0),
+        Value::Int64(index_length),
+        Value::Int64(0),
+        Value::Null,
+        created.clone(),
+        created,
+        Value::Null,
+        v("utf8mb4_0900_ai_ci"),
+        Value::Null,
+        v(""),
+        v(""),
+    ])
+}
+
+/// The normalized definition MySQL reports for a simple view.
+pub fn canonical_view_definition(
+    sql: &str,
+    schema: &str,
+    include_schema: bool,
+) -> Result<String, DbError> {
+    let grammar = crate::lexical::grammar(trixdb_core::SqlModes::DEFAULT);
+    let mut statements = sqlparser::parser::Parser::parse_sql(grammar, sql)
+        .map_err(|error| DbError::Syntax(error.to_string()))?;
+    let Some(sqlparser::ast::Statement::Query(query)) = statements.pop() else {
+        return Ok(sql.trim().to_string());
+    };
+    let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() else {
+        return Ok(sql.trim().to_string());
+    };
+    let Some(sqlparser::ast::TableWithJoins { relation, joins }) = select.from.first() else {
+        return Ok(sql.trim().to_string());
+    };
+    if !joins.is_empty() || select.from.len() != 1 {
+        return Ok(sql.trim().to_string());
+    }
+    let sqlparser::ast::TableFactor::Table { name, .. } = relation else {
+        return Ok(sql.trim().to_string());
+    };
+    let table = name
+        .0
+        .last()
+        .and_then(|part| part.as_ident())
+        .map(|ident| ident.value.clone())
+        .unwrap_or_default();
+    let prefix = if include_schema {
+        format!("`{}`.`{table}`", schema.to_lowercase())
+    } else {
+        format!("`{table}`")
+    };
+    fn render_expr(expr: &sqlparser::ast::Expr, prefix: &str) -> String {
+        use sqlparser::ast::{BinaryOperator, Expr, Value as AstValue};
+        let qualify = |ident: &sqlparser::ast::Ident| format!("{prefix}.`{}`", ident.value);
+        match expr {
+            Expr::Identifier(ident) => qualify(ident),
+            Expr::CompoundIdentifier(parts) => match parts.last() {
+                Some(last) => qualify(last),
+                None => expr.to_string(),
+            },
+            Expr::Value(value) => match &value.value {
+                AstValue::SingleQuotedString(text)
+                | AstValue::DoubleQuotedString(text) => format!("'{}'", text.replace('\'', "''")),
+                other => other.to_string(),
+            },
+            Expr::Nested(inner)
+                if !matches!(inner.as_ref(), Expr::BinaryOp { .. }) =>
+            {
+                format!("({})", render_expr(inner, prefix))
+            }
+            Expr::Nested(inner) => render_expr(inner, prefix),
+            Expr::BinaryOp { left, op, right } => {
+                let operator = match op {
+                    BinaryOperator::Eq => "=",
+                    BinaryOperator::NotEq => "<>",
+                    BinaryOperator::Lt => "<",
+                    BinaryOperator::LtEq => "<=",
+                    BinaryOperator::Gt => ">",
+                    BinaryOperator::GtEq => ">=",
+                    BinaryOperator::And => "and",
+                    BinaryOperator::Or => "or",
+                    other => return format!("({left} {other} {right})"),
+                };
+                format!(
+                    "({} {operator} {})",
+                    render_expr(left, prefix),
+                    render_expr(right, prefix)
+                )
+            }
+            _ => expr.to_string(),
+        }
+    }
+    let items: Vec<String> = select
+        .projection
+        .iter()
+        .map(|item| {
+            use sqlparser::ast::{Expr, SelectItem};
+            let (expr, alias) = match item {
+                SelectItem::UnnamedExpr(expr) => (expr, None),
+                SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+                other => return other.to_string(),
+            };
+            let heading = alias.unwrap_or_else(|| match expr {
+                Expr::Identifier(ident) => ident.value.clone(),
+                Expr::CompoundIdentifier(parts) => parts
+                    .last()
+                    .map(|ident| ident.value.clone())
+                    .unwrap_or_default(),
+                other => other.to_string(),
+            });
+            format!("{} AS `{heading}`", render_expr(expr, &prefix))
+        })
+        .collect();
+    let mut out = format!(
+        "select {} from {prefix}",
+        items.join(",")
+    );
+    if let Some(selection) = &select.selection {
+        out.push_str(" where ");
+        out.push_str(&render_expr(selection, &prefix));
+    }
+    Ok(out)
 }

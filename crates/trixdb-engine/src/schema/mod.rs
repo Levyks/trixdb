@@ -128,6 +128,9 @@ pub fn execute(
             objects::drop_program_unit(txn, catalog, *kind, target)?;
             objects::reorder_units(txn, catalog, &target.schema, *kind, reordered)?;
         }
+        SchemaCommand::AlterTrigger { target, disabled } => {
+            objects::alter_trigger(txn, catalog, target, *disabled)?;
+        }
         SchemaCommand::CommentOnTable { target, comment } => {
             objects::comment_on_table(txn, catalog, target, comment)?;
         }

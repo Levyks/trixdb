@@ -8,6 +8,7 @@ use trixdb_catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind};
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, SqlModes, Value};
 
 use super::dictionary::{Written, definition_of};
+use crate::dictionary::{ShowCommand, ShowFilter};
 use super::lex::{Cursor, lex};
 use super::raise;
 
@@ -17,6 +18,7 @@ pub enum Show {
         kind: ProgramUnitKind,
         name: Vec<String>,
     },
+    Command(ShowCommand),
 }
 
 const ENCODING: &str = "CHARACTER_SET_CLIENT AS `character_set_client`, COLLATION_CONNECTION AS `collation_connection`, DATABASE_COLLATION AS `Database Collation`";
@@ -64,6 +66,18 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
         return Ok(None);
     }
     if cursor.take_word("CREATE") {
+        if cursor.take_word("DATABASE") || cursor.take_word("SCHEMA") {
+            let _ = cursor.take_words(&["IF", "NOT", "EXISTS"]);
+            let name = cursor.name()?;
+            finish(&mut cursor)?;
+            return Ok(Some(Show::Command(ShowCommand::CreateDatabase { name })));
+        }
+        if cursor.take_word("VIEW") {
+            let name = cursor.qualified_name()?;
+            finish(&mut cursor)?;
+            let own = name.last().cloned().unwrap_or_default();
+            return Ok(Some(Show::Command(ShowCommand::CreateView { name: own })));
+        }
         let Some(kind) = crate::command::unit_kind(cursor.word_at(0).as_deref()) else {
             return Ok(None);
         };
@@ -71,6 +85,40 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
         let name = cursor.qualified_name()?;
         finish(&mut cursor)?;
         return Ok(Some(Show::Create { kind, name }));
+    }
+    if cursor.take_word("ENGINES") {
+        finish(&mut cursor)?;
+        return Ok(Some(Show::Command(ShowCommand::Engines)));
+    }
+    if cursor.take_word("GRANTS") {
+        if cursor.take_word("FOR") {
+            cursor.skip_until(|cursor| cursor.peek() == Some(&Token::SemiColon));
+        }
+        finish(&mut cursor)?;
+        return Ok(Some(Show::Command(ShowCommand::Grants)));
+    }
+    if matches!(
+        cursor.word_at(0).as_deref(),
+        Some("INDEX" | "INDEXES" | "KEYS")
+    ) {
+        cursor.at += 1;
+        if !cursor.take_word("FROM") {
+            cursor.take_word("IN");
+        }
+        let name = cursor.qualified_name()?;
+        finish(&mut cursor)?;
+        let table = name.last().cloned().unwrap_or_default();
+        return Ok(Some(Show::Command(ShowCommand::Index { table })));
+    }
+    if cursor.take_words(&["TABLE", "STATUS"]) {
+        let schema = if cursor.take_word("FROM") || cursor.take_word("IN") {
+            Some(cursor.name()?)
+        } else {
+            None
+        };
+        let filter = show_filter(&mut cursor, modes)?;
+        finish(&mut cursor)?;
+        return Ok(Some(Show::Command(ShowCommand::TableStatus { schema, filter })));
     }
     let mut form = cursor.word_at(0).unwrap_or_default();
     cursor.at += 1;
@@ -146,7 +194,7 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
             .iter()
             .filter_map(|item| match item {
                 SelectItem::ExprWithAlias { alias, .. } => Some(SelectItem::ExprWithAlias {
-                    expr: Expr::Identifier(alias.clone()),
+                    expr: Expr::Identifier(Ident::new(&alias.value)),
                     alias: Ident::with_quote('"', &alias.value),
                 }),
                 _ => None,
@@ -161,6 +209,22 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
     }
     set_filter(&mut outer, filter);
     Ok(Some(Show::Listing(Box::new(outer))))
+}
+
+
+fn show_filter(cursor: &mut Cursor<'_>, modes: SqlModes) -> Result<Option<ShowFilter>, DbError> {
+    if cursor.take_word("LIKE") {
+        let pattern = cursor.string()?;
+        return Ok(Some(ShowFilter::Like(pattern)));
+    }
+    if cursor.take_word("WHERE") {
+        let from = cursor.at;
+        cursor.skip_until(|cursor| cursor.peek() == Some(&Token::SemiColon));
+        let (start, end) = cursor.span(from);
+        let expr = crate::statement::parse_scalar_expression(&cursor.text[start..end], modes)?;
+        return Ok(Some(ShowFilter::Where(expr)));
+    }
+    Ok(None)
 }
 
 fn finish(cursor: &mut Cursor<'_>) -> Result<(), DbError> {

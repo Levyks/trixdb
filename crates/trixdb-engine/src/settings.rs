@@ -278,19 +278,19 @@ impl Session {
             }
             return Err(DbError::DatabaseMissing(name.to_lowercase()));
         }
-        let live = self.engine.inner.catalog.pin();
-        let holds_objects = live.views().any(|view| view.schema == name)
-            || live.tables().any(|table| table.schema == name)
-            || live
-                .sequences_list()
-                .any(|sequence| sequence.schema == name)
-            || live.program_units().any(|unit| unit.schema == name);
-        if holds_objects {
-            return Err(DbError::DatabaseNotEmpty(name.to_lowercase()));
-        }
         self.observe(AdmissionEvent::FirstEffect);
         let inner = &self.engine.inner;
         commit_metadata_mutation(&inner.storage, Some(&inner.catalog), |txn| {
+            // MySQL drops every object the database holds. Drop child
+            // objects first, then tables, then unregister the namespace.
+            let catalog = inner.catalog.pin();
+            crate::schema::drop_owned_objects(
+                txn,
+                &catalog,
+                inner.compiler.as_ref(),
+                name,
+                true,
+            )?;
             delete_namespace_in_txn(txn, name);
             Ok(())
         })?;

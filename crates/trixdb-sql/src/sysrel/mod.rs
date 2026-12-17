@@ -161,6 +161,28 @@ impl RelationHost for Host<'_, '_> {
     fn partitions(&self, table: u32) -> Result<Vec<PartitionMeta>, DbError> {
         scan_partitions_visible(self.ctx.txn, self.ctx.catalog, table)
     }
+
+    fn table_row_count(&self, table: &TableDef) -> Result<Option<u64>, DbError> {
+        let frozen = trixdb_storage::FrozenReadView::capture(self.ctx.txn);
+        let partitions = trixdb_executor::partitions_for_scan(
+            self.ctx.txn,
+            self.ctx.catalog,
+            table,
+            &[],
+            None,
+        )?;
+        let needed = vec![false; table.columns.len()];
+        let rows = trixdb_executor::scan_table_rows(
+            &frozen,
+            table,
+            &partitions,
+            &trixdb_ir::access::AccessPath::Full,
+            Some(&needed),
+            None,
+            &self.ctx.cancel,
+        )?;
+        Ok(Some(rows.len() as u64))
+    }
 }
 
 /// Run `f` with the principal-aware dictionary host for this statement. SHOW

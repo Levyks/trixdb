@@ -1,7 +1,7 @@
 //! One Oracle statement, from client text to tree, extensions, bind layout and
 //! classification (G14.B).
 
-use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement};
+use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement, VisitMut};
 use sqlparser::dialect::OracleDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
@@ -95,6 +95,114 @@ pub fn parse_select_query(sql: &str) -> Result<Query, DbError> {
         return Err(DbError::Internal("expected a query statement".into()));
     };
     Ok(*query)
+}
+
+/// sqlparser's `FETCH` parser only accepts a single literal after `FIRST` or
+/// `NEXT`; Oracle accepts an expression. Replace every present quantity with a
+/// literal the parser accepts, keeping the original expression tokens to
+/// restore after the parse.
+fn rewrite_fetch_quantities(
+    tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
+) -> Result<(Vec<sqlparser::tokenizer::TokenWithSpan>, Vec<Expr>), DbError> {
+    fn word(token: &Token, wanted: &str) -> bool {
+        matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(wanted))
+    }
+    fn significant(token: &Token) -> bool {
+        !matches!(token, Token::Whitespace(_))
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut quantities = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if !word(&tokens[i].token, "FETCH") {
+            out.push(tokens[i].clone());
+            i += 1;
+            continue;
+        }
+        let Some(first) = (i + 1..tokens.len()).find(|&at| significant(&tokens[at].token)) else {
+            out.push(tokens[i].clone());
+            i += 1;
+            continue;
+        };
+        if !(word(&tokens[first].token, "FIRST") || word(&tokens[first].token, "NEXT")) {
+            out.push(tokens[i].clone());
+            i += 1;
+            continue;
+        }
+        let Some(quantity_start) = (first + 1..tokens.len()).find(|&at| significant(&tokens[at].token))
+        else {
+            out.push(tokens[i].clone());
+            i += 1;
+            continue;
+        };
+        if word(&tokens[quantity_start].token, "ROW")
+            || word(&tokens[quantity_start].token, "ROWS")
+        {
+            out.extend(tokens[i..quantity_start].iter().cloned());
+            i = quantity_start;
+            continue;
+        }
+        // The quantity ends before PERCENT / ROW / ROWS at parenthesis depth 0.
+        let mut depth = 0usize;
+        let mut terminator = None;
+        for at in quantity_start..tokens.len() {
+            match &tokens[at].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                token
+                    if depth == 0
+                        && (word(token, "PERCENT")
+                            || word(token, "ROW")
+                            || word(token, "ROWS")) =>
+                {
+                    terminator = Some(at);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(terminator) = terminator else {
+            out.push(tokens[i].clone());
+            i += 1;
+            continue;
+        };
+        let mut parser = Parser::new(&OracleDialect {})
+            .with_tokens_with_locations(tokens[quantity_start..terminator].to_vec());
+        let quantity = parser.parse_expr().map_err(|error| {
+            DbError::Syntax(error.to_string())
+        })?;
+        quantities.push(quantity);
+        out.extend(tokens[i..quantity_start].iter().cloned());
+        out.push(sqlparser::tokenizer::TokenWithSpan::new(
+            Token::Number("1".to_string(), false),
+            sqlparser::tokenizer::Span::new(
+                tokens[quantity_start].span.start,
+                tokens[terminator - 1].span.end,
+            ),
+        ));
+        i = terminator;
+    }
+    Ok((out, quantities))
+}
+
+struct FetchQuantities {
+    quantities: std::collections::VecDeque<Expr>,
+}
+
+impl sqlparser::ast::VisitorMut for FetchQuantities {
+    type Break = ();
+
+    fn post_visit_query(
+        &mut self,
+        query: &mut Query,
+    ) -> std::ops::ControlFlow<Self::Break> {
+        if let Some(quantity) = query.fetch.as_mut().and_then(|fetch| fetch.quantity.as_mut())
+            && let Some(expr) = self.quantities.pop_front()
+        {
+            *quantity = expr;
+        }
+        std::ops::ControlFlow::Continue(())
+    }
 }
 
 /// Parse one scalar SQL expression by wrapping it in a single-item select,
@@ -191,15 +299,25 @@ pub fn parse(sql: &str, release: Release) -> Result<OracleStatement, DbError> {
     // the planner ever visits an expression.
     let parse_with = |text: &str| -> Result<(Vec<Statement>, BindLayout), DbError> {
         let scanned = scan_statement(text, &OracleDialect {}, &crate::binds::RULES)?;
-        let statements = shape::parse_with(scanned.tokens, |tokens| {
-            Parser::new(&OracleDialect {})
+        let (tokens, fetch_quantities) = rewrite_fetch_quantities(scanned.tokens)?;
+        let statements = shape::parse_with(tokens, |tokens| {
+            let mut statements = Parser::new(&OracleDialect {})
                 .with_tokens_with_locations(tokens)
                 .parse_statements()
                 .map(crate::set_order::as_written)
                 .map_err(|error| {
                     // Positions name the text the client sent, not the rewritten one.
                     DbError::Syntax(relocate_message(error.to_string(), text, original))
-                })
+                })?;
+            if !fetch_quantities.is_empty() {
+                let mut restore = FetchQuantities {
+                    quantities: fetch_quantities.into_iter().collect(),
+                };
+                for statement in &mut statements {
+                    let _ = statement.visit(&mut restore);
+                }
+            }
+            Ok(statements)
         })?;
         Ok((statements, scanned.layout))
     };

@@ -229,6 +229,7 @@ pub fn lower<H: LowerHost + ?Sized>(
                 separator,
                 fraction: 0.0,
                 keys,
+                reverse_ties: true,
             }))
         })
         .transpose()?;

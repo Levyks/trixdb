@@ -45,6 +45,8 @@ pub struct TriggerHeader {
     pub body: String,
     /// The place among the triggers of the same table, event and timing.
     pub order: u32,
+    /// Whether the trigger definition itself declared `DISABLE`.
+    pub disabled: bool,
     pub rules: TriggerRules,
 }
 

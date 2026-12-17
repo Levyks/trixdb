@@ -3474,6 +3474,7 @@ mod staged {
         let mut new_alias = "NEW".to_string();
         let mut for_each_row = false;
         let mut when = None;
+        let mut disabled = false;
         loop {
             if p.eat_word("REFERENCING") {
                 while p.is_word("OLD") || p.is_word("NEW") || p.is_word("PARENT") {
@@ -3512,7 +3513,10 @@ mod staged {
                 }
                 when = Some(p.slice_sql(start, p.pos));
                 p.pos += 1;
-            } else if p.eat_word("ENABLE") || p.eat_word("DISABLE") {
+            } else if p.eat_word("ENABLE") {
+                disabled = false;
+            } else if p.eat_word("DISABLE") {
+                disabled = true;
             } else if p.eat_word("FOLLOWS") || p.eat_word("PRECEDES") {
                 p.next_ident()?;
             } else {
@@ -3532,6 +3536,7 @@ mod staged {
             when,
             body: source[start..].trim().to_string(),
             order: 0,
+            disabled,
             rules: trixdb_compiler_port::TriggerRules {
                 reads_own_table: false,
                 fires_on_cascade: true,

@@ -66,6 +66,8 @@ pub struct CompiledWrite {
     pub target: CompiledTarget,
     pub captures: Option<Arc<dyn DmlSubqueryPlan>>,
     exprs: WriteExprs,
+    /// MySQL `IGNORE`: row errors become warnings and the row is skipped.
+    pub ignore: bool,
     /// How candidate rows are read, decided with the template from the
     /// predicate's subquery-free conjuncts.
     access: AccessTemplate,
@@ -111,6 +113,7 @@ impl CompiledWrite {
             .and_then(strip_subquery_conjuncts);
         Ok(Self {
             access: AccessTemplate::compile(&target.table, predicate.as_ref(), false),
+            ignore: plan.ignore,
             target,
             captures: plan.captures,
             exprs: plan.exprs,
@@ -204,6 +207,8 @@ pub struct CompiledInsert {
     pub inputs: BoundInsertInputs,
     upsert: Option<BoundUpsert>,
     returning: Option<BoundReturning>,
+    /// MySQL `INSERT IGNORE`: conversion failures become warnings.
+    pub ignore: bool,
     /// Every value of an execution is a slot, so other binds may fill it.
     template: bool,
 }
@@ -233,6 +238,7 @@ impl CompiledInsert {
                     lowering.compiler,
                 )?,
                 program,
+                ignore: source.ignore(),
                 template: context.is_reusable(),
             })
         })

@@ -110,7 +110,13 @@ struct Embedded {
 fn open_session(db: &Database, profile: &Profile) -> Session {
     let dialect = profile.dialect;
     db.session_with(if dialect.is_mysql() {
-        SessionConfig::mysql()
+        SessionConfig {
+            // The reference connection is the provisioned `difftest` account
+            // in its `corpus` database with the driver's negotiated utf8mb4
+            // connection collation.
+            user: crate::mysql_sandbox::RUNNER_USER.to_string(),
+            ..SessionConfig::mysql()
+        }
     } else {
         SessionConfig {
             schema: SCHEMA.to_string(),
@@ -127,7 +133,11 @@ impl Embedded {
         let mut session = open_session(db, profile);
         if dialect.is_mysql() {
             // The reference runs in a `corpus` database; so do we.
-            for sql in ["CREATE DATABASE IF NOT EXISTS corpus", "USE corpus"] {
+            for sql in [
+                "CREATE DATABASE IF NOT EXISTS corpus",
+                "USE corpus",
+                "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci",
+            ] {
                 session
                     .execute(sql, &[])
                     .expect("select the corpus database");
@@ -578,7 +588,7 @@ pub fn grant_gaps() -> Vec<String> {
 fn provision(db: &Database, profile: &Profile) -> Result<(), String> {
     if profile.dialect.is_mysql() {
         return db
-            .ensure_bootstrap_admin(SCHEMA, WIRE_PASSWORD)
+            .ensure_bootstrap_admin(crate::mysql_sandbox::RUNNER_USER, WIRE_PASSWORD)
             .map_err(|e| format!("provision {SCHEMA}: {e}"));
     }
     let mut admin = db.session().unwrap();

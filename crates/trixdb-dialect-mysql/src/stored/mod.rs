@@ -547,6 +547,10 @@ impl StatementCompiler for NoStatements {
     ) -> Result<std::sync::Arc<trixdb_compiler_port::Statement>, DbError> {
         self.text(source)
     }
+
+    fn validate_system_variable(&self, _name: &str) -> Result<(), DbError> {
+        Ok(())
+    }
 }
 
 impl Definition {

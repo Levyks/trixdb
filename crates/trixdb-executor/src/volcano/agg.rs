@@ -921,14 +921,16 @@ const LISTAGG_LIMIT: usize = 4000;
 
 impl<E: VolcanoExpr> OrderedState<E> {
     fn sorted(&self) -> Vec<&(Vec<Value>, Value)> {
-        let mut items: Vec<_> = self.items.iter().collect();
+        let mut items: Vec<(usize, &(Vec<Value>, Value))> =
+            self.items.iter().enumerate().collect();
         let domains: Vec<_> = self
             .spec
             .keys
             .iter()
             .map(|key| sort_domain(&key.expr.expr_type()))
             .collect();
-        items.sort_by(|a, b| {
+        let reverse = self.spec.reverse_ties;
+        items.sort_by(|(ai, a), (bi, b)| {
             self.spec
                 .keys
                 .iter()
@@ -938,9 +940,15 @@ impl<E: VolcanoExpr> OrderedState<E> {
                     compare_keys_for_sort(domain.as_ref(), x, y, key.desc, key.nulls_first)
                 })
                 .find(|ordering| ordering.is_ne())
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .unwrap_or_else(|| {
+                    if reverse {
+                        bi.cmp(ai)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
         });
-        items
+        items.into_iter().map(|(_, item)| item).collect()
     }
 
     fn list(&self) -> Result<Value, DbError> {
