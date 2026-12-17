@@ -367,4 +367,8 @@ pub enum SetOperator {
     UnionAll,
     Intersect,
     Except,
+    /// A row as often as both sides have it.
+    IntersectAll,
+    /// A row as often as the left side has it more than the right.
+    ExceptAll,
 }

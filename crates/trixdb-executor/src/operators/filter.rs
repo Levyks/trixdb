@@ -624,89 +624,114 @@ impl Executor for ConcatExec {
     }
 }
 
-/// Acquires `FOR UPDATE` / `FOR SHARE` row locks on every row yielded by a
-/// single-table scan/filter subtree before passing rows up to projection/sort.
-pub struct ForUpdateExec {
-    inner: Box<dyn Executor>,
-    schema: Vec<ColumnMeta>,
-    loc_tracker: std::sync::Arc<std::sync::Mutex<Option<crate::RowLocation>>>,
-    storage: trixdb_storage::Storage,
-    lock_handle: trixdb_storage::TxnLockHandle,
-    mode: trixdb_storage::LockMode,
-    wait: trixdb_storage::LockWait,
-    snapshot_seq: u64,
-    retry_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    own_write_keys: std::sync::Arc<std::collections::HashSet<(u64, Vec<u8>)>>,
+/// The rows of one base table a locking read holds, found again in the rows
+/// the query makes of them.
+pub struct LockTarget {
+    pub table: std::sync::Arc<trixdb_catalog::TableDef>,
+    /// The partitions the row may be in.
+    pub partitions: Vec<trixdb_core::PartitionId>,
+    /// Where the input row carries the primary key.
+    pub primary_key: Vec<usize>,
+    pub mode: trixdb_storage::LockMode,
+    pub wait: trixdb_storage::LockWait,
 }
 
-impl ForUpdateExec {
-    #[allow(clippy::too_many_arguments)]
+/// Locks the table rows every input row was made from before passing it on.
+pub struct LockRowsExec {
+    inner: Box<dyn Executor>,
+    targets: Vec<LockTarget>,
+    frozen: std::sync::Arc<trixdb_storage::FrozenReadView>,
+    runtime: crate::ForUpdateRuntime,
+}
+
+impl LockRowsExec {
     pub fn new(
         inner: Box<dyn Executor>,
-        loc_tracker: std::sync::Arc<std::sync::Mutex<Option<crate::RowLocation>>>,
-        storage: trixdb_storage::Storage,
-        lock_handle: trixdb_storage::TxnLockHandle,
-        mode: trixdb_storage::LockMode,
-        wait: trixdb_storage::LockWait,
-        snapshot_seq: u64,
-        retry_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        own_write_keys: std::sync::Arc<std::collections::HashSet<(u64, Vec<u8>)>>,
+        targets: Vec<LockTarget>,
+        frozen: std::sync::Arc<trixdb_storage::FrozenReadView>,
+        runtime: crate::ForUpdateRuntime,
     ) -> Self {
-        let schema = inner.schema().to_vec();
         Self {
             inner,
-            schema,
-            loc_tracker,
-            storage,
-            lock_handle,
-            mode,
-            wait,
-            snapshot_seq,
-            retry_flag,
-            own_write_keys,
+            targets,
+            frozen,
+            runtime,
         }
+    }
+
+    /// Whether the row of `target` in `row` is held now. A side an outer join
+    /// left empty has none.
+    fn lock(&self, target: &LockTarget, row: &[Value]) -> Result<bool, DbError> {
+        let key: Vec<Value> = target
+            .primary_key
+            .iter()
+            .map(|position| row.get(*position).cloned().unwrap_or(Value::Null))
+            .collect();
+        if key.iter().any(Value::is_null) {
+            return Ok(true);
+        }
+        let key = trixdb_rowstore::encode::row_key_for_pk_values(&target.table, &key)?;
+        for &partition in &target.partitions {
+            let Some(read) = self.frozen.get(partition, &key)? else {
+                continue;
+            };
+            let acquired = self.runtime.lock_handle.lock_key(
+                (partition, key.clone()),
+                target.mode,
+                target.wait,
+            )?;
+            if !acquired {
+                return Ok(false);
+            }
+            self.still_current(partition, &key, &read)?;
+            return Ok(true);
+        }
+        Err(DbError::Internal(format!(
+            "a locking read lost the row of {}",
+            target.table.qualified_name()
+        )))
+    }
+
+    /// A row that changed while this statement waited for it has to be read
+    /// again, by the whole statement.
+    fn still_current(
+        &self,
+        partition: trixdb_core::PartitionId,
+        key: &[u8],
+        read: &[u8],
+    ) -> Result<(), DbError> {
+        let runtime = &self.runtime;
+        if runtime.storage.current_seq() <= runtime.snapshot_seq
+            || runtime.own_write_keys.contains(&(partition, key.to_vec()))
+        {
+            return Ok(());
+        }
+        let (sequence, current) = runtime.storage.committed_get(partition, key)?;
+        if sequence > runtime.snapshot_seq && current.as_deref() != Some(read) {
+            runtime
+                .retry_flag
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Err(DbError::SerializationConflict);
+        }
+        Ok(())
     }
 }
 
-impl Executor for ForUpdateExec {
+impl Executor for LockRowsExec {
     fn schema(&self) -> &[ColumnMeta] {
-        &self.schema
+        self.inner.schema()
     }
 
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
-        loop {
-            if !self.inner.next_into(out)? {
-                return Ok(false);
-            }
-            let loc = self
-                .loc_tracker
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .ok_or_else(|| {
-                    DbError::Internal("FOR UPDATE missing underlying base row location".into())
-                })?;
-            let (partition, row_key, prior_raw) = loc;
-            let acquired =
-                self.lock_handle
-                    .lock_key((partition, row_key.clone()), self.mode, self.wait)?;
-            if !acquired {
-                // SKIP LOCKED skipped this row cleanly.
-                continue;
-            }
-            if matches!(self.wait, trixdb_storage::LockWait::Wait(_))
-                && self.storage.current_seq() > self.snapshot_seq
-                && !self.own_write_keys.contains(&(partition, row_key.clone()))
-            {
-                let (cur_seq, cur_raw) = self.storage.committed_get(partition, &row_key)?;
-                if cur_seq > self.snapshot_seq && cur_raw.as_ref() != Some(&prior_raw) {
-                    if let Some(flag) = &self.retry_flag {
-                        flag.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                    return Err(DbError::SerializationConflict);
+        'rows: while self.inner.next_into(out)? {
+            for target in &self.targets {
+                // SKIP LOCKED drops the row.
+                if !self.lock(target, out.values())? {
+                    continue 'rows;
                 }
             }
             return Ok(true);
         }
+        Ok(false)
     }
 }

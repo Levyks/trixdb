@@ -112,6 +112,8 @@ mod input_cells;
 mod leading_comments;
 #[path = "suites/lock_table.rs"]
 mod lock_table;
+#[path = "suites/locking_reads.rs"]
+mod locking_reads;
 #[path = "suites/long_statements.rs"]
 mod long_statements;
 #[path = "suites/mysql_audit.rs"]

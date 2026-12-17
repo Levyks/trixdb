@@ -174,6 +174,8 @@ pub struct ReadContext<'a, 't> {
     pub pending_stat_churn: Option<&'a std::collections::BTreeMap<u32, u64>>,
     /// Runtime locking handle and wait policy when executing `SELECT ... FOR UPDATE`.
     pub for_update: Option<ForUpdateRuntime>,
+    /// The locking clauses of the query block being bound.
+    pub row_locks: &'a [RowLock],
     /// Materialized recursive `WITH` results visible to the query being
     /// planned; a later entry shadows an earlier one.
     pub cte_rows: &'a [CteRows],
@@ -189,6 +191,14 @@ pub struct ReadContext<'a, 't> {
     /// Dynamic session values captured once at the statement boundary.
     /// `None` captures from `config` at instantiation.
     pub slots: Option<&'a trixdb_ir::RuntimeSlotFrame>,
+}
+
+/// One `FOR UPDATE` or `FOR SHARE` clause.
+#[derive(Debug, Clone)]
+pub struct RowLock {
+    /// The normalized name after `OF`. `None` locks every table.
+    pub of: Option<Vec<String>>,
+    pub spec: trixdb_planner::logical::LogicalLockSpec,
 }
 
 /// The rows a recursive common table expression name stands for.
@@ -229,6 +239,7 @@ impl<'a, 't> ReadContext<'a, 't> {
             catalog_pin: None,
             pending_stat_churn: None,
             for_update: None,
+            row_locks: &[],
             cte_rows: &[],
             rights,
             virtual_relation: crate::sysrel::open_relation,
@@ -298,6 +309,17 @@ impl<'a, 't> ReadContext<'a, 't> {
         context
     }
 
+    /// This context binding a query block under `row_locks`.
+    fn with_row_locks<'b>(&self, row_locks: &'b [RowLock]) -> ReadContext<'b, 't>
+    where
+        'a: 'b,
+    {
+        ReadContext {
+            row_locks,
+            ..self.with_cte_rows(self.cte_rows)
+        }
+    }
+
     /// This context with another set of recursive `WITH` results.
     fn with_cte_rows<'b>(&self, cte_rows: &'b [CteRows]) -> ReadContext<'b, 't>
     where
@@ -321,6 +343,7 @@ impl<'a, 't> ReadContext<'a, 't> {
             catalog_pin: self.catalog_pin.clone(),
             pending_stat_churn: self.pending_stat_churn,
             for_update: self.for_update.clone(),
+            row_locks: self.row_locks,
             cte_rows,
             rights: self.rights.clone(),
             virtual_relation: self.virtual_relation,
