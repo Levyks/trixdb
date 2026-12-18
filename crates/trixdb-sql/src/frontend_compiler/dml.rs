@@ -140,10 +140,7 @@ pub(crate) fn lower_view(
     name: String,
 ) -> Result<Mutation, DbError> {
     let parsed = Arc::clone(parsed);
-    let view = |schema: String, name: String| ViewTarget {
-        schema,
-        name,
-    };
+    let view = |schema: String, name: String| ViewTarget { schema, name };
     Ok(match &parsed.statement {
         Ast::Insert(insert) => {
             check_insert_form(insert)?;
@@ -386,9 +383,8 @@ impl UpdatePlanSource for ViewUpdateLowering {
     }
 
     fn ignore(&self) -> bool {
-        self.update().is_ok_and(|update| {
-            update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore)
-        })
+        self.update()
+            .is_ok_and(|update| update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore))
     }
 
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
@@ -452,9 +448,7 @@ impl UpdatePlanSource for ViewUpdateLowering {
             .into_iter()
             .map(|(expr, descending)| Ok((bound.compose_expr(expr)?, descending)))
             .collect::<Result<Vec<_>, DbError>>()?;
-        let limit = limit
-            .map(|expr| bound.compose_expr(expr))
-            .transpose()?;
+        let limit = limit.map(|expr| bound.compose_expr(expr)).transpose()?;
         binder.allow_scalar_subqueries = false;
         let captures = subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
         let assignments = assignments
@@ -795,9 +789,8 @@ impl UpdatePlanSource for UpdateLowering {
     }
 
     fn ignore(&self) -> bool {
-        self.update().is_ok_and(|update| {
-            update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore)
-        })
+        self.update()
+            .is_ok_and(|update| update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore))
     }
 
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
@@ -1102,14 +1095,8 @@ fn merge_join_source_scope(
     };
     let mut coalesce_pairs = Vec::new();
     for name in &using_columns {
-        let right_index = right
-            .columns
-            .iter()
-            .position(|column| column.name == *name);
-        let left_index = left
-            .columns
-            .iter()
-            .position(|column| column.name == *name);
+        let right_index = right.columns.iter().position(|column| column.name == *name);
+        let left_index = left.columns.iter().position(|column| column.name == *name);
         if let (Some(left_index), Some(right_index)) = (left_index, right_index) {
             coalesce_pairs.push((left_index, left_width + right_index));
         }
@@ -1132,8 +1119,7 @@ fn merge_join_source_scope(
                 columns.push(common);
             }
             let mut physical = merged.columns[index].clone();
-            if insert_before.contains_key(&index)
-                || coalesce_pairs.iter().any(|(_, r)| *r == index)
+            if insert_before.contains_key(&index) || coalesce_pairs.iter().any(|(_, r)| *r == index)
             {
                 physical.hidden = true;
             }
@@ -1245,10 +1231,7 @@ fn resolve_join_update_target(
     Ok((factor_index, column_idx, table))
 }
 
-fn delete_target_name(
-    name: &ObjectName,
-    config: &dyn BindConfig,
-) -> Result<String, DbError> {
+fn delete_target_name(name: &ObjectName, config: &dyn BindConfig) -> Result<String, DbError> {
     let mut parts = &name.0[..];
     if parts
         .last()
@@ -1313,9 +1296,8 @@ impl UpdatePlanSource for MultiUpdateLowering {
     }
 
     fn ignore(&self) -> bool {
-        self.update().is_ok_and(|update| {
-            update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore)
-        })
+        self.update()
+            .is_ok_and(|update| update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore))
     }
 
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {

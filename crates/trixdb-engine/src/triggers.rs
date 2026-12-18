@@ -641,12 +641,7 @@ impl ProceduralHost for TriggerHost<'_, '_> {
     }
 
     fn trigger_frame(&mut self, key: &str) -> Option<Vec<(String, Value)>> {
-        self.env
-            .nested
-            .borrow()
-            .trigger_frames
-            .get(key)
-            .cloned()
+        self.env.nested.borrow().trigger_frames.get(key).cloned()
     }
 
     fn store_trigger_frame(&mut self, key: &str, values: Vec<(String, Value)>) {

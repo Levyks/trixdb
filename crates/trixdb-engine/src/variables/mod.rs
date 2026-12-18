@@ -445,9 +445,11 @@ impl Variables {
                 }));
             }
             (VariableScope::Global, Scope::Session) => {
-                return Err(variable_fault(trixdb_core::VariableFault::SessionVariable {
-                    name: name.to_string(),
-                }));
+                return Err(variable_fault(
+                    trixdb_core::VariableFault::SessionVariable {
+                        name: name.to_string(),
+                    },
+                ));
             }
             (VariableScope::Session, _) if variable.access == Access::GlobalOnly => {
                 return Err(variable_fault(trixdb_core::VariableFault::GlobalOnly {

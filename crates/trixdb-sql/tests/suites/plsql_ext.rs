@@ -656,7 +656,12 @@ fn compound_trigger_runs_timing_sections_with_one_frame() {
     else {
         panic!("expected rows");
     };
-    let rows: Vec<Vec<Value>> = cursor.into_rows().unwrap().into_iter().map(|r| r.values).collect();
+    let rows: Vec<Vec<Value>> = cursor
+        .into_rows()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.values)
+        .collect();
     assert_eq!(
         rows,
         vec![
@@ -678,10 +683,7 @@ fn compound_trigger_runs_timing_sections_with_one_frame() {
         Value::Int64(1)
     );
     assert_eq!(
-        query_single_scalar(
-            &mut session,
-            "SELECT n FROM ct_cmp_log WHERE tag = 'ar3'"
-        ),
+        query_single_scalar(&mut session, "SELECT n FROM ct_cmp_log WHERE tag = 'ar3'"),
         Value::Int64(2)
     );
     assert_eq!(
@@ -708,9 +710,7 @@ fn statement_trigger_may_read_its_own_table() {
             .execute(sql, &[])
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
-    session
-        .execute("INSERT INTO sr_t VALUES (2)", &[])
-        .unwrap();
+    session.execute("INSERT INTO sr_t VALUES (2)", &[]).unwrap();
     assert_eq!(
         query_single_scalar(&mut session, "SELECT n FROM sr_log"),
         Value::Int64(1)
@@ -808,13 +808,19 @@ fn plsql_collections_forall_and_bulk_collect() {
         .into_iter()
         .map(|r| r.values[0].clone())
         .collect();
-    assert_eq!(rows, vec![Value::Int64(1), Value::Int64(2), Value::Int64(3)]);
+    assert_eq!(
+        rows,
+        vec![Value::Int64(1), Value::Int64(2), Value::Int64(3)]
+    );
 
     session
         .execute("CREATE TABLE ct_bulk_t (v NUMBER)", &[])
         .unwrap();
     session
-        .execute("CREATE TABLE ct_bulk_out (n NUMBER, first NUMBER, last NUMBER)", &[])
+        .execute(
+            "CREATE TABLE ct_bulk_out (n NUMBER, first NUMBER, last NUMBER)",
+            &[],
+        )
         .unwrap();
     for v in [10, 20, 30] {
         session
@@ -837,7 +843,12 @@ fn plsql_collections_forall_and_bulk_collect() {
     else {
         panic!("rows");
     };
-    let rows: Vec<Vec<Value>> = cursor.into_rows().unwrap().into_iter().map(|r| r.values).collect();
+    let rows: Vec<Vec<Value>> = cursor
+        .into_rows()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.values)
+        .collect();
     assert_eq!(
         rows,
         vec![vec![Value::Int64(3), Value::Int64(10), Value::Int64(30)]]

@@ -10,8 +10,6 @@
 use std::borrow::Cow;
 use std::ops::ControlFlow;
 
-use trixdb_compiler_port::procedure::StoredCode;
-use trixdb_dialect_oracle::plsql;
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, SelectItem,
     SetExpr, Value as AstValue, VisitMut, VisitorMut, visit_expressions,
@@ -19,7 +17,9 @@ use sqlparser::ast::{
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use trixdb_catalog::CatalogState;
+use trixdb_compiler_port::procedure::StoredCode;
 use trixdb_core::{DbError, Dialect};
+use trixdb_dialect_oracle::plsql;
 
 /// Alias of the first projection item of a lowered routine call; it carries
 /// the routine's qualified name as a string literal.
@@ -44,7 +44,9 @@ fn function_name(expr: &Expr, dialect: Dialect) -> Option<Vec<String>> {
         .0
         .iter()
         .map(|part| match part {
-            ObjectNamePart::Identifier(ident) => crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident),
+            ObjectNamePart::Identifier(ident) => {
+                crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident)
+            }
             #[allow(unreachable_patterns)]
             _ => String::new(),
         })

@@ -205,8 +205,7 @@ pub(super) fn describe(
         _ => bind::bind_query(query, &probe, &usage)?,
     };
     if let Some((name, _)) = &routine {
-        let data_type =
-            crate::routine::return_type(ctx.catalog, ctx.config.schema(), name)?;
+        let data_type = crate::routine::return_type(ctx.catalog, ctx.config.schema(), name)?;
         return Ok((data_type, logical.outer_reach));
     }
     if !capture.first_row_only && logical.output_schema.len() != 1 {

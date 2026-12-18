@@ -48,9 +48,7 @@ pub use profile::{
     RenameTable, SessionChange, SettingScope, Target, TruncateTable, TxnAction, VariableScope,
 };
 pub use query::{QueryContext, QueryOutput, QueryProgram, QueryRoutineHost, SnapshotRead};
-pub use schema::{
-    LockTables, SchemaCommand, SessionLockTables, SessionTableLock,
-};
+pub use schema::{LockTables, SchemaCommand, SessionLockTables, SessionTableLock};
 pub use scope::{CatalogScope, DefinitionNotes};
 pub use statement::{
     Assigned, NormalizedText, ProceduralEntry, SessionStatement, Statement, StatementAction,

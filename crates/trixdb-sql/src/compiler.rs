@@ -227,8 +227,7 @@ fn analyze(sql: &str, dialect: Dialect, modes: SqlModes) -> ScriptAnalysis {
     };
     ScriptAnalysis {
         needs_raw_binds,
-        has_returning: parse_statement(sql, language)
-            .is_ok_and(|parsed| parsed.has_returning()),
+        has_returning: parse_statement(sql, language).is_ok_and(|parsed| parsed.has_returning()),
         read_only: plsql_block
             || match Frontend::for_dialect(dialect).split_statements(sql) {
                 Err(_) => !looks_mutating(sql),

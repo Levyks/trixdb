@@ -506,9 +506,8 @@ fn number(value: f64) -> String {
     let decpt = exponent + 1;
     let len = i32::try_from(digits.len()).unwrap_or(i32::MAX);
     let width = WIDTH - i32::from(!sign.is_empty());
-    let exp_len = 1
-        + i32::from(decpt >= 101 || decpt <= -99)
-        + i32::from(decpt >= 11 || decpt <= -9);
+    let exp_len =
+        1 + i32::from(decpt >= 101 || decpt <= -99) + i32::from(decpt >= 11 || decpt <= -9);
     let fixed_len = if decpt <= 0 {
         len - decpt + 2
     } else if decpt < len {
@@ -519,8 +518,7 @@ fn number(value: f64) -> String {
     let have_space = fixed_len <= width;
     let force_e = decpt <= 0 && width <= 2 - decpt && width >= 3 + exp_len;
     let fractional = (have_space
-        || ((decpt <= width
-            && (decpt >= -1 || (decpt == -2 && (len > 1 || !force_e))))
+        || ((decpt <= width && (decpt >= -1 || (decpt == -2 && (len > 1 || !force_e))))
             && !force_e))
         && (!have_space
             || (decpt > -MAX_DECPT_FOR_F_FORMAT
@@ -533,10 +531,7 @@ fn number(value: f64) -> String {
     let body = if decpt <= 0 {
         format!("0.{}{digits}", "0".repeat(decpt.unsigned_abs() as usize))
     } else if i32::try_from(digits.len()).unwrap_or(i32::MAX) <= decpt {
-        format!(
-            "{digits}{}",
-            "0".repeat((decpt - len).max(0) as usize)
-        )
+        format!("{digits}{}", "0".repeat((decpt - len).max(0) as usize))
     } else {
         let (whole, rest) = digits.split_at(decpt as usize);
         format!("{whole}.{rest}")
@@ -1148,7 +1143,8 @@ fn positive_overlap(a: (Point, Point), b: (Point, Point)) -> bool {
     let (c, d) = b;
     let (dx, dy) = (q.0 - p.0, q.1 - p.1);
     let length = dx * dx + dy * dy;
-    if length == 0.0 || dx * (c.1 - p.1) - dy * (c.0 - p.0) != 0.0
+    if length == 0.0
+        || dx * (c.1 - p.1) - dy * (c.0 - p.0) != 0.0
         || dx * (d.1 - p.1) - dy * (d.0 - p.0) != 0.0
     {
         return false;
@@ -2117,7 +2113,9 @@ pub(super) fn call(geo: Geo, args: &Args<'_>) -> Result<Value> {
                 return Ok(first.to_value());
             }
             match first.shape {
-                Shape::Point(center) => shape_value(srid, Shape::Polygon(vec![point_circle(center, distance)])),
+                Shape::Point(center) => {
+                    shape_value(srid, Shape::Polygon(vec![point_circle(center, distance)]))
+                }
                 Shape::Points(points) => shape_value(
                     srid,
                     Shape::Polygons(
@@ -2458,7 +2456,10 @@ mod tests {
         assert_eq!(number(1e-15), "0.000000000000001");
         assert_eq!(number(2.4808382392282726e-15), "2.4808382392282726e-15");
         assert_eq!(number(-1.2345678901234566e-7), "-1.2345678901234566e-7");
-        assert_eq!(number(0.00000012345678901234566), "0.00000012345678901234566");
+        assert_eq!(
+            number(0.00000012345678901234566),
+            "0.00000012345678901234566"
+        );
         assert_eq!(number(12345678901234567.0), "1.2345678901234568e16");
         assert_eq!(number(-0.0), "0");
     }

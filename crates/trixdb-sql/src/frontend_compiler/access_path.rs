@@ -213,13 +213,11 @@ fn compile_node(
             needed: sys.needed_columns.clone(),
             filters: sys.filters.clone(),
         }),
-        LogicalPlan::TableFunction(function) => {
-            Lowered::unordered(Node::TableFunction {
-                plan: function.plan.clone(),
-                args: function.args.clone(),
-                schema: function.output_schema.clone(),
-            })
-        }
+        LogicalPlan::TableFunction(function) => Lowered::unordered(Node::TableFunction {
+            plan: function.plan.clone(),
+            args: function.args.clone(),
+            schema: function.output_schema.clone(),
+        }),
         LogicalPlan::Derived {
             query,
             output_schema: _,

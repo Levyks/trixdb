@@ -75,7 +75,11 @@ mod builtin_tests {
             // Oracle has no such function: ORA-00904.
             assert!(eval_sql(Dialect::Oracle, "SELECT RIGHT('abcdef', 2) FROM dual").is_err());
             assert_eq!(
-                eval_sql(Dialect::Oracle, "SELECT INITCAP('hELLO wORLD-test') FROM dual").unwrap(),
+                eval_sql(
+                    Dialect::Oracle,
+                    "SELECT INITCAP('hELLO wORLD-test') FROM dual"
+                )
+                .unwrap(),
                 Value::Varchar("Hello World-Test".into())
             );
             // MySQL has no INITCAP builtin.

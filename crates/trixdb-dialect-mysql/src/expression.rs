@@ -56,9 +56,7 @@ fn constant(expr: &BoundExpr) -> Option<&Value> {
             ExprKind::Scalar {
                 func: ScalarFunc::MySql(call),
                 args,
-            } if matches!(call.func, Func::Typed | Func::SystemVariable) => {
-                value(args.first()?)
-            }
+            } if matches!(call.func, Func::Typed | Func::SystemVariable) => value(args.first()?),
             _ => None,
         }
     }
@@ -139,7 +137,11 @@ pub fn expression<H: LowerHost + ?Sized>(
             }
             return identifier(host, &name);
         }
-        if let Some(rest) = first.value.strip_prefix('@').filter(|name| !name.starts_with('@')) {
+        if let Some(rest) = first
+            .value
+            .strip_prefix('@')
+            .filter(|name| !name.starts_with('@'))
+        {
             let mut name = format!("@{rest}");
             for part in &parts[1..] {
                 name.push('.');
@@ -217,8 +219,7 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                         .and_then(|(_, fraction)| {
                             let digits: String =
                                 fraction.chars().take_while(char::is_ascii_digit).collect();
-                            (!digits.is_empty())
-                                .then(|| digits.len().min(6) as u8)
+                            (!digits.is_empty()).then(|| digits.len().min(6) as u8)
                         })
                         .unwrap_or(0);
                     if decimals == 0 {
@@ -828,9 +829,7 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 Value::Varchar(text) => trixdb_core::Uuid::try_parse(text)
                     .ok()
                     .map(|id| Value::Uuid(id.into_bytes())),
-                Value::Bytes(bytes) => <[u8; 16]>::try_from(bytes.as_slice())
-                    .ok()
-                    .map(Value::Uuid),
+                Value::Bytes(bytes) => <[u8; 16]>::try_from(bytes.as_slice()).ok().map(Value::Uuid),
                 _ => None,
             },
             (Class::Str, Value::Varchar(text)) => {

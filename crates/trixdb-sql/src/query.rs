@@ -73,8 +73,7 @@ impl SqlQuery {
         let bound_columns = bound_columns(query, input.layout);
         let replan_with_binds = input.config.dialect() == trixdb_core::Dialect::MySql
             && input.layout.arity > 0
-            && (0..input.layout.arity)
-                .any(|slot| input.layout.declared_type(slot).is_none());
+            && (0..input.layout.arity).any(|slot| input.layout.declared_type(slot).is_none());
         let mysql_routines = crate::routine::mentions_mysql_function(
             query,
             input.catalog,
@@ -629,7 +628,6 @@ impl QueryPort for Show {
     }
 }
 
-
 /// MySQL `SHOW` forms outside sqlparser's tree.
 pub(crate) struct MysqlShow {
     command: trixdb_dialect_mysql::dictionary::ShowCommand,
@@ -656,11 +654,7 @@ impl QueryPort for MysqlShow {
             rights: crate::rights::concrete_plan_rights(&ctx.rights)?,
         };
         let (schema, rows) = crate::sysrel::with_host(&scan, |host| {
-            trixdb_dialect_mysql::dictionary::execute_show_command(
-                &self.command,
-                ctx.catalog,
-                host,
-            )
+            trixdb_dialect_mysql::dictionary::execute_show_command(&self.command, ctx.catalog, host)
         })?;
         Ok(QueryOutput::Rows { schema, rows })
     }

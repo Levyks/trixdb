@@ -17,12 +17,7 @@ use trixdb_ir::mysql::temporal::{self, Kind};
 
 fn significant(tokens: &[TokenWithSpan]) -> Vec<usize> {
     (0..tokens.len())
-        .filter(|at| {
-            !matches!(
-                tokens[*at].token,
-                Token::Whitespace(_) | Token::EOF
-            )
-        })
+        .filter(|at| !matches!(tokens[*at].token, Token::Whitespace(_) | Token::EOF))
         .collect()
 }
 
@@ -80,8 +75,7 @@ fn is_create_table(tokens: &[TokenWithSpan], significant: &[usize]) -> bool {
     };
     word_at(0).as_deref() == Some("CREATE")
         && (word_at(1).as_deref() == Some("TABLE")
-            || word_at(1).as_deref() == Some("TEMPORARY")
-                && word_at(2).as_deref() == Some("TABLE"))
+            || word_at(1).as_deref() == Some("TEMPORARY") && word_at(2).as_deref() == Some("TABLE"))
 }
 
 fn find_partition_by(tokens: &[TokenWithSpan], significant: &[usize]) -> Option<usize> {
@@ -251,7 +245,10 @@ fn parse_clause(
                 parse_column_list(&mut cursor, false)?,
             )
         } else {
-            (PartitionMethod::Range, vec![parse_key_expression(&mut cursor)?])
+            (
+                PartitionMethod::Range,
+                vec![parse_key_expression(&mut cursor)?],
+            )
         }
     } else if cursor.eat_word("LIST") {
         if cursor.eat_word("COLUMNS") {
@@ -260,7 +257,10 @@ fn parse_clause(
                 parse_column_list(&mut cursor, false)?,
             )
         } else {
-            (PartitionMethod::List, vec![parse_key_expression(&mut cursor)?])
+            (
+                PartitionMethod::List,
+                vec![parse_key_expression(&mut cursor)?],
+            )
         }
     } else {
         return Err(DbError::Syntax(
@@ -388,7 +388,10 @@ fn identifier(cursor: &mut Cursor<'_>, what: &str) -> Result<Word, DbError> {
     }
 }
 
-fn parse_column_list(cursor: &mut Cursor<'_>, empty_ok: bool) -> Result<Vec<PartitionKeyInput>, DbError> {
+fn parse_column_list(
+    cursor: &mut Cursor<'_>,
+    empty_ok: bool,
+) -> Result<Vec<PartitionKeyInput>, DbError> {
     cursor.expect_lparen("the partitioning column list")?;
     let mut columns = Vec::new();
     if empty_ok && cursor.eat_rparen() {
@@ -496,7 +499,9 @@ fn parse_partition_definitions(
         cursor.expect_word("PARTITION")?;
         let name = partition_name(cursor)?;
         if !names.insert(name.to_ascii_lowercase()) {
-            return Err(DbError::Partition(format!("duplicate partition name {name}")));
+            return Err(DbError::Partition(format!(
+                "duplicate partition name {name}"
+            )));
         }
         let definition = match method {
             PartitionMethod::Range | PartitionMethod::RangeColumns => {
@@ -541,9 +546,7 @@ fn parse_partition_definitions(
 /// independent per-partition engines or comments.
 fn parse_partition_options(cursor: &mut Cursor<'_>) -> Result<(), DbError> {
     loop {
-        if cursor.at_end()
-            || matches!(cursor.peek(), Some(Token::Comma | Token::RParen))
-        {
+        if cursor.at_end() || matches!(cursor.peek(), Some(Token::Comma | Token::RParen)) {
             return Ok(());
         }
         let storage = cursor.eat_word("STORAGE");
@@ -574,9 +577,9 @@ fn parse_partition_options(cursor: &mut Cursor<'_>) -> Result<(), DbError> {
                 "expected ENGINE after STORAGE in partition definition".into(),
             ));
         }
-        let shown = cursor.peek().map_or("end of statement".to_string(), |token| {
-            token.to_string()
-        });
+        let shown = cursor
+            .peek()
+            .map_or("end of statement".to_string(), |token| token.to_string());
         return Err(DbError::Unsupported(format!(
             "partition attribute `{shown}` is not supported"
         )));
@@ -646,9 +649,9 @@ fn parse_literal(cursor: &mut Cursor<'_>) -> Result<Value, DbError> {
     } else {
         false
     };
-    let token = cursor.next().ok_or_else(|| {
-        DbError::Syntax("missing literal in partition definition".into())
-    })?;
+    let token = cursor
+        .next()
+        .ok_or_else(|| DbError::Syntax("missing literal in partition definition".into()))?;
     match token {
         Token::Number(text, _) => number_literal(text, negative),
         Token::SingleQuotedString(text) | Token::DoubleQuotedString(text) if !negative => {
@@ -748,7 +751,11 @@ mod tests {
         let mut scanned = scan_statement(sql, grammar, &crate::binds::RULES).unwrap();
         let partitioning = extract_partition_clause(&mut scanned.tokens).unwrap();
         (
-            scanned.tokens.into_iter().map(|token| token.token).collect(),
+            scanned
+                .tokens
+                .into_iter()
+                .map(|token| token.token)
+                .collect(),
             partitioning,
         )
     }
@@ -852,7 +859,10 @@ mod tests {
         ] {
             let grammar = crate::lexical::grammar(SqlModes::DEFAULT);
             let mut scanned = scan_statement(sql, grammar, &crate::binds::RULES).unwrap();
-            assert!(extract_partition_clause(&mut scanned.tokens).is_err(), "{sql}");
+            assert!(
+                extract_partition_clause(&mut scanned.tokens).is_err(),
+                "{sql}"
+            );
         }
     }
 }

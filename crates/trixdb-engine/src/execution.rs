@@ -16,13 +16,12 @@ use trixdb_catalog::{Action, CatalogState, CompiledSlot, TableDef};
 use trixdb_compiler_port::dml::{DmlSubqueryHost, DmlTableTriggers, DmlTriggerHost, Mutation};
 use trixdb_compiler_port::{
     AccessRequirement, BindInputs, BindLayout, Command, CompileInput, DefinitionNotes, Effects,
-    LockTables, Program, QueryContext, QueryOutput, QueryProgram, SessionLockTables,
-    SnapshotRead, Statement, StatementAction, StatementSource,
+    LockTables, Program, QueryContext, QueryOutput, QueryProgram, SessionLockTables, SnapshotRead,
+    Statement, StatementAction, StatementSource,
 };
 use trixdb_core::cancel::Cancel;
 use trixdb_core::{
-    ColumnMeta, DataType, DbError, Dialect, IsolationLevel, Row, Rule, StaleReason, TxnEvent,
-    Value,
+    ColumnMeta, DataType, DbError, Dialect, IsolationLevel, Row, Rule, StaleReason, TxnEvent, Value,
 };
 use trixdb_executor::operators::{Executor, collect};
 use trixdb_executor::seqproj::SequenceCurrval;
@@ -531,8 +530,14 @@ impl StatementEnv<'_> {
         use crate::dml;
         let (churn, counts) = match mutation {
             Mutation::Insert(source) => {
-                let (table, counts) =
-                    dml::insert_tracked(txn, &env, self.config, inputs, source.as_ref(), sequences)?;
+                let (table, counts) = dml::insert_tracked(
+                    txn,
+                    &env,
+                    self.config,
+                    inputs,
+                    source.as_ref(),
+                    sequences,
+                )?;
                 (vec![(table, counts.affected)], counts)
             }
             Mutation::Update(source) => {
@@ -780,9 +785,9 @@ impl Session {
         let cut = self.current_cut();
         let mut resolved: BTreeMap<u32, bool> = BTreeMap::new();
         for target in &command.tables {
-            let table = cut
-                .table(&target.schema, &target.name)
-                .ok_or_else(|| DbError::TableNotFound(format!("{}.{}", target.schema, target.name)))?;
+            let table = cut.table(&target.schema, &target.name).ok_or_else(|| {
+                DbError::TableNotFound(format!("{}.{}", target.schema, target.name))
+            })?;
             *resolved.entry(table.id).or_insert(false) |= target.write;
         }
         let owner = self.core.table_lock_owner(&self.engine);
@@ -837,7 +842,11 @@ impl Session {
                     name,
                     action,
                     ..
-                } => (schema, name, *action != Action::Select || effects.locks_rows),
+                } => (
+                    schema,
+                    name,
+                    *action != Action::Select || effects.locks_rows,
+                ),
                 AccessRequirement::Definition { schema, name }
                 | AccessRequirement::Visible { schema, name } => (schema, name, false),
                 _ => continue,
@@ -898,9 +907,7 @@ impl Session {
             let Some(table) = cut.table(&schema, &name) else {
                 continue;
             };
-            if let Err(error) =
-                storage.wait_relation_readable(table.id, &skip, wait, cancel)
-            {
+            if let Err(error) = storage.wait_relation_readable(table.id, &skip, wait, cancel) {
                 return Some(error);
             }
         }
@@ -942,7 +949,11 @@ impl Session {
 
     /// Overlay this session's temporary tables on one base catalog cut.
     pub(crate) fn session_cut(&self, base: Arc<CatalogState>) -> Arc<CatalogState> {
-        let mut temporaries = self.core.session_temporaries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut temporaries = self
+            .core
+            .session_temporaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let catalog = &self.engine.inner.catalog;
         temporaries.overlay(base, || catalog.allocate_generation())
     }

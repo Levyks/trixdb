@@ -417,7 +417,9 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
     let mut cols = virtual_schema_raw(table);
     let not_null = reference_not_null(oracle_view_name(table));
     for column in &mut cols {
-        column.nullable = !not_null.iter().any(|name| name.eq_ignore_ascii_case(&column.name));
+        column.nullable = !not_null
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&column.name));
     }
     cols
 }
@@ -514,27 +516,85 @@ fn reference_not_null(view: &str) -> &'static [&'static str] {
         "USER_TAB_PARTITIONS" => &[],
         "ALL_TAB_PARTITIONS" => &[],
         "DBA_TAB_PARTITIONS" => &[],
-        "USER_USERS" => &["USERNAME", "USER_ID", "ACCOUNT_STATUS", "DEFAULT_TABLESPACE", "TEMPORARY_TABLESPACE", "CREATED"],
+        "USER_USERS" => &[
+            "USERNAME",
+            "USER_ID",
+            "ACCOUNT_STATUS",
+            "DEFAULT_TABLESPACE",
+            "TEMPORARY_TABLESPACE",
+            "CREATED",
+        ],
         "ALL_USERS" => &["USERNAME", "USER_ID", "CREATED"],
-        "DBA_USERS" => &["USERNAME", "USER_ID", "ACCOUNT_STATUS", "DEFAULT_TABLESPACE", "TEMPORARY_TABLESPACE", "CREATED", "PROFILE"],
+        "DBA_USERS" => &[
+            "USERNAME",
+            "USER_ID",
+            "ACCOUNT_STATUS",
+            "DEFAULT_TABLESPACE",
+            "TEMPORARY_TABLESPACE",
+            "CREATED",
+            "PROFILE",
+        ],
         "USER_OBJECTS" => &[],
         "ALL_OBJECTS" => &[],
         "DBA_OBJECTS" => &[],
         "USER_SEQUENCES" => &["SEQUENCE_NAME", "INCREMENT_BY", "CACHE_SIZE", "LAST_NUMBER"],
-        "ALL_SEQUENCES" => &["SEQUENCE_OWNER", "SEQUENCE_NAME", "INCREMENT_BY", "CACHE_SIZE", "LAST_NUMBER"],
-        "DBA_SEQUENCES" => &["SEQUENCE_OWNER", "SEQUENCE_NAME", "INCREMENT_BY", "CACHE_SIZE", "LAST_NUMBER"],
+        "ALL_SEQUENCES" => &[
+            "SEQUENCE_OWNER",
+            "SEQUENCE_NAME",
+            "INCREMENT_BY",
+            "CACHE_SIZE",
+            "LAST_NUMBER",
+        ],
+        "DBA_SEQUENCES" => &[
+            "SEQUENCE_OWNER",
+            "SEQUENCE_NAME",
+            "INCREMENT_BY",
+            "CACHE_SIZE",
+            "LAST_NUMBER",
+        ],
         "USER_IND_COLUMNS" => &[],
-        "ALL_IND_COLUMNS" => &["INDEX_OWNER", "INDEX_NAME", "TABLE_OWNER", "TABLE_NAME", "COLUMN_POSITION", "COLUMN_LENGTH"],
-        "DBA_IND_COLUMNS" => &["INDEX_OWNER", "INDEX_NAME", "TABLE_OWNER", "TABLE_NAME", "COLUMN_POSITION", "COLUMN_LENGTH"],
+        "ALL_IND_COLUMNS" => &[
+            "INDEX_OWNER",
+            "INDEX_NAME",
+            "TABLE_OWNER",
+            "TABLE_NAME",
+            "COLUMN_POSITION",
+            "COLUMN_LENGTH",
+        ],
+        "DBA_IND_COLUMNS" => &[
+            "INDEX_OWNER",
+            "INDEX_NAME",
+            "TABLE_OWNER",
+            "TABLE_NAME",
+            "COLUMN_POSITION",
+            "COLUMN_LENGTH",
+        ],
         "USER_CONSTRAINTS" => &["CONSTRAINT_NAME", "TABLE_NAME"],
         "ALL_CONSTRAINTS" => &["CONSTRAINT_NAME", "TABLE_NAME"],
         "DBA_CONSTRAINTS" => &["CONSTRAINT_NAME", "TABLE_NAME"],
         "USER_CONS_COLUMNS" => &["OWNER", "CONSTRAINT_NAME", "TABLE_NAME"],
         "ALL_CONS_COLUMNS" => &["OWNER", "CONSTRAINT_NAME", "TABLE_NAME"],
         "DBA_CONS_COLUMNS" => &["OWNER", "CONSTRAINT_NAME", "TABLE_NAME"],
-        "USER_TAB_COLS" => &["TABLE_NAME", "COLUMN_NAME", "DATA_LENGTH", "INTERNAL_COLUMN_ID"],
-        "ALL_TAB_COLS" => &["OWNER", "TABLE_NAME", "COLUMN_NAME", "DATA_LENGTH", "INTERNAL_COLUMN_ID"],
-        "DBA_TAB_COLS" => &["OWNER", "TABLE_NAME", "COLUMN_NAME", "DATA_LENGTH", "INTERNAL_COLUMN_ID"],
+        "USER_TAB_COLS" => &[
+            "TABLE_NAME",
+            "COLUMN_NAME",
+            "DATA_LENGTH",
+            "INTERNAL_COLUMN_ID",
+        ],
+        "ALL_TAB_COLS" => &[
+            "OWNER",
+            "TABLE_NAME",
+            "COLUMN_NAME",
+            "DATA_LENGTH",
+            "INTERNAL_COLUMN_ID",
+        ],
+        "DBA_TAB_COLS" => &[
+            "OWNER",
+            "TABLE_NAME",
+            "COLUMN_NAME",
+            "DATA_LENGTH",
+            "INTERNAL_COLUMN_ID",
+        ],
         "USER_TYPES" => &["TYPE_NAME", "TYPE_OID", "TYPEID"],
         "ALL_TYPES" => &["OWNER", "TYPE_NAME", "TYPE_OID", "TYPEID"],
         "DBA_TYPES" => &["OWNER", "TYPE_NAME", "TYPE_OID", "TYPEID"],
@@ -1232,7 +1292,11 @@ fn partition_value_text(value: &Value, data_type: Option<&DataType>) -> String {
     match value {
         Value::Null => "NULL".into(),
         Value::Bool(value) => {
-            if *value { "1".into() } else { "0".into() }
+            if *value {
+                "1".into()
+            } else {
+                "0".into()
+            }
         }
         Value::Int64(value) => value.to_string(),
         Value::Decimal(value) => value.to_string(),
@@ -1469,8 +1533,22 @@ fn build_constraint_row(
         r_constraint_name,
         delete_rule,
         Value::Varchar(if state.enabled { "ENABLED" } else { "DISABLED" }.into()),
-        Value::Varchar(if state.deferrable { "DEFERRABLE" } else { "NOT DEFERRABLE" }.into()),
-        Value::Varchar(if state.deferred { "DEFERRED" } else { "IMMEDIATE" }.into()),
+        Value::Varchar(
+            if state.deferrable {
+                "DEFERRABLE"
+            } else {
+                "NOT DEFERRABLE"
+            }
+            .into(),
+        ),
+        Value::Varchar(
+            if state.deferred {
+                "DEFERRED"
+            } else {
+                "IMMEDIATE"
+            }
+            .into(),
+        ),
         Value::Varchar(
             if state.enabled && state.validated {
                 "VALIDATED"
@@ -1811,8 +1889,7 @@ impl OracleCursor {
                     .iter()
                     .filter(|unit| unit.kind == ProgramUnitKind::Type)
                 {
-                    let header = crate::ddl::parse_oracle_type_header(&unit.source)
-                        .ok();
+                    let header = crate::ddl::parse_oracle_type_header(&unit.source).ok();
                     let (typecode, attributes) = match header {
                         Some(crate::ddl::OracleTypeHeader {
                             kind: crate::ddl::OracleTypeKind::Object,

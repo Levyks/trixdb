@@ -573,7 +573,9 @@ impl ProceduralHost for ReadOnlyHost<'_> {
         ))
     }
 
-    fn package_state(&self) -> Option<std::sync::Arc<trixdb_compiler_port::procedure::PackageState>> {
+    fn package_state(
+        &self,
+    ) -> Option<std::sync::Arc<trixdb_compiler_port::procedure::PackageState>> {
         self.runtime.config.package_state()
     }
 
@@ -1062,7 +1064,9 @@ impl DmlSourcePlan for JoinSourceQuery {
             },
         };
         match program {
-            Some(program) if program.is_current(ctx.catalog.generation()) => drain(program.open(&ctx)?),
+            Some(program) if program.is_current(ctx.catalog.generation()) => {
+                drain(program.open(&ctx)?)
+            }
             _ => crate::frontend_compiler::plan_write_source(
                 &self.from,
                 self.selection.as_ref(),

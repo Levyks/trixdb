@@ -289,12 +289,13 @@ impl Target<'_> {
     fn out_of_range(&self, env: &Env) -> Result<()> {
         if env.strict_write() {
             let domain = match self.data_type {
-                DataType::Decimal { precision: Some(precision), scale } => {
-                    trixdb_core::RangeDomain::Decimal {
-                        precision: *precision,
-                        scale: *scale,
-                    }
-                }
+                DataType::Decimal {
+                    precision: Some(precision),
+                    scale,
+                } => trixdb_core::RangeDomain::Decimal {
+                    precision: *precision,
+                    scale: *scale,
+                },
                 _ => trixdb_core::RangeDomain::DeclaredType {
                     declared: self.declared.to_string(),
                 },

@@ -207,10 +207,7 @@ impl Plan<'_> {
         Ok(())
     }
 
-    fn table_factor_key(
-        &self,
-        factor: &TableFactor,
-    ) -> Option<(String, ObjectName)> {
+    fn table_factor_key(&self, factor: &TableFactor) -> Option<(String, ObjectName)> {
         let TableFactor::Table { name, alias, .. } = factor else {
             return None;
         };
@@ -229,7 +226,8 @@ impl Plan<'_> {
         keys: &mut Vec<(String, (String, String))>,
     ) -> Result<(), DbError> {
         for item in from {
-            let factors = std::iter::once(&item.relation).chain(item.joins.iter().map(|j| &j.relation));
+            let factors =
+                std::iter::once(&item.relation).chain(item.joins.iter().map(|j| &j.relation));
             for factor in factors {
                 let Some((qualifier, name)) = self.table_factor_key(factor) else {
                     continue;
@@ -241,11 +239,7 @@ impl Plan<'_> {
         Ok(())
     }
 
-    fn relation_has_visible_column(
-        &self,
-        (schema, name): &(String, String),
-        column: &str,
-    ) -> bool {
+    fn relation_has_visible_column(&self, (schema, name): &(String, String), column: &str) -> bool {
         if let Some(table) = self.catalog.table(schema, name) {
             return table
                 .columns
@@ -266,10 +260,7 @@ impl Plan<'_> {
         update: &sqlparser::ast::Update,
     ) -> Result<Option<std::collections::HashSet<(String, String)>>, DbError> {
         let mut factors = Vec::new();
-        self.collect_join_factor_keys(
-            std::slice::from_ref(&update.table),
-            &mut factors,
-        )?;
+        self.collect_join_factor_keys(std::slice::from_ref(&update.table), &mut factors)?;
         let mut targets = std::collections::HashSet::new();
         for assignment in &update.assignments {
             let AssignmentTarget::ColumnName(object) = &assignment.target else {
@@ -281,9 +272,7 @@ impl Plan<'_> {
             };
             if parts.len() >= 2 {
                 let qualifier = &parts[parts.len() - 2];
-                if let Some((_, resolved)) =
-                    factors.iter().find(|(alias, _)| alias == qualifier)
-                {
+                if let Some((_, resolved)) = factors.iter().find(|(alias, _)| alias == qualifier) {
                     targets.insert(resolved.clone());
                 }
                 continue;
@@ -313,9 +302,10 @@ impl Plan<'_> {
     ) -> Result<Option<std::collections::HashSet<(String, String)>>, DbError> {
         let (from_tables, references): (&[TableWithJoins], &[TableWithJoins]) =
             match (&delete.from, &delete.using) {
-                (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from), Some(using)) => {
-                    (from.as_slice(), using.as_slice())
-                }
+                (
+                    FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from),
+                    Some(using),
+                ) => (from.as_slice(), using.as_slice()),
                 (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from), None) => {
                     (from.as_slice(), from.as_slice())
                 }
@@ -336,9 +326,7 @@ impl Plan<'_> {
                 }
                 let parts = self.config.object_name_parts(&object)?;
                 if let Some(target) = parts.last() {
-                    if let Some((_, resolved)) =
-                        factors.iter().find(|(alias, _)| alias == target)
-                    {
+                    if let Some((_, resolved)) = factors.iter().find(|(alias, _)| alias == target) {
                         targets.insert(resolved.clone());
                     } else {
                         targets.insert(names::resolved(&object, self.config, self.catalog)?);
@@ -419,7 +407,12 @@ impl Plan<'_> {
                 if !update.table.joins.is_empty()
                     && let Some(targets) = self.update_targets(update)?
                 {
-                    self.write_targets(statement, &targets, Action::Update, update.returning.is_some())?;
+                    self.write_targets(
+                        statement,
+                        &targets,
+                        Action::Update,
+                        update.returning.is_some(),
+                    )?;
                 } else if let Some(name) = self.write_target(Some(&update.table.relation)) {
                     self.write(statement, name, Action::Update, update.returning.is_some())?;
                 }
@@ -433,7 +426,12 @@ impl Plan<'_> {
                         }
                     };
                 if multi && let Some(targets) = self.delete_targets(delete)? {
-                    self.write_targets(statement, &targets, Action::Delete, delete.returning.is_some())?;
+                    self.write_targets(
+                        statement,
+                        &targets,
+                        Action::Delete,
+                        delete.returning.is_some(),
+                    )?;
                 } else {
                     let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) =
                         &delete.from;

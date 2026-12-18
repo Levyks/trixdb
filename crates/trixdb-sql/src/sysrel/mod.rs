@@ -125,8 +125,12 @@ impl RelationHost for Host<'_, '_> {
             before_statement: header
                 .compound
                 .is_some_and(|sections| sections.before_statement),
-            before_row: header.compound.is_some_and(|sections| sections.before_each_row),
-            after_row: header.compound.is_some_and(|sections| sections.after_each_row),
+            before_row: header
+                .compound
+                .is_some_and(|sections| sections.before_each_row),
+            after_row: header
+                .compound
+                .is_some_and(|sections| sections.after_each_row),
             after_statement: header
                 .compound
                 .is_some_and(|sections| sections.after_statement),
@@ -174,13 +178,8 @@ impl RelationHost for Host<'_, '_> {
 
     fn table_row_count(&self, table: &TableDef) -> Result<Option<u64>, DbError> {
         let frozen = trixdb_storage::FrozenReadView::capture(self.ctx.txn);
-        let partitions = trixdb_executor::partitions_for_scan(
-            self.ctx.txn,
-            self.ctx.catalog,
-            table,
-            &[],
-            None,
-        )?;
+        let partitions =
+            trixdb_executor::partitions_for_scan(self.ctx.txn, self.ctx.catalog, table, &[], None)?;
         let needed = vec![false; table.columns.len()];
         let rows = trixdb_executor::scan_table_rows(
             &frozen,

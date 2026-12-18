@@ -51,10 +51,7 @@ fn heading_text(text: &str) -> String {
 
 /// Pin one query's own select-list headings. `sources` is the client text of
 /// its select list when the query is the outer statement.
-fn pin_current_headings(
-    query: &mut sqlparser::ast::Query,
-    sources: Option<Vec<String>>,
-) {
+fn pin_current_headings(query: &mut sqlparser::ast::Query, sources: Option<Vec<String>>) {
     use sqlparser::ast::{Ident, Select, SelectItem, SetExpr};
     // A CTE's columns keep the spelling its body gave them.
     if let Some(with) = query.with.as_mut() {
@@ -132,7 +129,8 @@ fn pin_current_headings(
                 // An introducer before a string literal is not part of the heading.
                 Expr::Function(func)
                     if func.name.0.len() == 1
-                        && func.name.to_string() == format!("{}INTRODUCED", crate::lexical::FORM) =>
+                        && func.name.to_string()
+                            == format!("{}INTRODUCED", crate::lexical::FORM) =>
                 {
                     let sqlparser::ast::FunctionArguments::List(list) = &func.args else {
                         continue;
@@ -238,11 +236,10 @@ fn strip_trailing_comment(item: &str) -> String {
                 }
                 i += 1;
             }
-            b'-'
-                if bytes.get(i + 1) == Some(&b'-')
-                    && bytes
-                        .get(i + 2)
-                        .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control()) =>
+            b'-' if bytes.get(i + 1) == Some(&b'-')
+                && bytes
+                    .get(i + 2)
+                    .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control()) =>
             {
                 return item[..i].trim().to_string();
             }

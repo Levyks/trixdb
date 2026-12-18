@@ -232,7 +232,9 @@ impl<'a> ExprRef<'a> {
                     && matches!(data_type, DataType::Varchar { .. } | DataType::Text(_))
                     && let Value::Timestamp(micros) = &value
                 {
-                    return Ok(Value::Varchar(trixdb_core::datetime::date_to_string(*micros)));
+                    return Ok(Value::Varchar(trixdb_core::datetime::date_to_string(
+                        *micros,
+                    )));
                 }
                 coerce_value(value, data_type)
             }

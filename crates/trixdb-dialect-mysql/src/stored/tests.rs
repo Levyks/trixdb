@@ -39,7 +39,10 @@ fn other_statements_are_not_definitions() {
         "CREATE TRIGGERS",
         "ALTER TABLE t ADD b INT",
     ] {
-        assert!(definition(sql, SqlModes::DEFAULT).unwrap().is_none(), "{sql}");
+        assert!(
+            definition(sql, SqlModes::DEFAULT).unwrap().is_none(),
+            "{sql}"
+        );
         assert!(!is_definition(sql), "{sql}");
     }
 }

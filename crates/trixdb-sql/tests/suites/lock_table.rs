@@ -278,10 +278,7 @@ fn mysql_count(session: &mut Session, table: &str) -> i64 {
 }
 
 fn mysql_error(error: &DbError) -> (u16, String) {
-    (
-        trixdb_sql::mysql::code(error),
-        error.to_string(),
-    )
+    (trixdb_sql::mysql::code(error), error.to_string())
 }
 
 #[test]
@@ -304,8 +301,7 @@ fn mysql_lock_tables_enforces_the_set_and_read_write_modes() {
         let (code, text) = mysql_error(&error);
         assert_eq!(code, 1099, "{sql}: {error:?}");
         assert_eq!(
-            text,
-            "Table 't' was locked with a READ lock and can't be updated",
+            text, "Table 't' was locked with a READ lock and can't be updated",
             "{sql}"
         );
     }
@@ -330,40 +326,25 @@ fn mysql_lock_tables_locks_wait_and_release_on_unlock_or_close() {
     run(&mut a, "LOCK TABLES t READ");
     run(&mut b, "SET SESSION innodb_lock_wait_timeout = 0");
     let error = b.execute("INSERT INTO t VALUES (2, 20)", &[]).unwrap_err();
-    assert!(
-        matches!(error, DbError::LockWaitTimeout),
-        "{error:?}"
-    );
+    assert!(matches!(error, DbError::LockWaitTimeout), "{error:?}");
 
     // Two READ locks coexist; an upgrading WRITE lock waits for all of them.
     run(&mut b, "LOCK TABLES t READ");
     run(&mut a, "SET SESSION innodb_lock_wait_timeout = 0");
     let error = a.execute("LOCK TABLES t WRITE", &[]).unwrap_err();
-    assert!(
-        matches!(error, DbError::LockWaitTimeout),
-        "{error:?}"
-    );
+    assert!(matches!(error, DbError::LockWaitTimeout), "{error:?}");
     run(&mut b, "UNLOCK TABLES");
     run(&mut a, "LOCK TABLES t WRITE");
     // A WRITE table lock excludes another session's plain read, writer and
     // locking read.
     let error = b.execute("SELECT * FROM t", &[]).unwrap_err();
-    assert!(
-        matches!(error, DbError::LockWaitTimeout),
-        "{error:?}"
-    );
+    assert!(matches!(error, DbError::LockWaitTimeout), "{error:?}");
     let error = b
         .execute("SELECT * FROM t WHERE id = 1 FOR UPDATE", &[])
         .unwrap_err();
-    assert!(
-        matches!(error, DbError::LockWaitTimeout),
-        "{error:?}"
-    );
+    assert!(matches!(error, DbError::LockWaitTimeout), "{error:?}");
     let error = b.execute("INSERT INTO t VALUES (3, 30)", &[]).unwrap_err();
-    assert!(
-        matches!(error, DbError::LockWaitTimeout),
-        "{error:?}"
-    );
+    assert!(matches!(error, DbError::LockWaitTimeout), "{error:?}");
     // Its owner may write.
     run(&mut a, "INSERT INTO t VALUES (2, 20)");
     run(&mut a, "UNLOCK TABLES");
@@ -384,12 +365,23 @@ fn mysql_lock_tables_locks_wait_and_release_on_unlock_or_close() {
 fn mysql_xa_unknown_and_unsupported_forms_report_reference_errors() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::mysql());
-    let rmfail =
-        "XAER_RMFAIL: The command cannot be executed when global transaction is in the  NON-EXISTING state";
+    let rmfail = "XAER_RMFAIL: The command cannot be executed when global transaction is in the  NON-EXISTING state";
     for (sql, code, text) in [
-        ("XA ROLLBACK 'trixdb_unknown_xid'", 1397, "XAER_NOTA: Unknown XID"),
-        ("XA COMMIT 'trixdb_unknown_xid'", 1397, "XAER_NOTA: Unknown XID"),
-        ("XA COMMIT 'x', 'b', 1 ONE PHASE", 1397, "XAER_NOTA: Unknown XID"),
+        (
+            "XA ROLLBACK 'trixdb_unknown_xid'",
+            1397,
+            "XAER_NOTA: Unknown XID",
+        ),
+        (
+            "XA COMMIT 'trixdb_unknown_xid'",
+            1397,
+            "XAER_NOTA: Unknown XID",
+        ),
+        (
+            "XA COMMIT 'x', 'b', 1 ONE PHASE",
+            1397,
+            "XAER_NOTA: Unknown XID",
+        ),
         ("XA END 'trixdb_unknown_xid'", 1399, rmfail),
         ("XA PREPARE 'trixdb_unknown_xid'", 1399, rmfail),
         ("XA START 'x'", 1399, rmfail),
@@ -406,11 +398,7 @@ fn mysql_xa_unknown_and_unsupported_forms_report_reference_errors() {
         "XA START 'x' JOIN 'y'",
     ] {
         let error = session.execute(malformed, &[]).unwrap_err();
-        assert_eq!(
-            mysql_error(&error).0,
-            1064,
-            "{malformed}: {error:?}"
-        );
+        assert_eq!(mysql_error(&error).0, 1064, "{malformed}: {error:?}");
     }
 }
 

@@ -363,9 +363,7 @@ impl Func {
         match self {
             NullSafeEqual(_) | IsNull | Interval | Pi | Rand | UuidShort | Now | UtcNow
             | SysDate | CurDate | UtcDate | CurTime | UtcTime | Sleep | Field | Coercibility
-            | SetInsertId => {
-                Produces::NeverNull
-            }
+            | SetInsertId => Produces::NeverNull,
             Coalesce | IfNull => Produces::NullFromAll,
             // MySQL 8.4 reports comparison and LIKE predicates as nullable
             // even when both operands are literals.

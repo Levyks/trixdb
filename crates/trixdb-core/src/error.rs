@@ -342,7 +342,10 @@ impl std::fmt::Display for VariableFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::WrongValue { name, value } => {
-                write!(f, "Variable '{name}' can't be set to the value of '{value}'")
+                write!(
+                    f,
+                    "Variable '{name}' can't be set to the value of '{value}'"
+                )
             }
             Self::WrongType { name } => {
                 write!(f, "Incorrect argument type to variable '{name}'")
@@ -567,9 +570,7 @@ impl std::fmt::Display for FunctionFault {
             Self::JsonWrapperRequired => {
                 f.write_str("result of JSON_QUERY cannot be returned without array wrapper")
             }
-            Self::JsonDefaultNotConstant => {
-                f.write_str("value for DEFAULT clause not a constant")
-            }
+            Self::JsonDefaultNotConstant => f.write_str("value for DEFAULT clause not a constant"),
         }
     }
 }
@@ -798,7 +799,10 @@ pub enum Rule {
     /// A full-text search names columns no full-text index covers together.
     FulltextIndexMissing,
     /// A view or program unit names a definer that does not exist.
-    DefinerMissing { user: String, host: String },
+    DefinerMissing {
+        user: String,
+        host: String,
+    },
     /// `ORDER BY` uses an aggregate in a query that does not aggregate.
     AggregateInOrderBy(usize),
     /// A write statement reads no table where its dialect requires one.

@@ -51,8 +51,14 @@ fn view_options_parse_and_shows_stored_metadata() {
         user: "root".into(),
         ..mysql()
     });
-    run(&mut session, "CREATE TABLE teams (id INT PRIMARY KEY, name VARCHAR(50))");
-    run(&mut session, "CREATE ALGORITHM=MERGE VIEW vm AS SELECT id, name FROM teams WHERE id < 3");
+    run(
+        &mut session,
+        "CREATE TABLE teams (id INT PRIMARY KEY, name VARCHAR(50))",
+    );
+    run(
+        &mut session,
+        "CREATE ALGORITHM=MERGE VIEW vm AS SELECT id, name FROM teams WHERE id < 3",
+    );
     run(
         &mut session,
         "CREATE DEFINER=CURRENT_USER SQL SECURITY DEFINER VIEW vd AS SELECT id FROM teams",
@@ -117,7 +123,10 @@ fn updatable_view_insert_update_delete_reach_the_base_table() {
         vec![vec![text("updated")]]
     );
     run(&mut session, "DELETE FROM v WHERE id = 1");
-    assert_eq!(rows(&mut session, "SELECT COUNT(*) FROM t"), vec![vec![int(0)]]);
+    assert_eq!(
+        rows(&mut session, "SELECT COUNT(*) FROM t"),
+        vec![vec![int(0)]]
+    );
 
     // Renamed and reordered columns map through the view's projection.
     run(
@@ -129,7 +138,10 @@ fn updatable_view_insert_update_delete_reach_the_base_table() {
         rows(&mut session, "SELECT id, name FROM t"),
         vec![vec![int(5), text("first")]]
     );
-    run(&mut session, "UPDATE named SET label = 'second' WHERE ident = 5");
+    run(
+        &mut session,
+        "UPDATE named SET label = 'second' WHERE ident = 5",
+    );
     assert_eq!(
         rows(&mut session, "SELECT name FROM t"),
         vec![vec![text("second")]]
@@ -147,19 +159,28 @@ fn updatable_view_insert_update_delete_reach_the_base_table() {
         &mut session,
         "CREATE VIEW with_expr AS SELECT id, name, id * 2 AS doubled FROM t",
     );
-    run(&mut session, "UPDATE with_expr SET name = 'expr' WHERE doubled = 16");
+    run(
+        &mut session,
+        "UPDATE with_expr SET name = 'expr' WHERE doubled = 16",
+    );
     assert_eq!(
         rows(&mut session, "SELECT name FROM t WHERE id = 8"),
         vec![vec![text("expr")]]
     );
-    let error = fail(&mut session, "UPDATE with_expr SET doubled = 1 WHERE id = 8");
+    let error = fail(
+        &mut session,
+        "UPDATE with_expr SET doubled = 1 WHERE id = 8",
+    );
     assert_eq!(trixdb_sql::mysql::code(&error), 1288, "{error:?}");
 }
 
 #[test]
 fn check_option_rejects_out_of_view_rows_with_1369() {
     let mut session = Engine::in_memory().unwrap().session(mysql());
-    run(&mut session, "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(50))");
+    run(
+        &mut session,
+        "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(50))",
+    );
     run(
         &mut session,
         "CREATE VIEW vc AS SELECT id, name FROM t WHERE id > 0 WITH CASCADED CHECK OPTION",
@@ -170,14 +191,14 @@ fn check_option_rejects_out_of_view_rows_with_1369() {
         error.to_string().contains("CHECK OPTION failed"),
         "{error:?}"
     );
-    assert_eq!(rows(&mut session, "SELECT COUNT(*) FROM t"), vec![vec![int(0)]]);
+    assert_eq!(
+        rows(&mut session, "SELECT COUNT(*) FROM t"),
+        vec![vec![int(0)]]
+    );
     run(&mut session, "INSERT INTO vc VALUES (1, 'Good')");
     let error = fail(&mut session, "UPDATE vc SET id = -1 WHERE id = 1");
     assert_eq!(trixdb_sql::mysql::code(&error), 1369, "{error:?}");
-    assert_eq!(
-        rows(&mut session, "SELECT id FROM t"),
-        vec![vec![int(1)]]
-    );
+    assert_eq!(rows(&mut session, "SELECT id FROM t"), vec![vec![int(1)]]);
 }
 
 #[test]
@@ -196,9 +217,18 @@ fn nested_check_option_local_and_cascaded_follow_standard_rules() {
         &mut session,
         "CREATE VIEW v3 AS SELECT a FROM v1 WHERE a > 0 WITH CASCADED CHECK OPTION",
     );
-    assert_eq!(trixdb_sql::mysql::code(&fail(&mut session, "INSERT INTO v2 VALUES (2)")), 1369);
-    assert_eq!(trixdb_sql::mysql::code(&fail(&mut session, "INSERT INTO v3 VALUES (2)")), 1369);
-    assert_eq!(trixdb_sql::mysql::code(&fail(&mut session, "INSERT INTO v2 VALUES (-1)")), 1369);
+    assert_eq!(
+        trixdb_sql::mysql::code(&fail(&mut session, "INSERT INTO v2 VALUES (2)")),
+        1369
+    );
+    assert_eq!(
+        trixdb_sql::mysql::code(&fail(&mut session, "INSERT INTO v3 VALUES (2)")),
+        1369
+    );
+    assert_eq!(
+        trixdb_sql::mysql::code(&fail(&mut session, "INSERT INTO v2 VALUES (-1)")),
+        1369
+    );
 
     run(
         &mut session,
@@ -214,7 +244,10 @@ fn nested_check_option_local_and_cascaded_follow_standard_rules() {
     );
     run(&mut session, "INSERT INTO vl VALUES (5)");
     run(&mut session, "INSERT INTO vl VALUES (11)");
-    assert_eq!(trixdb_sql::mysql::code(&fail(&mut session, "INSERT INTO vcs VALUES (11)")), 1369);
+    assert_eq!(
+        trixdb_sql::mysql::code(&fail(&mut session, "INSERT INTO vcs VALUES (11)")),
+        1369
+    );
 }
 
 #[test]
@@ -297,7 +330,10 @@ fn definer_and_invoker_views_use_their_declared_rights() {
 fn non_updatable_view_forms_are_refused() {
     let mut session = Engine::in_memory().unwrap().session(mysql());
     run(&mut session, "CREATE TABLE t (a INT)");
-    run(&mut session, "CREATE VIEW grouped AS SELECT COUNT(*) AS c FROM t GROUP BY a");
+    run(
+        &mut session,
+        "CREATE VIEW grouped AS SELECT COUNT(*) AS c FROM t GROUP BY a",
+    );
     let error = fail(&mut session, "INSERT INTO grouped VALUES (1)");
     assert_eq!(trixdb_sql::mysql::code(&error), 1471, "{error:?}");
     let error = fail(&mut session, "DELETE FROM grouped");

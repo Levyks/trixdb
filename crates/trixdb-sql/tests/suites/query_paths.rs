@@ -1170,12 +1170,27 @@ fn left_join_on_in_subquery_preserves_matching_right_rows() {
     // MySQL 8.4.13 with semijoin enabled returns extra matches for this shape.
     // Disabling semijoin agrees with the three-valued SQL predicate below.
     let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
-    run(&mut session, "CREATE TABLE teams (id INT PRIMARY KEY, name VARCHAR(20))");
-    run(&mut session, "CREATE TABLE people (id INT PRIMARY KEY, name VARCHAR(20), team_id INT)");
-    run(&mut session, "INSERT INTO teams VALUES (1,'Engineering'),(2,'Sales')");
-    run(&mut session, "INSERT INTO people VALUES (1,'Ada',1),(2,'Grace',1),(3,'Linus',2),(4,'Margaret',NULL)");
+    run(
+        &mut session,
+        "CREATE TABLE teams (id INT PRIMARY KEY, name VARCHAR(20))",
+    );
+    run(
+        &mut session,
+        "CREATE TABLE people (id INT PRIMARY KEY, name VARCHAR(20), team_id INT)",
+    );
+    run(
+        &mut session,
+        "INSERT INTO teams VALUES (1,'Engineering'),(2,'Sales')",
+    );
+    run(
+        &mut session,
+        "INSERT INTO people VALUES (1,'Ada',1),(2,'Grace',1),(3,'Linus',2),(4,'Margaret',NULL)",
+    );
     assert_eq!(
-        query(&mut session, "SELECT p.name, t.name FROM people p LEFT JOIN teams t ON t.id=p.team_id AND t.id IN (SELECT q.team_id FROM people q WHERE q.id>2) ORDER BY p.name"),
+        query(
+            &mut session,
+            "SELECT p.name, t.name FROM people p LEFT JOIN teams t ON t.id=p.team_id AND t.id IN (SELECT q.team_id FROM people q WHERE q.id>2) ORDER BY p.name"
+        ),
         vec![
             vec!["Varchar(\"Ada\")", "NULL"],
             vec!["Varchar(\"Grace\")", "NULL"],

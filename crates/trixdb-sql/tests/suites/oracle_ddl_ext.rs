@@ -588,7 +588,10 @@ fn oracle_json_constructors_and_json_table() {
         vec![vec![Value::Varchar("{\"a\":[1,2]}".into())]]
     );
 
-    run(&mut session, "CREATE TABLE jt_src (a NUMBER, b VARCHAR2(20))");
+    run(
+        &mut session,
+        "CREATE TABLE jt_src (a NUMBER, b VARCHAR2(20))",
+    );
     run(&mut session, "INSERT INTO jt_src VALUES (1, 'x')");
     assert_eq!(
         rows(&mut session, "SELECT JSON_OBJECT(*) FROM jt_src"),
@@ -683,22 +686,14 @@ fn oracle_json_constructors_and_json_table() {
     // NULL on every row.
     let sibling_rows = rows(
         &mut session,
-        "SELECT p, x, y FROM JSON_TABLE('{\"p\":1,\"xs\":[1,2],\"ys\":[\"a\",\"b\"]}', '$' COLUMNS (p NUMBER PATH '$.p', NESTED PATH '$.xs[*]' COLUMNS (x NUMBER PATH '$'), NESTED PATH '$.ys[*]' COLUMNS (y VARCHAR2(10) PATH '$'))) jt"
+        "SELECT p, x, y FROM JSON_TABLE('{\"p\":1,\"xs\":[1,2],\"ys\":[\"a\",\"b\"]}', '$' COLUMNS (p NUMBER PATH '$.p', NESTED PATH '$.xs[*]' COLUMNS (x NUMBER PATH '$'), NESTED PATH '$.ys[*]' COLUMNS (y VARCHAR2(10) PATH '$'))) jt",
     );
     assert_eq!(sibling_rows.len(), 4, "{sibling_rows:?}");
     for expected in [
         vec![Value::Int64(1), Value::Int64(1), Value::Null],
         vec![Value::Int64(1), Value::Int64(2), Value::Null],
-        vec![
-            Value::Int64(1),
-            Value::Null,
-            Value::Varchar("a".into()),
-        ],
-        vec![
-            Value::Int64(1),
-            Value::Null,
-            Value::Varchar("b".into()),
-        ],
+        vec![Value::Int64(1), Value::Null, Value::Varchar("a".into())],
+        vec![Value::Int64(1), Value::Null, Value::Varchar("b".into())],
     ] {
         assert!(sibling_rows.contains(&expected), "{sibling_rows:?}");
     }
@@ -709,11 +704,17 @@ fn oracle_json_value_default_must_be_constant() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     let error = session
-        .execute("SELECT JSON_VALUE('{}', '$.a' DEFAULT (1 + 2) ON EMPTY) FROM DUAL", &[])
+        .execute(
+            "SELECT JSON_VALUE('{}', '$.a' DEFAULT (1 + 2) ON EMPTY) FROM DUAL",
+            &[],
+        )
         .unwrap_err();
     assert_eq!(trixdb_sql::oracle::code(&error), 40455, "{error}");
     let error = session
-        .execute("SELECT JSON_VALUE('{}', '$.a' DEFAULT NULL ON EMPTY) FROM DUAL", &[])
+        .execute(
+            "SELECT JSON_VALUE('{}', '$.a' DEFAULT NULL ON EMPTY) FROM DUAL",
+            &[],
+        )
         .unwrap_err();
     assert_eq!(trixdb_sql::oracle::code(&error), 40455, "{error}");
     assert_eq!(
@@ -803,7 +804,10 @@ fn oracle_deferrable_constraint_metadata_and_state() {
 fn oracle_alter_deferrable_constraint_metadata() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    run(&mut session, "CREATE TABLE alt_def (id NUMBER, code NUMBER)");
+    run(
+        &mut session,
+        "CREATE TABLE alt_def (id NUMBER, code NUMBER)",
+    );
     run(
         &mut session,
         "ALTER TABLE alt_def ADD CONSTRAINT ad_u1 UNIQUE (code) DEFERRABLE",
@@ -1566,15 +1570,28 @@ fn oracle_partition_row_movement_is_disabled_by_default_and_explicitly() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     for (name, policy) in [("mv_default", ""), ("mv_disabled", "DISABLE ROW MOVEMENT")] {
-        run(&mut session, &format!(
-            "CREATE TABLE {name} (id NUMBER, payload VARCHAR2(20)) PARTITION BY RANGE (id) \
+        run(
+            &mut session,
+            &format!(
+                "CREATE TABLE {name} (id NUMBER, payload VARCHAR2(20)) PARTITION BY RANGE (id) \
              (PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE)) {policy}"
-        ));
-        run(&mut session, &format!("INSERT INTO {name} VALUES (1, 'row')"));
-        run(&mut session, &format!("UPDATE {name} SET id = 2 WHERE id = 1"));
-        let err = session.execute(&format!("UPDATE {name} SET id = 11 WHERE id = 2"), &[])
+            ),
+        );
+        run(
+            &mut session,
+            &format!("INSERT INTO {name} VALUES (1, 'row')"),
+        );
+        run(
+            &mut session,
+            &format!("UPDATE {name} SET id = 2 WHERE id = 1"),
+        );
+        let err = session
+            .execute(&format!("UPDATE {name} SET id = 11 WHERE id = 2"), &[])
             .expect_err("cross-partition update must fail");
         assert_eq!(trixdb_dialect_oracle::code(&err), 14402);
-        assert_eq!(rows(&mut session, &format!("SELECT id FROM {name}")), vec![vec![Value::Int64(2)]]);
+        assert_eq!(
+            rows(&mut session, &format!("SELECT id FROM {name}")),
+            vec![vec![Value::Int64(2)]]
+        );
     }
 }

@@ -542,11 +542,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                 for (set_id, active) in masks.iter().enumerate() {
                     let mut key_values = Vec::with_capacity(group_exprs.len());
                     for (value, active) in raw.iter().zip(active) {
-                        key_values.push(if *active {
-                            value.clone()
-                        } else {
-                            Value::Null
-                        });
+                        key_values.push(if *active { value.clone() } else { Value::Null });
                     }
                     let key = coerce_key_row(&key_values, key_domains)?;
                     let hash = hash_key_row(&key, key_domains);
@@ -565,9 +561,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                             let representative = row.clone();
                             let key_bytes = key
                                 .iter()
-                                .map(|value| {
-                                    estimate_row_bytes(&Row::new(vec![value.clone()]))
-                                })
+                                .map(|value| estimate_row_bytes(&Row::new(vec![value.clone()])))
                                 .sum::<u64>();
                             limits.charge_workspace(
                                 key_bytes
@@ -645,11 +639,16 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                 desc: false,
                 nulls_first: true,
             })
-            .chain(self.group_exprs.iter().enumerate().map(|(index, expr)| SortKey {
-                expr: BoundExpr::column(index + 1, expr.expr_type(), String::new()),
-                desc: false,
-                nulls_first: true,
-            }))
+            .chain(
+                self.group_exprs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, expr)| SortKey {
+                        expr: BoundExpr::column(index + 1, expr.expr_type(), String::new()),
+                        desc: false,
+                        nulls_first: true,
+                    }),
+            )
             .collect()
         } else {
             self.group_exprs
@@ -702,11 +701,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                     let mut values = Vec::with_capacity(key_len);
                     values.push(Value::Int64(set_id as i64));
                     for (value, active) in raw_values.iter().zip(&masks[set_id]) {
-                        values.push(if *active {
-                            value.clone()
-                        } else {
-                            Value::Null
-                        });
+                        values.push(if *active { value.clone() } else { Value::Null });
                     }
                     values
                 } else {
@@ -924,12 +919,9 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                     let group_count = self.spill_group_count;
                     let key = tuple.values[..group_count].to_vec();
                     let input_row = Row::new(tuple.values[group_count..].to_vec());
-                    let same = self
-                        .spill_current_key
-                        .as_ref()
-                        .is_some_and(|current| {
-                            key_rows_equal(current, &key, &self.spill_key_domains)
-                        });
+                    let same = self.spill_current_key.as_ref().is_some_and(|current| {
+                        key_rows_equal(current, &key, &self.spill_key_domains)
+                    });
                     let mut finished = None;
                     if same {
                         for (state, spec) in self.spill_states.iter_mut().zip(&self.aggregates) {
@@ -1162,8 +1154,7 @@ const LISTAGG_LIMIT: usize = 4000;
 
 impl<E: VolcanoExpr> OrderedState<E> {
     fn sorted(&self) -> Vec<&(Vec<Value>, Value)> {
-        let mut items: Vec<(usize, &(Vec<Value>, Value))> =
-            self.items.iter().enumerate().collect();
+        let mut items: Vec<(usize, &(Vec<Value>, Value))> = self.items.iter().enumerate().collect();
         let domains: Vec<_> = self
             .spec
             .keys

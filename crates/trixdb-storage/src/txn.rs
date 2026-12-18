@@ -317,8 +317,7 @@ type SharedLockTable = Arc<LockTable>;
 fn lock_modes_conflict(requested: LockMode, held: LockMode) -> bool {
     !matches!(
         (requested, held),
-        (LockMode::Shared, LockMode::Shared)
-            | (LockMode::WriteIntent, LockMode::WriteIntent)
+        (LockMode::Shared, LockMode::Shared) | (LockMode::WriteIntent, LockMode::WriteIntent)
     )
 }
 
@@ -379,9 +378,7 @@ impl LockTableState {
                         && range.start < held.end.as_slice()
                         && held.start.as_slice() < range.end
                     {
-                        Self::collect_blockers(
-                            &mut out, &held.holders, txn_id, mode, skip_owner,
-                        );
+                        Self::collect_blockers(&mut out, &held.holders, txn_id, mode, skip_owner);
                     }
                 }
                 for (exact_key, holders) in &self.keys {
@@ -403,9 +400,7 @@ impl LockTableState {
                         && held.start.as_slice() <= key.1.as_slice()
                         && key.1.as_slice() < held.end.as_slice()
                     {
-                        Self::collect_blockers(
-                            &mut out, &held.holders, txn_id, mode, skip_owner,
-                        );
+                        Self::collect_blockers(&mut out, &held.holders, txn_id, mode, skip_owner);
                     }
                 }
             }
@@ -540,14 +535,15 @@ impl LockTable {
                 guard.waiting_for.remove(&txn_id);
                 match range {
                     Some(range) => {
-                        let held = guard.ranges.entry(key.clone()).or_insert_with(|| {
-                            RangeHold {
+                        let held = guard
+                            .ranges
+                            .entry(key.clone())
+                            .or_insert_with(|| RangeHold {
                                 partition: range.partition,
                                 start: range.start.to_vec(),
                                 end: range.end.to_vec(),
                                 holders: HashMap::new(),
-                            }
-                        });
+                            });
                         held.holders.insert(txn_id, mode);
                     }
                     None => {
@@ -701,11 +697,9 @@ impl LockTable {
                     }
                 }
                 if !was_range {
-                    let was_exclusive = guard
-                        .keys
-                        .get(key)
-                        .and_then(|holders| holders.get(&txn_id))
-                        == Some(&LockMode::Exclusive);
+                    let was_exclusive =
+                        guard.keys.get(key).and_then(|holders| holders.get(&txn_id))
+                            == Some(&LockMode::Exclusive);
                     if let Some(holders) = guard.keys.get_mut(key) {
                         holders.remove(&txn_id);
                         if holders.is_empty() {
@@ -783,9 +777,7 @@ impl LockTable {
         loop {
             let blocked = guard.keys.get(&key).is_some_and(|holders| {
                 holders.iter().any(|(&holder, &mode)| {
-                    mode == LockMode::Exclusive
-                        && holder != 0
-                        && !skip_owners.contains(&holder)
+                    mode == LockMode::Exclusive && holder != 0 && !skip_owners.contains(&holder)
                 })
             });
             if !blocked {

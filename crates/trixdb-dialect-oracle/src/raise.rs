@@ -86,7 +86,10 @@ pub fn missing_identifier() -> DbError {
     ora(931, "missing identifier")
 }
 pub fn invalid_lock_mode() -> DbError {
-    ora(1737, "valid modes: [ROW] SHARE, [[SHARE] ROW] EXCLUSIVE, SHARE UPDATE")
+    ora(
+        1737,
+        "valid modes: [ROW] SHARE, [[SHARE] ROW] EXCLUSIVE, SHARE UPDATE",
+    )
 }
 pub fn invalid_constraint_name() -> DbError {
     ora(2250, "missing or invalid constraint name")
@@ -101,13 +104,19 @@ pub fn no_such_constraint() -> DbError {
     ora(2448, "constraint does not exist")
 }
 pub fn duplicate_null_specification() -> DbError {
-    ora(2258, "duplicate or conflicting NULL and/or NOT NULL specifications")
+    ora(
+        2258,
+        "duplicate or conflicting NULL and/or NOT NULL specifications",
+    )
 }
 pub fn duplicate_key_specification() -> DbError {
     ora(2259, "duplicate UNIQUE/PRIMARY KEY specifications")
 }
 pub fn key_already_declared() -> DbError {
-    ora(2261, "such unique or primary key already exists in the table")
+    ora(
+        2261,
+        "such unique or primary key already exists in the table",
+    )
 }
 pub fn missing_data_type() -> DbError {
     ora(2263, "need to specify the datatype for this column")
@@ -119,7 +128,10 @@ pub fn no_alter_table_option() -> DbError {
     ora(2210, "no options specified for ALTER TABLE")
 }
 pub fn invalid_alter_index_option() -> DbError {
-    ora(2243, "invalid ALTER INDEX or ALTER MATERIALIZED VIEW option")
+    ora(
+        2243,
+        "invalid ALTER INDEX or ALTER MATERIALIZED VIEW option",
+    )
 }
 pub fn index_organized_without_key() -> DbError {
     ora(25175, "no PRIMARY KEY constraint found")

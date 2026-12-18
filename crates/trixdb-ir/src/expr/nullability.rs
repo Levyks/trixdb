@@ -7,8 +7,8 @@
 
 use super::arena::{ExprKind, ExprRef};
 use super::{BoundExpr, ScalarFunc};
-use crate::spec::{AggregateFunc, AggregateSpec, KeepInner, WindowFunc, WindowSpec};
 use crate::BinaryOp;
+use crate::spec::{AggregateFunc, AggregateSpec, KeepInner, WindowFunc, WindowSpec};
 use trixdb_core::{DataType, Value};
 
 /// How a dialect describes computed values.
@@ -159,7 +159,6 @@ impl NullabilityInput<'_> {
         }
     }
 }
-
 
 impl NullabilityInput<'_> {
     /// The descriptor MySQL reports for a resolved call.

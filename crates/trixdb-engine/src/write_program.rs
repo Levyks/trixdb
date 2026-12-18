@@ -144,11 +144,7 @@ impl CompiledWrite {
                     ignore: plan.ignore,
                     captures: plan.captures,
                     body: CompiledWriteBody::Single {
-                        access: AccessTemplate::compile(
-                            &target.table,
-                            predicate.as_ref(),
-                            false,
-                        ),
+                        access: AccessTemplate::compile(&target.table, predicate.as_ref(), false),
                         target,
                         exprs: plan.exprs,
                     },
@@ -220,10 +216,7 @@ impl CompiledWrite {
 
     /// The multi-table targets with this execution's parameters and session
     /// values.
-    pub fn instantiate_join(
-        &self,
-        frame: &Frame<'_>,
-    ) -> Result<Vec<CompiledJoinTarget>, DbError> {
+    pub fn instantiate_join(&self, frame: &Frame<'_>) -> Result<Vec<CompiledJoinTarget>, DbError> {
         let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Instantiation);
         let CompiledWriteBody::Join { targets, .. } = &self.body else {
             return Err(DbError::Internal(

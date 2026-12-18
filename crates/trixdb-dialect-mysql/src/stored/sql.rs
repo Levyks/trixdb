@@ -141,12 +141,20 @@ fn substitute(
 }
 
 /// Parse the statement `text` of a body.
-pub fn statement(text: &str, modes: SqlModes, names: &dyn Names) -> Result<(MysqlStatement, Vec<Read>), DbError> {
+pub fn statement(
+    text: &str,
+    modes: SqlModes,
+    names: &dyn Names,
+) -> Result<(MysqlStatement, Vec<Read>), DbError> {
     substitute(crate::statement::parse(text, modes)?, names)
 }
 
 /// Parse the expression `text` as the one cell of a query.
-pub fn expression(text: &str, modes: SqlModes, names: &dyn Names) -> Result<(MysqlStatement, Vec<Read>), DbError> {
+pub fn expression(
+    text: &str,
+    modes: SqlModes,
+    names: &dyn Names,
+) -> Result<(MysqlStatement, Vec<Read>), DbError> {
     let mut parsed = crate::statement::parse(&format!("SELECT ({text})"), modes)?;
     let expr = single_item(&mut parsed.statement)
         .ok_or_else(|| super::lex::syntax_error(text, text.len()))?;

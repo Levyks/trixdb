@@ -7,7 +7,9 @@ use sqlparser::ast::{
     FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause, FunctionArguments, Ident,
     Interval, JsonNullClause, Value as AstValue,
 };
-use trixdb_core::{DataType, DatetimeFault, DbError, FunctionFault, Release, TextKind, TextType, Value};
+use trixdb_core::{
+    DataType, DatetimeFault, DbError, FunctionFault, Release, TextKind, TextType, Value,
+};
 use trixdb_frontend_support::lower::{
     LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call, reject_json_clauses,
     string_literal,
@@ -266,7 +268,9 @@ fn json_constructor<H: LowerHost + ?Sized>(
 ) -> Result<BoundExpr, DbError> {
     let object = name == "JSON_OBJECT";
     let FunctionArguments::List(list) = &function.args else {
-        return Err(DbError::Unsupported(format!("{name} requires an argument list")));
+        return Err(DbError::Unsupported(format!(
+            "{name} requires an argument list"
+        )));
     };
     if list.duplicate_treatment.is_some() {
         return Err(DbError::Unsupported(format!(

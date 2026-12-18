@@ -53,8 +53,8 @@ fn oracle_expression_descriptors_keep_char_fixed_length_rules() {
     assert_eq!(
         classes,
         vec![
-            "CHAR", "CHAR", "CHAR", "CHAR", "CHAR", "CHAR", "VARCHAR2", "VARCHAR2",
-            "VARCHAR2", "CHAR", "CHAR", "VARCHAR2", "VARCHAR2", "NCHAR", "CHAR"
+            "CHAR", "CHAR", "CHAR", "CHAR", "CHAR", "CHAR", "VARCHAR2", "VARCHAR2", "VARCHAR2",
+            "CHAR", "CHAR", "VARCHAR2", "VARCHAR2", "NCHAR", "CHAR"
         ]
     );
     assert_eq!(cols[13].2[0], Value::Varchar("abc".into()));
@@ -86,7 +86,10 @@ fn oracle_typed_binds_are_described_as_date_and_number() {
         panic!("rows expected");
     };
     let rows = cursor.into_rows().unwrap();
-    assert_eq!(rows[0].values[0], Value::Varchar("2024-03-01 13:14:15".into()));
+    assert_eq!(
+        rows[0].values[0],
+        Value::Varchar("2024-03-01 13:14:15".into())
+    );
 
     let decimal = trixdb_core::Decimal::try_from(1.25).unwrap();
     let params = [BoundParam::value(Value::Decimal(decimal)).with_data_type(DataType::number())];
@@ -98,21 +101,49 @@ fn oracle_typed_binds_are_described_as_date_and_number() {
     };
     assert_eq!(class(&cursor.schema()[0].data_type), "NUMBER");
     let rows = cursor.into_rows().unwrap();
-    assert_eq!(rows[0].values[0], Value::Decimal(trixdb_core::Decimal::try_from(2.5).unwrap()));
+    assert_eq!(
+        rows[0].values[0],
+        Value::Decimal(trixdb_core::Decimal::try_from(2.5).unwrap())
+    );
 }
 
 #[test]
 fn oracle_dictionary_columns_report_reference_not_null_metadata() {
     let mut s = session();
-    s.execute("CREATE TABLE dd_t (id NUMBER(10) PRIMARY KEY, label VARCHAR2(10) NOT NULL)", &[])
-        .unwrap();
-    let cols = query(&mut s, "SELECT table_name FROM user_tables WHERE table_name='DD_T'");
+    s.execute(
+        "CREATE TABLE dd_t (id NUMBER(10) PRIMARY KEY, label VARCHAR2(10) NOT NULL)",
+        &[],
+    )
+    .unwrap();
+    let cols = query(
+        &mut s,
+        "SELECT table_name FROM user_tables WHERE table_name='DD_T'",
+    );
     assert_eq!(class(&cols[0].1), "VARCHAR2");
     // The schema alone marks the dictionary column NOT NULL in result metadata;
     // inspect through a fresh query whose cursor has nullable metadata.
-    let cursor = s.query("SELECT table_name FROM user_tables WHERE table_name='DD_T'", &[]).unwrap();
-    assert!(!cursor.schema()[0].nullable, "USER_TABLES.TABLE_NAME is NOT NULL");
-    let cursor = s.query("SELECT column_name, data_length FROM user_tab_columns WHERE table_name='DD_T'", &[]).unwrap();
-    assert!(!cursor.schema()[0].nullable, "USER_TAB_COLUMNS.COLUMN_NAME is NOT NULL");
-    assert!(!cursor.schema()[1].nullable, "USER_TAB_COLUMNS.DATA_LENGTH is NOT NULL");
+    let cursor = s
+        .query(
+            "SELECT table_name FROM user_tables WHERE table_name='DD_T'",
+            &[],
+        )
+        .unwrap();
+    assert!(
+        !cursor.schema()[0].nullable,
+        "USER_TABLES.TABLE_NAME is NOT NULL"
+    );
+    let cursor = s
+        .query(
+            "SELECT column_name, data_length FROM user_tab_columns WHERE table_name='DD_T'",
+            &[],
+        )
+        .unwrap();
+    assert!(
+        !cursor.schema()[0].nullable,
+        "USER_TAB_COLUMNS.COLUMN_NAME is NOT NULL"
+    );
+    assert!(
+        !cursor.schema()[1].nullable,
+        "USER_TAB_COLUMNS.DATA_LENGTH is NOT NULL"
+    );
 }

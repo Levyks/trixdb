@@ -165,7 +165,10 @@ pub fn execute(
 }
 
 fn drop_session_temporary(env: &SchemaEnv<'_>, drop: &DropObjects) -> Result<(), DbError> {
-    let mut temporaries = env.session_temporaries.lock().unwrap_or_else(|e| e.into_inner());
+    let mut temporaries = env
+        .session_temporaries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for target in &drop.targets {
         if !temporaries.contains(&target.schema, &target.name) {
             if drop.if_exists {

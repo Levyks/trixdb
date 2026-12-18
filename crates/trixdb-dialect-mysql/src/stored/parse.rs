@@ -303,7 +303,9 @@ impl<'a> BodyParser<'a> {
             .take(1024)
             .map(|lexeme| lexeme.token.clone())
             .collect();
-        let mut parser = sqlparser::parser::Parser::new(crate::lexical::grammar(self.compiler.modes())).with_tokens(tokens);
+        let mut parser =
+            sqlparser::parser::Parser::new(crate::lexical::grammar(self.compiler.modes()))
+                .with_tokens(tokens);
         let data_type = parser.parse_data_type().map_err(|_| self.cursor.error())?;
         self.cursor.at += parser.index();
         loop {
@@ -722,12 +724,11 @@ impl BodyParser<'_> {
                         return Err(self.cursor.error());
                     }
                     let text = format!("`{OPERAND}` = ({value})");
-                    self.embedded(sql::expression(
+                    self.embedded(
+                        sql::expression(&text, self.compiler.modes(), &WithOperand(self, *slot))?,
                         &text,
-                        self.compiler.modes(),
-                        &WithOperand(self, *slot),
-                    )?, &text)
-                        .map(Expr::Query)?
+                    )
+                    .map(Expr::Query)?
                 }
             };
             self.cursor.expect_word("THEN")?;

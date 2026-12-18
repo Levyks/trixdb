@@ -171,7 +171,11 @@ pub(crate) fn type_columns(local: &Local) -> [Value; 9] {
 /// The definition of a MySQL unit; `None` for one written in another language.
 pub fn definition_of(unit: &ProgramUnitDef) -> Option<Definition> {
     (unit.creation.dialect == Dialect::MySql)
-        .then(|| super::definition(&unit.source, unit.creation.mysql.modes).ok().flatten())
+        .then(|| {
+            super::definition(&unit.source, unit.creation.mysql.modes)
+                .ok()
+                .flatten()
+        })
         .flatten()
 }
 

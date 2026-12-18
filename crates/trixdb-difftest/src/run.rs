@@ -882,7 +882,9 @@ fn own_checks(seen: &Observation, case: &Case) -> Vec<Mismatch> {
             let table_ident = table.trim_matches(['`', '"']).to_ascii_lowercase();
             !ident.is_empty() && ident == table_ident
         };
-        pass.setup_error.as_ref().is_some_and(|(sql, _)| name_matches(sql))
+        pass.setup_error
+            .as_ref()
+            .is_some_and(|(sql, _)| name_matches(sql))
             || (matches!(pass.outcome, Outcome::Error { .. } | Outcome::Fault { .. })
                 && name_matches(&case.sql))
     };

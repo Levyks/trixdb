@@ -655,7 +655,10 @@ fn first_component_overlaps(
     true
 }
 
-fn direct_fixed_key(spec: &PartitionSpec, comparisons: &[(usize, CompareOp, Value)]) -> Option<Vec<Value>> {
+fn direct_fixed_key(
+    spec: &PartitionSpec,
+    comparisons: &[(usize, CompareOp, Value)],
+) -> Option<Vec<Value>> {
     let PartitionSpec::Fixed { key, .. } = spec else {
         return None;
     };
@@ -664,9 +667,9 @@ fn direct_fixed_key(spec: &PartitionSpec, comparisons: &[(usize, CompareOp, Valu
         if component.function != PartitionKeyFunction::None {
             return None;
         }
-        let (_, _, value) = comparisons.iter().find(|(column, op, _)| {
-            *column == component.column_idx && *op == CompareOp::Eq
-        })?;
+        let (_, _, value) = comparisons
+            .iter()
+            .find(|(column, op, _)| *column == component.column_idx && *op == CompareOp::Eq)?;
         values.push(value.clone());
     }
     Some(values)
@@ -834,18 +837,12 @@ pub fn locate_partition(
                     )));
                 }
             };
-            if let Some(part) = parts
-                .iter()
-                .find(|part| timestamp_part_contains(part, ts))
-            {
+            if let Some(part) = parts.iter().find(|part| timestamp_part_contains(part, ts)) {
                 return Ok(PartitionRoute::Existing(part.clone()));
             }
             let (low, high) =
                 anchored_bucket_bounds(ts, *interval_unit, *interval_count, *transition_bound)?;
-            if let Some(part) = parts
-                .iter()
-                .find(|part| timestamp_part_is(part, low, high))
-            {
+            if let Some(part) = parts.iter().find(|part| timestamp_part_is(part, low, high)) {
                 return Ok(PartitionRoute::Existing(part.clone()));
             }
             Ok(PartitionRoute::IntervalBucket {

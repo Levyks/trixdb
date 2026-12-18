@@ -66,12 +66,7 @@ fn extract_view_check_option(tokens: &mut Vec<TokenWithSpan>) -> Option<ViewChec
         _ => None,
     };
     let significant: Vec<usize> = (0..tokens.len())
-        .filter(|at| {
-            !matches!(
-                tokens[*at].token,
-                Token::Whitespace(_) | Token::EOF
-            )
-        })
+        .filter(|at| !matches!(tokens[*at].token, Token::Whitespace(_) | Token::EOF))
         .collect();
     let mut end = significant.len();
     if end > 0 && tokens[significant[end - 1]].token == Token::SemiColon {
@@ -198,7 +193,6 @@ fn respell_drops(tokens: &mut [TokenWithSpan]) {
     }
 }
 
-
 /// Syntax the shared parser accepts for other products but MySQL rejects with
 /// errno 1064.
 fn reject_non_mysql_syntax(statement: &Statement, sql: &str) -> Result<(), DbError> {
@@ -230,9 +224,7 @@ fn reject_non_mysql_syntax(statement: &Statement, sql: &str) -> Result<(), DbErr
 /// private comment the lowering recognizes.
 fn rewrite_mysql_tokens(tokens: &mut [TokenWithSpan]) {
     let word = |token: &TokenWithSpan| match &token.token {
-        Token::Word(word) if word.quote_style.is_none() => {
-            Some(word.value.to_ascii_uppercase())
-        }
+        Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_uppercase()),
         _ => None,
     };
     let significant: Vec<usize> = (0..tokens.len())
@@ -256,8 +248,9 @@ fn rewrite_mysql_tokens(tokens: &mut [TokenWithSpan]) {
         }
         if at > 0 && matches!(tokens[at - 1].token, Token::Whitespace(_)) {
             tokens[at - 1].token = Token::make_keyword("COMMENT");
-            tokens[at].token =
-                Token::SingleQuotedString(trixdb_frontend_support::ddl::INVISIBLE_INDEX.to_string());
+            tokens[at].token = Token::SingleQuotedString(
+                trixdb_frontend_support::ddl::INVISIBLE_INDEX.to_string(),
+            );
         }
     }
     // sqlparser reads `DEFINER = CURRENT_USER` but not the optional empty
@@ -270,14 +263,14 @@ fn rewrite_mysql_tokens(tokens: &mut [TokenWithSpan]) {
             && tokens[window[3]].token == Token::LParen
             && tokens[window[4]].token == Token::RParen
         {
-            tokens[window[3]].token =
-                Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
-            tokens[window[4]].token =
-                Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+            tokens[window[3]].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+            tokens[window[4]].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
         }
     }
     for token in tokens.iter_mut() {
-        let Token::Word(ident) = &token.token else { continue };
+        let Token::Word(ident) = &token.token else {
+            continue;
+        };
         if ident.quote_style.is_some()
             || !(ident.value.starts_with("0b") || ident.value.starts_with("0B"))
         {

@@ -506,14 +506,10 @@ fn open_node(
                 .collect::<Result<Vec<_>, _>>()?;
             let mut scans = Vec::new();
             collect_scan_paths(&child.plan, &mut scans);
-            if scans.len() == 1
-                && targets.len() == 1
-                && scans[0].0 == targets[0].table.id
-            {
+            if scans.len() == 1 && targets.len() == 1 && scans[0].0 == targets[0].table.id {
                 let mut ranges = lock_ranges_for_path(&targets[0].table, &scans[0].1)?;
                 if ranges.is_empty()
-                    && let Some(predicate) =
-                        lock_scan_predicate(&child.plan, targets[0].table.id)
+                    && let Some(predicate) = lock_scan_predicate(&child.plan, targets[0].table.id)
                 {
                     let path = choose_access(&targets[0].table, Some(predicate), false);
                     ranges = lock_ranges_for_path(&targets[0].table, &path)?;
@@ -589,11 +585,16 @@ fn open_node(
             // Runtime values can change a projection's type (an untyped bind
             // multiplied by a number); constant folding can only widen the
             // value, so keep the described type for closed expressions.
-            let open: Vec<bool> = exprs.iter().map(|expr| {
-                trixdb_ir::expr::contains_open_value(expr)
-                    || matches!(expr.node(), ExprKind::RuntimeSlot { .. }
-                        | ExprKind::ScalarSubquery { .. })
-            }).collect();
+            let open: Vec<bool> = exprs
+                .iter()
+                .map(|expr| {
+                    trixdb_ir::expr::contains_open_value(expr)
+                        || matches!(
+                            expr.node(),
+                            ExprKind::RuntimeSlot { .. } | ExprKind::ScalarSubquery { .. }
+                        )
+                })
+                .collect();
             let mut exprs = frame.exprs(exprs)?;
             let mut schema = schema.clone();
             if let Some(LogicalSubqueryBatch { captures }) = subqueries {
@@ -883,7 +884,10 @@ fn prefix_successor_or_end(key: &[u8], table_id: u32) -> Vec<u8> {
 /// The gap/next-key interval of a primary-key equality probe, primary-key
 /// range walk or full primary-key prefix walk. Secondary-index ranges are
 /// left to record locking until index-entry gap conflict detection exists.
-fn lock_ranges_for_path(table: &TableDef, path: &AccessPath) -> Result<Vec<LockRangeSpec>, DbError> {
+fn lock_ranges_for_path(
+    table: &TableDef,
+    path: &AccessPath,
+) -> Result<Vec<LockRangeSpec>, DbError> {
     use trixdb_storage::key_codec;
     match path {
         AccessPath::Point(keys) => Ok(vec![LockRangeSpec::Point {

@@ -64,10 +64,7 @@ impl StatementCompiler for BodySql {
 }
 
 /// The statement of the stored language `sql` is, if it is one.
-pub(crate) fn client_statement(
-    sql: &str,
-    modes: SqlModes,
-) -> Result<Option<Statement>, DbError> {
+pub(crate) fn client_statement(sql: &str, modes: SqlModes) -> Result<Option<Statement>, DbError> {
     let Some(program) = mysql::client_statement(sql, &BodySql(modes))? else {
         return Ok(None);
     };

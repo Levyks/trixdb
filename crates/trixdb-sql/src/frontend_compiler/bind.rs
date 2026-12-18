@@ -16,8 +16,7 @@ use trixdb_ir::spec::RowLimit;
 use sqlparser::ast::{
     BinaryOperator, ConnectByKind, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator,
     LimitClause, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    SetOperator, SetQuantifier, TableFactor, TableWithJoins, Value as AstValue,
-    visit_expressions,
+    SetOperator, SetQuantifier, TableFactor, TableWithJoins, Value as AstValue, visit_expressions,
 };
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
@@ -36,13 +35,13 @@ use super::{
     ReadContext, RowLock, analyze_query_column_usage, needed_columns_for_table,
     output_reachability_for_table,
 };
-use trixdb_planner::logical::{
-    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalLockTarget, LogicalRightJoinCandidate,
-    LogicalSysRelScan, LogicalTableFunction, LogicalTableScan, RowLockWait,
-};
 use trixdb_ir::table_function::{
     JsonFallback, JsonTableColumnSpec, JsonTableFunction, TableFunctionKind, TableFunctionPlan,
     validate_json_path,
+};
+use trixdb_planner::logical::{
+    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalLockTarget, LogicalRightJoinCandidate,
+    LogicalSysRelScan, LogicalTableFunction, LogicalTableScan, RowLockWait,
 };
 
 struct BoundRelation {
@@ -207,7 +206,8 @@ pub(crate) fn bind_write_source<'t>(
             Some(left) => cross_join_relation(left, one),
         });
     }
-    let mut relation = bound.ok_or_else(|| DbError::Syntax("joined write requires a table".into()))?;
+    let mut relation =
+        bound.ok_or_else(|| DbError::Syntax("joined write requires a table".into()))?;
     let (direct_filter, post_conjuncts, subqueries) = if let Some(filter) = relation.filter.take() {
         (Some(filter), Vec::new(), None)
     } else if let Some(selection) = selection {
@@ -548,10 +548,7 @@ fn bind_query_typed<'t>(
 
 /// Whether `expr` contains an aggregate call in this query block, without
 /// descending into a nested subquery (whose aggregate is its own).
-fn expression_has_aggregate_call(
-    expr: &Expr,
-    frontend: &dyn crate::dialect::FrontendOps,
-) -> bool {
+fn expression_has_aggregate_call(expr: &Expr, frontend: &dyn crate::dialect::FrontendOps) -> bool {
     let is_aggregate = |function: &sqlparser::ast::Function| {
         let name = function.name.to_string().to_uppercase();
         function.over.is_none()
@@ -570,9 +567,9 @@ fn expression_has_aggregate_call(
                 return false;
             };
             list.args.iter().any(|arg| match arg {
-                sqlparser::ast::FunctionArg::Unnamed(
-                    sqlparser::ast::FunctionArgExpr::Expr(expr),
-                ) => expression_has_aggregate_call(expr, frontend),
+                sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(
+                    expr,
+                )) => expression_has_aggregate_call(expr, frontend),
                 _ => false,
             })
         }
@@ -628,10 +625,7 @@ fn expression_has_aggregate_call(
     }
 }
 
-fn select_is_aggregated(
-    select: &Select,
-    frontend: &dyn crate::dialect::FrontendOps,
-) -> bool {
+fn select_is_aggregated(select: &Select, frontend: &dyn crate::dialect::FrontendOps) -> bool {
     if !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty()) {
         return true;
     }
@@ -648,10 +642,7 @@ fn select_is_aggregated(
             .is_some_and(|expr| expression_has_aggregate_call(expr, frontend))
 }
 
-fn query_has_aggregate_call(
-    query: &Query,
-    frontend: &dyn crate::dialect::FrontendOps,
-) -> bool {
+fn query_has_aggregate_call(query: &Query, frontend: &dyn crate::dialect::FrontendOps) -> bool {
     match query.body.as_ref() {
         SetExpr::Select(select) => select_is_aggregated(select, frontend),
         SetExpr::Query(inner) => query_has_aggregate_call(inner, frontend),
@@ -1009,14 +1000,12 @@ fn selected_projection_ordinal(query: &Query, expr: &Expr) -> Option<usize> {
     }) {
         return None;
     }
-    select
-        .projection
-        .iter()
-        .position(|item| match item {
-            SelectItem::UnnamedExpr(written)
-            | SelectItem::ExprWithAlias { expr: written, .. } => written == expr,
-            _ => false,
-        })
+    select.projection.iter().position(|item| match item {
+        SelectItem::UnnamedExpr(written) | SelectItem::ExprWithAlias { expr: written, .. } => {
+            written == expr
+        }
+        _ => false,
+    })
 }
 
 fn order_expr_as_usize(expr: &Expr, width: usize) -> Option<usize> {
@@ -1284,7 +1273,11 @@ fn unify_branch_type(
                 (Some(a), Some(b)) => Some(a.max(b)),
                 _ => None,
             };
-            T::Text(trixdb_core::TextType::new(a.kind, max_len, a.bytes && b.bytes))
+            T::Text(trixdb_core::TextType::new(
+                a.kind,
+                max_len,
+                a.bytes && b.bytes,
+            ))
         }
         (T::Bytes, T::Blob) | (T::Blob, T::Bytes) => T::Blob,
         (a, b) if a.is_temporal() && b.is_temporal() => T::Timestamp {
@@ -1821,9 +1814,7 @@ fn bind_select<'t>(
         }
         for window in &windows {
             for expr in window_exprs(window) {
-                if enforce_group_by
-                    && !grouped_expression_valid(expr, &group_exprs, input_width)
-                {
+                if enforce_group_by && !grouped_expression_valid(expr, &group_exprs, input_width) {
                     return Err(DbError::Rule(trixdb_core::Rule::SelectNotGrouped));
                 }
             }
@@ -1881,13 +1872,8 @@ fn bind_select<'t>(
             }
             for index in 0..group_exprs.len() {
                 groups.columns.push(
-                    ScopeColumn::new(
-                        format!("__GROUP_FLAG{index}"),
-                        None,
-                        DataType::Int64,
-                        true,
-                    )
-                    .with_nullable(false),
+                    ScopeColumn::new(format!("__GROUP_FLAG{index}"), None, DataType::Int64, true)
+                        .with_nullable(false),
                 );
                 group_outputs.push(BoundExpr::column(
                     input_width + group_exprs.len() + index,
@@ -3831,18 +3817,19 @@ fn bind_table_with_joins<'t>(
                         .and_then(|mut parts| parts.pop())
                 })
                 .collect(),
-            JoinConstraint::Natural => left
-                .scope
-                .columns
-                .iter()
-                .filter(|column| !column.hidden && !column.invisible)
-                .filter(|column| {
-                    right.scope.columns.iter().any(|right| {
-                        !right.hidden && !right.invisible && right.name == column.name
+            JoinConstraint::Natural => {
+                left.scope
+                    .columns
+                    .iter()
+                    .filter(|column| !column.hidden && !column.invisible)
+                    .filter(|column| {
+                        right.scope.columns.iter().any(|right| {
+                            !right.hidden && !right.invisible && right.name == column.name
+                        })
                     })
-                })
-                .map(|column| column.name.clone())
-                .collect(),
+                    .map(|column| column.name.clone())
+                    .collect()
+            }
             _ => Vec::new(),
         };
         let predicate = match constraint {
@@ -4270,12 +4257,10 @@ fn bind_json_table_columns(
             sqlparser::ast::JsonTableColumn::Named(named) => {
                 let name = normalize_ident(&named.name, ctx.config.dialect());
                 let data_type = ctx.config.frontend().data_type(&named.r#type)?;
-                let path = named
-                    .path
-                    .value
-                    .clone()
-                    .into_string()
-                    .ok_or_else(|| DbError::Syntax("JSON_TABLE path must be a string".into()))?;
+                let path =
+                    named.path.value.clone().into_string().ok_or_else(|| {
+                        DbError::Syntax("JSON_TABLE path must be a string".into())
+                    })?;
                 validate_json_path(&path)?;
                 let on_empty = json_table_fallback(named.on_empty.as_ref(), binder, args)?;
                 let on_error = json_table_fallback(named.on_error.as_ref(), binder, args)?;
@@ -4290,12 +4275,10 @@ fn bind_json_table_columns(
                 output.push(ColumnMeta::new(name, data_type, true));
             }
             sqlparser::ast::JsonTableColumn::Nested(nested) => {
-                let path = nested
-                    .path
-                    .value
-                    .clone()
-                    .into_string()
-                    .ok_or_else(|| DbError::Syntax("JSON_TABLE path must be a string".into()))?;
+                let path =
+                    nested.path.value.clone().into_string().ok_or_else(|| {
+                        DbError::Syntax("JSON_TABLE path must be a string".into())
+                    })?;
                 validate_json_path(&path)?;
                 let mut nested_spec = Vec::new();
                 bind_json_table_columns(
@@ -4445,9 +4428,7 @@ fn bind_table_factor<'t>(
             return bind_json_table(json_expr, json_path, columns, alias.as_ref(), ctx, binder);
         }
         TableFactor::XmlTable { .. } => {
-            return Err(DbError::Unsupported(
-                "XMLTABLE is not supported".into(),
-            ));
+            return Err(DbError::Unsupported("XMLTABLE is not supported".into()));
         }
         _ => {}
     }
@@ -4479,14 +4460,12 @@ fn bind_table_factor<'t>(
         .map(|alias| normalize_ident(&alias.name, ctx.config.dialect()))
         .unwrap_or_else(|| table_name.clone());
     let (extracted_selection, pushed_conjunct) = match selection {
-        Some(expr) if !mode.owns_selection => {
-            extract_scan_pushdown(
-                expr,
-                &qualifier,
-                ctx.config.dialect(),
-                mode.whole_selection_in_scope,
-            )
-        }
+        Some(expr) if !mode.owns_selection => extract_scan_pushdown(
+            expr,
+            &qualifier,
+            ctx.config.dialect(),
+            mode.whole_selection_in_scope,
+        ),
         _ => (None, None),
     };
     let scan_selection = if mode.owns_selection {

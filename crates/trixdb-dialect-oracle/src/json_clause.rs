@@ -171,9 +171,7 @@ pub fn fold_constructor_keys(sql: &str) -> String {
     while at < upper.len() {
         if !upper[at..].starts_with(b"JSON_OBJECT")
             || (at > 0 && (is_ident_byte(upper[at - 1]) || upper[at - 1] == b'.'))
-            || upper
-                .get(at + 11)
-                .is_some_and(|b| is_ident_byte(*b))
+            || upper.get(at + 11).is_some_and(|b| is_ident_byte(*b))
         {
             at += 1;
             continue;
@@ -200,9 +198,7 @@ pub fn fold_constructor_keys(sql: &str) -> String {
             if depth == 0
                 && at_argument_start
                 && upper.get(i..i + 3) == Some(b"KEY")
-                && upper
-                    .get(i + 3)
-                    .is_none_or(|b| !is_ident_byte(*b))
+                && upper.get(i + 3).is_none_or(|b| !is_ident_byte(*b))
             {
                 for byte in bytes.iter_mut().take(i + 3).skip(i) {
                     *byte = b' ';

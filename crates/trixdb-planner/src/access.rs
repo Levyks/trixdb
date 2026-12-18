@@ -592,9 +592,7 @@ pub fn equality_key_ordering<V: PartialEq>(
     if !lower.inclusive || !upper.inclusive || lower.value != upper.value {
         return None;
     }
-    let index = table
-        .usable_indexes()
-        .find(|index| index.id == *index_id)?;
+    let index = table.usable_indexes().find(|index| index.id == *index_id)?;
     if index.columns.len() != 1 || index.columns[0].desc || table.primary_key.is_empty() {
         return None;
     }
@@ -720,9 +718,7 @@ fn order_walk<V: Clone>(
             })
         }
         AccessPath::IndexRange { index_id, .. } => {
-            let index = table
-                .usable_indexes()
-                .find(|index| index.id == *index_id)?;
+            let index = table.usable_indexes().find(|index| index.id == *index_id)?;
             keep(index_direction(table, index, keys, comparisons)?)
         }
     }

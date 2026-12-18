@@ -74,8 +74,7 @@ pub(super) fn create_index(
                 let column = match expressions.iter().find(|(known, _)| known == canonical) {
                     Some((_, column)) => column.clone(),
                     None => {
-                        let column =
-                            add_expression_column(txn, env, &mut table, &mut extras, sql)?;
+                        let column = add_expression_column(txn, env, &mut table, &mut extras, sql)?;
                         expressions.push((canonical.clone(), column.clone()));
                         added_expression = true;
                         column

@@ -191,9 +191,7 @@ fn drop_database_removes_foreign_key_graphs_without_residue() {
 
     s.execute("DROP DATABASE mid", &[]).unwrap();
     assert_eq!(count(&mut s, "SHOW DATABASES LIKE 'mid'"), 0);
-    for t in [
-        "a1", "a2", "a3", "a4", "a5", "a6", "p_parent", "z_child",
-    ] {
+    for t in ["a1", "a2", "a3", "a4", "a5", "a6", "p_parent", "z_child"] {
         assert!(
             s.execute(&format!("SELECT * FROM mid.{t}"), &[]).is_err(),
             "{t} must not survive the namespace drop"

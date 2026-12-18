@@ -4,10 +4,9 @@
 
 use sqlparser::ast::{
     CheckConstraint, ColumnDef as AstColumn, ColumnOption, ColumnOptionDef,
-    ConstraintCharacteristics,
-    DataType as AstDataType, Expr, ForeignKeyConstraint, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GeneratedAs, GeneratedExpressionMode, Ident, IndexColumn, IndexOption,
-    SequenceOptions, TableConstraint, Value as AstValue,
+    ConstraintCharacteristics, DataType as AstDataType, Expr, ForeignKeyConstraint, Function,
+    FunctionArg, FunctionArgExpr, FunctionArguments, GeneratedAs, GeneratedExpressionMode, Ident,
+    IndexColumn, IndexOption, SequenceOptions, TableConstraint, Value as AstValue,
 };
 use sqlparser::tokenizer::Token;
 use trixdb_catalog::{IndexAttributes, IndexKind, Label};
@@ -360,20 +359,21 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
                 });
             }
             ColumnOption::Unique(_) if rules.unique_is_index() => {
-                spec.constraints.push(ConstraintSpec::Index(Box::new(IndexSpec {
-                    name: named(None),
-                    kind: IndexKind::Secondary,
-                    unique: true,
-                    declared_constraint: true,
-                    keys: vec![(
-                        KeySpec::Column {
-                            name: spec.name.clone(),
-                            prefix: None,
-                        },
-                        false,
-                    )],
-                    attributes: IndexAttributes::default(),
-                })));
+                spec.constraints
+                    .push(ConstraintSpec::Index(Box::new(IndexSpec {
+                        name: named(None),
+                        kind: IndexKind::Secondary,
+                        unique: true,
+                        declared_constraint: true,
+                        keys: vec![(
+                            KeySpec::Column {
+                                name: spec.name.clone(),
+                                prefix: None,
+                            },
+                            false,
+                        )],
+                        attributes: IndexAttributes::default(),
+                    })));
             }
             ColumnOption::Unique(unique) => {
                 let state = check_characteristics(rules, unique.characteristics.as_ref())?;
@@ -398,8 +398,7 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
             ColumnOption::Comment(text) => spec.options.comment = Some(text.clone()),
             ColumnOption::Invisible => spec.options.invisible = true,
             ColumnOption::OnUpdate(expr) => {
-                spec.options.on_update_now =
-                    rules.updates_to_now(expr, spec.data_type.as_ref())?;
+                spec.options.on_update_now = rules.updates_to_now(expr, spec.data_type.as_ref())?;
             }
             other => {
                 return Err(DbError::Unsupported(format!(
@@ -610,9 +609,7 @@ fn check_characteristics(
         Some(sqlparser::ast::DeferrableInitial::Deferred)
     );
     if c.deferrable == Some(false) && initially_deferred {
-        return Err(DbError::Rule(
-            trixdb_core::Rule::ConstraintNotDeferrable,
-        ));
+        return Err(DbError::Rule(trixdb_core::Rule::ConstraintNotDeferrable));
     }
     if initially_deferred {
         return Err(DbError::Unsupported(

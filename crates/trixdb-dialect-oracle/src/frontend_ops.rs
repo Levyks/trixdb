@@ -115,11 +115,7 @@ impl FrontendOps for OracleProfile {
         crate::typing::result_type(expr)
     }
 
-    fn bind_value(
-        &self,
-        value: trixdb_core::Value,
-        declared: Option<&DataType>,
-    ) -> BoundExpr {
+    fn bind_value(&self, value: trixdb_core::Value, declared: Option<&DataType>) -> BoundExpr {
         if matches!(value, trixdb_core::Value::Varchar(_)) {
             let ty = declared
                 .cloned()

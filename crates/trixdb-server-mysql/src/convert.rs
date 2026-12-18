@@ -161,9 +161,7 @@ pub(crate) fn cell(value: Value, data_type: &DataType) -> Cell {
         Value::Int64(v) => Cell::Int(v),
         Value::Float64(v) if ty.class == Class::Float => Cell::Single(v),
         Value::Float64(v) => Cell::Float(v),
-        Value::Decimal(_) => {
-            Cell::Text(decimal_text(&value, data_type, &ty).unwrap_or_default())
-        }
+        Value::Decimal(_) => Cell::Text(decimal_text(&value, data_type, &ty).unwrap_or_default()),
         Value::Varchar(s) => Cell::Text(match data_type {
             DataType::Text(text) if text.is_fixed() => s.trim_end_matches(' ').to_string(),
             _ => s,
@@ -406,9 +404,7 @@ impl ColumnEncoder {
         Some(match self.column.coltype {
             MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_LONG | MYSQL_TYPE_LONGLONG
             | MYSQL_TYPE_YEAR => self.integer(value)?,
-            MYSQL_TYPE_NEWDECIMAL => {
-                Cell::Text(decimal_text(&value, &self.data_type, &ty)?)
-            }
+            MYSQL_TYPE_NEWDECIMAL => Cell::Text(decimal_text(&value, &self.data_type, &ty)?),
             MYSQL_TYPE_DOUBLE | MYSQL_TYPE_FLOAT => {
                 let number = match value {
                     Value::Float64(v) => v,

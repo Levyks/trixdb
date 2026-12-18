@@ -599,7 +599,15 @@ impl<'a> ExprRef<'a> {
         match &self.0[self.0.len() - 1].op {
             Op::Literal(value) => ExprKind::Literal(value),
             Op::BindSlot { index, data_type } => ExprKind::BindSlot { index, data_type },
-            Op::Outer { index, data_type, nullable } => ExprKind::Outer { index, data_type, nullable },
+            Op::Outer {
+                index,
+                data_type,
+                nullable,
+            } => ExprKind::Outer {
+                index,
+                data_type,
+                nullable,
+            },
             Op::RuntimeSlot { slot, data_type } => ExprKind::RuntimeSlot { slot, data_type },
             Op::SequenceRef {
                 sequence_id,

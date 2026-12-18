@@ -32,7 +32,9 @@ pub const CHARSETS: &[(&str, &str, &str, i64)] = &[
 ];
 
 /// A character set this server knows under its full name.
-pub fn charset(name: &str) -> Result<&'static (&'static str, &'static str, &'static str, i64), DbError> {
+pub fn charset(
+    name: &str,
+) -> Result<&'static (&'static str, &'static str, &'static str, i64), DbError> {
     let wanted = match name.to_ascii_lowercase().as_str() {
         "utf8" => "utf8mb3".to_string(),
         other => other.to_string(),

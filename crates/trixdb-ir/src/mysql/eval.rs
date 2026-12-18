@@ -731,9 +731,9 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
             escape,
             collation,
         } => match (args.text(0)?, args.text(1)?) {
-            (Some(text), Some(pattern)) => {
-                Value::Int64(i64::from(like(&text, &pattern, escape, collation) != negated))
-            }
+            (Some(text), Some(pattern)) => Value::Int64(i64::from(
+                like(&text, &pattern, escape, collation) != negated,
+            )),
             _ => Value::Null,
         },
         LikeEscape { negated, collation } => {

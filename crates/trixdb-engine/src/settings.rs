@@ -5,7 +5,9 @@ use std::sync::Arc;
 use trixdb_catalog::{
     commit_metadata_mutation, delete_namespace_in_txn, ensure_namespace_registered,
 };
-use trixdb_compiler_port::{Effects, SessionChange, SettingScope, Target, TxnAction, VariableScope};
+use trixdb_compiler_port::{
+    Effects, SessionChange, SettingScope, Target, TxnAction, VariableScope,
+};
 use trixdb_core::{DbError, Value};
 use trixdb_ir::mysql::Ty;
 
@@ -285,13 +287,7 @@ impl Session {
             // objects first, then tables, then unregister the namespace; the
             // enclosing metadata transaction publishes all or nothing.
             let catalog = inner.catalog.pin();
-            crate::schema::drop_owned_objects(
-                txn,
-                &catalog,
-                inner.compiler.as_ref(),
-                name,
-                true,
-            )?;
+            crate::schema::drop_owned_objects(txn, &catalog, inner.compiler.as_ref(), name, true)?;
             delete_namespace_in_txn(txn, name);
             Ok(())
         })?;

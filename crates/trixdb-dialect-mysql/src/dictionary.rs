@@ -390,11 +390,12 @@ fn bare_identifier(text: &str) -> String {
 }
 
 fn implicit_partition_key(catalog: &CatalogState, table: &TableDef) -> bool {
-    catalog
-        .table_extras(table.id)
-        .is_some_and(|extras| {
-            extras.options.get("MYSQL_IMPLICIT_PARTITION_KEY").is_some_and(|value| value == "YES")
-        })
+    catalog.table_extras(table.id).is_some_and(|extras| {
+        extras
+            .options
+            .get("MYSQL_IMPLICIT_PARTITION_KEY")
+            .is_some_and(|value| value == "YES")
+    })
 }
 
 fn partition_expression(
@@ -440,14 +441,15 @@ fn quoted_string(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-fn partition_value_text(
-    value: &Value,
-    column: Option<&trixdb_catalog::ColumnDef>,
-) -> String {
+fn partition_value_text(value: &Value, column: Option<&trixdb_catalog::ColumnDef>) -> String {
     match value {
         Value::Null => "NULL".into(),
         Value::Bool(value) => {
-            if *value { "TRUE".into() } else { "FALSE".into() }
+            if *value {
+                "TRUE".into()
+            } else {
+                "FALSE".into()
+            }
         }
         Value::Int64(value) => value.to_string(),
         Value::Float64(value) => value.to_string(),
@@ -510,11 +512,7 @@ fn range_text(
         .join(",")
 }
 
-fn list_tuple_text(
-    table: &TableDef,
-    key: &[PartitionKeyComponent],
-    tuple: &[Value],
-) -> String {
+fn list_tuple_text(table: &TableDef, key: &[PartitionKeyComponent], tuple: &[Value]) -> String {
     let values = tuple
         .iter()
         .enumerate()
@@ -537,10 +535,14 @@ fn partition_description(
         return Value::Null;
     };
     match (&method, &partition.bounds) {
-        (PartitionMethod::Range | PartitionMethod::RangeColumns, PartitionBounds::RangeUpper(bounds)) => {
-            v(range_text(table, key, bounds))
-        }
-        (PartitionMethod::List | PartitionMethod::ListColumns, PartitionBounds::List { values, default }) => {
+        (
+            PartitionMethod::Range | PartitionMethod::RangeColumns,
+            PartitionBounds::RangeUpper(bounds),
+        ) => v(range_text(table, key, bounds)),
+        (
+            PartitionMethod::List | PartitionMethod::ListColumns,
+            PartitionBounds::List { values, default },
+        ) => {
             if *default {
                 Value::Null
             } else {
@@ -575,9 +577,10 @@ fn partition_metadata_rows(
             rows.push(Row::new(row));
             continue;
         };
-        let expression = partition_expression(table, spec, true, implicit_partition_key(catalog, table))
-            .map(v)
-            .unwrap_or(Value::Null);
+        let expression =
+            partition_expression(table, spec, true, implicit_partition_key(catalog, table))
+                .map(v)
+                .unwrap_or(Value::Null);
         for partition in host.partitions(table.id)? {
             rows.push(Row::new(vec![
                 v("def"),
@@ -622,9 +625,9 @@ fn partition_show_clause(
     };
     let mut text = format!("\n/*!50100 PARTITION BY {method_text}");
     if method.is_hash() {
-        let generated_names = partitions.iter().all(|partition| {
-            partition.name == format!("p{}", partition.ordinal)
-        });
+        let generated_names = partitions
+            .iter()
+            .all(|partition| partition.name == format!("p{}", partition.ordinal));
         if generated_names {
             if *partition_count > 1 {
                 text.push_str(&format!("\nPARTITIONS {partition_count}"));
@@ -729,19 +732,27 @@ fn build_column_row(
 ) -> Row {
     // A declared type says its own digits; another dialect's column shows those
     // of the type it is displayed as.
-    let [_, length, octets, precision, scale, temporal, _charset, _collation, _declared] =
-        if column.declared.is_empty() {
-            let mut shown = column.clone();
-            shown.declared = mysql_column_type(&column.data_type);
-            crate::stored::dictionary::type_columns(&shown)
-        } else {
-            crate::stored::dictionary::type_columns(column)
-        };
+    let [
+        _,
+        length,
+        octets,
+        precision,
+        scale,
+        temporal,
+        _charset,
+        _collation,
+        _declared,
+    ] = if column.declared.is_empty() {
+        let mut shown = column.clone();
+        shown.declared = mysql_column_type(&column.data_type);
+        crate::stored::dictionary::type_columns(&shown)
+    } else {
+        crate::stored::dictionary::type_columns(column)
+    };
     let (character_set, collation) = match &column.data_type {
-        DataType::Collated { collation, .. } => (
-            v(collation.charset().name()),
-            v(collation.name()),
-        ),
+        DataType::Collated { collation, .. } => {
+            (v(collation.charset().name()), v(collation.name()))
+        }
         _ => (Value::Null, Value::Null),
     };
     Row::new(vec![
@@ -884,13 +895,7 @@ impl MysqlCursor {
                     .collect();
             }
             IsTable::SetupActors => {
-                static_rows = vec![Row::new(vec![
-                    v("%"),
-                    v("%"),
-                    v("%"),
-                    v("YES"),
-                    v("YES"),
-                ])];
+                static_rows = vec![Row::new(vec![v("%"), v("%"), v("%"), v("YES"), v("YES")])];
             }
             IsTable::SysVersion => {
                 static_rows = vec![Row::new(vec![
@@ -914,7 +919,10 @@ impl MysqlCursor {
                     continue;
                 }
                 if let Some(count) = host.table_row_count(table)? {
-                    row_counts.insert(table.id, Value::Int64(i64::try_from(count).unwrap_or(i64::MAX)));
+                    row_counts.insert(
+                        table.id,
+                        Value::Int64(i64::try_from(count).unwrap_or(i64::MAX)),
+                    );
                 }
             }
         }
@@ -1041,9 +1049,11 @@ impl MysqlCursor {
                             i.unique && i.columns.len() == 1 && i.columns[0].column_idx == col_idx
                         }) {
                             "UNI"
-                        } else if table.indexes.iter().any(|i| {
-                            i.columns.first().is_some_and(|c| c.column_idx == col_idx)
-                        }) {
+                        } else if table
+                            .indexes
+                            .iter()
+                            .any(|i| i.columns.first().is_some_and(|c| c.column_idx == col_idx))
+                        {
                             "MUL"
                         } else {
                             ""
@@ -1127,7 +1137,10 @@ impl MysqlCursor {
                 if index.attributes.spatial {
                     Value::Int64(32)
                 } else {
-                    index_column.prefix.map(|p| Value::Int64(i64::from(p))).unwrap_or(Value::Null)
+                    index_column
+                        .prefix
+                        .map(|p| Value::Int64(i64::from(p)))
+                        .unwrap_or(Value::Null)
                 },
                 Value::Null,
                 v(if column.nullable { "YES" } else { "" }),
@@ -1140,7 +1153,11 @@ impl MysqlCursor {
                 }),
                 v(""),
                 v(""),
-                v(if index.attributes.invisible { "NO" } else { "YES" }),
+                v(if index.attributes.invisible {
+                    "NO"
+                } else {
+                    "YES"
+                }),
                 Value::Null,
             ]));
         }
@@ -1393,9 +1410,15 @@ pub enum ShowFilter {
 /// The SHOW forms outside sqlparser's tree.
 #[derive(Debug, Clone)]
 pub enum ShowCommand {
-    Index { table: String },
-    CreateDatabase { name: String },
-    CreateView { name: String },
+    Index {
+        table: String,
+    },
+    CreateDatabase {
+        name: String,
+    },
+    CreateView {
+        name: String,
+    },
     Engines,
     TableStatus {
         schema: Option<String>,
@@ -1424,7 +1447,10 @@ impl ShowFilter {
     ) -> Result<bool, DbError> {
         match self {
             Self::Like(pattern) => {
-                let Some(at) = columns.iter().position(|c| c.name.eq_ignore_ascii_case(like_column)) else {
+                let Some(at) = columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(like_column))
+                else {
                     return Ok(false);
                 };
                 let text = match row.values.get(at) {
@@ -1438,7 +1464,11 @@ impl ShowFilter {
     }
 }
 
-fn show_value(expr: &sqlparser::ast::Expr, columns: &[ColumnMeta], row: &Row) -> Result<Value, DbError> {
+fn show_value(
+    expr: &sqlparser::ast::Expr,
+    columns: &[ColumnMeta],
+    row: &Row,
+) -> Result<Value, DbError> {
     use sqlparser::ast::{Expr, Value as AstValue};
     Ok(match expr {
         Expr::Identifier(ident) => {
@@ -1458,8 +1488,9 @@ fn show_value(expr: &sqlparser::ast::Expr, columns: &[ColumnMeta], row: &Row) ->
                 .unwrap_or(Value::Null)
         }
         Expr::Value(value) => match &value.value {
-            AstValue::SingleQuotedString(text)
-            | AstValue::DoubleQuotedString(text) => Value::Varchar(text.clone()),
+            AstValue::SingleQuotedString(text) | AstValue::DoubleQuotedString(text) => {
+                Value::Varchar(text.clone())
+            }
             AstValue::Number(number, _) => number
                 .parse::<i64>()
                 .map(Value::Int64)
@@ -1501,10 +1532,18 @@ fn eval_show_expr(
     use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator};
     Ok(match expr {
         Expr::Nested(inner) => eval_show_expr(inner, columns, row)?,
-        Expr::UnaryOp { op: UnaryOperator::Not, expr } => !eval_show_expr(expr, columns, row)?,
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => !eval_show_expr(expr, columns, row)?,
         Expr::IsNull(inner) => matches!(show_value(inner, columns, row)?, Value::Null),
         Expr::IsNotNull(inner) => !matches!(show_value(inner, columns, row)?, Value::Null),
-        Expr::Like { negated, expr, pattern, .. } => {
+        Expr::Like {
+            negated,
+            expr,
+            pattern,
+            ..
+        } => {
             let text = show_value(expr, columns, row)?;
             let pattern = show_value(pattern, columns, row)?;
             let matched = match (text, pattern) {
@@ -1531,14 +1570,22 @@ fn eval_show_expr(
                     BinaryOperator::LtEq => ord.is_le(),
                     BinaryOperator::Gt => ord.is_gt(),
                     BinaryOperator::GtEq => ord.is_ge(),
-                    _ => return Err(DbError::Unsupported(format!("SHOW WHERE expression `{expr}`"))),
+                    _ => {
+                        return Err(DbError::Unsupported(format!(
+                            "SHOW WHERE expression `{expr}`"
+                        )));
+                    }
                 }
             }
         },
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) => {
             truth_of(&show_value(expr, columns, row)?)
         }
-        other => return Err(DbError::Unsupported(format!("SHOW WHERE expression `{other}`"))),
+        other => {
+            return Err(DbError::Unsupported(format!(
+                "SHOW WHERE expression `{other}`"
+            )));
+        }
     })
 }
 
@@ -1674,7 +1721,10 @@ pub fn execute_show(
                 nullable("Extra", varchar()),
             ]);
             if *full {
-                columns.extend([nullable("Privileges", varchar()), meta("Comment", varchar())]);
+                columns.extend([
+                    nullable("Privileges", varchar()),
+                    meta("Comment", varchar()),
+                ]);
             }
             let mut rows = Vec::new();
             let visible_table = catalog.table(session_schema, &table_key).filter(|table| {
@@ -1691,24 +1741,22 @@ pub fn execute_show(
                 .filter(|view| can_see(host, ObjectClass::View, view.id, &view.schema, &view.name));
             if let Some(table) = visible_table {
                 for (idx, column) in table.columns.iter().enumerate().filter(|(_, c)| !c.hidden) {
-                    let key = if table.primary_key.contains(&idx) {
-                        "PRI"
-                    } else if table.indexes.iter().any(|i| {
-                        i.unique
-                            && i.columns
-                                .first()
-                                .is_some_and(|c| c.column_idx == idx)
-                    }) {
-                        "UNI"
-                    } else if table.indexes.iter().any(|i| {
-                        i.columns
-                            .first()
-                            .is_some_and(|c| c.column_idx == idx)
-                    }) {
-                        "MUL"
-                    } else {
-                        ""
-                    };
+                    let key =
+                        if table.primary_key.contains(&idx) {
+                            "PRI"
+                        } else if table.indexes.iter().any(|i| {
+                            i.unique && i.columns.first().is_some_and(|c| c.column_idx == idx)
+                        }) {
+                            "UNI"
+                        } else if table
+                            .indexes
+                            .iter()
+                            .any(|i| i.columns.first().is_some_and(|c| c.column_idx == idx))
+                        {
+                            "MUL"
+                        } else {
+                            ""
+                        };
                     let auto = catalog
                         .column_identity(table.id, &column.name)
                         .is_some_and(|id| {
@@ -1798,19 +1846,13 @@ pub fn execute_show(
                     )
                 })
                 .ok_or_else(|| DbError::TableNotFound(format!("{session_schema}.{table_key}")))?;
-            let columns = vec![
-                meta("Table", varchar()),
-                meta("Create Table", varchar()),
-            ];
+            let columns = vec![meta("Table", varchar()), meta("Create Table", varchar())];
             let temporary = if catalog.is_session_temporary(table.id) {
                 "TEMPORARY "
             } else {
                 ""
             };
-            let mut ddl = format!(
-                "CREATE {temporary}TABLE `{}` (\n",
-                table.display_spelling()
-            );
+            let mut ddl = format!("CREATE {temporary}TABLE `{}` (\n", table.display_spelling());
             let mut lines = Vec::new();
             for (idx, column) in table.columns.iter().enumerate().filter(|(_, c)| !c.hidden) {
                 let mut line = format!(
@@ -1872,8 +1914,7 @@ pub fn execute_show(
                 } else {
                     &index.spelling
                 };
-                let mut line =
-                    format!("  {} `{}` ({})", keyword, display, cols.join(","));
+                let mut line = format!("  {} `{}` ({})", keyword, display, cols.join(","));
                 if index.attributes.invisible {
                     line.push_str(" /*!80000 INVISIBLE */");
                 }
@@ -1988,7 +2029,15 @@ pub fn execute_show_command(
             let table_key = table.to_uppercase();
             let found = catalog
                 .table(session_schema, &table_key)
-                .filter(|table| can_see(host, ObjectClass::Table, table.id, &table.schema, &table.name))
+                .filter(|table| {
+                    can_see(
+                        host,
+                        ObjectClass::Table,
+                        table.id,
+                        &table.schema,
+                        &table.name,
+                    )
+                })
                 .ok_or_else(|| DbError::TableNotFound(format!("{session_schema}.{table_key}")))?;
             let columns = vec![
                 meta("Table", varchar()),
@@ -2047,7 +2096,11 @@ pub fn execute_show_command(
                         }),
                         v(""),
                         v(""),
-                        v(if index.attributes.invisible { "NO" } else { "YES" }),
+                        v(if index.attributes.invisible {
+                            "NO"
+                        } else {
+                            "YES"
+                        }),
                         Value::Null,
                     ]));
                 }
@@ -2064,7 +2117,10 @@ pub fn execute_show_command(
             {
                 return Err(DbError::UnknownSchema(name.clone()));
             }
-            let columns = vec![meta("Database", varchar()), meta("Create Database", varchar())];
+            let columns = vec![
+                meta("Database", varchar()),
+                meta("Create Database", varchar()),
+            ];
             let ddl = format!(
                 "CREATE DATABASE `{lower}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */"
             );
@@ -2086,7 +2142,10 @@ pub fn execute_show_command(
             ))
         }
         ShowCommand::Status { global: _, filter } => {
-            let columns = vec![meta("Variable_name", varchar()), nullable("Value", varchar())];
+            let columns = vec![
+                meta("Variable_name", varchar()),
+                nullable("Value", varchar()),
+            ];
             let elapsed = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -2095,11 +2154,13 @@ pub fn execute_show_command(
             let rows = match filter {
                 Some(filter) => rows
                     .into_iter()
-                    .filter_map(|row| match filter.matches(&columns, &row, "Variable_name") {
-                        Ok(true) => Some(Ok(row)),
-                        Ok(false) => None,
-                        Err(error) => Some(Err(error)),
-                    })
+                    .filter_map(
+                        |row| match filter.matches(&columns, &row, "Variable_name") {
+                            Ok(true) => Some(Ok(row)),
+                            Ok(false) => None,
+                            Err(error) => Some(Err(error)),
+                        },
+                    )
                     .collect::<Result<Vec<_>, _>>()?,
                 None => rows,
             };
@@ -2240,7 +2301,11 @@ fn table_status_row(
         .filter(|rows| *rows > 0)
         .map(|rows| data_length / rows)
         .unwrap_or(0);
-    let index_length = if table.indexes.iter().any(|index| index.is_physical_secondary()) {
+    let index_length = if table
+        .indexes
+        .iter()
+        .any(|index| index.is_physical_secondary())
+    {
         16384
     } else {
         0
@@ -2318,13 +2383,12 @@ pub fn canonical_view_definition(
                 None => expr.to_string(),
             },
             Expr::Value(value) => match &value.value {
-                AstValue::SingleQuotedString(text)
-                | AstValue::DoubleQuotedString(text) => format!("'{}'", text.replace('\'', "''")),
+                AstValue::SingleQuotedString(text) | AstValue::DoubleQuotedString(text) => {
+                    format!("'{}'", text.replace('\'', "''"))
+                }
                 other => other.to_string(),
             },
-            Expr::Nested(inner)
-                if !matches!(inner.as_ref(), Expr::BinaryOp { .. }) =>
-            {
+            Expr::Nested(inner) if !matches!(inner.as_ref(), Expr::BinaryOp { .. }) => {
                 format!("({})", render_expr(inner, prefix))
             }
             Expr::Nested(inner) => render_expr(inner, prefix),
@@ -2370,10 +2434,7 @@ pub fn canonical_view_definition(
             format!("{} AS `{heading}`", render_expr(expr, &prefix))
         })
         .collect();
-    let mut out = format!(
-        "select {} from {prefix}",
-        items.join(",")
-    );
+    let mut out = format!("select {} from {prefix}", items.join(","));
     if let Some(selection) = &select.selection {
         out.push_str(" where ");
         out.push_str(&render_expr(selection, &prefix));

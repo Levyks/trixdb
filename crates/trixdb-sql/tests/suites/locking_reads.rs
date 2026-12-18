@@ -245,11 +245,11 @@ fn skip_locked_takes_the_next_row_of_a_queue() {
 fn gap_world() -> (Engine, Session, Session) {
     let engine = Engine::in_memory().unwrap();
     let mut setup = engine.session(SessionConfig::mysql());
+    run(&mut setup, "CREATE TABLE iso_t (id INT PRIMARY KEY, v INT)");
     run(
         &mut setup,
-        "CREATE TABLE iso_t (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO iso_t VALUES (1, 10), (2, 20), (5, 50)",
     );
-    run(&mut setup, "INSERT INTO iso_t VALUES (1, 10), (2, 20), (5, 50)");
     run(&mut setup, "COMMIT");
     let holder = engine.session(SessionConfig::mysql());
     let mut waiter = engine.session(SessionConfig::mysql());
@@ -269,7 +269,10 @@ fn mysql_repeatable_read_range_gap_lock_blocks_insert_and_releases() {
         .execute("INSERT INTO iso_t VALUES (3, 30)", &[])
         .unwrap_err();
     assert!(matches!(error, DbError::LockWaitTimeout), "{error:?}");
-    assert_eq!(ids(&mut waiter, "SELECT id FROM iso_t ORDER BY id"), [1, 2, 5]);
+    assert_eq!(
+        ids(&mut waiter, "SELECT id FROM iso_t ORDER BY id"),
+        [1, 2, 5]
+    );
 
     // A row outside the locked range is not blocked.
     run(&mut waiter, "INSERT INTO iso_t VALUES (6, 60)");
@@ -286,10 +289,7 @@ fn mysql_repeatable_read_range_gap_lock_blocks_insert_and_releases() {
 fn mysql_repeatable_read_missing_key_gap_lock_blocks_insert_in_gap() {
     let (_engine, mut holder, mut waiter) = gap_world();
     run(&mut holder, "START TRANSACTION");
-    run(
-        &mut holder,
-        "SELECT * FROM iso_t WHERE id = 3 FOR UPDATE",
-    );
+    run(&mut holder, "SELECT * FROM iso_t WHERE id = 3 FOR UPDATE");
     let error = waiter
         .execute("INSERT INTO iso_t VALUES (4, 40)", &[])
         .unwrap_err();
@@ -306,10 +306,7 @@ fn mysql_repeatable_read_missing_key_gap_lock_blocks_insert_in_gap() {
 fn mysql_repeatable_read_existing_key_lock_leaves_other_gaps_free() {
     let (_engine, mut holder, mut waiter) = gap_world();
     run(&mut holder, "START TRANSACTION");
-    run(
-        &mut holder,
-        "SELECT * FROM iso_t WHERE id = 2 FOR UPDATE",
-    );
+    run(&mut holder, "SELECT * FROM iso_t WHERE id = 2 FOR UPDATE");
     run(&mut waiter, "INSERT INTO iso_t VALUES (3, 30)");
     run(&mut holder, "ROLLBACK");
     assert_eq!(

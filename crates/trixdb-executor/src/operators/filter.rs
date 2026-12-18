@@ -628,15 +628,10 @@ impl Executor for ConcatExec {
 #[derive(Debug, Clone)]
 pub enum LockRangeSpec {
     /// Exact primary-key probe: lock the gap around the key when no row exists.
-    Point {
-        key: Vec<u8>,
-    },
+    Point { key: Vec<u8> },
     /// Half-open encoded row-key interval `[start, end)` visited by a range
     /// scan; the interval covers the gaps between the bounds.
-    Interval {
-        start: Vec<u8>,
-        end: Vec<u8>,
-    },
+    Interval { start: Vec<u8>, end: Vec<u8> },
 }
 
 /// The rows of one base table a locking read holds, found again in the rows
@@ -731,7 +726,8 @@ impl LockRowsExec {
                                     next = Some(found.to_vec());
                                     Ok(trixdb_storage::Visit::Stop)
                                 };
-                            self.frozen.scan_visit(partition, key, &table_end, &mut following)?;
+                            self.frozen
+                                .scan_visit(partition, key, &table_end, &mut following)?;
                             let start = prev.unwrap_or(table_prefix);
                             let end = next.unwrap_or(table_end);
                             if start < end {

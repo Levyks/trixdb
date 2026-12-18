@@ -42,7 +42,8 @@ pub use txn_state::{
     TransitionRow, TxnEvent, TxnState, transition_table,
 };
 pub use types::{
-    ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, GeometryShape, Row, TextKind, TextType, Value,
+    ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, GeometryShape, Row, TextKind, TextType,
+    Value,
 };
 
 pub use number::{MAX_DIGITS, MAX_PRECISION, Number, NumberError, RoundingStrategy, Wide};

@@ -228,9 +228,7 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
     }
 
     fn last_insert_id(&self) -> u64 {
-        self.diagnostics
-            .insert_id()
-            .unwrap_or(self.last_insert_id)
+        self.diagnostics.insert_id().unwrap_or(self.last_insert_id)
     }
 
     fn row_count(&self) -> i64 {

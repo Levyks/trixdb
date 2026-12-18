@@ -388,9 +388,12 @@ impl Domain {
             DataType::BinaryDecimal { .. } => Self::decimal(None, None),
             DataType::Raw { max_len } => Self::binary(Some(*max_len), Pad::None),
             DataType::LongRaw => Self::binary(None, Pad::None),
-            DataType::RowId { .. } => {
-                Self::text(None, LengthUnit::Characters, Pad::None, CollationId::CODE_POINT)
-            }
+            DataType::RowId { .. } => Self::text(
+                None,
+                LengthUnit::Characters,
+                Pad::None,
+                CollationId::CODE_POINT,
+            ),
             DataType::Float64 => Ok(Self::binary_float(
                 FloatWidth::F64,
                 SpecialPolicy::AllowIeee,
@@ -1347,10 +1350,7 @@ impl<'a> CoercionPlan<'a> {
 fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
     match column_type {
         DataType::Unsigned { .. } => matches!(probe, Value::Int64(_) | Value::Decimal(_)),
-        DataType::Uuid => matches!(
-            probe,
-            Value::Uuid(_) | Value::Varchar(_) | Value::Bytes(_)
-        ),
+        DataType::Uuid => matches!(probe, Value::Uuid(_) | Value::Varchar(_) | Value::Bytes(_)),
         // Compared through their text forms, never probed.
         DataType::Json
         | DataType::Enum { .. }

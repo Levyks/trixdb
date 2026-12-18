@@ -142,7 +142,6 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
     })
 }
 
-
 /// `DECIMAL` without arguments is `DECIMAL(10,0)`, and the scale lies between
 /// zero and the precision.
 fn decimal(info: ExactNumberInfo) -> Result<DataType, DbError> {

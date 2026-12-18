@@ -7,9 +7,9 @@ use sqlparser::ast::Statement;
 use trixdb_core::DbError;
 
 use trixdb_catalog::{CatalogState, DefinitionKey, ViewDef};
+use trixdb_compiler_port::schema::Partitioning;
 use trixdb_core::sqltext::skip_leading_comments;
 use trixdb_core::{Dialect, Language};
-use trixdb_compiler_port::schema::Partitioning;
 pub(crate) use trixdb_dialect_oracle::statement::StatementExtension;
 use trixdb_frontend_support::bind::BindLayout;
 use trixdb_frontend_support::classify::{Classification, Effects};
@@ -143,8 +143,7 @@ pub fn parse_statement(
     Ok(
         match Frontend::configured(language.dialect, false, language.modes) {
             crate::dialect::Frontend::Oracle(_) => {
-                let parsed =
-                    trixdb_dialect_oracle::statement::parse(sql, language.release)?;
+                let parsed = trixdb_dialect_oracle::statement::parse(sql, language.release)?;
                 ParsedStatement {
                     statement: parsed.statement,
                     partition_clause: parsed.partition_clause,

@@ -298,9 +298,7 @@ pub fn execute_rename_tables(
             } else {
                 format!("{}.{}", new_schema.to_lowercase(), new_name.to_lowercase())
             };
-            return Err(DbError::Rule(trixdb_core::Rule::RenameTargetExists(
-                shown,
-            )));
+            return Err(DbError::Rule(trixdb_core::Rule::RenameTargetExists(shown)));
         }
         let previous = (
             pending[index].current_schema.clone(),

@@ -8,9 +8,9 @@ use trixdb_catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind};
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, SqlModes, Value};
 
 use super::dictionary::{Written, definition_of};
-use crate::dictionary::{ShowCommand, ShowFilter};
 use super::lex::{Cursor, lex};
 use super::raise;
+use crate::dictionary::{ShowCommand, ShowFilter};
 
 pub enum Show {
     Listing(Box<Query>),
@@ -118,7 +118,10 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
         };
         let filter = show_filter(&mut cursor, modes)?;
         finish(&mut cursor)?;
-        return Ok(Some(Show::Command(ShowCommand::TableStatus { schema, filter })));
+        return Ok(Some(Show::Command(ShowCommand::TableStatus {
+            schema,
+            filter,
+        })));
     }
     let mut form = cursor.word_at(0).unwrap_or_default();
     cursor.at += 1;
@@ -210,7 +213,6 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
     set_filter(&mut outer, filter);
     Ok(Some(Show::Listing(Box::new(outer))))
 }
-
 
 fn show_filter(cursor: &mut Cursor<'_>, modes: SqlModes) -> Result<Option<ShowFilter>, DbError> {
     if cursor.take_word("LIKE") {

@@ -242,7 +242,10 @@ impl DataType {
 
     /// Any character type, large objects included.
     pub fn is_text(&self) -> bool {
-        matches!(self, Self::Varchar { .. } | Self::Collated { .. } | Self::Text(_))
+        matches!(
+            self,
+            Self::Varchar { .. } | Self::Collated { .. } | Self::Text(_)
+        )
     }
 
     /// The declared maximum length of a character type, in its own unit.

@@ -100,7 +100,9 @@ impl Target {
                 (VariableScope::Global, name)
             }
             Some((scope, name))
-                if ["session", "local"].iter().any(|s| scope.eq_ignore_ascii_case(s)) =>
+                if ["session", "local"]
+                    .iter()
+                    .any(|s| scope.eq_ignore_ascii_case(s)) =>
             {
                 (VariableScope::Session, name)
             }

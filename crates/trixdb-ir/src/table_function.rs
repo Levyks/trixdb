@@ -91,10 +91,7 @@ pub fn validate_json_path(path: &str) -> Result<(), DbError> {
 }
 
 /// Evaluate one table function over its already-evaluated arguments.
-pub fn eval_table_function(
-    plan: &TableFunctionPlan,
-    args: &[Value],
-) -> Result<Vec<Row>, DbError> {
+pub fn eval_table_function(plan: &TableFunctionPlan, args: &[Value]) -> Result<Vec<Row>, DbError> {
     let rows = match &plan.kind {
         TableFunctionKind::Json(function) => eval_json_table(function, args)?,
     };
@@ -289,7 +286,10 @@ fn scalar_json_value(json: &Json) -> Option<Value> {
         Json::Number(number) => {
             if let Some(number) = number.as_i64() {
                 Some(Value::Int64(number))
-            } else if let Some(number) = number.as_u64().and_then(|number| i64::try_from(number).ok()) {
+            } else if let Some(number) = number
+                .as_u64()
+                .and_then(|number| i64::try_from(number).ok())
+            {
                 Some(Value::Int64(number))
             } else if let Ok(number) = number.to_string().parse::<trixdb_core::Number>() {
                 Some(Value::Decimal(number))
@@ -318,20 +318,10 @@ fn json_column_value(
         return coerce_value(Value::Int64(i64::from(!matches.is_empty())), data_type);
     }
     match matches.as_slice() {
-        [] => fallback_value(
-            on_empty,
-            args,
-            data_type,
-            path_failure(name),
-        ),
+        [] => fallback_value(on_empty, args, data_type, path_failure(name)),
         [one] => {
             let Some(value) = scalar_json_value(one) else {
-                return fallback_value(
-                    on_error,
-                    args,
-                    data_type,
-                    path_failure(name),
-                );
+                return fallback_value(on_error, args, data_type, path_failure(name));
             };
             if value.is_null() {
                 return Ok(Value::Null);
@@ -341,11 +331,6 @@ fn json_column_value(
                 Err(failure) => fallback_value(on_error, args, data_type, failure),
             }
         }
-        _ => fallback_value(
-            on_error,
-            args,
-            data_type,
-            path_failure(name),
-        ),
+        _ => fallback_value(on_error, args, data_type, path_failure(name)),
     }
 }

@@ -226,9 +226,7 @@ fn eat(parser: &mut Parser, wanted: &str) -> bool {
 fn set(parser: &mut Parser) -> Option<SessionCommand> {
     parser.next_token();
     let next_word = |parser: &Parser, at: usize| match &parser.peek_nth_token_ref(at).token {
-        Token::Word(word) if word.quote_style.is_none() => {
-            Some(word.value.to_ascii_uppercase())
-        }
+        Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_uppercase()),
         _ => None,
     };
     let transaction = match word(parser).as_deref() {

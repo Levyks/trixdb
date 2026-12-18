@@ -252,9 +252,7 @@ pub fn parse_oracle_ddl_statement(sql: &str) -> Result<Option<OracleDdlCommand>,
             parser
                 .expect_keyword(Keyword::ALTER)
                 .map_err(|e| DbError::Syntax(e.to_string()))?;
-            let trigger = parser
-                .next_token()
-                .token;
+            let trigger = parser.next_token().token;
             if !matches!(&trigger, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("TRIGGER"))
             {
                 return Err(DbError::Syntax("expected TRIGGER after ALTER".into()));
@@ -357,8 +355,7 @@ pub fn parse_oracle_type_header(sql: &str) -> Result<OracleTypeHeader, DbError> 
     if tok_is_word(tokens.get(idx), "OR") && tok_is_word(tokens.get(idx + 1), "REPLACE") {
         idx += 2;
     }
-    if tok_is_word(tokens.get(idx), "EDITIONABLE")
-        || tok_is_word(tokens.get(idx), "NONEDITIONABLE")
+    if tok_is_word(tokens.get(idx), "EDITIONABLE") || tok_is_word(tokens.get(idx), "NONEDITIONABLE")
     {
         idx += 1;
     }
@@ -370,10 +367,7 @@ pub fn parse_oracle_type_header(sql: &str) -> Result<OracleTypeHeader, DbError> 
         return Err(bad());
     }
     idx += 1;
-    while matches!(
-        tokens.get(idx).map(|t| &t.token),
-        Some(Token::Period)
-    ) {
+    while matches!(tokens.get(idx).map(|t| &t.token), Some(Token::Period)) {
         idx += 1;
         if !matches!(tokens.get(idx).map(|t| &t.token), Some(Token::Word(_))) {
             return Err(bad());
@@ -387,23 +381,16 @@ pub fn parse_oracle_type_header(sql: &str) -> Result<OracleTypeHeader, DbError> 
         }
         idx += 1;
     }
-    let word_at = |at: usize| {
-        match tokens.get(at).map(|t| &t.token) {
-            Some(Token::Word(w)) if w.quote_style.is_none() => {
-                Some(w.value.to_ascii_uppercase())
-            }
-            _ => None,
-        }
+    let word_at = |at: usize| match tokens.get(at).map(|t| &t.token) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+        _ => None,
     };
     let form = word_at(idx).ok_or_else(bad)?;
     match form.as_str() {
         "OBJECT" => {
             idx += 1;
             let mut attributes = 0usize;
-            if matches!(
-                tokens.get(idx).map(|t| &t.token),
-                Some(Token::LParen)
-            ) {
+            if matches!(tokens.get(idx).map(|t| &t.token), Some(Token::LParen)) {
                 let mut depth = 0usize;
                 let mut at_item_start = true;
                 let mut method_item = false;
@@ -1430,9 +1417,7 @@ fn collect_constraint_state_hints(
                         i += 1;
                         continue;
                     }
-                    "NOT"
-                        if next.is_some_and(|n| !n.quoted && n.upper == "DEFERRABLE") =>
-                    {
+                    "NOT" if next.is_some_and(|n| !n.quoted && n.upper == "DEFERRABLE") => {
                         if let Some(anchor) = anchors.last_mut() {
                             anchor.deferrable = Some(false);
                             anchor.saw_state = true;
@@ -1474,9 +1459,7 @@ fn collect_constraint_state_hints(
                 continue;
             }
             if anchor.deferrable == Some(false) && anchor.deferred {
-                return Err(DbError::Rule(
-                    trixdb_core::Rule::ConstraintNotDeferrable,
-                ));
+                return Err(DbError::Rule(trixdb_core::Rule::ConstraintNotDeferrable));
             }
             if anchor.deferred {
                 return Err(DbError::Unsupported(
@@ -1604,9 +1587,7 @@ pub fn preprocess_oracle_ddl(sql: &str) -> Result<Option<PreprocessedOracleDdl>,
                 i += 2;
                 continue;
             }
-            if w.upper == "INITIALLY"
-                && (kw(i + 1, "DEFERRED") || kw(i + 1, "IMMEDIATE"))
-            {
+            if w.upper == "INITIALLY" && (kw(i + 1, "DEFERRED") || kw(i + 1, "IMMEDIATE")) {
                 blank(&mut bytes, w.start, words[i + 1].end);
                 changed = true;
                 i += 2;

@@ -1405,7 +1405,9 @@ fn decode_key_function(tag: u8) -> Result<PartitionKeyFunction, DbError> {
         KEY_FUNCTION_MONTH => Ok(PartitionKeyFunction::Month),
         KEY_FUNCTION_DAY => Ok(PartitionKeyFunction::Day),
         KEY_FUNCTION_TO_DAYS => Ok(PartitionKeyFunction::ToDays),
-        other => Err(corrupt(format!("unknown partition key function tag {other}"))),
+        other => Err(corrupt(format!(
+            "unknown partition key function tag {other}"
+        ))),
     }
 }
 
@@ -1526,13 +1528,15 @@ fn decode_partition_value(data: &[u8]) -> Result<Value, DbError> {
             Ok(Value::Float64(f64::from_bits(u64::from_be_bytes(bytes))))
         }
         4 => {
-            let text = std::str::from_utf8(rest)
-                .map_err(|_| corrupt("partition decimal is not UTF-8"))?;
-            Ok(Value::Decimal(trixdb_core::numeric::parse_exact_decimal(text)?))
+            let text =
+                std::str::from_utf8(rest).map_err(|_| corrupt("partition decimal is not UTF-8"))?;
+            Ok(Value::Decimal(trixdb_core::numeric::parse_exact_decimal(
+                text,
+            )?))
         }
         5 => {
-            let text = std::str::from_utf8(rest)
-                .map_err(|_| corrupt("partition text is not UTF-8"))?;
+            let text =
+                std::str::from_utf8(rest).map_err(|_| corrupt("partition text is not UTF-8"))?;
             Ok(Value::Varchar(text.to_string()))
         }
         6 => {
@@ -1546,9 +1550,7 @@ fn decode_partition_value(data: &[u8]) -> Result<Value, DbError> {
             }
             Ok(Value::TimestampTz {
                 utc_micros: i64::from_be_bytes(rest[..8].try_into().expect("width checked")),
-                offset_minutes: i16::from_be_bytes(
-                    rest[8..10].try_into().expect("width checked"),
-                ),
+                offset_minutes: i16::from_be_bytes(rest[8..10].try_into().expect("width checked")),
             })
         }
         9 => {
@@ -1654,7 +1656,9 @@ fn decode_partition_bounds(data: &[u8]) -> Result<PartitionBounds, DbError> {
         1 => {
             for tag in [4, 5, 6, 7] {
                 if r.fields.contains_key(&tag) {
-                    return Err(corrupt("timestamp partition bound carries unrelated fields"));
+                    return Err(corrupt(
+                        "timestamp partition bound carries unrelated fields",
+                    ));
                 }
             }
             let low_bound = r.i64f(2)?;
@@ -1696,9 +1700,7 @@ fn decode_partition_bounds(data: &[u8]) -> Result<PartitionBounds, DbError> {
             };
             let default = r.opt_boolf(6)?.unwrap_or(false);
             if default && !values.is_empty() {
-                return Err(corrupt(
-                    "default list partition carries explicit values",
-                ));
+                return Err(corrupt("default list partition carries explicit values"));
             }
             Ok(PartitionBounds::List { values, default })
         }
@@ -1741,7 +1743,9 @@ fn decode_null_order(tag: u8) -> Result<PartitionNullOrder, DbError> {
     match tag {
         1 => Ok(PartitionNullOrder::Low),
         2 => Ok(PartitionNullOrder::High),
-        other => Err(corrupt(format!("unknown partition NULL ordering tag {other}"))),
+        other => Err(corrupt(format!(
+            "unknown partition NULL ordering tag {other}"
+        ))),
     }
 }
 
@@ -2968,7 +2972,10 @@ mod tests {
             },
         ];
         for spec in specs {
-            assert_eq!(decode_partition_spec(&encode_partition_spec(&spec)).unwrap(), spec);
+            assert_eq!(
+                decode_partition_spec(&encode_partition_spec(&spec)).unwrap(),
+                spec
+            );
         }
 
         let mut wrong_count = PartitionSpec::Fixed {
@@ -3095,5 +3102,4 @@ mod tests {
         };
         assert!(decode_partition_meta(&encode_partition_meta(&mixed)).is_err());
     }
-
 }

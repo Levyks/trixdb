@@ -86,7 +86,10 @@ fn ctas_keeps_source_not_null_and_reports_1048() {
     let failure = error(&mut s, "INSERT INTO ddl_ctas6 (name, n) VALUES (NULL, 1)");
     assert_eq!(trixdb_sql::mysql::code(&failure), 1048);
     assert_eq!(mysql_text(&failure), "Column 'name' cannot be null");
-    run(&mut s, "INSERT INTO ddl_ctas6 (id, name, n) VALUES (4, 'Ops', 5)");
+    run(
+        &mut s,
+        "INSERT INTO ddl_ctas6 (id, name, n) VALUES (4, 'Ops', 5)",
+    );
     assert_eq!(
         rows(&mut s, "SELECT id, name, n FROM ddl_ctas6 ORDER BY id"),
         vec![
@@ -132,10 +135,7 @@ fn alter_add_default_current_timestamp_uses_the_statement_clock() {
     run(&mut s, "SET timestamp = 1700000100");
     run(&mut s, "INSERT INTO teams (id, name) VALUES (4, 'Ops')");
     assert_eq!(
-        rows(
-            &mut s,
-            "SELECT created_at FROM teams WHERE id = 4"
-        ),
+        rows(&mut s, "SELECT created_at FROM teams WHERE id = 4"),
         vec![vec![Value::Timestamp(1_700_000_100_000_000)]]
     );
 }
@@ -208,7 +208,10 @@ fn invisible_index_metadata_and_show_create() {
     );
 
     run(&mut s, "CREATE TABLE ddl_inv2 (a INT)");
-    run(&mut s, "CREATE INDEX ix_standalone ON ddl_inv2 (a) INVISIBLE");
+    run(
+        &mut s,
+        "CREATE INDEX ix_standalone ON ddl_inv2 (a) INVISIBLE",
+    );
     run(&mut s, "CREATE INDEX ix_visible ON ddl_inv2 (a)");
     assert_eq!(
         rows(
@@ -269,7 +272,10 @@ fn rename_table_multi_entry_swap_is_sequential_and_atomic() {
     // A failure after an earlier entry succeeded leaves every name unchanged.
     run(&mut s, "CREATE TABLE ddl_rc (id INT PRIMARY KEY)");
     run(&mut s, "INSERT INTO ddl_rc VALUES (3)");
-    let failure = error(&mut s, "RENAME TABLE ddl_ra TO ddl_moved, ddl_rc TO ddl_moved");
+    let failure = error(
+        &mut s,
+        "RENAME TABLE ddl_ra TO ddl_moved, ddl_rc TO ddl_moved",
+    );
     assert_eq!(trixdb_sql::mysql::code(&failure), 1050);
     assert_eq!(
         rows(
@@ -287,10 +293,7 @@ fn rename_table_multi_entry_swap_is_sequential_and_atomic() {
         1146
     );
     assert_eq!(code(&mut s, "RENAME TABLE ddl_ra TO ddl_ra"), 1050);
-    assert_eq!(
-        code(&mut s, "RENAME TABLE ddl_missing TO ddl_x"),
-        1146
-    );
+    assert_eq!(code(&mut s, "RENAME TABLE ddl_missing TO ddl_x"), 1146);
     assert_eq!(
         code(&mut s, "RENAME TABLE ddl_ra TO no_such_db_zz.ddl_x"),
         1049

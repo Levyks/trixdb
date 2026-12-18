@@ -53,9 +53,7 @@ fn iso_timestamp(micros: i64) -> Result<String, DbError> {
 }
 
 fn json_value_text(value: &Value, raw_json: bool) -> Result<String, DbError> {
-    if raw_json
-        && let Value::Varchar(text) = value
-    {
+    if raw_json && let Value::Varchar(text) = value {
         return Ok(text.clone());
     }
     Ok(match value {

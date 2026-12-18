@@ -17,7 +17,11 @@ impl CatalogScope for TableDef {
             .map(|index| FulltextIndexScope {
                 table_id: self.id,
                 index_id: index.id,
-                columns: index.columns.iter().map(|column| column.column_idx).collect(),
+                columns: index
+                    .columns
+                    .iter()
+                    .map(|column| column.column_idx)
+                    .collect(),
             })
             .collect();
         Scope {

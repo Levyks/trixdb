@@ -136,7 +136,6 @@ impl PartitionMethod {
     }
 }
 
-
 /// Vendor ordering of NULL in a RANGE partitioning key comparison. MySQL
 /// treats NULL as below every finite bound; Oracle treats it as above every
 /// finite bound. The ordering is a property of the table's creation dialect,
@@ -350,10 +349,11 @@ impl PartitionSpec {
     /// partitioning this is the single timestamp column value.
     pub fn key_values(&self, row: &[Value]) -> Result<Vec<Value>, DbError> {
         match self {
-            Self::Interval { column_idx, .. } => Ok(vec![row
-                .get(*column_idx)
-                .cloned()
-                .ok_or_else(|| DbError::Internal("partition column index outside row".into()))?]),
+            Self::Interval { column_idx, .. } => {
+                Ok(vec![row.get(*column_idx).cloned().ok_or_else(|| {
+                    DbError::Internal("partition column index outside row".into())
+                })?])
+            }
             Self::Fixed { key, .. } => key.iter().map(|part| part.eval(row)).collect(),
         }
     }
@@ -490,14 +490,13 @@ impl PartitionSpec {
                 // zero. Oracle hashes NULL like any other key value; the
                 // scheme's creation-dialect NULL ordering is the durable
                 // distinction available here.
-                let index = if *null_order == PartitionNullOrder::Low
-                    && key.len() == 1
-                    && key[0].is_null()
-                {
-                    0
-                } else {
-                    Self::hash_index(key, *partition_count, method.is_linear())?
-                };
+                let index =
+                    if *null_order == PartitionNullOrder::Low && key.len() == 1 && key[0].is_null()
+                    {
+                        0
+                    } else {
+                        Self::hash_index(key, *partition_count, method.is_linear())?
+                    };
                 Ok(partitions.iter().find(|partition| {
                     matches!(&partition.bounds, PartitionBounds::Hash { index: stored } if *stored == index)
                 }))
@@ -531,9 +530,7 @@ pub fn partition_hash_value(value: &Value) -> u64 {
         Value::Float64(v) => mix(mix(hash, &[3]), &v.to_bits().to_be_bytes()),
         Value::Varchar(v) => mix(mix(hash, &[4]), v.as_bytes()),
         Value::Timestamp(v) => mix(mix(hash, &[5]), &v.to_be_bytes()),
-        Value::TimestampTz { utc_micros, .. } => {
-            mix(mix(hash, &[5]), &utc_micros.to_be_bytes())
-        }
+        Value::TimestampTz { utc_micros, .. } => mix(mix(hash, &[5]), &utc_micros.to_be_bytes()),
         Value::Bytes(v) => mix(mix(hash, &[6]), v),
         Value::Time(v) => mix(mix(hash, &[7]), &v.to_be_bytes()),
         Value::IntervalYm(v) => mix(mix(hash, &[8]), &v.to_be_bytes()),
@@ -635,7 +632,10 @@ pub enum PartitionBounds {
     /// LIST / LIST COLUMNS allowed value tuples. A tuple has one value per key
     /// component. `default` admits every key not admitted by an explicit list
     /// partition (including Oracle `DEFAULT`).
-    List { values: Vec<Vec<Value>>, default: bool },
+    List {
+        values: Vec<Vec<Value>>,
+        default: bool,
+    },
     /// HASH / KEY assignment index within the scheme's partition count.
     Hash { index: u32 },
 }
@@ -921,9 +921,7 @@ mod tests {
                 id: u64::from(slot) + 1,
                 name: format!("p{slot}"),
                 ordinal: slot,
-                bounds: PartitionBounds::Hash {
-                    index: slot,
-                },
+                bounds: PartitionBounds::Hash { index: slot },
             })
             .collect();
         assert_eq!(
@@ -965,7 +963,10 @@ mod tests {
             (PartitionKeyFunction::Day, 14),
             (PartitionKeyFunction::ToDays, 739_203),
         ] {
-            let component = PartitionKeyComponent { column_idx: 0, function };
+            let component = PartitionKeyComponent {
+                column_idx: 0,
+                function,
+            };
             assert_eq!(component.eval(&row).unwrap(), Value::Int64(expected));
         }
     }

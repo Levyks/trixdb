@@ -54,7 +54,10 @@ fn mysql_utf8mb3_headings_and_date_text() {
     assert_eq!(cursor.schema()[0].name, "?");
     assert_eq!(cursor.schema()[1].name, "LENGTH('?')");
     assert_eq!(
-        rows(&mut s, "SELECT DATE '2024-01-02' AS d UNION SELECT 'x' ORDER BY d"),
+        rows(
+            &mut s,
+            "SELECT DATE '2024-01-02' AS d UNION SELECT 'x' ORDER BY d"
+        ),
         vec![
             vec![Value::Varchar("2024-01-02".into())],
             vec![Value::Varchar("x".into())],
@@ -94,20 +97,14 @@ fn mysql_distinct_order_and_parenthesized_union() {
             &mut s,
             "SELECT DISTINCT team_id FROM people ORDER BY team_id + 1"
         ),
-        vec![
-            vec![Value::Int64(1)],
-            vec![Value::Int64(2)],
-        ]
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)],]
     );
     assert_eq!(
         rows(
             &mut s,
             "(SELECT id FROM teams) UNION (SELECT team_id FROM people WHERE team_id IS NOT NULL) ORDER BY id LIMIT 3"
         ),
-        vec![
-            vec![Value::Int64(1)],
-            vec![Value::Int64(2)],
-        ]
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)],]
     );
 }
 
@@ -155,14 +152,20 @@ fn mysql_correlated_aggregate_metadata_and_lateral_not_null() {
     ) else {
         panic!("rows expected");
     };
-    assert!(cursor.schema()[0].nullable, "MySQL marks outer column nullable");
+    assert!(
+        cursor.schema()[0].nullable,
+        "MySQL marks outer column nullable"
+    );
     let Outcome::Rows(cursor) = run(
         &mut s,
         "SELECT t.id, p.id AS pid, d.s FROM teams t, people p, LATERAL (SELECT t.id * 10 + p.id AS s FROM teams x WHERE x.id = 1) d WHERE p.team_id = t.id ORDER BY t.id, p.id",
     ) else {
         panic!("rows expected");
     };
-    assert!(!cursor.schema()[2].nullable, "lateral expression keeps NOT NULL");
+    assert!(
+        !cursor.schema()[2].nullable,
+        "lateral expression keeps NOT NULL"
+    );
 }
 
 #[test]

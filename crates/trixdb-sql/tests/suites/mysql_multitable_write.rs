@@ -4,9 +4,7 @@ use trixdb_core::{DbError, FaultContext, Rule, Value};
 use trixdb_sql::{Engine, EngineExt as _, Outcome, Session, SessionConfig};
 
 fn session() -> Session {
-    Engine::in_memory()
-        .unwrap()
-        .session(SessionConfig::mysql())
+    Engine::in_memory().unwrap().session(SessionConfig::mysql())
 }
 
 fn exec(session: &mut Session, sql: &str) -> u64 {
@@ -14,7 +12,10 @@ fn exec(session: &mut Session, sql: &str) -> u64 {
         .execute(sql, &[])
         .unwrap_or_else(|error| panic!("{sql} failed: {error}"));
     let Outcome::Mutation(mutation) = execution.outcome else {
-        panic!("{sql}: expected mutation count, got {:?}", execution.outcome);
+        panic!(
+            "{sql}: expected mutation count, got {:?}",
+            execution.outcome
+        );
     };
     mutation.affected
 }
@@ -59,10 +60,7 @@ fn mysql_update_join_uses_alias_and_joined_columns() {
         ),
         1
     );
-    let values = rows(
-        &mut session,
-        "SELECT id, name FROM people WHERE id = 3",
-    );
+    let values = rows(&mut session, "SELECT id, name FROM people WHERE id = 3");
     assert_eq!(
         values,
         vec![vec![Value::Int64(3), Value::Varchar("Sales".into())]]
@@ -121,8 +119,16 @@ fn mysql_update_join_multiple_targets_and_duplicate_identity() {
     assert_eq!(
         rows(&mut session, "SELECT id, v, n FROM t1 ORDER BY id"),
         vec![
-            vec![Value::Int64(1), Value::Varchar("x".into()), Value::Int64(10)],
-            vec![Value::Int64(2), Value::Varchar("b".into()), Value::Int64(20)],
+            vec![
+                Value::Int64(1),
+                Value::Varchar("x".into()),
+                Value::Int64(10)
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Varchar("b".into()),
+                Value::Int64(20)
+            ],
         ]
     );
     assert_eq!(
@@ -239,7 +245,9 @@ fn mysql_delete_multi_table_join_forms_and_dedup() {
         vec![vec![Value::Int64(1)]]
     );
 
-    session.execute("INSERT INTO t2 VALUES (13, 2, 4)", &[]).unwrap();
+    session
+        .execute("INSERT INTO t2 VALUES (13, 2, 4)", &[])
+        .unwrap();
     assert_eq!(
         exec(
             &mut session,
@@ -314,7 +322,9 @@ fn mysql_update_join_validates_unique_check_and_triggers() {
             vec![Value::Int64(2), Value::Varchar("b".into())],
         ]
     );
-    session.execute("DELETE FROM src WHERE id = 1", &[]).unwrap();
+    session
+        .execute("DELETE FROM src WHERE id = 1", &[])
+        .unwrap();
     assert_eq!(
         exec(
             &mut session,
@@ -399,22 +409,17 @@ fn mysql_update_ignore_skips_duplicates_and_coerces_with_warnings() {
         session.execute(sql, &[]).unwrap();
     }
     assert_eq!(
-        exec(&mut session, "UPDATE IGNORE ui SET email = 'a' WHERE id = 2"),
+        exec(
+            &mut session,
+            "UPDATE IGNORE ui SET email = 'a' WHERE id = 2"
+        ),
         0
     );
     assert_eq!(
         rows(&mut session, "SELECT id, email, n FROM ui ORDER BY id"),
         vec![
-            vec![
-                Value::Int64(1),
-                Value::Varchar("a".into()),
-                Value::Int64(1)
-            ],
-            vec![
-                Value::Int64(2),
-                Value::Varchar("b".into()),
-                Value::Int64(2)
-            ],
+            vec![Value::Int64(1), Value::Varchar("a".into()), Value::Int64(1)],
+            vec![Value::Int64(2), Value::Varchar("b".into()), Value::Int64(2)],
         ]
     );
     assert_eq!(
@@ -452,7 +457,10 @@ fn mysql_multitable_join_prepared_binds_reuse() {
         assert_eq!(mutation.affected, expected);
     }
     assert_eq!(
-        rows(&mut session, "SELECT id, name FROM people WHERE id IN (1,3) ORDER BY id"),
+        rows(
+            &mut session,
+            "SELECT id, name FROM people WHERE id IN (1,3) ORDER BY id"
+        ),
         vec![
             vec![Value::Int64(1), Value::Varchar("Again".into())],
             vec![Value::Int64(3), Value::Varchar("Bound".into())],
@@ -482,14 +490,14 @@ fn mysql_multitable_order_by_and_limit_rejections() {
         )
         .unwrap_err();
     assert!(
-        matches!(&error, DbError::Rule(Rule::MultiTableUpdateClause("ORDER BY"))),
+        matches!(
+            &error,
+            DbError::Rule(Rule::MultiTableUpdateClause("ORDER BY"))
+        ),
         "{error:?}"
     );
-    let diagnostic = trixdb_sql::mysql::diagnose(
-        &error,
-        &FaultContext::default(),
-        &Default::default(),
-    );
+    let diagnostic =
+        trixdb_sql::mysql::diagnose(&error, &FaultContext::default(), &Default::default());
     assert_eq!(diagnostic.code, 1221);
     assert_eq!(diagnostic.text, "Incorrect usage of UPDATE and ORDER BY");
     let error = session
@@ -502,11 +510,8 @@ fn mysql_multitable_order_by_and_limit_rejections() {
         matches!(&error, DbError::Rule(Rule::MultiTableUpdateClause("LIMIT"))),
         "{error:?}"
     );
-    let diagnostic = trixdb_sql::mysql::diagnose(
-        &error,
-        &FaultContext::default(),
-        &Default::default(),
-    );
+    let diagnostic =
+        trixdb_sql::mysql::diagnose(&error, &FaultContext::default(), &Default::default());
     assert_eq!(diagnostic.code, 1221);
     assert_eq!(diagnostic.text, "Incorrect usage of UPDATE and LIMIT");
     let error = session
@@ -516,11 +521,8 @@ fn mysql_multitable_order_by_and_limit_rejections() {
         )
         .unwrap_err();
     assert!(matches!(&error, DbError::Syntax(_)), "{error:?}");
-    let diagnostic = trixdb_sql::mysql::diagnose(
-        &error,
-        &FaultContext::default(),
-        &Default::default(),
-    );
+    let diagnostic =
+        trixdb_sql::mysql::diagnose(&error, &FaultContext::default(), &Default::default());
     assert_eq!(diagnostic.code, 1064);
     // Single-table ORDER BY/LIMIT remains supported.
     assert_eq!(

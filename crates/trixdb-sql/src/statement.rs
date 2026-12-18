@@ -83,7 +83,6 @@ pub(crate) fn from_parsed(parsed: ParsedStatement) -> Result<Arc<Statement>, DbE
     Ok(Arc::new(compiled(parsed)))
 }
 
-
 /// MySQL account statements sqlparser can read as AST nodes.
 fn mysql_account_action(
     statement: &Ast,
@@ -245,7 +244,9 @@ fn session_statement(
             let mut queries = Vec::with_capacity(expressions.len());
             for expression in expressions {
                 let statement = value_query(&expression, modes)?;
-                queries.push(Arc::new(compiled(ParsedStatement::synthetic(statement, sql))));
+                queries.push(Arc::new(compiled(ParsedStatement::synthetic(
+                    statement, sql,
+                ))));
             }
             ("DO", SessionStatement::Do(queries))
         }

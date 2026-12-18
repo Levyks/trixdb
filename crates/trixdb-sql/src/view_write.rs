@@ -163,8 +163,7 @@ impl ViewSource {
                 }
             }
             Self::View { inner, .. } => {
-                for (projection, column) in
-                    inner.projections.iter().zip(inner.view.columns.iter())
+                for (projection, column) in inner.projections.iter().zip(inner.view.columns.iter())
                 {
                     if !column.hidden {
                         out.push(projection.clone());
@@ -339,12 +338,7 @@ fn resolve_layer_source(
     };
     let frontend_config = view_config.as_ref();
     let layout = BindLayout::empty();
-    let mut binder = Binder::new(
-        &[],
-        frontend_config,
-        frontend_config.frontend(),
-        layout,
-    );
+    let mut binder = Binder::new(&[], frontend_config, frontend_config.frontend(), layout);
     binder.defer_binds = defer;
     binder.capture_bind_slots = defer;
 
@@ -359,15 +353,7 @@ fn resolve_layer_source(
             table,
         )
     } else if let Some(inner_view) = catalog.view(&schema, &name) {
-        let inner = resolve_layer(
-            catalog,
-            caller,
-            inner_view,
-            event,
-            defer,
-            path,
-            depth + 1,
-        )?;
+        let inner = resolve_layer(catalog, caller, inner_view, event, defer, path, depth + 1)?;
         let scope = inner.view.scope(Some(qualifier.clone()));
         if scope.columns.len() != inner.projections.len() {
             return Err(DbError::Internal(
@@ -500,8 +486,7 @@ fn reject_non_updatable_expr(
         | sqlparser::ast::Expr::Exists { .. }
         | sqlparser::ast::Expr::InSubquery { .. } => ControlFlow::Break(()),
         sqlparser::ast::Expr::Function(function)
-            if function.over.is_some()
-                || is_aggregate_function(&function.name.to_string()) =>
+            if function.over.is_some() || is_aggregate_function(&function.name.to_string()) =>
         {
             ControlFlow::Break(())
         }
@@ -541,11 +526,7 @@ fn non_updatable(view: &ViewDef, event: ViewDmlEvent) -> DbError {
         ViewDmlEvent::Update => "UPDATE",
         ViewDmlEvent::Delete => "DELETE",
     };
-    let display = format!(
-        "{}.{}",
-        view.schema.to_lowercase(),
-        view.display_spelling()
-    );
+    let display = format!("{}.{}", view.schema.to_lowercase(), view.display_spelling());
     if event == ViewDmlEvent::Insert {
         DbError::Rule(trixdb_core::Rule::ViewNotInsertable(display))
     } else {
@@ -562,9 +543,7 @@ fn substitute_columns(expr: BoundExpr, mapping: &[BoundExpr]) -> Result<BoundExp
             .get(*index)
             .cloned()
             .ok_or_else(|| DbError::Internal("view column index out of range".into())),
-        _ => map_bound_children(&expr, |child| {
-            substitute_columns(child.to_expr(), mapping)
-        }),
+        _ => map_bound_children(&expr, |child| substitute_columns(child.to_expr(), mapping)),
     }
 }
 

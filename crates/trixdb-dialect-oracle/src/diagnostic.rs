@@ -241,7 +241,10 @@ fn classify(error: &DbError) -> (u32, String) {
         DbError::DeadlockDetected => plain(60),
         // Oracle 23ai reports an expired WAIT as ORA-00054, like NOWAIT.
         DbError::LockWaitTimeout => plain(54),
-        DbError::PartitionMoveDisabled => ora(14402, "updating partition key column would cause a partition change"),
+        DbError::PartitionMoveDisabled => ora(
+            14402,
+            "updating partition key column would cause a partition change",
+        ),
         DbError::Partition(_) => plain(14400),
         // Storage details never reach the client; the condition keeps them.
         DbError::Storage(_) => ora(600, "internal error code"),
@@ -298,10 +301,7 @@ fn classify(error: &DbError) -> (u32, String) {
                 name.to_ascii_lowercase()
             ),
         ),
-        DbError::Variable(fault) => (
-            600,
-            format!("error raised by the MySQL dialect: {fault}"),
-        ),
+        DbError::Variable(fault) => (600, format!("error raised by the MySQL dialect: {fault}")),
         DbError::Evaluator(fault) if fault.vendor == Vendor::Mysql => (
             600,
             format!("error raised by the MySQL dialect: {}", fault.message),

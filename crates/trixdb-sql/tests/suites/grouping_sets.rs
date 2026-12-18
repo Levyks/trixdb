@@ -2,8 +2,8 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Outcome, Session, SessionConfig, SpillPolicy};
 use trixdb_sql::EngineExt as _;
+use trixdb_sql::{Engine, Outcome, Session, SessionConfig, SpillPolicy};
 
 fn rows_of(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     let execution = session
@@ -103,25 +103,110 @@ fn mysql_rollup_multiple_columns_and_grouping_bitmask() {
     );
     let mut got = rows;
     let mut expected = vec![
-        vec![Value::Null, Value::Null, Value::Null, int(4), int(1), int(1), int(1), int(7)],
-        vec![int(2000), Value::Null, Value::Null, int(3), int(0), int(1), int(1), int(3)],
-        vec![int(2000), text("Canada"), Value::Null, int(1), int(0), int(0), int(1), int(1)],
-        vec![int(2000), text("Canada"), text("A"), int(1), int(0), int(0), int(0), int(0)],
-        vec![int(2000), text("USA"), Value::Null, int(2), int(0), int(0), int(1), int(1)],
-        vec![int(2000), text("USA"), text("A"), int(1), int(0), int(0), int(0), int(0)],
-        vec![int(2000), text("USA"), text("B"), int(1), int(0), int(0), int(0), int(0)],
-        vec![int(2001), Value::Null, Value::Null, int(1), int(0), int(1), int(1), int(3)],
-        vec![int(2001), text("USA"), Value::Null, int(1), int(0), int(0), int(1), int(1)],
-        vec![int(2001), text("USA"), text("A"), int(1), int(0), int(0), int(0), int(0)],
+        vec![
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            int(4),
+            int(1),
+            int(1),
+            int(1),
+            int(7),
+        ],
+        vec![
+            int(2000),
+            Value::Null,
+            Value::Null,
+            int(3),
+            int(0),
+            int(1),
+            int(1),
+            int(3),
+        ],
+        vec![
+            int(2000),
+            text("Canada"),
+            Value::Null,
+            int(1),
+            int(0),
+            int(0),
+            int(1),
+            int(1),
+        ],
+        vec![
+            int(2000),
+            text("Canada"),
+            text("A"),
+            int(1),
+            int(0),
+            int(0),
+            int(0),
+            int(0),
+        ],
+        vec![
+            int(2000),
+            text("USA"),
+            Value::Null,
+            int(2),
+            int(0),
+            int(0),
+            int(1),
+            int(1),
+        ],
+        vec![
+            int(2000),
+            text("USA"),
+            text("A"),
+            int(1),
+            int(0),
+            int(0),
+            int(0),
+            int(0),
+        ],
+        vec![
+            int(2000),
+            text("USA"),
+            text("B"),
+            int(1),
+            int(0),
+            int(0),
+            int(0),
+            int(0),
+        ],
+        vec![
+            int(2001),
+            Value::Null,
+            Value::Null,
+            int(1),
+            int(0),
+            int(1),
+            int(1),
+            int(3),
+        ],
+        vec![
+            int(2001),
+            text("USA"),
+            Value::Null,
+            int(1),
+            int(0),
+            int(0),
+            int(1),
+            int(1),
+        ],
+        vec![
+            int(2001),
+            text("USA"),
+            text("A"),
+            int(1),
+            int(0),
+            int(0),
+            int(0),
+            int(0),
+        ],
     ];
     // Compare as multisets using a stable string key; without ORDER BY the
     // query has no guaranteed output order.
-    let key = |row: &Vec<Value>| {
-        format!(
-            "{:?}|{:?}|{:?}|{:?}",
-            row[0], row[1], row[2], &row[4..]
-        )
-    };
+    let key = |row: &Vec<Value>| format!("{:?}|{:?}|{:?}|{:?}", row[0], row[1], row[2], &row[4..]);
     got.sort_by_key(key);
     expected.sort_by_key(key);
     assert_eq!(got, expected);
@@ -211,7 +296,10 @@ fn mysql_order_by_grouping_and_validation_errors() {
     assert_eq!(trixdb_sql::mysql::code(&error), 1111, "{error:?}");
 
     let error = session
-        .execute("SELECT GROUPING(1) FROM sales GROUP BY year WITH ROLLUP", &[])
+        .execute(
+            "SELECT GROUPING(1) FROM sales GROUP BY year WITH ROLLUP",
+            &[],
+        )
         .unwrap_err();
     assert_eq!(trixdb_sql::mysql::code(&error), 1210, "{error:?}");
 
@@ -266,10 +354,7 @@ fn oracle_group_by_cube_and_grouping_sets_use_same_engine() {
         .execute("CREATE TABLE t (a NUMBER, b NUMBER)", &[])
         .unwrap();
     session
-        .execute(
-            "INSERT INTO t VALUES (1, 10), (1, 20), (2, 10)",
-            &[],
-        )
+        .execute("INSERT INTO t VALUES (1, 10), (1, 20), (2, 10)", &[])
         .unwrap();
     let rows = rows_of(
         &mut session,

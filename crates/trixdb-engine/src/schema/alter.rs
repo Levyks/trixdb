@@ -29,9 +29,8 @@ use super::index::{
 };
 use super::table::{
     backing_foreign_key_index, column_def, constraint_name, create_identity, define_check,
-    define_foreign_key, has_constraint,
-    key_columns, reject_zoned_key, type_family, validate_fulltext_columns,
-    validate_mysql_partition_key_columns, validate_spatial_index,
+    define_foreign_key, has_constraint, key_columns, reject_zoned_key, type_family,
+    validate_fulltext_columns, validate_mysql_partition_key_columns, validate_spatial_index,
 };
 use super::{RawRow, SchemaEnv, is_rowid, rowid_slot, stored_rows, visible_column};
 use crate::constraints::{referencing, validate_foreign_key_rows};
@@ -525,25 +524,22 @@ impl Alteration<'_> {
     ) -> Result<(), DbError> {
         let env = self.env;
         let nulls = env.config.semantics().unique_nulls;
-        let index = |table: &TableDef,
-                     name,
-                     spelling: String,
-                     key: &[usize],
-                     kind,
-                     constraint,
-                     state| IndexDef {
-            id: next_index_id(table),
-            name,
-            columns: key_columns(key),
-            unique: true,
-            kind,
-            nulls,
-            spelling,
-            constraint: Some(constraint),
-            state,
-            attributes: Default::default(),
-            key_index: None,
-        };
+        let index =
+            |table: &TableDef, name, spelling: String, key: &[usize], kind, constraint, state| {
+                IndexDef {
+                    id: next_index_id(table),
+                    name,
+                    columns: key_columns(key),
+                    unique: true,
+                    kind,
+                    nulls,
+                    spelling,
+                    constraint: Some(constraint),
+                    state,
+                    attributes: Default::default(),
+                    key_index: None,
+                }
+            };
         match constraint {
             TableConstraint::PrimaryKey {
                 name,
@@ -641,8 +637,12 @@ impl Alteration<'_> {
                 Ok(())
             }
             TableConstraint::ForeignKey { .. } => {
-                let key =
-                    define_foreign_key(env.catalog, env.config.semantics().dialect, &self.table, constraint)?;
+                let key = define_foreign_key(
+                    env.catalog,
+                    env.config.semantics().dialect,
+                    &self.table,
+                    constraint,
+                )?;
                 if key.state.enabled && key.state.validated {
                     let rows = row_values(stored_rows(txn, &self.table)?);
                     self.validate_foreign_key(txn, &key, &rows)?;
@@ -663,8 +663,7 @@ impl Alteration<'_> {
                 validate_spatial_index(&self.table.columns, spec)?;
                 let (IndexKey::Column { name, .. }, _) = &spec.keys[0] else {
                     return Err(DbError::Unsupported(
-                        "expression keys in a table index require a standalone CREATE INDEX"
-                            .into(),
+                        "expression keys in a table index require a standalone CREATE INDEX".into(),
                     ));
                 };
                 let slot = visible_column(&self.table, name)?;
@@ -672,11 +671,7 @@ impl Alteration<'_> {
                     Some(label) => (label.key.clone(), label.spelling.clone()),
                     None => (name.clone(), String::new()),
                 };
-                if self
-                    .table
-                    .indexes
-                    .iter()
-                    .any(|index| index.name == name)
+                if self.table.indexes.iter().any(|index| index.name == name)
                     || env.catalog.find_index(&self.table.schema, &name).is_some()
                 {
                     return Err(DbError::IndexAlreadyExists(format!(
@@ -735,9 +730,7 @@ impl Alteration<'_> {
             .keys
             .first()
             .and_then(|(key, _)| match key {
-                trixdb_compiler_port::schema::IndexKey::Column { name, .. } => {
-                    Some(name.clone())
-                }
+                trixdb_compiler_port::schema::IndexKey::Column { name, .. } => Some(name.clone()),
                 trixdb_compiler_port::schema::IndexKey::Expression { .. } => None,
             })
             .unwrap_or_else(|| format!("IX_{}_{}", self.table.id, self.table.indexes.len()));
@@ -787,7 +780,11 @@ impl Alteration<'_> {
         generated: impl FnOnce(&TableDef) -> String,
     ) -> Result<String, DbError> {
         if let Some(name) = name
-            && self.table.indexes.iter().any(|index| index.name == name.key)
+            && self
+                .table
+                .indexes
+                .iter()
+                .any(|index| index.name == name.key)
         {
             return Err(DbError::ConstraintNameInUse(name.key.clone()));
         }

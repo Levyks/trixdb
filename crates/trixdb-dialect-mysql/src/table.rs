@@ -41,8 +41,14 @@ impl DdlRules for Rules {
         };
         if matches!(
             name.as_str(),
-            "CURRENT_TIMESTAMP" | "CURRENT_TIMESTAMP()" | "LOCALTIME" | "LOCALTIME()"
-                | "LOCALTIMESTAMP" | "LOCALTIMESTAMP()" | "NOW" | "NOW()"
+            "CURRENT_TIMESTAMP"
+                | "CURRENT_TIMESTAMP()"
+                | "LOCALTIME"
+                | "LOCALTIME()"
+                | "LOCALTIMESTAMP"
+                | "LOCALTIMESTAMP()"
+                | "NOW"
+                | "NOW()"
         ) {
             Ok(true)
         } else {
@@ -303,7 +309,10 @@ mod tests {
         assert!(!index.unique);
         assert!(!index.declared_constraint);
         assert_eq!(
-            index.name.as_ref().map(|label| label.key.to_ascii_lowercase()),
+            index
+                .name
+                .as_ref()
+                .map(|label| label.key.to_ascii_lowercase()),
             Some("sp_g".into())
         );
         assert_eq!(index.keys.len(), 1);

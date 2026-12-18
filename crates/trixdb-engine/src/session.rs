@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use trixdb_catalog::{
-    BUILTIN_ROLES, CatalogDiff, CatalogState, PrincipalKind, TableDef, TableExtras,
-    TempTableScope, ensure_namespace_registered,
+    BUILTIN_ROLES, CatalogDiff, CatalogState, PrincipalKind, TableDef, TableExtras, TempTableScope,
+    ensure_namespace_registered,
 };
 use trixdb_compiler_port::procedure::OutputBuffer;
 use trixdb_compiler_port::{
@@ -441,7 +441,11 @@ impl SessionCore {
 
     /// Whether this session holds any session-local temporary table.
     pub(crate) fn has_session_temporary_tables(&self) -> bool {
-        !self.session_temporaries.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self
+            .session_temporaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     /// Make the rows this session preserved visible to a new transaction.
@@ -451,7 +455,12 @@ impl SessionCore {
         }
         let catalog = engine.inner.catalog.pin();
         let mut tables: BTreeMap<u32, TempTableScope> = catalog.temporary_tables().collect();
-        tables.extend(self.session_temporaries.lock().unwrap_or_else(|e| e.into_inner()).active_scopes());
+        tables.extend(
+            self.session_temporaries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_scopes(),
+        );
         let table_set: std::collections::BTreeSet<u32> = tables.keys().copied().collect();
         self.temp_rows.retain(|(_, key), _| {
             key.first_chunk::<4>()
@@ -496,7 +505,10 @@ impl SessionCore {
         if let Some(pinned) = &txn_manager.pinned_catalog {
             tables.extend(pinned.temporary_tables());
         }
-        let temporaries = self.session_temporaries.lock().unwrap_or_else(|e| e.into_inner());
+        let temporaries = self
+            .session_temporaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         tables.extend(temporaries.active_scopes());
         for id in temporaries.all_ids() {
             tables.entry(*id).or_insert(TempTableScope::DeleteRows);
@@ -603,7 +615,10 @@ impl SessionCore {
         txn_manager.read_view = None;
         self.release_requested = false;
         self.temp_rows.clear();
-        self.session_temporaries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.session_temporaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         txn_manager.txn_generation = 0;
         txn_manager.scope_seq = 0;
         txn_manager.ddl_private_txn = false;
