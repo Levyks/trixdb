@@ -795,7 +795,7 @@ fn partition_spec(
         ));
     }
     column.nullable = false;
-    Ok(PartitionSpec {
+    Ok(PartitionSpec::Interval {
         column_idx: slot,
         interval_unit: clause.interval_unit,
         interval_count: clause.interval_count,
@@ -863,12 +863,7 @@ fn new_partition(
 ) -> Result<PartitionMeta, DbError> {
     let id = allocate_counter_range(storage, "PARTITION_ID", 1, 1)?;
     storage.ensure_partition(id)?;
-    let partition = PartitionMeta {
-        id,
-        name,
-        low_bound,
-        high_bound,
-    };
+    let partition = PartitionMeta::timestamp(id, name, 0, low_bound, high_bound);
     persist_partition(txn, table, &partition)?;
     write_partition_bucket_guard(txn, table, &partition);
     Ok(partition)
@@ -968,28 +963,34 @@ fn partition_of(
     partitions: &mut Vec<PartitionMeta>,
     row: &[Value],
 ) -> Result<u64, DbError> {
-    let Value::Timestamp(at) = row[spec.column_idx] else {
+    if let Some((column_idx, ..)) = spec.interval_parts()
+        && !matches!(row.get(column_idx), Some(Value::Timestamp(_)))
+    {
         return Err(DbError::Partition(
             "partition column requires non-null TIMESTAMP".into(),
         ));
-    };
-    if let Some(partition) = partitions
-        .iter()
-        .find(|partition| partition.low_bound <= at && at < partition.high_bound)
-    {
-        return Ok(partition.id);
     }
-    let (low, high) = trixdb_rowstore::partition_runtime::anchored_bucket_bounds(
-        at,
-        spec.interval_unit,
-        spec.interval_count,
-        spec.transition_bound,
-    )?;
-    let name = trixdb_rowstore::partition_runtime::partition_name(low, spec.interval_unit);
-    let partition = new_partition(txn, storage, table, name, low, high)?;
-    let id = partition.id;
-    partitions.push(partition);
-    Ok(id)
+    match trixdb_rowstore::partition_runtime::locate_partition(spec, partitions, row)? {
+        trixdb_rowstore::partition_runtime::PartitionRoute::Existing(partition) => {
+            Ok(partition.id)
+        }
+        trixdb_rowstore::partition_runtime::PartitionRoute::IntervalBucket { low, high, name } => {
+            let partition = new_partition(txn, storage, table, name, low, high)?;
+            let id = partition.id;
+            partitions.push(partition);
+            Ok(id)
+        }
+        trixdb_rowstore::partition_runtime::PartitionRoute::Missing => {
+            let key = spec
+                .key_values(row)?
+                .first()
+                .cloned()
+                .unwrap_or(Value::Null);
+            Err(DbError::Partition(format!(
+                "Table has no partition for value {key:?}"
+            )))
+        }
+    }
 }
 
 /// An empty table with the source table's columns, indexes, checks, generated

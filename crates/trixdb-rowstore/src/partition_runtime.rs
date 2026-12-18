@@ -6,7 +6,7 @@
 //! follows [`chrono::Months`], including its end-of-month clamping behavior.
 
 use chrono::{DateTime, Datelike, Months, Utc};
-use trixdb_core::{DbError, IntervalUnit, PartitionMeta};
+use trixdb_core::{DbError, IntervalUnit, PartitionMeta, PartitionSpec, Value};
 
 /// Microseconds in one hour.
 pub const MICROS_PER_HOUR: i64 = 3_600_000_000;
@@ -535,32 +535,110 @@ pub fn retention_cutoff(now_micros: i64, unit: IntervalUnit, count: u32) -> Resu
 /// The result is ordered oldest-expiring first by `(high_bound, low_bound, id)`
 /// so retention jobs can drop partitions deterministically.
 pub fn expired_partitions(parts: &[PartitionMeta], cutoff_micros: i64) -> Vec<PartitionMeta> {
-    let mut expired: Vec<PartitionMeta> = parts
+    let mut expired: Vec<(i64, i64, PartitionMeta)> = parts
         .iter()
-        .filter(|part| part.high_bound <= cutoff_micros)
-        .cloned()
+        .filter_map(|part| {
+            let (low, high) = part.timestamp_bounds()?;
+            (high <= cutoff_micros).then_some((high, low, part.clone()))
+        })
         .collect();
     expired.sort_by(|left, right| {
-        left.high_bound
-            .cmp(&right.high_bound)
-            .then_with(|| left.low_bound.cmp(&right.low_bound))
-            .then_with(|| left.id.cmp(&right.id))
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.id.cmp(&right.2.id))
     });
-    expired
+    expired.into_iter().map(|(_, _, part)| part).collect()
 }
 
-/// Returns the partitions whose `[low_bound, high_bound)` intervals overlap
-/// the inclusive/exclusive query bounds.
+/// Returns the timestamp partitions whose `[low_bound, high_bound)` intervals
+/// overlap the inclusive/exclusive query bounds. Non-timestamp partitions do
+/// not participate in timestamp pruning and are retained: callers that mix
+/// physical shapes must scan them for correctness.
 ///
 /// The input order is preserved. This function never partitions by partition
 /// name; it uses only the numeric bounds in [`PartitionMeta`].
 pub fn prune_partitions(parts: &[PartitionMeta], bounds: &RangeBounds) -> Vec<PartitionMeta> {
-    if bounds.is_empty() {
-        return Vec::new();
-    }
     parts
         .iter()
-        .filter(|part| bounds.overlaps_partition(part.low_bound, part.high_bound))
+        .filter(|part| match part.timestamp_bounds() {
+            Some((low, high)) => !bounds.is_empty() && bounds.overlaps_partition(low, high),
+            None => true,
+        })
         .cloned()
         .collect()
+}
+
+/// Where one row belongs under a table partitioning scheme.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PartitionRoute {
+    /// An existing physical partition owns the row.
+    Existing(PartitionMeta),
+    /// No existing interval bucket covers the row; create this bucket.
+    IntervalBucket { low: i64, high: i64, name: String },
+    /// No partition accepts the row's key.
+    Missing,
+}
+
+fn timestamp_part_contains(part: &PartitionMeta, ts: i64) -> bool {
+    part.timestamp_bounds()
+        .is_some_and(|(low, high)| low <= ts && ts < high)
+}
+
+fn timestamp_part_is(part: &PartitionMeta, low: i64, high: i64) -> bool {
+    part.timestamp_bounds()
+        .is_some_and(|bounds| bounds == (low, high))
+}
+
+/// Locate the partition for a complete stored row. Interval routing may ask
+/// the caller to create a bucket; fixed schemes route only to metadata that
+/// already exists. Static key functions are evaluated through
+/// [`PartitionSpec::key_values`], so callers never reimplement expression
+/// semantics.
+pub fn locate_partition(
+    spec: &PartitionSpec,
+    parts: &[PartitionMeta],
+    row: &[Value],
+) -> Result<PartitionRoute, DbError> {
+    match spec {
+        PartitionSpec::Interval {
+            interval_unit,
+            interval_count,
+            transition_bound,
+            ..
+        } => {
+            let key = spec.key_values(row)?;
+            let ts = match key.first() {
+                Some(Value::Timestamp(ts)) => *ts,
+                other => {
+                    return Err(DbError::Partition(format!(
+                        "interval partition key requires a non-null TIMESTAMP/DATE value, got {other:?}"
+                    )));
+                }
+            };
+            if let Some(part) = parts
+                .iter()
+                .find(|part| timestamp_part_contains(part, ts))
+            {
+                return Ok(PartitionRoute::Existing(part.clone()));
+            }
+            let (low, high) =
+                anchored_bucket_bounds(ts, *interval_unit, *interval_count, *transition_bound)?;
+            if let Some(part) = parts
+                .iter()
+                .find(|part| timestamp_part_is(part, low, high))
+            {
+                return Ok(PartitionRoute::Existing(part.clone()));
+            }
+            Ok(PartitionRoute::IntervalBucket {
+                low,
+                high,
+                name: partition_name(low, *interval_unit),
+            })
+        }
+        PartitionSpec::Fixed { .. } => Ok(match spec.route_fixed_partition(row, parts)? {
+            Some(part) => PartitionRoute::Existing(part.clone()),
+            None => PartitionRoute::Missing,
+        }),
+    }
 }

@@ -146,17 +146,15 @@ pub fn check_table_consistency(
     }
 
     // 3. Partition placement: rows of a partitioned table must live in the
-    // partition whose bounds contain the partitioning timestamp.
+    // partition their key routes to. Interval buckets and static metadata use
+    // the same physical ownership rule here as writers use at insert time.
     if let Some(spec) = &table.partition {
-        let metas: BTreeMap<u64, &PartitionMeta> =
-            partitions.iter().map(|meta| (meta.id, meta)).collect();
         for (row_key, (partition, payload)) in &actual_rows {
             let row = key_codec::decode_row(payload)?;
-            if let Some(trixdb_core::Value::Timestamp(micros)) = row.get(spec.column_idx)
-                && let Some(meta) = metas.get(partition)
-                && (*micros < meta.low_bound || *micros >= meta.high_bound)
-            {
-                report.misplaced_rows.push((row_key.clone(), *partition));
+            match crate::partition_runtime::locate_partition(spec, partitions, &row)? {
+                crate::partition_runtime::PartitionRoute::Existing(meta)
+                    if meta.id == *partition => {}
+                _ => report.misplaced_rows.push((row_key.clone(), *partition)),
             }
         }
     }

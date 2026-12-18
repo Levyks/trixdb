@@ -245,9 +245,13 @@ impl AccessTemplate {
         } else {
             select_path(table, &comparisons)
         };
-        let partition = table.partition.as_ref().map_or_else(Vec::new, |partition| {
-            comparisons.ranges(partition.column_idx).to_vec()
-        });
+        let partition = table
+            .partition
+            .as_ref()
+            .and_then(|partition| partition.interval_parts())
+            .map_or_else(Vec::new, |(column_idx, ..)| {
+                comparisons.ranges(column_idx).to_vec()
+            });
         let exact = predicate
             .is_some_and(|predicate| enforced(predicate, table, force_base, &is_exact_operand));
         Self {
@@ -418,8 +422,11 @@ pub fn partition_bounds(table: &TableDef, predicate: Option<&BoundExpr>) -> Vec<
     let Some(partition) = &table.partition else {
         return Vec::new();
     };
+    let Some((column_idx, ..)) = partition.interval_parts() else {
+        return Vec::new();
+    };
     literal_comparisons(predicate, table)
-        .ranges(partition.column_idx)
+        .ranges(column_idx)
         .iter()
         .filter_map(|(op, value)| match value {
             Value::Timestamp(micros) => Some((*op, *micros)),

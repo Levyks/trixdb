@@ -10,7 +10,6 @@ use crate::keyutil::{
     index_key_pk_suffix, partitioned_primary_key_guard_key, row_key_for_pk_suffix,
     unique_index_guard_key,
 };
-use crate::partition_runtime::{anchored_bucket_bounds, partition_name};
 use trixdb_catalog::{
     Catalog, IndexDef, TableDef, allocate_counter_range, commit_metadata_mutation,
     delete_partition_metadata, persist_partition, scan_partitions, scan_partitions_visible,
@@ -18,6 +17,18 @@ use trixdb_catalog::{
 };
 
 use crate::encode::row_and_index_keys;
+
+fn timestamp_contains(partition: &PartitionMeta, ts: i64) -> bool {
+    partition
+        .timestamp_bounds()
+        .is_some_and(|(low, high)| low <= ts && ts < high)
+}
+
+fn timestamp_is(partition: &PartitionMeta, low: i64, high: i64) -> bool {
+    partition
+        .timestamp_bounds()
+        .is_some_and(|bounds| bounds == (low, high))
+}
 
 pub fn find_or_create_partition(
     txn: &Transaction,
@@ -28,53 +39,56 @@ pub fn find_or_create_partition(
     row: &[Value],
 ) -> Result<PartitionMeta, DbError> {
     let Some(spec) = &table.partition else {
-        return Ok(PartitionMeta {
-            id: 0,
-            name: "P0".into(),
-            low_bound: i64::MIN,
-            high_bound: i64::MAX,
-        });
+        return Ok(PartitionMeta::unpartitioned());
     };
-    let value = row
-        .get(spec.column_idx)
-        .ok_or_else(|| DbError::Internal("partition column index outside row".into()))?;
-    let Value::Timestamp(ts) = value else {
-        return Err(DbError::Partition(format!(
-            "partition column {} requires a non-null TIMESTAMP, got {value:?}",
-            table.columns[spec.column_idx].name
-        )));
+    let interval_ts = if let Some((column_idx, ..)) = spec.interval_parts() {
+        let value = row
+            .get(column_idx)
+            .ok_or_else(|| DbError::Internal("partition column index outside row".into()))?;
+        let Value::Timestamp(ts) = value else {
+            return Err(DbError::Partition(format!(
+                "partition column {} requires a non-null TIMESTAMP, got {value:?}",
+                table.columns[column_idx].name
+            )));
+        };
+        Some(*ts)
+    } else {
+        None
     };
     let parts = scan_partitions_visible(txn, catalog, table.id)?;
-    if let Some(part) = parts
-        .iter()
-        .find(|part| part.low_bound <= *ts && *ts < part.high_bound)
-    {
-        return Ok(part.clone());
-    }
-    let (low, high) = anchored_bucket_bounds(
-        *ts,
-        spec.interval_unit,
-        spec.interval_count,
-        spec.transition_bound,
-    )?;
-    if let Some(part) = parts
-        .iter()
-        .find(|part| part.low_bound == low && part.high_bound == high)
-    {
-        return Ok(part.clone());
-    }
+    let (low, high, name) = match crate::partition_runtime::locate_partition(spec, &parts, row)? {
+        crate::partition_runtime::PartitionRoute::Existing(part) => return Ok(part),
+        crate::partition_runtime::PartitionRoute::IntervalBucket { low, high, name } => {
+            (low, high, name)
+        }
+        crate::partition_runtime::PartitionRoute::Missing => {
+            let key = spec
+                .key_values(row)?
+                .first()
+                .cloned()
+                .unwrap_or(Value::Null);
+            return Err(DbError::Partition(format!(
+                "Table has no partition for value {key:?}"
+            )));
+        }
+    };
+    let ts = interval_ts.ok_or_else(|| {
+        DbError::Internal("fixed partition routing produced an interval bucket".into())
+    })?;
     // Check live_catalog before opening a durable metadata write transaction:
     // an earlier row in the same transaction may have already created and
     // committed this interval partition in live_catalog even though the
     // transaction's pinned catalog cut predates it (fixes 92ms/row repeat
     // partition creation in partition_load_probe).
-    if let Some(part) = live_catalog.pin().partitions(table.id).iter().find(|part| {
-        (part.low_bound <= *ts && *ts < part.high_bound)
-            || (part.low_bound == low && part.high_bound == high)
-    }) {
+    if let Some(part) = live_catalog
+        .pin()
+        .partitions(table.id)
+        .iter()
+        .find(|part| timestamp_contains(part, ts) || timestamp_is(part, low, high))
+    {
         return Ok(part.clone());
     }
-    create_interval_partition_committed(storage, live_catalog, table, spec, *ts, low, high)
+    create_interval_partition_committed(storage, live_catalog, table, ts, low, high, name)
 }
 
 /// Create an interval partition in a committed metadata mini-transaction.
@@ -86,31 +100,26 @@ fn create_interval_partition_committed(
     storage: &Storage,
     live_catalog: &Catalog,
     table: &TableDef,
-    spec: &trixdb_core::PartitionSpec,
     ts: i64,
     low: i64,
     high: i64,
+    name: String,
 ) -> Result<PartitionMeta, DbError> {
     let id = allocate_counter_range(storage, "PARTITION_ID", 1, 1)?;
     // Create the physical partition before publishing metadata. If another
     // creator wins the bucket race this unused empty partition is removed
     // again below.
     storage.ensure_partition(id)?;
-    let candidate = PartitionMeta {
-        id,
-        name: partition_name(low, spec.interval_unit),
-        low_bound: low,
-        high_bound: high,
-    };
+    let candidate = PartitionMeta::timestamp(id, name, 0, low, high);
     let partition = commit_metadata_mutation(storage, Some(live_catalog), |meta_txn| {
         let committed = scan_partitions(meta_txn, table.id)?;
         if let Some(existing) = committed
             .iter()
-            .find(|part| part.low_bound <= ts && ts < part.high_bound)
+            .find(|part| timestamp_contains(part, ts))
             .or_else(|| {
                 committed
                     .iter()
-                    .find(|part| part.low_bound == low && part.high_bound == high)
+                    .find(|part| timestamp_is(part, low, high))
             })
         {
             return Ok(existing.clone());

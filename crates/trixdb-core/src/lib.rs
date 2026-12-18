@@ -31,7 +31,10 @@ pub use error::{
     RangeDomain, ReferencedTarget, Retry, Rule, SequenceFault, Span, StaleReason, TemporalFault,
     UniqueKey, VariableFault, Vendor, WindowFrameFault, WriteKind, definition_suffix,
 };
-pub use partition::{IntervalUnit, PartitionId, PartitionMeta, PartitionSpec};
+pub use partition::{
+    IntervalUnit, PartitionBoundValue, PartitionBounds, PartitionId, PartitionKeyComponent,
+    PartitionKeyFunction, PartitionMeta, PartitionMethod, PartitionSpec,
+};
 pub use password::Password;
 pub use sql_mode::SqlModes;
 pub use txn_state::{

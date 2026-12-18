@@ -787,7 +787,7 @@ impl TableDef {
     pub fn partition_column_name(&self) -> Option<&str> {
         self.partition
             .as_ref()
-            .and_then(|spec| self.columns.get(spec.column_idx))
+            .and_then(|spec| self.columns.get(spec.primary_column()))
             .map(|column| column.name.as_str())
     }
 
@@ -1354,7 +1354,7 @@ impl CatalogState {
             return None;
         }
         for parts in merged.values_mut() {
-            parts.sort_by_key(|part| part.low_bound);
+            parts.sort_by(PartitionMeta::cmp_scan_order);
         }
         Some(CatalogState {
             tables: self.tables.clone(),
@@ -2995,11 +2995,13 @@ pub fn write_partition_bucket_guard(
     table_id: u32,
     partition: &PartitionMeta,
 ) {
-    txn.put(
-        0,
-        partition_bucket_key(table_id, partition.low_bound, partition.high_bound),
-        partition.id.to_be_bytes().to_vec(),
-    );
+    if let Some((low_bound, high_bound)) = partition.timestamp_bounds() {
+        txn.put(
+            0,
+            partition_bucket_key(table_id, low_bound, high_bound),
+            partition.id.to_be_bytes().to_vec(),
+        );
+    }
 }
 
 pub fn delete_partition_bucket_guard(
@@ -3007,10 +3009,9 @@ pub fn delete_partition_bucket_guard(
     table_id: u32,
     partition: &PartitionMeta,
 ) {
-    txn.delete(
-        0,
-        partition_bucket_key(table_id, partition.low_bound, partition.high_bound),
-    );
+    if let Some((low_bound, high_bound)) = partition.timestamp_bounds() {
+        txn.delete(0, partition_bucket_key(table_id, low_bound, high_bound));
+    }
 }
 
 /// One staged catalog mutation decoded from a transaction's write buffer
@@ -3320,7 +3321,7 @@ impl CatalogDiff {
                         Some(existing) => *existing = meta.clone(),
                         None => entry.push(meta.clone()),
                     }
-                    entry.sort_by_key(|part| part.low_bound);
+                    entry.sort_by(PartitionMeta::cmp_scan_order);
                 }
                 CatalogDiffOp::DropPartition(table_id, partition_id) => {
                     if let Some(entry) = Arc::make_mut(&mut partitions).get_mut(table_id) {
@@ -3440,7 +3441,7 @@ pub fn scan_partitions(txn: &Transaction, table_id: u32) -> Result<Vec<Partition
     for (_, value) in rows {
         out.push(crate::catalog_codec::decode_partition_meta(&value)?);
     }
-    out.sort_by_key(|part| part.low_bound);
+    out.sort_by(PartitionMeta::cmp_scan_order);
     Ok(out)
 }
 
@@ -3475,7 +3476,7 @@ pub fn scan_partitions_visible(
         }
     }
     let mut out: Vec<_> = by_id.into_values().collect();
-    out.sort_by_key(|part| part.low_bound);
+    out.sort_by(PartitionMeta::cmp_scan_order);
     Ok(out)
 }
 

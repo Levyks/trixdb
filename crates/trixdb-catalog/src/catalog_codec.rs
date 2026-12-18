@@ -14,8 +14,9 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use trixdb_core::{
-    DataType, DbError, Domain, DomainProvenance, IntervalUnit, LengthUnit, PartitionId,
-    PartitionMeta, PartitionSpec, TextKind, TextType,
+    DataType, DbError, Domain, DomainProvenance, IntervalUnit, LengthUnit, PartitionBoundValue,
+    PartitionBounds, PartitionId, PartitionKeyComponent, PartitionKeyFunction, PartitionMeta,
+    PartitionMethod, PartitionSpec, TextKind, TextType, Value,
 };
 
 use crate::catalog::{
@@ -1376,45 +1377,493 @@ fn decode_unit(tag: u8) -> Result<IntervalUnit, DbError> {
     }
 }
 
-fn encode_partition_spec(spec: &PartitionSpec) -> Vec<u8> {
-    let mut w = TlvWriter::default();
-    w.u32f(1, spec.column_idx as u32);
-    w.u8f(2, encode_unit(spec.interval_unit));
-    w.u32f(3, spec.interval_count);
-    if let Some((unit, count)) = spec.retention {
-        let mut inner = Vec::with_capacity(5);
-        inner.push(encode_unit(unit));
-        inner.extend_from_slice(&count.to_be_bytes());
-        w.raw(4, &inner);
+// ---------------------------------------------------------------------------
+// Partition values, bounds and table partitioning schemes
+// ---------------------------------------------------------------------------
+
+const PARTITION_SPEC_FORMAT_V2: u8 = 2;
+const PARTITION_META_FORMAT_V2: u8 = 2;
+
+const SPEC_KIND_INTERVAL: u8 = 1;
+const SPEC_KIND_FIXED: u8 = 2;
+
+const KEY_FUNCTION_NONE: u8 = 0;
+const KEY_FUNCTION_YEAR: u8 = 1;
+const KEY_FUNCTION_MONTH: u8 = 2;
+const KEY_FUNCTION_DAY: u8 = 3;
+const KEY_FUNCTION_TO_DAYS: u8 = 4;
+
+fn encode_key_function(function: PartitionKeyFunction) -> u8 {
+    match function {
+        PartitionKeyFunction::None => KEY_FUNCTION_NONE,
+        PartitionKeyFunction::Year => KEY_FUNCTION_YEAR,
+        PartitionKeyFunction::Month => KEY_FUNCTION_MONTH,
+        PartitionKeyFunction::Day => KEY_FUNCTION_DAY,
+        PartitionKeyFunction::ToDays => KEY_FUNCTION_TO_DAYS,
     }
-    if let Some(bound) = spec.transition_bound {
-        w.i64f(5, bound);
+}
+
+fn decode_key_function(tag: u8) -> Result<PartitionKeyFunction, DbError> {
+    match tag {
+        KEY_FUNCTION_NONE => Ok(PartitionKeyFunction::None),
+        KEY_FUNCTION_YEAR => Ok(PartitionKeyFunction::Year),
+        KEY_FUNCTION_MONTH => Ok(PartitionKeyFunction::Month),
+        KEY_FUNCTION_DAY => Ok(PartitionKeyFunction::Day),
+        KEY_FUNCTION_TO_DAYS => Ok(PartitionKeyFunction::ToDays),
+        other => Err(corrupt(format!("unknown partition key function tag {other}"))),
+    }
+}
+
+fn encode_partition_method(method: PartitionMethod) -> u8 {
+    match method {
+        PartitionMethod::Range => 1,
+        PartitionMethod::RangeColumns => 2,
+        PartitionMethod::List => 3,
+        PartitionMethod::ListColumns => 4,
+        PartitionMethod::Hash => 5,
+        PartitionMethod::LinearHash => 6,
+        PartitionMethod::Key => 7,
+        PartitionMethod::LinearKey => 8,
+    }
+}
+
+fn decode_partition_method(tag: u8) -> Result<PartitionMethod, DbError> {
+    match tag {
+        1 => Ok(PartitionMethod::Range),
+        2 => Ok(PartitionMethod::RangeColumns),
+        3 => Ok(PartitionMethod::List),
+        4 => Ok(PartitionMethod::ListColumns),
+        5 => Ok(PartitionMethod::Hash),
+        6 => Ok(PartitionMethod::LinearHash),
+        7 => Ok(PartitionMethod::Key),
+        8 => Ok(PartitionMethod::LinearKey),
+        other => Err(corrupt(format!("unknown partition method tag {other}"))),
+    }
+}
+
+/// Typed partition values use a self-delimiting tag-plus-payload encoding.
+/// Unlike SQL text rendering this preserves the exact `Value` variant; unlike
+/// ordered key bytes it does not conflate values at domain equality.
+fn encode_partition_value(value: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    match value {
+        Value::Null => out.push(0),
+        Value::Bool(v) => {
+            out.push(1);
+            out.push(u8::from(*v));
+        }
+        Value::Int64(v) => {
+            out.push(2);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        Value::Float64(v) => {
+            out.push(3);
+            out.extend_from_slice(&v.to_bits().to_be_bytes());
+        }
+        Value::Decimal(v) => {
+            out.push(4);
+            out.extend_from_slice(v.to_string().as_bytes());
+        }
+        Value::Varchar(v) => {
+            out.push(5);
+            out.extend_from_slice(v.as_bytes());
+        }
+        Value::Timestamp(v) => {
+            out.push(6);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        Value::Bytes(v) => {
+            out.push(7);
+            out.extend_from_slice(v);
+        }
+        Value::TimestampTz {
+            utc_micros,
+            offset_minutes,
+        } => {
+            out.push(8);
+            out.extend_from_slice(&utc_micros.to_be_bytes());
+            out.extend_from_slice(&offset_minutes.to_be_bytes());
+        }
+        Value::Time(v) => {
+            out.push(9);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        Value::IntervalYm(v) => {
+            out.push(10);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        Value::IntervalDs(v) => {
+            out.push(11);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        Value::Uuid(v) => {
+            out.push(12);
+            out.extend_from_slice(v);
+        }
+    }
+    out
+}
+
+fn decode_partition_value(data: &[u8]) -> Result<Value, DbError> {
+    let Some((&tag, rest)) = data.split_first() else {
+        return Err(corrupt("empty partition value"));
+    };
+    let fixed = |width: usize| -> Result<&[u8], DbError> {
+        if rest.len() == width {
+            Ok(rest)
+        } else {
+            Err(corrupt("bad partition value width"))
+        }
+    };
+    match tag {
+        0 if rest.is_empty() => Ok(Value::Null),
+        1 => match fixed(1)?[0] {
+            0 => Ok(Value::Bool(false)),
+            1 => Ok(Value::Bool(true)),
+            other => Err(corrupt(format!("invalid partition bool tag {other}"))),
+        },
+        2 => {
+            let bytes: [u8; 8] = fixed(8)?.try_into().expect("width checked");
+            Ok(Value::Int64(i64::from_be_bytes(bytes)))
+        }
+        3 => {
+            let bytes: [u8; 8] = fixed(8)?.try_into().expect("width checked");
+            Ok(Value::Float64(f64::from_bits(u64::from_be_bytes(bytes))))
+        }
+        4 => {
+            let text = std::str::from_utf8(rest)
+                .map_err(|_| corrupt("partition decimal is not UTF-8"))?;
+            Ok(Value::Decimal(trixdb_core::numeric::parse_exact_decimal(text)?))
+        }
+        5 => {
+            let text = std::str::from_utf8(rest)
+                .map_err(|_| corrupt("partition text is not UTF-8"))?;
+            Ok(Value::Varchar(text.to_string()))
+        }
+        6 => {
+            let bytes: [u8; 8] = fixed(8)?.try_into().expect("width checked");
+            Ok(Value::Timestamp(i64::from_be_bytes(bytes)))
+        }
+        7 => Ok(Value::Bytes(rest.to_vec())),
+        8 => {
+            if rest.len() != 10 {
+                return Err(corrupt("bad partition timestamptz width"));
+            }
+            Ok(Value::TimestampTz {
+                utc_micros: i64::from_be_bytes(rest[..8].try_into().expect("width checked")),
+                offset_minutes: i16::from_be_bytes(
+                    rest[8..10].try_into().expect("width checked"),
+                ),
+            })
+        }
+        9 => {
+            let bytes: [u8; 8] = fixed(8)?.try_into().expect("width checked");
+            Ok(Value::Time(i64::from_be_bytes(bytes)))
+        }
+        10 => {
+            let bytes: [u8; 4] = fixed(4)?.try_into().expect("width checked");
+            Ok(Value::IntervalYm(i32::from_be_bytes(bytes)))
+        }
+        11 => {
+            let bytes: [u8; 8] = fixed(8)?.try_into().expect("width checked");
+            Ok(Value::IntervalDs(i64::from_be_bytes(bytes)))
+        }
+        12 => {
+            let bytes: [u8; 16] = fixed(16)?.try_into().expect("width checked");
+            Ok(Value::Uuid(bytes))
+        }
+        other => Err(corrupt(format!("unknown partition value tag {other}"))),
+    }
+}
+
+fn encode_bound_value(value: &PartitionBoundValue) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    match value {
+        PartitionBoundValue::Value(value) => {
+            w.u8f(1, 1);
+            w.raw(2, &encode_partition_value(value));
+        }
+        PartitionBoundValue::MaxValue => w.u8f(1, 2),
     }
     w.out
 }
 
+fn decode_bound_value(data: &[u8]) -> Result<PartitionBoundValue, DbError> {
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[1, 2])?;
+    match r.u8f(1)? {
+        1 => Ok(PartitionBoundValue::Value(decode_partition_value(
+            r.required(2)?,
+        )?)),
+        2 => {
+            if r.fields.contains_key(&2) {
+                return Err(corrupt("MAXVALUE partition bound carries a value"));
+            }
+            Ok(PartitionBoundValue::MaxValue)
+        }
+        other => Err(corrupt(format!("unknown range bound value tag {other}"))),
+    }
+}
+
+fn encode_value_tuple(values: &[Value]) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = values.iter().map(encode_partition_value).collect();
+    encode_nested_list(&items)
+}
+
+fn decode_value_tuple(data: &[u8]) -> Result<Vec<Value>, DbError> {
+    decode_nested_list(data)?
+        .iter()
+        .map(|item| decode_partition_value(item))
+        .collect()
+}
+
+fn encode_partition_bounds(bounds: &PartitionBounds) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    match bounds {
+        PartitionBounds::Timestamp {
+            low_bound,
+            high_bound,
+        } => {
+            w.u8f(1, 1);
+            w.i64f(2, *low_bound);
+            w.i64f(3, *high_bound);
+        }
+        PartitionBounds::RangeUpper(values) => {
+            w.u8f(1, 2);
+            let items: Vec<Vec<u8>> = values.iter().map(encode_bound_value).collect();
+            w.raw(4, &encode_nested_list(&items));
+        }
+        PartitionBounds::List { values, default } => {
+            w.u8f(1, 3);
+            let items: Vec<Vec<u8>> = values
+                .iter()
+                .map(|tuple| encode_value_tuple(tuple))
+                .collect();
+            w.raw(5, &encode_nested_list(&items));
+            if *default {
+                w.boolf(6, true);
+            }
+        }
+        PartitionBounds::Hash { index } => {
+            w.u8f(1, 4);
+            w.u32f(7, *index);
+        }
+    }
+    w.out
+}
+
+fn decode_partition_bounds(data: &[u8]) -> Result<PartitionBounds, DbError> {
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
+    match r.u8f(1)? {
+        1 => {
+            for tag in [4, 5, 6, 7] {
+                if r.fields.contains_key(&tag) {
+                    return Err(corrupt("timestamp partition bound carries unrelated fields"));
+                }
+            }
+            let low_bound = r.i64f(2)?;
+            let high_bound = r.i64f(3)?;
+            if low_bound > high_bound {
+                return Err(corrupt(
+                    "timestamp partition has low bound above high bound",
+                ));
+            }
+            Ok(PartitionBounds::Timestamp {
+                low_bound,
+                high_bound,
+            })
+        }
+        2 => {
+            for tag in [2, 3, 5, 6, 7] {
+                if r.fields.contains_key(&tag) {
+                    return Err(corrupt("range partition bound carries unrelated fields"));
+                }
+            }
+            let values = decode_nested_list(r.required(4)?)?
+                .iter()
+                .map(|item| decode_bound_value(item))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(PartitionBounds::RangeUpper(values))
+        }
+        3 => {
+            for tag in [2, 3, 4, 7] {
+                if r.fields.contains_key(&tag) {
+                    return Err(corrupt("list partition bound carries unrelated fields"));
+                }
+            }
+            let values = match r.fields.get(&5) {
+                None => Vec::new(),
+                Some(payload) => decode_nested_list(payload)?
+                    .iter()
+                    .map(|tuple| decode_value_tuple(tuple))
+                    .collect::<Result<Vec<_>, _>>()?,
+            };
+            let default = r.opt_boolf(6)?.unwrap_or(false);
+            if default && !values.is_empty() {
+                return Err(corrupt(
+                    "default list partition carries explicit values",
+                ));
+            }
+            Ok(PartitionBounds::List { values, default })
+        }
+        4 => {
+            for tag in [2, 3, 4, 5, 6] {
+                if r.fields.contains_key(&tag) {
+                    return Err(corrupt("hash partition bound carries unrelated fields"));
+                }
+            }
+            Ok(PartitionBounds::Hash { index: r.u32f(7)? })
+        }
+        other => Err(corrupt(format!("unknown partition bounds tag {other}"))),
+    }
+}
+
+fn encode_key_component(component: &PartitionKeyComponent) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    w.u32f(1, component.column_idx as u32);
+    w.u8f(2, encode_key_function(component.function));
+    w.out
+}
+
+fn decode_key_component(data: &[u8]) -> Result<PartitionKeyComponent, DbError> {
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[1, 2])?;
+    Ok(PartitionKeyComponent {
+        column_idx: r.u32f(1)? as usize,
+        function: decode_key_function(r.u8f(2)?)?,
+    })
+}
+
+/// Encode the table-owned partitioning scheme.
+///
+/// The nested payload is explicitly format-tagged at field zero. Payloads
+/// without field zero are the legacy v1 interval encoding `(1=column,
+/// 2=unit, 3=count, 4=retention, 5=transition)` and continue to decode as
+/// `PartitionSpec::Interval`. New payloads never reuse that ambiguity: their
+/// variant and variant-specific fields are validated under format v2.
+fn encode_partition_spec(spec: &PartitionSpec) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    w.u8f(0, PARTITION_SPEC_FORMAT_V2);
+    match spec {
+        PartitionSpec::Interval {
+            column_idx,
+            interval_unit,
+            interval_count,
+            retention,
+            transition_bound,
+        } => {
+            w.u8f(1, SPEC_KIND_INTERVAL);
+            w.u32f(2, *column_idx as u32);
+            w.u8f(3, encode_unit(*interval_unit));
+            w.u32f(4, *interval_count);
+            if let Some((unit, count)) = retention {
+                let mut inner = Vec::with_capacity(5);
+                inner.push(encode_unit(*unit));
+                inner.extend_from_slice(&count.to_be_bytes());
+                w.raw(5, &inner);
+            }
+            if let Some(bound) = transition_bound {
+                w.i64f(6, *bound);
+            }
+        }
+        PartitionSpec::Fixed {
+            method,
+            key,
+            partition_count,
+        } => {
+            w.u8f(1, SPEC_KIND_FIXED);
+            w.u8f(7, encode_partition_method(*method));
+            w.u32f(8, *partition_count);
+            let items: Vec<Vec<u8>> = key.iter().map(encode_key_component).collect();
+            w.raw(9, &encode_nested_list(&items));
+        }
+    }
+    w.out
+}
+
+fn decode_retention(payload: &[u8]) -> Result<(IntervalUnit, u32), DbError> {
+    if payload.len() != 5 {
+        return Err(corrupt("bad retention payload width"));
+    }
+    let unit = decode_unit(payload[0])?;
+    let mut bytes = [0u8; 4];
+    bytes.copy_from_slice(&payload[1..5]);
+    Ok((unit, u32::from_be_bytes(bytes)))
+}
+
 fn decode_partition_spec(data: &[u8]) -> Result<PartitionSpec, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5])?;
-    let retention = match r.fields.get(&4) {
-        None => None,
-        Some(payload) => {
-            if payload.len() != 5 {
-                return Err(corrupt("bad retention payload width"));
+    if !r.fields.contains_key(&0) {
+        // Legacy v1 interval spec: fields 1..5 exactly as persisted by the
+        // original interval-only catalog. No fixed-shape field is accepted here.
+        r.reject_unknown(&[1, 2, 3, 4, 5])?;
+        let retention = r
+            .fields
+            .get(&4)
+            .map(|payload| decode_retention(payload))
+            .transpose()?;
+        return Ok(PartitionSpec::Interval {
+            column_idx: r.u32f(1)? as usize,
+            interval_unit: decode_unit(r.u8f(2)?)?,
+            interval_count: r.u32f(3)?,
+            retention,
+            transition_bound: r.opt_i64f(5)?,
+        });
+    }
+
+    r.reject_unknown(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])?;
+    if r.u8f(0)? != PARTITION_SPEC_FORMAT_V2 {
+        return Err(corrupt("unsupported partition spec format"));
+    }
+    match r.u8f(1)? {
+        SPEC_KIND_INTERVAL => {
+            for tag in [7, 8, 9] {
+                if r.fields.contains_key(&tag) {
+                    return Err(corrupt("interval partition spec carries fixed fields"));
+                }
             }
-            let unit = decode_unit(payload[0])?;
-            let mut bytes = [0u8; 4];
-            bytes.copy_from_slice(&payload[1..5]);
-            Some((unit, u32::from_be_bytes(bytes)))
+            let retention = r
+                .fields
+                .get(&5)
+                .map(|payload| decode_retention(payload))
+                .transpose()?;
+            Ok(PartitionSpec::Interval {
+                column_idx: r.u32f(2)? as usize,
+                interval_unit: decode_unit(r.u8f(3)?)?,
+                interval_count: r.u32f(4)?,
+                retention,
+                transition_bound: r.opt_i64f(6)?,
+            })
         }
-    };
-    Ok(PartitionSpec {
-        column_idx: r.u32f(1)? as usize,
-        interval_unit: decode_unit(r.u8f(2)?)?,
-        interval_count: r.u32f(3)?,
-        retention,
-        transition_bound: r.opt_i64f(5)?,
-    })
+        SPEC_KIND_FIXED => {
+            for tag in [2, 3, 4, 5, 6] {
+                if r.fields.contains_key(&tag) {
+                    return Err(corrupt("fixed partition spec carries interval fields"));
+                }
+            }
+            let method = decode_partition_method(r.u8f(7)?)?;
+            let partition_count = r.u32f(8)?;
+            if method.is_hash() != (partition_count != 0) {
+                return Err(corrupt(
+                    "partition count does not match the partition method",
+                ));
+            }
+            let key = decode_nested_list(r.required(9)?)?
+                .iter()
+                .map(|item| decode_key_component(item))
+                .collect::<Result<Vec<_>, _>>()?;
+            if key.is_empty() {
+                return Err(corrupt("fixed partition spec has no key components"));
+            }
+            Ok(PartitionSpec::Fixed {
+                method,
+                key,
+                partition_count,
+            })
+        }
+        other => Err(corrupt(format!("unknown partition spec kind {other}"))),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1856,14 +2305,16 @@ fn validate_table(table: &TableDef) -> Result<(), DbError> {
             return Err(corrupt(format!("malformed foreign key {}", key.name)));
         }
     }
-    if let Some(spec) = &table.partition
-        && spec.column_idx >= table.columns.len()
-    {
-        return Err(corrupt(format!(
-            "partition column slot {} outside column count {}",
-            spec.column_idx,
-            table.columns.len()
-        )));
+    if let Some(spec) = &table.partition {
+        for slot in spec.key_columns() {
+            if slot >= table.columns.len() {
+                return Err(corrupt(format!(
+                    "partition column slot {} outside column count {}",
+                    slot,
+                    table.columns.len()
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -2172,30 +2623,53 @@ pub fn decode_program_unit(
 
 pub fn encode_partition_meta(partition: &PartitionMeta) -> Vec<u8> {
     let mut w = TlvWriter::default();
+    w.u8f(0, PARTITION_META_FORMAT_V2);
     w.u64f(1, partition.id);
     w.strf(2, &partition.name);
-    w.i64f(3, partition.low_bound);
-    w.i64f(4, partition.high_bound);
+    w.u32f(3, partition.ordinal);
+    w.raw(4, &encode_partition_bounds(&partition.bounds));
     envelope(KIND_PARTITION_META, w.out)
 }
 
+/// Decode one physical partition record.
+///
+/// Records without the v2 format tag are legacy v1 interval records
+/// `(1=id, 2=name, 3=low, 4=high)`. They decode as timestamp bounds with
+/// ordinal zero; interval scans order those records by bounds, so no invented
+/// declaration order is needed. New records carry ordinal and a typed bounds
+/// object under an explicit format tag.
 pub fn decode_partition_meta(data: &[u8]) -> Result<PartitionMeta, DbError> {
     let body = open_envelope(data, KIND_PARTITION_META)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4])?;
-    let meta = PartitionMeta {
+    if !r.fields.contains_key(&0) {
+        r.reject_unknown(&[1, 2, 3, 4])?;
+        let low_bound = r.i64f(3)?;
+        let high_bound = r.i64f(4)?;
+        if low_bound > high_bound {
+            return Err(corrupt(format!(
+                "partition {} has low bound above high bound",
+                r.strf(2)?
+            )));
+        }
+        return Ok(PartitionMeta::timestamp(
+            r.u64f(1)? as PartitionId,
+            r.strf(2)?,
+            0,
+            low_bound,
+            high_bound,
+        ));
+    }
+
+    r.reject_unknown(&[0, 1, 2, 3, 4])?;
+    if r.u8f(0)? != PARTITION_META_FORMAT_V2 {
+        return Err(corrupt("unsupported partition metadata format"));
+    }
+    Ok(PartitionMeta {
         id: r.u64f(1)? as PartitionId,
         name: r.strf(2)?,
-        low_bound: r.i64f(3)?,
-        high_bound: r.i64f(4)?,
-    };
-    if meta.low_bound > meta.high_bound {
-        return Err(corrupt(format!(
-            "partition {} has low bound above high bound",
-            meta.name
-        )));
-    }
-    Ok(meta)
+        ordinal: r.u32f(3)?,
+        bounds: decode_partition_bounds(r.required(4)?)?,
+    })
 }
 
 fn encode_identity(identity: &IdentityDef) -> Vec<u8> {
@@ -2413,4 +2887,196 @@ mod tests {
         bad.extend_from_slice(&[99, 0, 0, 0, 1, 0]);
         assert!(decode_table_extras(&bad).is_err());
     }
+
+    #[test]
+    fn legacy_interval_partition_spec_decodes_as_interval() {
+        let mut w = TlvWriter::default();
+        w.u32f(1, 2);
+        w.u8f(2, encode_unit(IntervalUnit::Month));
+        w.u32f(3, 3);
+        let mut retention = Vec::new();
+        retention.push(encode_unit(IntervalUnit::Year));
+        retention.extend_from_slice(&2u32.to_be_bytes());
+        w.raw(4, &retention);
+        w.i64f(5, 1_700_000_000_000_000);
+
+        assert_eq!(
+            decode_partition_spec(&w.out).unwrap(),
+            PartitionSpec::Interval {
+                column_idx: 2,
+                interval_unit: IntervalUnit::Month,
+                interval_count: 3,
+                retention: Some((IntervalUnit::Year, 2)),
+                transition_bound: Some(1_700_000_000_000_000),
+            }
+        );
+
+        let mut unknown = TlvWriter::default();
+        unknown.u32f(1, 2);
+        unknown.u8f(2, encode_unit(IntervalUnit::Month));
+        unknown.u32f(3, 3);
+        unknown.u32f(6, 4);
+        assert!(decode_partition_spec(&unknown.out).is_err());
+    }
+
+    #[test]
+    fn partition_spec_v2_roundtrips_interval_and_fixed_variants() {
+        let specs = vec![
+            PartitionSpec::Interval {
+                column_idx: 1,
+                interval_unit: IntervalUnit::Day,
+                interval_count: 7,
+                retention: Some((IntervalUnit::Month, 4)),
+                transition_bound: Some(42),
+            },
+            PartitionSpec::Fixed {
+                method: PartitionMethod::RangeColumns,
+                key: vec![
+                    PartitionKeyComponent {
+                        column_idx: 0,
+                        function: PartitionKeyFunction::None,
+                    },
+                    PartitionKeyComponent {
+                        column_idx: 2,
+                        function: PartitionKeyFunction::Year,
+                    },
+                ],
+                partition_count: 0,
+            },
+            PartitionSpec::Fixed {
+                method: PartitionMethod::LinearKey,
+                key: vec![PartitionKeyComponent {
+                    column_idx: 3,
+                    function: PartitionKeyFunction::ToDays,
+                }],
+                partition_count: 11,
+            },
+        ];
+        for spec in specs {
+            assert_eq!(decode_partition_spec(&encode_partition_spec(&spec)).unwrap(), spec);
+        }
+
+        let mut wrong_count = PartitionSpec::Fixed {
+            method: PartitionMethod::List,
+            key: vec![PartitionKeyComponent {
+                column_idx: 0,
+                function: PartitionKeyFunction::None,
+            }],
+            partition_count: 2,
+        };
+        assert!(decode_partition_spec(&encode_partition_spec(&wrong_count)).is_err());
+        wrong_count = PartitionSpec::Fixed {
+            method: PartitionMethod::Hash,
+            key: vec![PartitionKeyComponent {
+                column_idx: 0,
+                function: PartitionKeyFunction::None,
+            }],
+            partition_count: 0,
+        };
+        assert!(decode_partition_spec(&encode_partition_spec(&wrong_count)).is_err());
+    }
+
+    #[test]
+    fn legacy_partition_meta_decodes_as_timestamp_bounds() {
+        let mut w = TlvWriter::default();
+        w.u64f(1, 44);
+        w.strf(2, "P_OLD");
+        w.i64f(3, -10);
+        w.i64f(4, 99);
+        let bytes = envelope(KIND_PARTITION_META, w.out);
+
+        assert_eq!(
+            decode_partition_meta(&bytes).unwrap(),
+            PartitionMeta::timestamp(44, "P_OLD", 0, -10, 99)
+        );
+
+        let mut invalid = TlvWriter::default();
+        invalid.u64f(1, 44);
+        invalid.strf(2, "P_OLD");
+        invalid.i64f(3, 100);
+        invalid.i64f(4, 99);
+        assert!(decode_partition_meta(&envelope(KIND_PARTITION_META, invalid.out)).is_err());
+    }
+
+    #[test]
+    fn partition_meta_v2_roundtrips_typed_bounds() {
+        let decimal = Value::Decimal(trixdb_core::Number::new(12_345, 2));
+        let values = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Int64(-3),
+            Value::Float64(2.5),
+            decimal,
+            Value::Varchar("text".into()),
+            Value::Timestamp(123),
+            Value::Bytes(vec![0, 1, 255]),
+            Value::TimestampTz {
+                utc_micros: 456,
+                offset_minutes: -300,
+            },
+            Value::Time(789),
+            Value::IntervalYm(14),
+            Value::IntervalDs(-15),
+            Value::Uuid([7; 16]),
+        ];
+        let metas = vec![
+            PartitionMeta::timestamp(1, "pt", 0, -5, 5),
+            PartitionMeta {
+                id: 2,
+                name: "pr".into(),
+                ordinal: 3,
+                bounds: PartitionBounds::RangeUpper(vec![
+                    PartitionBoundValue::Value(values[2].clone()),
+                    PartitionBoundValue::MaxValue,
+                ]),
+            },
+            PartitionMeta {
+                id: 3,
+                name: "pl".into(),
+                ordinal: 4,
+                bounds: PartitionBounds::List {
+                    values: vec![values.clone(), vec![Value::Int64(9)]],
+                    default: false,
+                },
+            },
+            PartitionMeta {
+                id: 4,
+                name: "pd".into(),
+                ordinal: 5,
+                bounds: PartitionBounds::List {
+                    values: Vec::new(),
+                    default: true,
+                },
+            },
+            PartitionMeta {
+                id: 5,
+                name: "ph".into(),
+                ordinal: 6,
+                bounds: PartitionBounds::Hash { index: 17 },
+            },
+        ];
+        for meta in metas {
+            assert_eq!(
+                decode_partition_meta(&encode_partition_meta(&meta)).unwrap(),
+                meta
+            );
+        }
+
+        let mut mixed = PartitionMeta {
+            id: 6,
+            name: "bad".into(),
+            ordinal: 0,
+            bounds: PartitionBounds::List {
+                values: vec![vec![Value::Int64(1)]],
+                default: true,
+            },
+        };
+        assert!(decode_partition_meta(&encode_partition_meta(&mixed)).is_err());
+        mixed.bounds = PartitionBounds::Timestamp {
+            low_bound: 2,
+            high_bound: 1,
+        };
+        assert!(decode_partition_meta(&encode_partition_meta(&mixed)).is_err());
+    }
+
 }
