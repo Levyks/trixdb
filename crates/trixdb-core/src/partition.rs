@@ -164,10 +164,10 @@ pub enum PartitionSpec {
         /// point instead of the epoch/calendar grid.
         transition_bound: Option<i64>,
     },
-    /// Explicit fixed scheme. `key` holds one component for expression
+    /// Explicit fixed scheme. `key` holds one component for MySQL expression
     /// schemes (`RANGE`, `LIST`, `HASH`) and one or more resolved columns for
-    /// tuple or internal-hash schemes (`RANGE COLUMNS`, `LIST COLUMNS`,
-    /// `KEY`).
+    /// tuple schemes (`RANGE COLUMNS`, `LIST COLUMNS`, Oracle's column-tuple
+    /// use of plain `RANGE`/`LIST`/`HASH`, and `KEY`).
     Fixed {
         method: PartitionMethod,
         key: Vec<PartitionKeyComponent>,
@@ -891,6 +891,38 @@ mod tests {
         );
         assert_eq!(
             spec.route_fixed_partition(&[Value::Int64(1), Value::Int64(2)], &partitions)
+                .unwrap()
+                .unwrap()
+                .id,
+            2
+        );
+    }
+
+    #[test]
+    fn list_null_key_misses_non_null_entries_and_reaches_null_partition() {
+        let spec = fixed(PartitionMethod::List, vec![0], 0);
+        let partitions = vec![
+            PartitionMeta {
+                id: 1,
+                name: "explicit".into(),
+                ordinal: 0,
+                bounds: PartitionBounds::List {
+                    values: vec![vec![Value::Varchar("NY".into())]],
+                    default: false,
+                },
+            },
+            PartitionMeta {
+                id: 2,
+                name: "nulls".into(),
+                ordinal: 1,
+                bounds: PartitionBounds::List {
+                    values: vec![vec![Value::Null]],
+                    default: false,
+                },
+            },
+        ];
+        assert_eq!(
+            spec.route_fixed_partition(&[Value::Null], &partitions)
                 .unwrap()
                 .unwrap()
                 .id,

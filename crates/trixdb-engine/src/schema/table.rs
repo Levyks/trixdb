@@ -940,7 +940,18 @@ fn resolve_partition_key(
     }
     let key = if key.is_empty() { &primary_inputs } else { key };
 
-    let expression_method = !method.is_columns() && !method.is_key();
+    // MySQL's plain RANGE/LIST/HASH methods evaluate one expression, while
+    // its COLUMNS and KEY families are explicit column tuples. Oracle uses
+    // the same RANGE/LIST/HASH method names for ordered column tuples
+    // instead; the creation dialect therefore owns this validation
+    // distinction. The stored key and physical comparison shape are identical
+    // either way.
+    let oracle_column_tuple = matches!(dialect, Dialect::Oracle)
+        && matches!(
+            method,
+            PartitionMethod::Range | PartitionMethod::List | PartitionMethod::Hash
+        );
+    let expression_method = !method.is_columns() && !method.is_key() && !oracle_column_tuple;
     if expression_method && key.len() != 1 {
         return Err(DbError::Partition(format!(
             "{} partitioning supports exactly one key expression",
@@ -972,7 +983,7 @@ fn resolve_partition_key(
         let column = &columns[slot];
         let function = input.function.unwrap_or(PartitionKeyFunction::None);
         if function.is_temporal() {
-            if !expression_method {
+            if dialect == Dialect::Oracle || !expression_method {
                 return Err(DbError::Unsupported(format!(
                     "partition key functions are not supported for {}",
                     method.name()
@@ -1025,6 +1036,18 @@ fn coerce_partition_literal(
     coerce_column(value, &target, mysql)
 }
 
+/// Oracle stops evaluating a multicolumn RANGE bound at its first MAXVALUE:
+/// `(MAXVALUE, 0)` and `(MAXVALUE, MAXVALUE)` are the same effective upper
+/// bound. Truncate validation input the same way so a later finite or
+/// MAXVALUE suffix cannot make an already unbounded tuple appear higher.
+fn oracle_effective_range_bound(bound: &[PartitionBoundValue]) -> &[PartitionBoundValue] {
+    let end = bound
+        .iter()
+        .position(|value| matches!(value, PartitionBoundValue::MaxValue))
+        .map_or(bound.len(), |index| index + 1);
+    &bound[..end]
+}
+
 fn compare_range_bound_tuples(
     left: &[PartitionBoundValue],
     right: &[PartitionBoundValue],
@@ -1057,6 +1080,7 @@ fn plan_range_partitions(
     partitions: &[trixdb_compiler_port::schema::RangePartition],
     key: &[ResolvedPartitionKeyPart],
     mysql: Option<&trixdb_ir::mysql::Env>,
+    dialect: Dialect,
 ) -> Result<Vec<PartitionPlan>, DbError> {
     if partitions.is_empty() {
         return Err(DbError::Syntax("partition list cannot be empty".into()));
@@ -1079,7 +1103,15 @@ fn plan_range_partitions(
                 key.len()
             )));
         }
-        if ordinal + 1 != partitions.len()
+        // Oracle multi-component bounds are lexicographic:
+        // `(1, MAXVALUE) < (2, 0)`, so a MAXVALUE in a later component is
+        // valid before another partition. Other fixed-range forms keep the
+        // stricter terminal-marker rule. Once Oracle sees MAXVALUE, however,
+        // the rest of that bound is irrelevant; the comparison below uses the
+        // same effective prefix, making a first-component MAXVALUE terminal.
+        let maxvalue_requires_final = key.len() == 1 || dialect != Dialect::Oracle;
+        if maxvalue_requires_final
+            && ordinal + 1 != partitions.len()
             && partition
                 .upper
                 .iter()
@@ -1110,9 +1142,21 @@ fn plan_range_partitions(
             };
             upper.push(bound);
         }
-        if let Some(previous) = &previous
-            && compare_range_bound_tuples(&upper, previous)? != std::cmp::Ordering::Greater
-        {
+        if let Some(previous) = &previous {
+            let ordering = if dialect == Dialect::Oracle {
+                compare_range_bound_tuples(
+                    oracle_effective_range_bound(&upper),
+                    oracle_effective_range_bound(previous),
+                )?
+            } else {
+                compare_range_bound_tuples(&upper, previous)?
+            };
+            if ordering != std::cmp::Ordering::Greater {
+                return Err(DbError::Partition(
+                    "partition bound must be higher than that of the last partition".into(),
+                ));
+            }
+        }
             return Err(DbError::Partition(
                 "partition bound must be higher than that of the last partition".into(),
             ));
@@ -1304,12 +1348,13 @@ fn plan_fixed_definitions(
     key: &[ResolvedPartitionKeyPart],
     partitions: &FixedPartitionDefinitions,
     mysql: Option<&trixdb_ir::mysql::Env>,
+    dialect: Dialect,
 ) -> Result<(u32, Vec<PartitionPlan>), DbError> {
     match (method, partitions) {
         (
             PartitionMethod::Range | PartitionMethod::RangeColumns,
             FixedPartitionDefinitions::Range(partitions),
-        ) => Ok((0, plan_range_partitions(partitions, key, mysql)?)),
+        ) => Ok((0, plan_range_partitions(partitions, key, mysql, dialect)?)),
         (
             PartitionMethod::List | PartitionMethod::ListColumns,
             FixedPartitionDefinitions::List(partitions),
@@ -1414,7 +1459,7 @@ fn plan_partitions(
             let key_parts =
                 resolve_partition_key(columns, *method, key, primary_key, dialect)?;
             let (partition_count, plans) =
-                plan_fixed_definitions(*method, &key_parts, partitions, mysql)?;
+                plan_fixed_definitions(*method, &key_parts, partitions, mysql, dialect)?;
             Ok((
                 PartitionSpec::Fixed {
                     method: *method,
