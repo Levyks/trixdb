@@ -18,6 +18,8 @@ Next, in priority order, before the rest of Campaign 2:
 6. MySQL `SERIALIZABLE`: accept it with REPEATABLE READ and documented weaker locking, or implement shared read locks.
 7. Niche: Oracle `INITIALLY DEFERRED`, `BULK COLLECT`/`FORALL`, `GET_DDL`, `XMLTABLE`, exact Oracle HASH placement, the ojdbc `LONG` partition boundary. Oracle 11g partitioning needs a full-edition reference.
 
+Campaign 3 has a first measured baseline, before any change: [review/evidence/campaign3/baseline-2026-12-18](review/evidence/campaign3/baseline-2026-12-18/README.md) profiles 26 query shapes in both dialects (latency, allocations, CPU and allocation sites) and lists the leads, led by MySQL prepared statements being planned on every execution, `IN` lists and key-filtered joins that scan, and Oracle `MERGE` scanning its target.
+
 Earlier unfinished work and stashes are kept on `archive/*` branches.
 
 TrixDB has never been deployed. Change formats in place; nothing has to migrate.
