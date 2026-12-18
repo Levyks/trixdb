@@ -11,14 +11,15 @@ use trixdb_core::sqltext::{
 };
 
 use crate::json_clause;
-use crate::partition::{PartitionClause, extract_partition_clause, skip_ws, word_at};
+use crate::partition::{extract_partition_clause, skip_ws, word_at};
+use trixdb_compiler_port::schema::Partitioning;
 
 /// What the Oracle grammar read from one statement. `L` is whatever the
 /// caller's tokenizer produced alongside the parse (the bind layout).
 pub struct OracleParse<L> {
     pub statements: Vec<Statement>,
     pub layout: L,
-    pub partition_clause: Option<PartitionClause>,
+    pub partition_clause: Option<Partitioning>,
     pub for_update_wait: Option<u64>,
 }
 

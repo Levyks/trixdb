@@ -21,7 +21,7 @@ use trixdb_catalog::{
 use trixdb_compiler_port::schema::{
     AlterOperation, AlterTable, ColumnChange, ColumnEdit, ColumnPosition, ColumnRedefinition,
     CreateIndex, CreateProgramUnit, CreateTable, CreateView, DropKind, DropObjects, IdentityColumn,
-    IndexKey, InitialPartition, NewIndex, NewObject, ObjectTarget, Partitioning, SequenceChange,
+    IndexKey, NewIndex, NewObject, ObjectTarget, Partitioning, SequenceChange,
     TableColumn, TableConstraint, TableOptions, TableSource,
 };
 use trixdb_compiler_port::{
@@ -33,7 +33,6 @@ use trixdb_dialect_oracle::ddl::{
     AlterSequenceOption, OracleAlterTable, OracleAlterTableOp, OracleConstraintKind,
     OracleCreateHints, OracleDdlCommand,
 };
-use trixdb_dialect_oracle::partition::PartitionClause;
 use trixdb_dialect_oracle::raise;
 use trixdb_frontend_support::ddl::{
     ColumnChange as ChangeSpec, ColumnEdit as EditSpec, ColumnSpec, ConstraintSpec, INVISIBLE_INDEX,
@@ -572,7 +571,7 @@ impl Lowering<'_> {
     fn create_table(
         &self,
         create: &AstCreateTable,
-        partitioning: Option<&PartitionClause>,
+        partitioning: Option<&Partitioning>,
         hints: &OracleCreateHints,
     ) -> Result<CreateTable, DbError> {
         if create.or_replace
@@ -622,20 +621,7 @@ impl Lowering<'_> {
                 .into_iter()
                 .map(|spec| self.constraint(spec))
                 .collect::<Result<_, _>>()?,
-            partitioning: partitioning.map(|clause| Partitioning::Interval {
-                column: clause.column.clone(),
-                interval_unit: clause.interval_unit,
-                interval_count: clause.interval_count,
-                retention: clause.retention,
-                initial: clause
-                    .initial_partitions
-                    .iter()
-                    .map(|partition| InitialPartition {
-                        name: partition.name.clone(),
-                        high_bound: partition.high_bound,
-                    })
-                    .collect(),
-            }),
+            partitioning: partitioning.cloned(),
             source: self.table_source(create)?,
             options: self.frontend.table_options(&create.table_options)?,
         })

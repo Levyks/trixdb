@@ -1,6 +1,7 @@
 //! Oracle interval-partition `CREATE TABLE` suffix, which sqlparser cannot
 //! read.
 
+use trixdb_compiler_port::schema::{InitialPartition, Partitioning};
 use trixdb_core::datetime::parse_timestamp;
 use trixdb_core::{DbError, IntervalUnit};
 
@@ -8,7 +9,7 @@ use crate::grammar::is_ident_byte;
 
 /// One explicit range partition listed after `INTERVAL`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InitialPartitionClause {
+struct InitialPartitionClause {
     pub name: String,
     /// Exclusive upper transition bound in UTC microseconds. The first
     /// explicit range partition covers `( -inf, high_bound )` and each later
@@ -17,7 +18,7 @@ pub struct InitialPartitionClause {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PartitionClause {
+struct PartitionClause {
     pub column: String,
     pub interval_unit: IntervalUnit,
     pub interval_count: u32,
@@ -28,7 +29,7 @@ pub struct PartitionClause {
 /// Remove and parse an Oracle `PARTITION BY RANGE ... INTERVAL ... RETENTION`
 /// suffix. sqlparser does not understand this Oracle DDL form, so the base
 /// `CREATE TABLE` is parsed by sqlparser and this small clause is parsed here.
-pub fn extract_partition_clause(sql: &str) -> Result<(String, Option<PartitionClause>), DbError> {
+pub fn extract_partition_clause(sql: &str) -> Result<(String, Option<Partitioning>), DbError> {
     let upper = sql.to_uppercase();
     if !upper.trim_start().starts_with("CREATE") || !upper.contains("TABLE") {
         return Ok((sql.to_string(), None));
@@ -39,7 +40,21 @@ pub fn extract_partition_clause(sql: &str) -> Result<(String, Option<PartitionCl
     let base = sql[..partition_pos].trim().to_string();
     let suffix = sql[partition_pos..].trim();
     let clause = parse_partition_suffix(suffix)?;
-    Ok((base, Some(clause)))
+    let partitioning = Partitioning::Interval {
+        column: clause.column,
+        interval_unit: clause.interval_unit,
+        interval_count: clause.interval_count,
+        retention: clause.retention,
+        initial: clause
+            .initial_partitions
+            .into_iter()
+            .map(|partition| InitialPartition {
+                name: partition.name,
+                high_bound: partition.high_bound,
+            })
+            .collect(),
+    };
+    Ok((base, Some(partitioning)))
 }
 
 fn find_top_level_partition_by(sql: &str) -> Option<usize> {
@@ -426,10 +441,15 @@ mod tests {
     fn extracts_oracle_partition_clause_with_initial_partition() {
         let sql = "CREATE TABLE events (id NUMBER PRIMARY KEY, ts TIMESTAMP)              PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))              (PARTITION p0 VALUES LESS THAN (TIMESTAMP '2020-02-01 00:00:00'))              RETENTION (NUMTOYMINTERVAL(6, 'MONTH'))";
         let (_, clause) = extract_partition_clause(sql).unwrap();
-        let clause = clause.unwrap();
-        assert_eq!(clause.initial_partitions.len(), 1);
-        assert_eq!(clause.initial_partitions[0].name, "P0");
-        assert_eq!(clause.retention, Some((IntervalUnit::Month, 6)));
+        let Partitioning::Interval {
+            initial, retention, ..
+        } = clause.unwrap()
+        else {
+            panic!("expected interval partitioning");
+        };
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].name, "P0");
+        assert_eq!(retention, Some((IntervalUnit::Month, 6)));
     }
 
     #[test]
@@ -437,9 +457,17 @@ mod tests {
         let sql = "CREATE TABLE events (id NUMBER PRIMARY KEY, ts TIMESTAMP) PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) RETENTION (NUMTOYMINTERVAL(6, 'MONTH'))";
         let (base, clause) = extract_partition_clause(sql).unwrap();
         assert!(!base.contains("PARTITION"));
-        let clause = clause.unwrap();
-        assert_eq!(clause.column, "TS");
-        assert_eq!(clause.interval_unit, IntervalUnit::Month);
-        assert_eq!(clause.retention, Some((IntervalUnit::Month, 6)));
+        let Partitioning::Interval {
+            column,
+            interval_unit,
+            retention,
+            ..
+        } = clause.unwrap()
+        else {
+            panic!("expected interval partitioning");
+        };
+        assert_eq!(column, "TS");
+        assert_eq!(interval_unit, IntervalUnit::Month);
+        assert_eq!(retention, Some((IntervalUnit::Month, 6)));
     }
 }

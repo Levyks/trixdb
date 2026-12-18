@@ -14,7 +14,7 @@ use trixdb_frontend_support::shape;
 use crate::account::AccountStatement;
 use crate::ddl::{OracleCreateHints, OracleDdlCommand};
 use crate::grammar;
-use crate::partition::PartitionClause;
+use trixdb_compiler_port::schema::Partitioning;
 
 /// What `sqlparser` cannot represent; the statement tree is then a placeholder
 /// that nothing executes.
@@ -30,7 +30,7 @@ pub enum StatementExtension {
 pub struct OracleStatement {
     pub statement: Statement,
     pub bind_layout: BindLayout,
-    pub partition_clause: Option<PartitionClause>,
+    pub partition_clause: Option<Partitioning>,
     /// Seconds of `FOR UPDATE ... WAIT <n>`.
     pub for_update_wait: Option<u64>,
     pub extension: Option<Box<StatementExtension>>,

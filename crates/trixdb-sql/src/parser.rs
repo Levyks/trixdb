@@ -9,7 +9,7 @@ use trixdb_core::DbError;
 use trixdb_catalog::{CatalogState, DefinitionKey, ViewDef};
 use trixdb_core::sqltext::skip_leading_comments;
 use trixdb_core::{Dialect, Language};
-use trixdb_dialect_oracle::partition::PartitionClause;
+use trixdb_compiler_port::schema::Partitioning;
 pub(crate) use trixdb_dialect_oracle::statement::StatementExtension;
 use trixdb_frontend_support::bind::BindLayout;
 use trixdb_frontend_support::classify::{Classification, Effects};
@@ -30,7 +30,7 @@ use trixdb_ir::expr::{AggregateSpec, BoundExpr, BuiltinDef};
 #[derive(Debug, Clone)]
 pub struct ParsedStatement {
     pub statement: Statement,
-    pub partition_clause: Option<PartitionClause>,
+    pub partition_clause: Option<Partitioning>,
     /// Immutable original source text as sent (after leading comments), never
     /// rewritten or reconstructed from a formatted AST (G14.C).
     pub original_sql: Arc<str>,
