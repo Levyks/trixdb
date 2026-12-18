@@ -3828,13 +3828,11 @@ fn bind_table_with_joins<'t>(
                 .scope
                 .columns
                 .iter()
-                .filter(|column| !column.hidden)
+                .filter(|column| !column.hidden && !column.invisible)
                 .filter(|column| {
-                    right
-                        .scope
-                        .columns
-                        .iter()
-                        .any(|right| !right.hidden && right.name == column.name)
+                    right.scope.columns.iter().any(|right| {
+                        !right.hidden && !right.invisible && right.name == column.name
+                    })
                 })
                 .map(|column| column.name.clone())
                 .collect(),
@@ -4678,7 +4676,7 @@ fn expand_projection(
         match item {
             SelectItem::Wildcard(_) => {
                 for (index, column) in scope.columns.iter().enumerate() {
-                    if column.hidden {
+                    if column.hidden || column.invisible {
                         continue;
                     }
                     out.push((
@@ -4704,7 +4702,10 @@ fn expand_projection(
                 };
                 let mut matched = false;
                 for (index, column) in scope.columns.iter().enumerate() {
-                    if column.hidden || column.qualifier.as_deref() != Some(qualifier.as_str()) {
+                    if column.hidden
+                        || column.invisible
+                        || column.qualifier.as_deref() != Some(qualifier.as_str())
+                    {
                         continue;
                     }
                     matched = true;

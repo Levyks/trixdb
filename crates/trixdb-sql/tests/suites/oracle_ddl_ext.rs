@@ -424,3 +424,108 @@ fn alter_sequence_comments_and_synonyms() {
         }
     ));
 }
+
+#[test]
+fn invisible_columns_hide_from_wildcard_columnless_insert_and_natural_join() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE invtest (a NUMBER, b NUMBER INVISIBLE, c NUMBER)",
+    );
+    run(&mut session, "INSERT INTO invtest VALUES (1, 3)");
+    assert!(
+        session
+            .execute("INSERT INTO invtest VALUES (4, 5, 6)", &[])
+            .is_err()
+    );
+    run(
+        &mut session,
+        "INSERT INTO invtest (a, b, c) VALUES (7, 8, 9)",
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT * FROM invtest ORDER BY a"),
+        vec![
+            vec![Value::Int64(1), Value::Int64(3)],
+            vec![Value::Int64(7), Value::Int64(9)],
+        ]
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT a, b, c FROM invtest ORDER BY a"),
+        vec![
+            vec![Value::Int64(1), Value::Null, Value::Int64(3)],
+            vec![Value::Int64(7), Value::Int64(8), Value::Int64(9)],
+        ]
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT invtest.* FROM invtest ORDER BY a"),
+        vec![
+            vec![Value::Int64(1), Value::Int64(3)],
+            vec![Value::Int64(7), Value::Int64(9)],
+        ]
+    );
+
+    run(
+        &mut session,
+        "CREATE TABLE invtest2 (a NUMBER, b NUMBER, d NUMBER)",
+    );
+    run(&mut session, "INSERT INTO invtest2 VALUES (1, 2, 4)");
+    // Oracle does not use invisible columns as implicit NATURAL join keys;
+    // the visible B of the right table still appears in the star expansion.
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT * FROM invtest NATURAL JOIN invtest2 WHERE a = 1",
+        ),
+        vec![vec![
+            Value::Int64(1),
+            Value::Int64(3),
+            Value::Int64(2),
+            Value::Int64(4),
+        ]]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT * FROM invtest JOIN invtest2 USING (a, b) WHERE a = 1",
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT column_name, column_id FROM user_tab_columns \
+             WHERE table_name = 'INVTEST' ORDER BY column_name",
+        ),
+        vec![
+            vec![Value::Varchar("A".into()), Value::Int64(1)],
+            vec![Value::Varchar("B".into()), Value::Null],
+            vec![Value::Varchar("C".into()), Value::Int64(2)],
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT column_name, column_id, hidden_column FROM user_tab_cols \
+             WHERE table_name = 'INVTEST' ORDER BY column_name",
+        ),
+        vec![
+            vec![
+                Value::Varchar("A".into()),
+                Value::Int64(1),
+                Value::Varchar("NO".into()),
+            ],
+            vec![
+                Value::Varchar("B".into()),
+                Value::Null,
+                Value::Varchar("YES".into()),
+            ],
+            vec![
+                Value::Varchar("C".into()),
+                Value::Int64(2),
+                Value::Varchar("NO".into()),
+            ],
+        ]
+    );
+}
