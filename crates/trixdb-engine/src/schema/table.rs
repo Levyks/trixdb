@@ -894,7 +894,7 @@ fn load_rows(
         None
     };
     // The columns the query does not supply hold their default.
-    let clock = trixdb_core::datetime::now_micros();
+    let clock = env.clock();
     let defaults = table.columns[..leading]
         .iter()
         .map(|column| match &column.default_sql {

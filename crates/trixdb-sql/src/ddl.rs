@@ -11,7 +11,7 @@ use sqlparser::ast::{
     CreateIndex as AstCreateIndex, CreateTable as AstCreateTable, CreateTableLikeDefaults,
     CreateTableLikeKind, CreateTableOptions, CreateView as AstCreateView,
     CreateViewAlgorithm as AstViewAlgorithm, CreateViewSecurity as AstViewSecurity, DropBehavior,
-    Expr, ForeignKeyConstraint, GranteeName, Ident, ObjectName, ObjectType, OnCommit,
+    Expr, ForeignKeyConstraint, GranteeName, Ident, IndexOption, ObjectName, ObjectType, OnCommit,
     ReferentialAction, RenameTableNameKind, SequenceOptions, Statement, visit_expressions,
 };
 use trixdb_catalog::{
@@ -36,8 +36,8 @@ use trixdb_dialect_oracle::ddl::{
 use trixdb_dialect_oracle::partition::PartitionClause;
 use trixdb_dialect_oracle::raise;
 use trixdb_frontend_support::ddl::{
-    ColumnChange as ChangeSpec, ColumnEdit as EditSpec, ColumnSpec, ConstraintSpec, IdentityKind,
-    IndexSpec, KeySpec, index_attributes,
+    ColumnChange as ChangeSpec, ColumnEdit as EditSpec, ColumnSpec, ConstraintSpec, INVISIBLE_INDEX,
+    IdentityKind, IndexSpec, KeySpec, index_attributes,
 };
 use trixdb_frontend_support::expr_bind::Binder;
 use trixdb_ir::Scope;
@@ -894,7 +894,10 @@ impl Lowering<'_> {
             || !create.include.is_empty()
             || !create.with.is_empty()
             || create.predicate.is_some()
-            || !create.index_options.is_empty()
+            || create
+                .index_options
+                .iter()
+                .any(|option| !matches!(option, IndexOption::Comment(text) if text == INVISIBLE_INDEX))
             || !create.alter_options.is_empty()
         {
             return Err(DbError::Unsupported(

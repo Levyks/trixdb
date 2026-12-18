@@ -128,6 +128,8 @@ mod mysql_audit;
 mod mysql_core;
 #[path = "suites/mysql_ddl.rs"]
 mod mysql_ddl;
+#[path = "suites/mysql_ddl_gaps.rs"]
+mod mysql_ddl_gaps;
 #[path = "suites/mysql_events.rs"]
 mod mysql_events;
 #[path = "suites/mysql_multitable_write.rs"]

@@ -207,6 +207,7 @@ fn classify(error: &DbError) -> (u32, String) {
             | Rule::DuplicateTableAlias(_) => 900,
             Rule::ViewCheckOptionFailed(_) => 1402,
             Rule::AggregateInOrderBy(_) => 934,
+            Rule::RenameTargetExists(_) => 955,
             Rule::ViewNotInsertable(_) | Rule::ViewNotUpdatable { .. } => 1732,
         }),
         DbError::SavepointMissing(_) => plain(1086),
@@ -286,9 +287,7 @@ fn classify(error: &DbError) -> (u32, String) {
         DbError::Mysql { .. } | DbError::Raised(_) => {
             (600, format!("error raised by the MySQL dialect: {error}"))
         }
-        DbError::DatabaseExists(_) | DbError::DatabaseMissing(_) | DbError::DatabaseNotEmpty(_) => {
-            plain(600)
-        }
+        DbError::DatabaseExists(_) | DbError::DatabaseMissing(_) => plain(600),
         DbError::UnknownSystemVariable(name) => (
             600,
             format!(

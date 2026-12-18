@@ -216,7 +216,7 @@ pub fn execute_rename_tables(
     catalog: &CatalogState,
     renames: &[trixdb_compiler_port::RenameTable],
 ) -> Result<(), DbError> {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use trixdb_catalog::{
         TableDef, delete_column_comment, delete_table_comment, persist_column_comment,
         persist_table, persist_table_comment,
@@ -227,86 +227,109 @@ pub fn execute_rename_tables(
         ));
     }
     struct Pending {
-        old_schema: String,
-        old_name: String,
-        new_schema: String,
-        new_name: String,
+        initial_schema: String,
+        initial_name: String,
+        current_schema: String,
+        current_name: String,
         spelling: String,
         table: TableDef,
         table_comment: Option<String>,
         column_comments: Vec<(String, String)>,
+        dirty: bool,
     }
-    let mut leaving: HashSet<(String, String)> = HashSet::new();
+    // MySQL applies the list in order to the namespace as it evolves: a target
+    // must be free at that point, and an earlier target can be the source of a
+    // later entry (the temporary-name swap). A source moved away in this
+    // statement is gone even when its original key is free again.
+    let mut placed: HashMap<(String, String), usize> = HashMap::new();
+    let mut vacated: HashSet<(String, String)> = HashSet::new();
     let mut pending: Vec<Pending> = Vec::with_capacity(renames.len());
     for entry in renames {
-        let (old_schema, old_name) =
-            catalog.resolve_object_name(&entry.old_schema, &entry.old_name);
-        if !leaving.insert((old_schema.clone(), old_name.clone())) {
-            return Err(DbError::TableAlreadyExists(format!(
-                "duplicate RENAME source {old_schema}.{old_name}"
-            )));
+        let (mut old_schema, mut old_name) = (entry.old_schema.clone(), entry.old_name.clone());
+        let old_key = (old_schema.clone(), old_name.clone());
+        if !placed.contains_key(&old_key) && !vacated.contains(&old_key) {
+            (old_schema, old_name) = catalog.resolve_object_name(&old_schema, &old_name);
         }
-        let source = catalog
-            .table(&old_schema, &old_name)
-            .ok_or_else(|| DbError::TableNotFound(format!("{old_schema}.{old_name}")))?;
+        let source_key = (old_schema.clone(), old_name.clone());
+        let index = if let Some(&index) = placed.get(&source_key) {
+            index
+        } else {
+            if vacated.contains(&source_key) {
+                return Err(DbError::TableNotFound(format!("{old_schema}.{old_name}")));
+            }
+            let source = catalog
+                .table(&old_schema, &old_name)
+                .ok_or_else(|| DbError::TableNotFound(format!("{old_schema}.{old_name}")))?;
+            let table_comment = catalog
+                .table_comment(&old_schema, &old_name)
+                .map(str::to_string);
+            let column_comments = source
+                .columns
+                .iter()
+                .filter(|column| !column.hidden)
+                .filter_map(|column| {
+                    catalog
+                        .column_comment(&old_schema, &old_name, &column.name)
+                        .map(|text| (column.name.clone(), text.to_string()))
+                })
+                .collect();
+            let index = pending.len();
+            pending.push(Pending {
+                initial_schema: old_schema.clone(),
+                initial_name: old_name.clone(),
+                current_schema: old_schema,
+                current_name: old_name,
+                spelling: source.spelling.clone(),
+                table: source.as_ref().clone(),
+                table_comment,
+                column_comments,
+                dirty: false,
+            });
+            index
+        };
         let (new_schema, new_name) =
             catalog.resolve_object_name(&entry.new_schema, &entry.new_name);
-        let table_comment = catalog
-            .table_comment(&old_schema, &old_name)
-            .map(str::to_string);
-        let column_comments = source
-            .columns
-            .iter()
-            .filter(|column| !column.hidden)
-            .filter_map(|column| {
-                catalog
-                    .column_comment(&old_schema, &old_name, &column.name)
-                    .map(|text| (column.name.clone(), text.to_string()))
-            })
-            .collect();
-        pending.push(Pending {
-            old_schema,
-            old_name,
-            new_schema,
-            new_name,
-            spelling: entry.spelling.clone(),
-            table: source.as_ref().clone(),
-            table_comment,
-            column_comments,
-        });
-    }
-
-    let mut targets: HashSet<(String, String)> = HashSet::new();
-    for rename in &pending {
-        let target = (rename.new_schema.clone(), rename.new_name.clone());
-        if !targets.insert(target.clone()) {
-            return Err(DbError::TableAlreadyExists(format!(
-                "duplicate RENAME target {}.{}",
-                target.0, target.1
+        if catalog.namespace_user_id(&new_schema).is_none() {
+            return Err(DbError::UnknownSchema(new_schema));
+        }
+        let target = (new_schema.clone(), new_name.clone());
+        let occupied = placed.contains_key(&target)
+            || (!vacated.contains(&target)
+                && (catalog.table(&target.0, &target.1).is_some()
+                    || catalog.view(&target.0, &target.1).is_some()));
+        if occupied {
+            let shown = if new_schema == pending[index].current_schema {
+                new_name.to_lowercase()
+            } else {
+                format!("{}.{}", new_schema.to_lowercase(), new_name.to_lowercase())
+            };
+            return Err(DbError::Rule(trixdb_core::Rule::RenameTargetExists(
+                shown,
             )));
         }
-        let same = rename.old_schema == rename.new_schema && rename.old_name == rename.new_name;
-        if !same
-            && !leaving.contains(&target)
-            && (catalog.table(&target.0, &target.1).is_some()
-                || catalog.view(&target.0, &target.1).is_some())
-        {
-            return Err(DbError::TableAlreadyExists(format!(
-                "object {}.{} already exists",
-                target.0, target.1
-            )));
-        }
+        let previous = (
+            pending[index].current_schema.clone(),
+            pending[index].current_name.clone(),
+        );
+        placed.remove(&previous);
+        vacated.insert(previous);
+        placed.insert(target.clone(), index);
+        vacated.remove(&target);
+        pending[index].current_schema = new_schema;
+        pending[index].current_name = new_name;
+        pending[index].spelling.clone_from(&entry.spelling);
     }
 
-    let mapping: std::collections::HashMap<(String, String), (String, String)> = pending
+    let mapping: HashMap<(String, String), (String, String)> = pending
         .iter()
         .filter(|rename| {
-            rename.old_schema != rename.new_schema || rename.old_name != rename.new_name
+            rename.initial_schema != rename.current_schema
+                || rename.initial_name != rename.current_name
         })
         .map(|rename| {
             (
-                (rename.old_schema.clone(), rename.old_name.clone()),
-                (rename.new_schema.clone(), rename.new_name.clone()),
+                (rename.initial_schema.clone(), rename.initial_name.clone()),
+                (rename.current_schema.clone(), rename.current_name.clone()),
             )
         })
         .collect();
@@ -332,6 +355,7 @@ pub fn execute_rename_tables(
         }
         if let Some(rename) = pending.iter_mut().find(|r| r.table.id == updated.id) {
             rename.table = updated;
+            rename.dirty = true;
         } else {
             persist_table(txn, &updated)?;
         }
@@ -340,34 +364,48 @@ pub fn execute_rename_tables(
     // Delete all old names/comments before writing targets so swaps never
     // erase a newly published comment or name index.
     for rename in &pending {
-        if rename.old_schema == rename.new_schema && rename.old_name == rename.new_name {
+        if rename.initial_schema == rename.current_schema
+            && rename.initial_name == rename.current_name
+        {
             continue;
         }
         if rename.table_comment.is_some() {
-            delete_table_comment(txn, &rename.old_schema, &rename.old_name);
+            delete_table_comment(txn, &rename.initial_schema, &rename.initial_name);
         }
         for (column, _) in &rename.column_comments {
-            delete_column_comment(txn, &rename.old_schema, &rename.old_name, column);
+            delete_column_comment(txn, &rename.initial_schema, &rename.initial_name, column);
         }
         txn.delete(
             0,
-            key_codec::meta_name_index_key(&rename.old_schema, &rename.old_name),
+            key_codec::meta_name_index_key(&rename.initial_schema, &rename.initial_name),
         );
     }
 
     for rename in &mut pending {
-        if rename.old_schema == rename.new_schema && rename.old_name == rename.new_name {
+        let moved = rename.initial_schema != rename.current_schema
+            || rename.initial_name != rename.current_name;
+        if !moved && !rename.dirty {
             continue;
         }
-        rename.table.schema = rename.new_schema.clone();
-        rename.table.name = rename.new_name.clone();
-        rename.table.spelling = rename.spelling.clone();
-        persist_table(txn, &rename.table)?;
-        if let Some(comment) = &rename.table_comment {
-            persist_table_comment(txn, &rename.new_schema, &rename.new_name, comment)?;
+        if moved {
+            rename.table.schema = rename.current_schema.clone();
+            rename.table.name = rename.current_name.clone();
+            rename.table.spelling = rename.spelling.clone();
         }
-        for (column, comment) in &rename.column_comments {
-            persist_column_comment(txn, &rename.new_schema, &rename.new_name, column, comment)?;
+        persist_table(txn, &rename.table)?;
+        if moved {
+            if let Some(comment) = &rename.table_comment {
+                persist_table_comment(txn, &rename.current_schema, &rename.current_name, comment)?;
+            }
+            for (column, comment) in &rename.column_comments {
+                persist_column_comment(
+                    txn,
+                    &rename.current_schema,
+                    &rename.current_name,
+                    column,
+                    comment,
+                )?;
+            }
         }
     }
     Ok(())

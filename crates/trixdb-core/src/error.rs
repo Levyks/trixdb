@@ -141,9 +141,6 @@ pub enum DbError {
     /// A named database does not exist in the session catalog.
     #[error("database '{0}' does not exist")]
     DatabaseMissing(String),
-    /// A database still holds tables or views and cannot be dropped.
-    #[error("database '{0}' is not empty")]
-    DatabaseNotEmpty(String),
     /// Frontend-owned raw MySQL error; the mirror of [`DbError::Oracle`] for
     /// conditions that exist in the MySQL language alone (SIGNAL, MySQL-only
     /// statements and system variables).
@@ -805,6 +802,8 @@ pub enum Rule {
     MultiTableUpdateClause(&'static str),
     /// Two entries in a write's table list share one alias or target.
     DuplicateTableAlias(String),
+    /// A table rename target is already occupied.
+    RenameTargetExists(String),
     /// The target view cannot accept inserted rows.
     ViewNotInsertable(String),
     /// The target view cannot accept rows for this write.
@@ -1078,6 +1077,7 @@ impl std::fmt::Display for Rule {
                 write!(f, "multi-table UPDATE cannot use {clause}")
             }
             Self::DuplicateTableAlias(name) => write!(f, "duplicate table alias {name}"),
+            Self::RenameTargetExists(target) => write!(f, "rename target {target} already exists"),
             Self::ViewNotInsertable(target) => write!(f, "view {target} is not insertable"),
             Self::ViewNotUpdatable { action, target } => {
                 write!(f, "view {target} is not updatable for {action}")

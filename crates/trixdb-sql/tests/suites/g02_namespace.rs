@@ -19,8 +19,11 @@ fn count(session: &mut Session, sql: &str) -> usize {
     }
 }
 
+/// MySQL 8.4 drops a nonempty database and every object it owns in one
+/// statement (observed on the reference server); it does not require the
+/// schema to be empty first.
 #[test]
-fn drop_database_with_objects_is_rejected_without_changing_anything() {
+fn drop_database_with_objects_drops_the_whole_namespace() {
     let (_engine, mut s) = session();
     s.execute("CREATE DATABASE keep", &[]).unwrap();
     s.execute("CREATE TABLE keep.a (id INT PRIMARY KEY)", &[])
@@ -29,14 +32,10 @@ fn drop_database_with_objects_is_rejected_without_changing_anything() {
         .unwrap();
     s.execute("INSERT INTO keep.a VALUES (1)", &[]).unwrap();
     s.execute("COMMIT", &[]).unwrap();
-    let err = s
-        .execute("DROP DATABASE keep", &[])
-        .expect_err("non-atomic drop must be refused");
-    assert!(err.to_string().contains("keep"), "{err}");
-    // Nothing was dropped: namespace and every table survive with their rows.
-    assert_eq!(count(&mut s, "SHOW DATABASES LIKE 'keep'"), 1);
-    assert_eq!(count(&mut s, "SELECT * FROM keep.a"), 1);
-    assert_eq!(count(&mut s, "SELECT * FROM keep.b"), 0);
+    s.execute("DROP DATABASE keep", &[]).unwrap();
+    assert_eq!(count(&mut s, "SHOW DATABASES LIKE 'keep'"), 0);
+    assert!(s.execute("SELECT * FROM keep.a", &[]).is_err());
+    assert!(s.execute("SELECT * FROM keep.b", &[]).is_err());
 }
 
 #[test]
@@ -168,12 +167,12 @@ fn alter_keeps_declared_type_and_backfill_consistent() {
     );
 }
 
-/// Reproduces the interrupted DROP DATABASE. The per-object loop visits
-/// tables in name order: a1..a6 are dropped, then `p_parent` (still
-/// referenced by `z_child`) fails with a foreign-key error. Expected: nothing
-/// changes, so every table keeps its rows.
+/// InnoDB foreign keys do not make `DROP DATABASE` fail on MySQL 8.4: the
+/// namespace drop removes the child and parent together. This arrangement
+/// once exposed partial per-object destruction in TrixDB, so assert that no
+/// object or row survives.
 #[test]
-fn drop_database_midway_failure_changes_nothing() {
+fn drop_database_removes_foreign_key_graphs_without_residue() {
     let (_engine, mut s) = session();
     s.execute("CREATE DATABASE mid", &[]).unwrap();
     for t in ["a1", "a2", "a3", "a4", "a5", "a6"] {
@@ -190,16 +189,16 @@ fn drop_database_midway_failure_changes_nothing() {
         .unwrap();
     s.execute("COMMIT", &[]).unwrap();
 
-    assert!(s.execute("DROP DATABASE mid", &[]).is_err());
-    for t in ["a1", "a2", "a3", "a4", "a5", "a6"] {
-        assert_eq!(
-            count(&mut s, &format!("SELECT * FROM mid.{t}")),
-            1,
-            "{t} must survive a failed drop"
+    s.execute("DROP DATABASE mid", &[]).unwrap();
+    assert_eq!(count(&mut s, "SHOW DATABASES LIKE 'mid'"), 0);
+    for t in [
+        "a1", "a2", "a3", "a4", "a5", "a6", "p_parent", "z_child",
+    ] {
+        assert!(
+            s.execute(&format!("SELECT * FROM mid.{t}"), &[]).is_err(),
+            "{t} must not survive the namespace drop"
         );
     }
-    assert_eq!(count(&mut s, "SELECT * FROM mid.p_parent"), 1);
-    assert_eq!(count(&mut s, "SELECT * FROM mid.z_child"), 0);
 }
 
 use trixdb_sql::EngineExt as _;

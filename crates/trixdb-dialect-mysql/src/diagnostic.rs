@@ -408,6 +408,10 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
             Rule::DuplicateTableAlias(name) => {
                 (1066, format!("Not unique table/alias: '{}'", name))
             }
+            // ER_TABLE_EXISTS_ERROR.
+            Rule::RenameTargetExists(target) => {
+                (1050, format!("Table '{target}' already exists"))
+            }
             // ER_NON_INSERTABLE_TABLE.
             Rule::ViewNotInsertable(target) => (
                 1471,
@@ -487,7 +491,10 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         DbError::CreateSessionDenied(_) => plain(1045),
         DbError::InsufficientPrivileges(_) => plain(1142),
         DbError::UnknownPrincipal(_) => plain(1396),
-        DbError::UnknownSchema(_) => plain(1049),
+        DbError::UnknownSchema(schema) => (
+            1049,
+            format!("Unknown database '{}'", schema.to_lowercase()),
+        ),
         DbError::NameConflict(_) => plain(1396),
         DbError::NotGranted(_) => plain(1141),
         DbError::DatabaseExists(schema) => (
@@ -501,13 +508,6 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
             1008,
             format!(
                 "Can't drop database '{}'; database doesn't exist",
-                schema.to_lowercase()
-            ),
-        ),
-        DbError::DatabaseNotEmpty(schema) => (
-            1010,
-            format!(
-                "Error dropping database '{}'; dropping a database that still holds tables or views is not supported yet (drop them first)",
                 schema.to_lowercase()
             ),
         ),

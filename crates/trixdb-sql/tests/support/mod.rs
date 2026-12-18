@@ -213,7 +213,6 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::Evaluator(_) => "evaluator",
         DbError::DatabaseExists(_) => "database_exists",
         DbError::DatabaseMissing(_) => "database_missing",
-        DbError::DatabaseNotEmpty(_) => "database_not_empty",
     }
 }
 

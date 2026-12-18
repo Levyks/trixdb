@@ -39,6 +39,12 @@ pub struct SchemaEnv<'a> {
 }
 
 impl SchemaEnv<'_> {
+    /// The statement clock captured at the DDL boundary: MySQL's `SET
+    /// timestamp` fixes the value defaults such as CURRENT_TIMESTAMP read.
+    pub(crate) fn clock(&self) -> i64 {
+        self.config.capture_runtime_frame().clock_micros
+    }
+
     /// What conversions of stored rows read in a MySQL session, which refuses
     /// to lose data under a strict mode.
     pub(crate) fn mysql(&self) -> Option<Arc<trixdb_ir::mysql::Env>> {
@@ -342,7 +348,7 @@ impl SchemaEnv<'_> {
                 creation: column.default_creation.as_ref().unwrap_or(&table.creation),
                 role: DefinitionRole::Default {
                     caller: self.config,
-                    clock: trixdb_core::datetime::now_micros(),
+                    clock: self.clock(),
                     identity: false,
                 },
             })

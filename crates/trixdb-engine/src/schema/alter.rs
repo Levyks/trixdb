@@ -473,7 +473,7 @@ impl Alteration<'_> {
                         creation: column.default_creation.as_ref().unwrap_or(creation),
                         role: DefinitionRole::Default {
                             caller: env.config,
-                            clock: trixdb_core::datetime::now_micros(),
+                            clock: env.clock(),
                             identity,
                         },
                     })

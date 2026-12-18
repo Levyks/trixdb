@@ -276,7 +276,7 @@ fn mysql_create_table_like_copies_schema_and_identity() {
 }
 
 #[test]
-fn mysql_rename_table_swaps_names_atomically() {
+fn mysql_rename_table_applies_entries_in_order_and_swaps_via_temporary() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::mysql());
     session
@@ -287,7 +287,24 @@ fn mysql_rename_table_swaps_names_atomically() {
         .unwrap();
     session.execute("INSERT INTO a VALUES (1)", &[]).unwrap();
     session.execute("INSERT INTO b VALUES (2)", &[]).unwrap();
-    session.execute("RENAME TABLE a TO b, b TO a", &[]).unwrap();
+    // A direct two-entry swap conflicts on its first target in MySQL 8.4 and
+    // rolls the whole statement back.
+    let error = session
+        .execute("RENAME TABLE a TO b, b TO a", &[])
+        .unwrap_err();
+    assert_eq!(trixdb_sql::mysql::code(&error), 1050);
+    assert_eq!(
+        rows_of(&mut session, "SELECT id FROM a"),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        rows_of(&mut session, "SELECT id FROM b"),
+        vec![vec![Value::Int64(2)]]
+    );
+    // The three-entry form frees each target before it is used.
+    session
+        .execute("RENAME TABLE a TO swap_tmp, b TO a, swap_tmp TO b", &[])
+        .unwrap();
     assert_eq!(
         rows_of(&mut session, "SELECT id FROM a"),
         vec![vec![Value::Int64(2)]]

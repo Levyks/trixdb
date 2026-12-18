@@ -1536,7 +1536,12 @@ pub fn execute_show(
                 } else {
                     &index.spelling
                 };
-                lines.push(format!("  {} `{}` ({})", keyword, display, cols.join(",")));
+                let mut line =
+                    format!("  {} `{}` ({})", keyword, display, cols.join(","));
+                if index.attributes.invisible {
+                    line.push_str(" /*!80000 INVISIBLE */");
+                }
+                lines.push(line);
             }
             for fk in &table.foreign_keys {
                 let cols: Vec<String> = fk
