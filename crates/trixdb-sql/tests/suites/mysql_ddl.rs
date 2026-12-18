@@ -556,3 +556,21 @@ fn mysql_ctas_copies_key_implied_not_null() {
         ]
     );
 }
+
+#[test]
+fn unsupported_fixed_partition_syntax_fails_instead_of_being_ignored() {
+    let engine = Engine::in_memory().unwrap();
+    let mut mysql = engine.session(SessionConfig::mysql());
+    for sql in [
+        "CREATE TABLE fp_range (id INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10))",
+        "CREATE TABLE fp_list (id INT) PARTITION BY LIST COLUMNS (id) (PARTITION p0 VALUES IN (1))",
+        "CREATE TABLE fp_hash (id INT) PARTITION BY HASH(id) PARTITIONS 2",
+        "CREATE TABLE fp_key (id INT PRIMARY KEY) PARTITION BY KEY() PARTITIONS 2",
+    ] {
+        let result = mysql.execute(sql, &[]);
+        assert!(
+            result.is_err(),
+            "unsupported fixed partition DDL must not be silently ignored: {sql}"
+        );
+    }
+}

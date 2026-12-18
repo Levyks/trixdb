@@ -529,3 +529,17 @@ fn invisible_columns_hide_from_wildcard_columnless_insert_and_natural_join() {
         ]
     );
 }
+
+#[test]
+fn unsupported_static_range_partition_syntax_fails_instead_of_being_ignored() {
+    let engine = Engine::in_memory().unwrap();
+    let mut oracle = engine.session(SessionConfig::oracle());
+    let result = oracle.execute(
+        "CREATE TABLE fp_oracle_range (id NUMBER) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10))",
+        &[],
+    );
+    assert!(
+        result.is_err(),
+        "static Oracle RANGE input must fail honestly while extraction is unsupported"
+    );
+}
