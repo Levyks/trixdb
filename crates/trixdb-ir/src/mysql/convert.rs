@@ -156,7 +156,7 @@ pub fn to_text(value: &Value, ty: &Ty) -> Option<String> {
         Value::Bool(flag) => i64::from(*flag).to_string(),
         Value::Int64(v) if ty.class == Class::Bit => bytes_text(&bit_bytes(*v as u64, ty)),
         Value::Int64(v) if ty.class == Class::Year => format!("{v:04}"),
-        Value::Int64(v) if ty.class == Class::Decimal && ty.dec > 0 => {
+        Value::Int64(v) if ty.class == Class::Decimal && ty.dec != NOT_FIXED && ty.dec > 0 => {
             decimal_text(&Decimal::from(*v), ty.dec)
         }
         Value::Int64(v) => v.to_string(),
@@ -164,6 +164,9 @@ pub fn to_text(value: &Value, ty: &Ty) -> Option<String> {
         Value::Float64(v) => double_text(*v),
         Value::Decimal(v) if ty.class == Class::Bit => {
             bytes_text(&bit_bytes(v.to_u64().unwrap_or(0), ty))
+        }
+        Value::Decimal(v) if ty.class == Class::Decimal && ty.dec == NOT_FIXED => {
+            v.normalize().to_string()
         }
         Value::Decimal(v) if ty.class == Class::Decimal => decimal_text(v, ty.dec),
         Value::Decimal(v) => v.to_string(),
@@ -645,6 +648,15 @@ pub fn fixed_double(value: f64, ty: &Ty) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unconstrained_number_does_not_pad_like_declared_decimal() {
+        let value = Value::Decimal("1.20".parse().unwrap());
+        let number = Ty::of_column(&trixdb_core::DataType::Decimal { precision: None, scale: None }, "number");
+        let decimal = Ty::of_column(&trixdb_core::DataType::Decimal { precision: Some(8), scale: Some(4) }, "decimal(8,4)");
+        assert_eq!(to_text(&value, &number).as_deref(), Some("1.2"));
+        assert_eq!(to_text(&value, &decimal).as_deref(), Some("1.2000"));
+    }
 
     #[test]
     fn doubles_print_as_the_server_prints_them() {

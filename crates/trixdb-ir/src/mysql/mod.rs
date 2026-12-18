@@ -283,7 +283,7 @@ impl Ty {
             },
             DataType::Decimal { precision, scale } => Self::decimal(
                 u32::from(precision.unwrap_or(38)),
-                scale.map_or(if precision.is_some() { 0 } else { 30 }, |scale| {
+                scale.map_or(if precision.is_some() { 0 } else { NOT_FIXED }, |scale| {
                     scale.max(0) as u8
                 }),
             ),
