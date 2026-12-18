@@ -1167,6 +1167,8 @@ use trixdb_sql::EngineExt as _;
 
 #[test]
 fn left_join_on_in_subquery_preserves_matching_right_rows() {
+    // MySQL 8.4.13 with semijoin enabled returns extra matches for this shape.
+    // Disabling semijoin agrees with the three-valued SQL predicate below.
     let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
     run(&mut session, "CREATE TABLE teams (id INT PRIMARY KEY, name VARCHAR(20))");
     run(&mut session, "CREATE TABLE people (id INT PRIMARY KEY, name VARCHAR(20), team_id INT)");
@@ -1175,10 +1177,10 @@ fn left_join_on_in_subquery_preserves_matching_right_rows() {
     assert_eq!(
         query(&mut session, "SELECT p.name, t.name FROM people p LEFT JOIN teams t ON t.id=p.team_id AND t.id IN (SELECT q.team_id FROM people q WHERE q.id>2) ORDER BY p.name"),
         vec![
-            vec!["Varchar(\"Ada\")", "Null"],
-            vec!["Varchar(\"Grace\")", "Null"],
+            vec!["Varchar(\"Ada\")", "NULL"],
+            vec!["Varchar(\"Grace\")", "NULL"],
             vec!["Varchar(\"Linus\")", "Varchar(\"Sales\")"],
-            vec!["Varchar(\"Margaret\")", "Null"],
+            vec!["Varchar(\"Margaret\")", "NULL"],
         ]
     );
 }
