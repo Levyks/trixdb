@@ -32,7 +32,7 @@ Freeze the candidate. Execute [qualification](QUALIFICATION.md) across platforms
 
 ## Wire dependency
 
-Use a clean sibling `../tnswire` on branch `trixdb-v2` at `6e1d006f2f61eab4342df97ba197e996672ff05f`, including for embedded Cargo builds. That commit adds ojdbc LOB locators and national-character binds on top of the published `166f3fdad39368161eda5b94521ee77e22ac4a3e`; it is verified but local and unpublished. CI still pins `166f3fd` and cannot build `v2` until the commit is published and `TNSWIRE_SHA` moves to it. Fix library defects in that repository and update the pin only after verification and authorized publication. Preserve unrelated sibling work. Use an isolated paired checkout where necessary.
+Use a clean sibling `../tnswire` on branch `trixdb-v2` at `6e1d006f2f61eab4342df97ba197e996672ff05f`, including for embedded Cargo builds. CI uses this direct pin. Fix library defects in that repository and update the pin only after verification and authorized publication. Preserve unrelated sibling work. Use an isolated paired checkout where necessary.
 
 ## Correctness
 

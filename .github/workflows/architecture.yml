@@ -8,7 +8,7 @@ on:
 env:
   # Single source of the immutable wire-library pin shared by every job.
   TNSWIRE_REPOSITORY: Levyks/tnswire
-  TNSWIRE_SHA: 166f3fdad39368161eda5b94521ee77e22ac4a3e
+  TNSWIRE_SHA: 6e1d006f2f61eab4342df97ba197e996672ff05f
 
 jobs:
   graph:
