@@ -436,7 +436,6 @@ impl Domain {
             DataType::Collated { max_len, collation } => {
                 Self::text(*max_len, LengthUnit::Characters, Pad::None, *collation)
             }
-            DataType::Float32 => Ok(Self::binary_float(FloatWidth::F32, SpecialPolicy::Reject)),
             DataType::Year => Self::year(1901, 2155, true),
             DataType::Bit { bits } => Self::bit(*bits),
             DataType::Set { members } => Self::set_domain(members.clone()),

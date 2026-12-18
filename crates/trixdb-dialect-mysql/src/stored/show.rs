@@ -222,7 +222,7 @@ fn show_filter(cursor: &mut Cursor<'_>, modes: SqlModes) -> Result<Option<ShowFi
         cursor.skip_until(|cursor| cursor.peek() == Some(&Token::SemiColon));
         let (start, end) = cursor.span(from);
         let expr = crate::statement::parse_scalar_expression(&cursor.text[start..end], modes)?;
-        return Ok(Some(ShowFilter::Where(expr)));
+        return Ok(Some(ShowFilter::Where(Box::new(expr))));
     }
     Ok(None)
 }

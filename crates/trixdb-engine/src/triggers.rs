@@ -469,10 +469,10 @@ impl TriggerHost<'_, '_> {
         } else {
             self.txn.rollback_statement_frame(frame)
         };
-        if let Err(error) = settled {
-            if executed.is_ok() {
-                executed = Err(error);
-            }
+        if let Err(error) = settled
+            && executed.is_ok()
+        {
+            executed = Err(error);
         }
         let mut nested = env.nested.borrow_mut();
         self.output = std::mem::take(&mut nested.output);

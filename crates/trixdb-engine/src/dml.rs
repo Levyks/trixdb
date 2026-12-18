@@ -1526,6 +1526,7 @@ impl InsertProgram {
     /// from input cells using the compiled default
     /// programs: sequences allocate and expressions evaluate at this row's
     /// boundary, exactly as the uncached path did per row.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_row(
         &self,
         storage: &Storage,

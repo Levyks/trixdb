@@ -318,11 +318,7 @@ fn parse_partition_suffix(suffix: &str) -> Result<Partitioning, DbError> {
             "unsupported Oracle partitioning method {method}"
         )));
     };
-    if peek_word(&tokens, pos, "ENABLE") {
-        pos += 1;
-        expect_word(&tokens, &mut pos, "ROW")?;
-        expect_word(&tokens, &mut pos, "MOVEMENT")?;
-    } else if peek_word(&tokens, pos, "DISABLE") {
+    if peek_word(&tokens, pos, "ENABLE") || peek_word(&tokens, pos, "DISABLE") {
         pos += 1;
         expect_word(&tokens, &mut pos, "ROW")?;
         expect_word(&tokens, &mut pos, "MOVEMENT")?;

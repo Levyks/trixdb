@@ -781,7 +781,7 @@ pub(crate) fn execute_with_outer(
     outer_row: Option<&[Value]>,
     row_limit: Option<usize>,
     cancel: &trixdb_core::cancel::Cancel,
-) -> Result<Option<(Vec<ColumnMeta>, Vec<Row>)>, DbError> {
+) -> Result<Option<DirectQueryRows>, DbError> {
     if plan.catalog_generation != catalog.generation() {
         return Err(DbError::Internal(
             "stale direct plan reached execution".into(),

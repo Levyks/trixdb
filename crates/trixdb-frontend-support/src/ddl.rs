@@ -162,7 +162,7 @@ pub struct IndexSpec {
 #[derive(Debug, Clone)]
 pub enum KeySpec {
     Column { name: String, prefix: Option<u32> },
-    Expression(Expr),
+    Expression(Box<Expr>),
 }
 
 #[derive(Debug, Clone)]
@@ -528,7 +528,7 @@ pub fn index_keys(
                 },
                 Expr::Nested(expr) => {
                     reject_parameters(expr, "index expressions")?;
-                    KeySpec::Expression((**expr).clone())
+                    KeySpec::Expression(expr.clone())
                 }
                 Expr::Function(call) => match (call.name.0.as_slice(), prefix_length(call)) {
                     ([part], Some(length)) if part.as_ident().is_some() => KeySpec::Column {

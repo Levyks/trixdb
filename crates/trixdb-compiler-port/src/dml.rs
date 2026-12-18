@@ -70,6 +70,10 @@ pub struct WriteExprs {
 }
 
 /// A fully bound UPDATE or DELETE statement.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the single-table variant is the common plan; boxing it buys nothing"
+)]
 pub enum BoundWritePlan {
     Single(BoundSingleWrite),
     Join(BoundJoinWrite),

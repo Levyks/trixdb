@@ -639,22 +639,18 @@ fn first_component_overlaps(
 ) -> bool {
     if let (Some(query_upper), Some(partition_low)) = (upper, partition_low)
         && let Some(ordering) = compare_values(&query_upper.value, partition_low)
+        && (ordering == std::cmp::Ordering::Less
+            || (ordering == std::cmp::Ordering::Equal && !query_upper.inclusive))
     {
-        if ordering == std::cmp::Ordering::Less
-            || (ordering == std::cmp::Ordering::Equal && !query_upper.inclusive)
-        {
-            return false;
-        }
+        return false;
     }
     if let (Some(query_lower), Some(partition_high)) = (lower, partition_high)
         && let Some(ordering) = compare_values(&query_lower.value, partition_high)
-    {
-        if ordering == std::cmp::Ordering::Greater
+        && (ordering == std::cmp::Ordering::Greater
             || (ordering == std::cmp::Ordering::Equal
-                && (!query_lower.inclusive || tuple_len == 1))
-        {
-            return false;
-        }
+                && (!query_lower.inclusive || tuple_len == 1)))
+    {
+        return false;
     }
     true
 }

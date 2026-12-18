@@ -153,9 +153,8 @@ fn decimal(info: ExactNumberInfo) -> Result<DataType, DbError> {
     {
         return Err(DbError::Mysql {
             code: 1427,
-            message: format!(
-                "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'd')."
-            ),
+            message: "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'd')."
+                .to_string(),
         });
     }
     DataType::checked_decimal(Some(precision), scale)

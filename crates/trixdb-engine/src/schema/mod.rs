@@ -8,7 +8,6 @@ mod index;
 mod objects;
 mod table;
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use trixdb_catalog::{CatalogState, CreationContext, TableDef, scan_partitions};

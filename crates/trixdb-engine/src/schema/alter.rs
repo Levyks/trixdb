@@ -170,16 +170,8 @@ impl Alteration<'_> {
             }
             AlterOperation::SetOptions(options) => {
                 self.extras.options = options.recorded.clone();
-                match &options.comment {
-                    Some(comment) => {
-                        persist_table_comment(
-                            txn,
-                            &self.table.schema,
-                            &self.table.name,
-                            comment,
-                        )?;
-                    }
-                    None => {}
+                if let Some(comment) = &options.comment {
+                    persist_table_comment(txn, &self.table.schema, &self.table.name, comment)?;
                 }
                 if let Some(next) = options.next_key {
                     self.restart_keys(txn, next)?;
@@ -1351,7 +1343,7 @@ impl Alteration<'_> {
             }
         }
         if let Some(spec) = &mut self.table.partition {
-            spec.remap_columns(|slot| keeps(slot));
+            spec.remap_columns(&keeps);
         }
         self.remap_references(txn, &old, &moved, cascade)?;
 

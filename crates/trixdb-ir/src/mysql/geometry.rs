@@ -35,6 +35,10 @@ pub(super) struct Geometry {
 
 /// What a spatial function does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::enum_variant_names,
+    reason = "variants are MySQL function names"
+)]
 pub enum Geo {
     /// From WKT, restricted to a shape.
     FromText(GeometryShape),
@@ -519,7 +523,7 @@ fn number(value: f64) -> String {
             && (decpt >= -1 || (decpt == -2 && (len > 1 || !force_e))))
             && !force_e))
         && (!have_space
-            || (decpt >= -MAX_DECPT_FOR_F_FORMAT + 1
+            || (decpt > -MAX_DECPT_FOR_F_FORMAT
                 && (decpt <= MAX_DECPT_FOR_F_FORMAT || len > decpt)));
     if !fractional {
         let rest = &digits[1..];
@@ -549,6 +553,7 @@ fn number(value: f64) -> String {
 /// these angles, and MySQL's WKT output is compared as text.
 fn point_circle((x, y): Point, distance: f64) -> Vec<Point> {
     #[rustfmt::skip]
+    #[allow(clippy::approx_constant, reason = "correctly rounded table values, kept verbatim")]
     const DIRECTIONS: [(f64, f64); 32] = [
         (1.0, 0.0),
         (0.9807852804032304, -0.19509032201612825),

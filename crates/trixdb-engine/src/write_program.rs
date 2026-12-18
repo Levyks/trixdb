@@ -69,6 +69,10 @@ pub struct CompiledWrite {
     pub body: CompiledWriteBody,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the single-table variant is the common plan; boxing it buys nothing"
+)]
 pub enum CompiledWriteBody {
     Single {
         target: CompiledTarget,

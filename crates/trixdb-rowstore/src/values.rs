@@ -110,7 +110,6 @@ pub fn type_name(data_type: &DataType) -> String {
         DataType::Unsigned { bits } => format!("UNSIGNED({bits})"),
         DataType::Enum { .. } => "ENUM".into(),
         DataType::Set { .. } => "SET".into(),
-        DataType::Float32 => "FLOAT".into(),
         DataType::Year => "YEAR".into(),
         DataType::Bit { bits } => format!("BIT({bits})"),
         DataType::Geometry { shape, .. } => shape.name().to_uppercase(),

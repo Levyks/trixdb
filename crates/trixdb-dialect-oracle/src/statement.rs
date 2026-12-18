@@ -220,8 +220,8 @@ fn rewrite_fetch_quantities(
         // The quantity ends before PERCENT / ROW / ROWS at parenthesis depth 0.
         let mut depth = 0usize;
         let mut terminator = None;
-        for at in quantity_start..tokens.len() {
-            match &tokens[at].token {
+        for (at, token) in tokens.iter().enumerate().skip(quantity_start) {
+            match &token.token {
                 Token::LParen => depth += 1,
                 Token::RParen => depth = depth.saturating_sub(1),
                 token

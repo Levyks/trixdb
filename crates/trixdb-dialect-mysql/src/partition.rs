@@ -45,7 +45,7 @@ fn word_is(token: &Token, wanted: &str) -> bool {
 /// `CREATE TABLE` token stream. Only a successful parse is hidden from
 /// sqlparser; malformed input is reported before anything is discarded.
 pub fn extract_partition_clause(
-    tokens: &mut Vec<TokenWithSpan>,
+    tokens: &mut [TokenWithSpan],
 ) -> Result<Option<Partitioning>, DbError> {
     let significant = significant(tokens);
     if !is_create_table(tokens, &significant) {

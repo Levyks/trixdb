@@ -356,7 +356,7 @@ pub fn parse_datetime(text: &str) -> Option<Parsed> {
         } else {
             2
         };
-        let mut field = |at: &mut usize, len: usize| -> Option<i64> {
+        let field = |at: &mut usize, len: usize| -> Option<i64> {
             let end = (*at + len).min(digits);
             if *at >= end {
                 return None;
@@ -391,7 +391,7 @@ pub fn parse_datetime(text: &str) -> Option<Parsed> {
         }
         has_time |= count > 3;
     } else {
-        for slot in 0..6 {
+        for (slot, part) in parts.iter_mut().enumerate().take(6) {
             let start = at;
             let widest = if slot == 0 { 4 } else { 2 };
             while at < bytes.len() && at - start < widest && bytes[at].is_ascii_digit() {
@@ -400,7 +400,7 @@ pub fn parse_datetime(text: &str) -> Option<Parsed> {
             if start == at {
                 break;
             }
-            parts[slot] = s[start..at].parse().ok()?;
+            *part = s[start..at].parse().ok()?;
             count = slot + 1;
             if slot == 0 {
                 year_digits = at - start;

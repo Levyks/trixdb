@@ -6968,12 +6968,7 @@ mod staged {
             if self.package_frames.contains_key(qualifier) {
                 return Ok(());
             }
-            if self.current_package.as_deref() == Some(qualifier)
-                && self
-                    .scopes
-                    .first()
-                    .is_some()
-            {
+            if self.current_package.as_deref() == Some(qualifier) && !self.scopes.is_empty() {
                 // The package frame is active on the scope stack of the
                 // running member; nothing to instantiate.
                 return Ok(());
@@ -7219,7 +7214,7 @@ mod staged {
             }
             // The callee sees only its own scope and its package frame:
             // no dynamic access to the caller's locals.
-            let mut saved_scopes = std::mem::replace(&mut self.scopes, Vec::new());
+            let mut saved_scopes = std::mem::take(&mut self.scopes);
             let mut package_from_saved = false;
             let package_frame = match &package_for_call {
                 Some(_) if active_same_package && !saved_scopes.is_empty() => {
@@ -7740,13 +7735,12 @@ mod staged {
                         Some(value) => value_to_plsql_i64(value)?.max(0) as usize,
                         None => 1,
                     };
-                    let mut next = match coll.last_key() {
+                    let next = match coll.last_key() {
                         Some(CollectionKey::Int(n)) => n + 1,
                         _ => 1,
                     };
-                    for _ in 0..count {
-                        coll.values.insert(CollectionKey::Int(next), Value::Null);
-                        next += 1;
+                    for key in (next..).take(count) {
+                        coll.values.insert(CollectionKey::Int(key), Value::Null);
                     }
                     Ok(())
                 }

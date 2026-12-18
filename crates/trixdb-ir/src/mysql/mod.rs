@@ -365,7 +365,7 @@ impl Ty {
             Value::Int64(v) => Self::int(v.unsigned_abs().checked_ilog10().unwrap_or(0) + 2),
             Value::Float64(_) => Self::DOUBLE,
             Value::Decimal(number) => {
-                let scale = number.scale().max(0) as u8;
+                let scale = number.scale() as u8;
                 let digits = number.adjusted().max(0) as u32 + u32::from(scale);
                 if scale == 0 && digits <= 20 {
                     return Self {

@@ -739,16 +739,16 @@ fn computed_order_keys<'q>(
     ) else {
         return Ok((Cow::Borrowed(query), 0));
     };
-    if ctx.config.dialect() == Dialect::MySql && !select_is_aggregated(select, frontend) {
-        if let Some((position, _)) = keys
+    if ctx.config.dialect() == Dialect::MySql
+        && !select_is_aggregated(select, frontend)
+        && let Some((position, _)) = keys
             .iter()
             .enumerate()
             .find(|(_, key)| expression_has_aggregate_call(&key.expr, frontend))
-        {
-            return Err(DbError::Rule(trixdb_core::Rule::AggregateInOrderBy(
-                position + 1,
-            )));
-        }
+    {
+        return Err(DbError::Rule(trixdb_core::Rule::AggregateInOrderBy(
+            position + 1,
+        )));
     }
     if !keys.iter().any(|key| computed(&key.expr)) {
         return Ok((Cow::Borrowed(query), 0));
@@ -2392,6 +2392,9 @@ fn cube_sets(elements: &[Vec<usize>]) -> Result<Vec<Vec<usize>>, DbError> {
     Ok(sets)
 }
 
+/// Grouping sets as lists of GROUP BY positions.
+type GroupingSets = Option<Vec<Vec<usize>>>;
+
 /// The grouping sets of one GROUP BY clause. `None` is an ordinary GROUP BY
 /// whose single implicit set is the whole expression list.
 fn bind_group_by(
@@ -2399,7 +2402,7 @@ fn bind_group_by(
     modifiers: &[sqlparser::ast::GroupByWithModifier],
     binder: &mut Binder<'_>,
     scope: &Scope,
-) -> Result<(Vec<BoundExpr>, Option<Vec<Vec<usize>>>), DbError> {
+) -> Result<(Vec<BoundExpr>, GroupingSets), DbError> {
     let has_special = exprs.iter().any(|expr| {
         matches!(
             expr,
@@ -2604,10 +2607,10 @@ fn contains_grouping_marker(expr: &BoundExpr) -> bool {
 }
 
 fn reject_grouping_in_aggregates(specs: &[AggregateSpec]) -> Result<(), DbError> {
-    if specs.iter().any(|spec| {
-        spec.inputs()
-            .any(|input| contains_grouping_marker(input))
-    }) {
+    if specs
+        .iter()
+        .any(|spec| spec.inputs().any(contains_grouping_marker))
+    {
         return Err(DbError::Syntax(
             "GROUPING is not allowed inside an aggregate function".into(),
         ));

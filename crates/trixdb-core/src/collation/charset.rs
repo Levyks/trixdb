@@ -120,7 +120,7 @@ impl CharsetId {
                 let payload = super::section(4, self.name())?;
                 let mut to_unicode = [None; 256];
                 let mut from_unicode = HashMap::new();
-                for (at, pair) in payload.chunks_exact(2).enumerate() {
+                for (at, pair) in payload.as_chunks::<2>().0.iter().enumerate() {
                     let code = u16::from_le_bytes([pair[0], pair[1]]);
                     if let Some(c) = char::from_u32(u32::from(code)).filter(|_| code != 0xFFFF) {
                         to_unicode[at] = Some(c);
@@ -273,7 +273,11 @@ fn decode_units(
 
 fn decode_utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Result<String, usize> {
     let filled = filled(bytes, 2);
-    let units = filled.chunks_exact(2).map(|pair| unit([pair[0], pair[1]]));
+    let units = filled
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| unit([pair[0], pair[1]]));
     let mut at = 0;
     char::decode_utf16(units)
         .map(|c| {

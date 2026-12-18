@@ -67,17 +67,16 @@ fn json_value_text(value: &Value, raw_json: bool) -> Result<String, DbError> {
             serde_json::from_str::<Json>(&text)
                 .ok()
                 .filter(Json::is_number)
-                .ok_or_else(|| DbError::Function(FunctionFault::JsonSyntax))?;
+                .ok_or(DbError::Function(FunctionFault::JsonSyntax))?;
             text
         }
         Value::Float64(number) => {
             if !number.is_finite() {
                 return Err(DbError::Function(FunctionFault::JsonSyntax));
             }
-            let text = serde_json::Number::from_f64(*number)
-                .ok_or_else(|| DbError::Function(FunctionFault::JsonSyntax))?
-                .to_string();
-            text
+            serde_json::Number::from_f64(*number)
+                .ok_or(DbError::Function(FunctionFault::JsonSyntax))?
+                .to_string()
         }
         Value::Varchar(text) => quoted_json_string(text)?,
         Value::Timestamp(micros) => quoted_json_string(&iso_timestamp(*micros)?)?,

@@ -133,6 +133,7 @@ pub fn body(
 pub trait TriggerDriver {
     /// `unit` is the persisted trigger definition: its body always runs with
     /// that schema's rights under its captured creation context.
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         txn: &mut Transaction,

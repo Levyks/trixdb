@@ -1373,7 +1373,7 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
     fn builtin(&mut self, func: Func, name: &str, args: Vec<BoundExpr>) -> Result<BoundExpr> {
         let types: Vec<Ty> = args.iter().map(ty).collect();
         let paired = |even: bool| {
-            if (args.len() % 2 == 0) == even {
+            if args.len().is_multiple_of(2) == even {
                 Ok(())
             } else {
                 Err(my(

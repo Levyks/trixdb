@@ -18,6 +18,9 @@ use trixdb_ir::expr::{BoundExpr, SortKey};
 use trixdb_ir::mysql::{Accumulator, AggregateKind};
 use trixdb_ir::spec::{AggregateFunc, AggregateSpec, OrderedAggregate};
 
+/// A grouping-set group: set index, group key, first row and its accumulators.
+type Group<E> = (usize, Vec<Value>, Row, Vec<AggState<E>>);
+
 pub struct HashAggregateExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
     input_width: usize,
@@ -520,7 +523,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             ));
         }
         let masks = grouping_masks(sets, self.group_exprs.len())?;
-        let mut groups: Vec<(usize, Vec<Value>, Row, Vec<AggState<E>>)> = Vec::new();
+        let mut groups: Vec<Group<E>> = Vec::new();
         {
             let mut hash_tables: Vec<FxHashMap<u64, Vec<usize>>> =
                 (0..masks.len()).map(|_| FxHashMap::default()).collect();

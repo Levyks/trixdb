@@ -258,7 +258,7 @@ pub(super) fn remap_slots(table: &mut TableDef, moved: impl Fn(usize) -> usize) 
         key.columns.iter_mut().for_each(shift);
     }
     if let Some(spec) = &mut table.partition {
-        spec.remap_columns(|slot| moved(slot));
+        spec.remap_columns(moved);
     }
 }
 

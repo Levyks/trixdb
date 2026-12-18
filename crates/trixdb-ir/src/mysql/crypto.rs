@@ -63,7 +63,7 @@ pub(super) fn base64(bytes: &[u8], lines: bool) -> String {
 
 fn from_base64(text: &str) -> Option<Vec<u8>> {
     let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if digits.len() % 4 != 0 {
+    if !digits.len().is_multiple_of(4) {
         return None;
     }
     let padding = digits.iter().rev().take_while(|b| **b == b'=').count();
@@ -267,7 +267,7 @@ fn uuid_short() -> i64 {
     static NEXT: AtomicI64 = AtomicI64::new(0);
     static START: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     let start = START.get_or_init(|| {
-        1 << 56 | (trixdb_core::datetime::now_micros() / 1_000_000 & 0xFFFF_FFFF) << 24
+        1 << 56 | ((trixdb_core::datetime::now_micros() / 1_000_000) & 0xFFFF_FFFF) << 24
     });
     start + NEXT.fetch_add(1, Ordering::Relaxed)
 }

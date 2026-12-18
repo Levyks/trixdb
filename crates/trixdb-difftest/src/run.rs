@@ -1258,11 +1258,6 @@ fn transcript(outcome: &Outcome) -> Vec<String> {
             .collect(),
         Outcome::Affected(count) => vec![format!("affected {count}")],
         Outcome::Done => vec!["done".to_string()],
-        Outcome::Results { sets, end } => sets
-            .iter()
-            .chain(std::iter::once(&**end))
-            .flat_map(transcript)
-            .collect(),
         Outcome::Error {
             code,
             message,

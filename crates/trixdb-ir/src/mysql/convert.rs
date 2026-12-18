@@ -685,7 +685,7 @@ mod tests {
         ] {
             assert_eq!(double_text(value), text);
         }
-        assert_eq!(float_text(f64::from(123_456.789_f32)), "123457");
+        assert_eq!(float_text(f64::from(123_456.79_f32)), "123457");
         assert_eq!(float_text(f64::from(1.1_f32)), "1.1");
     }
 

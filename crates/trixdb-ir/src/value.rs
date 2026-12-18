@@ -307,10 +307,6 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
         DataType::Collated { max_len, .. } => {
             return coerce_value(value, &DataType::Varchar { max_len: *max_len });
         }
-        DataType::Float32 => match coerce_value(value, &DataType::Float64)? {
-            Value::Float64(v) => Value::Float64(f64::from(v as f32)),
-            other => other,
-        },
         DataType::Year => match coerce_value(value, &DataType::Int64)? {
             // YEAR input accepts two-digit spellings: 1..=69 becomes 2001..=2069
             // and 70..=99 becomes 1970..=1999, matching assignment.

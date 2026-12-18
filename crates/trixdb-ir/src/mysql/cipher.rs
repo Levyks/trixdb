@@ -131,8 +131,8 @@ impl BlockMode {
             return None;
         }
         let mut out = Vec::with_capacity(input.len());
-        for chunk in input.chunks_exact(16) {
-            let mut unit: Block = chunk.try_into().ok()?;
+        for chunk in input.as_chunks::<16>().0 {
+            let mut unit: Block = *chunk;
             if chained && encrypt {
                 xor(&mut unit, &chain);
             }

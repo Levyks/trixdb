@@ -389,7 +389,6 @@ pub fn encode_data_type(ty: &DataType) -> Vec<u8> {
                 out.extend_from_slice(&len.to_be_bytes());
             }
         }
-        DataType::Float32 => out.push(TYPE_FLOAT32),
         DataType::Year => out.push(TYPE_YEAR),
         DataType::Bit { bits } => out.extend_from_slice(&[TYPE_BIT, *bits]),
         DataType::Geometry { shape, srid } => {
@@ -567,10 +566,6 @@ fn decode_data_type(data: &[u8]) -> Result<DataType, DbError> {
                 max_len,
                 collation: decode_collation(u16::from_be_bytes(*id))?,
             })
-        }
-        TYPE_FLOAT32 => {
-            no_trailing(rest, "float32")?;
-            Ok(DataType::Float32)
         }
         TYPE_YEAR => {
             no_trailing(rest, "year")?;

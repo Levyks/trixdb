@@ -255,7 +255,6 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
         DataType::Enum { .. } => "enum",
         DataType::Set { .. } => "set",
         DataType::Collated { .. } => "varchar",
-        DataType::Float32 => "float",
         DataType::Year => "year",
         DataType::Bit { .. } => "bit",
         DataType::Geometry { shape, .. } => shape.name(),
@@ -1378,7 +1377,7 @@ pub fn filter_from_ast(
     use sqlparser::ast::ShowStatementFilter;
     match filter {
         ShowStatementFilter::Like(pattern) => Ok(Some(ShowFilter::Like(pattern.clone()))),
-        ShowStatementFilter::Where(expr) => Ok(Some(ShowFilter::Where(expr.clone()))),
+        ShowStatementFilter::Where(expr) => Ok(Some(ShowFilter::Where(Box::new(expr.clone())))),
         other => Err(DbError::Unsupported(format!(
             "SHOW filter form `{other}` is not implemented"
         ))),
@@ -1388,7 +1387,7 @@ pub fn filter_from_ast(
 #[derive(Debug, Clone)]
 pub enum ShowFilter {
     Like(String),
-    Where(sqlparser::ast::Expr),
+    Where(Box<sqlparser::ast::Expr>),
 }
 
 /// The SHOW forms outside sqlparser's tree.
@@ -2181,7 +2180,18 @@ pub fn execute_show_command(
     }
 }
 
-const ENGINES: &[(&str, &str, &str, Option<&str>, Option<&str>, Option<&str>)] = &[
+/// ENGINE, SUPPORT, COMMENT, TRANSACTIONS, XA and SAVEPOINTS.
+type EngineRow = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+
+#[rustfmt::skip]
+const ENGINES: &[EngineRow] = &[
     ("ndbcluster", "NO", "Clustered, fault-tolerant tables", None, None, None),
     ("MEMORY", "YES", "Hash based, stored in memory, useful for temporary tables", Some("NO"), Some("NO"), Some("NO")),
     ("InnoDB", "DEFAULT", "Supports transactions, row-level locking, and foreign keys", Some("YES"), Some("YES"), Some("YES")),

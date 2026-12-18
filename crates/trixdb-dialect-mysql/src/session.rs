@@ -534,15 +534,6 @@ pub fn like_matches(pattern: &str, name: &str) -> bool {
     pattern[p..].iter().all(|c| *c == '%')
 }
 
-fn name_text(name: &ObjectName) -> String {
-    name.0
-        .iter()
-        .filter_map(|part| part.as_ident())
-        .map(|ident| ident.value.clone())
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2020,7 +2020,7 @@ pub(super) fn define_foreign_key(
         .or_else(|| auto.clone())
         .unwrap_or_default();
     let name = match name {
-        Some(label) => constraint_name(catalog, table, name, String::new)?,
+        Some(_label) => constraint_name(catalog, table, name, String::new)?,
         None => {
             let spelling = auto.clone().unwrap_or_default();
             let key = spelling.to_ascii_uppercase();

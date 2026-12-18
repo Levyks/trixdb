@@ -13,13 +13,16 @@ use trixdb_ir::access::AccessPath;
 use trixdb_ir::mysql::{FulltextCorpus, FulltextSource};
 use trixdb_storage::{FrozenReadView, Storage};
 
+/// Built corpora by (table, index).
+type CorpusCache = Mutex<HashMap<(u32, u32), Arc<FulltextCorpus>>>;
+
 #[derive(Clone)]
 pub(crate) struct SqlFulltextSource {
     storage: Option<Storage>,
     catalog: Arc<CatalogState>,
     frozen: Arc<FrozenReadView>,
     cancel: Cancel,
-    cache: Arc<Mutex<HashMap<(u32, u32), Arc<FulltextCorpus>>>>,
+    cache: Arc<CorpusCache>,
 }
 
 impl std::fmt::Debug for SqlFulltextSource {
@@ -66,7 +69,7 @@ impl FulltextSource for SqlFulltextSource {
             .indexes
             .iter()
             .find(|candidate| candidate.id == index && candidate.kind == IndexKind::Fulltext)
-            .ok_or_else(|| DbError::Rule(trixdb_core::Rule::FulltextIndexMissing))?;
+            .ok_or(DbError::Rule(trixdb_core::Rule::FulltextIndexMissing))?;
         let partitions = if definition.partition.is_none() {
             vec![PartitionMeta::unpartitioned()]
         } else {

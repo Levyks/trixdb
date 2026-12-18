@@ -206,7 +206,7 @@ impl NullabilityInput<'_> {
             Func::If => args
                 .get(1)
                 .zip(args.get(2))
-                .map_or(true, |(then_value, else_value)| {
+                .is_none_or(|(then_value, else_value)| {
                     self.operands(then_value) || self.operands(else_value)
                 }),
             Func::NullIf(_) => true,

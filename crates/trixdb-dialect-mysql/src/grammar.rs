@@ -152,36 +152,6 @@ fn is_operator(expr: &Expr) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extended_operators_lower_without_respelling_their_operands() {
-        let column = Expr::Identifier(sqlparser::ast::Ident::new("__TRIXDB_RIGHT_side"));
-        let one = Expr::value(Value::Number("1".into(), false));
-        for op in [
-            BinaryOperator::Spaceship,
-            BinaryOperator::Xor,
-            BinaryOperator::MyIntegerDivide,
-        ] {
-            let lowered = lower_operator(&column, &op, &one).unwrap().unwrap();
-            assert!(
-                lowered.to_string().contains("__TRIXDB_RIGHT_side"),
-                "{lowered}"
-            );
-            assert!(!lowered.to_string().contains("__TRIXDB_LEFT"), "{lowered}");
-        }
-        assert!(lower_operator(&column, &BinaryOperator::Plus, &one).is_none());
-    }
-
-    fn parse(sql: &str) -> Result<(Vec<Statement>, ()), DbError> {
-        Parser::parse_sql(&MySqlDialect {}, sql)
-            .map(|statements| (statements, ()))
-            .map_err(|error| DbError::Syntax(error.to_string()))
-    }
-}
-
 /// Bring `statement` into the form the binder reads.
 pub fn adjust(statement: &mut Statement, modes: SqlModes) {
     if modes.has(SqlModes::ANSI_QUOTES) {
@@ -318,9 +288,11 @@ fn joined_conditions(from: &mut [TableWithJoins]) {
 fn condition(expr: &mut Expr) {
     match expr {
         Expr::Nested(inner) => condition(inner),
-        Expr::BinaryOp { left, op, right }
-            if matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
-        {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And | BinaryOperator::Or,
+            right,
+        } => {
             condition(left);
             condition(right);
         }
@@ -361,5 +333,29 @@ fn condition(expr: &mut Expr) {
             let value = std::mem::replace(other, Expr::value(sqlparser::ast::Value::Null));
             *other = form("TRUTH", vec![value]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_operators_lower_without_respelling_their_operands() {
+        let column = Expr::Identifier(sqlparser::ast::Ident::new("__TRIXDB_RIGHT_side"));
+        let one = Expr::value(Value::Number("1".into(), false));
+        for op in [
+            BinaryOperator::Spaceship,
+            BinaryOperator::Xor,
+            BinaryOperator::MyIntegerDivide,
+        ] {
+            let lowered = lower_operator(&column, &op, &one).unwrap().unwrap();
+            assert!(
+                lowered.to_string().contains("__TRIXDB_RIGHT_side"),
+                "{lowered}"
+            );
+            assert!(!lowered.to_string().contains("__TRIXDB_LEFT"), "{lowered}");
+        }
+        assert!(lower_operator(&column, &BinaryOperator::Plus, &one).is_none());
     }
 }

@@ -825,7 +825,7 @@ fn lock_target(
 /// The top filter of a single-table locking scan, when no key path was
 /// precomputed from the scan template (unqualified comparisons and BETWEEN
 /// stay as a filter above the base scan).
-fn lock_scan_predicate<'a>(plan: &'a PhysicalPlan, table_id: u32) -> Option<&'a BoundExpr> {
+fn lock_scan_predicate(plan: &PhysicalPlan, table_id: u32) -> Option<&BoundExpr> {
     match plan {
         PhysicalPlan::Filter {
             input, predicate, ..
