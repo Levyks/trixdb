@@ -281,12 +281,17 @@ impl Ty {
                 unsigned: true,
                 ..Self::new(Class::Bit, u32::from(*bits), 0)
             },
-            DataType::Decimal { precision, scale } => Self::decimal(
-                u32::from(precision.unwrap_or(38)),
-                scale.map_or(if precision.is_some() { 0 } else { NOT_FIXED }, |scale| {
-                    scale.max(0) as u8
-                }),
-            ),
+            DataType::Decimal { precision, scale } => {
+                let decimal = Self::decimal(
+                    u32::from(precision.unwrap_or(38)),
+                    scale.map_or(0, |scale| scale.max(0) as u8),
+                );
+                if precision.is_none() && scale.is_none() {
+                    Self { dec: NOT_FIXED, ..decimal }
+                } else {
+                    decimal
+                }
+            }
             DataType::Float32 => Self::new(Class::Float, 12, NOT_FIXED),
             DataType::Float64 => Self::new(Class::Double, 22, NOT_FIXED),
             DataType::Varchar { max_len } => implicit(Self::text(
