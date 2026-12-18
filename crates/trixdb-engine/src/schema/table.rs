@@ -830,18 +830,16 @@ fn partition_column_supported(column: &ColumnDef, interval: bool) -> bool {
         | DataType::Date
         | DataType::DateOnly
         | DataType::Timestamp { .. } => true,
-        DataType::Varchar { max_len } => {
-            !matches!(max_len, Some(len) if *len == DataType::CLOB_LENGTH)
+        DataType::Varchar { max_len } | DataType::Collated { max_len, .. } => {
+            matches!(max_len, Some(len) if *len != DataType::CLOB_LENGTH)
         }
-        DataType::Collated { .. }
-        | DataType::Bytes
-        | DataType::Bool
-        | DataType::Unsigned { .. }
-        | DataType::Year => true,
-        DataType::Text(text) => matches!(
-            text.kind,
-            TextKind::Varchar2 | TextKind::Char | TextKind::Nvarchar2 | TextKind::Nchar
-        ),
+        DataType::Bool | DataType::Unsigned { .. } | DataType::Year => true,
+        DataType::Text(text) => {
+            matches!(
+                text.kind,
+                TextKind::Varchar2 | TextKind::Char | TextKind::Nvarchar2 | TextKind::Nchar
+            ) && matches!(text.max_len, Some(len) if len != DataType::CLOB_LENGTH)
+        }
         _ => false,
     }
 }
@@ -2304,16 +2302,31 @@ mod tests {
             "requires a DATE/TIMESTAMP column",
         );
 
-        let mut json_columns = vec![column("DOC", DataType::Json)];
-        let json_key = Partitioning::Fixed {
-            method: PartitionMethod::Hash,
-            key: vec![key("DOC")],
-            partitions: hash_definitions(1),
-        };
-        assert_plan_error_contains(
-            plan(&mut json_columns, &json_key, None, Dialect::MySql),
-            "cannot be a partitioning key",
-        );
+        for unsupported in [
+            DataType::Json,
+            DataType::Bytes,
+            DataType::Varchar { max_len: None },
+            DataType::Collated {
+                max_len: None,
+                collation: trixdb_core::CollationId::UTF8MB4_0900_AI_CI,
+            },
+            DataType::Text(trixdb_core::TextType::new(
+                TextKind::Varchar2,
+                None,
+                false,
+            )),
+        ] {
+            let mut unsupported_columns = vec![column("DOC", unsupported)];
+            let unsupported_key = Partitioning::Fixed {
+                method: PartitionMethod::Hash,
+                key: vec![key("DOC")],
+                partitions: hash_definitions(1),
+            };
+            assert_plan_error_contains(
+                plan(&mut unsupported_columns, &unsupported_key, None, Dialect::MySql),
+                "cannot be a partitioning key",
+            );
+        }
 
         let mismatched_definitions = Partitioning::Fixed {
             method: PartitionMethod::Range,
