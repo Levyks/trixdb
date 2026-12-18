@@ -309,3 +309,48 @@ SELECT id FROM ddl_fbe WHERE NVL(a, 0) + NVL(b, 0) = 10
 INSERT INTO ddl_ufbi (id, email) VALUES (2, 'a@x.com')
 -- error: ORA-00001
 -- end
+
+-- case: range_partition_movement_default
+-- source: oracle_ddl::range_partition_movement_default
+-- setup: CREATE TABLE part_mv_default (id NUMBER, payload VARCHAR2(20)) PARTITION BY RANGE (id) (PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE))
+-- setup: INSERT INTO part_mv_default VALUES (1, 'row')
+UPDATE part_mv_default SET id = 11 WHERE id = 1
+-- error: ORA-14402
+-- end
+
+-- case: range_partition_movement_enabled
+-- source: oracle_ddl::range_partition_movement_enabled
+-- setup: CREATE TABLE part_mv_enabled (id NUMBER, payload VARCHAR2(20)) PARTITION BY RANGE (id) (PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE)) ENABLE ROW MOVEMENT
+-- setup: INSERT INTO part_mv_enabled VALUES (1, 'row')
+UPDATE part_mv_enabled SET id = 11 WHERE id = 1
+-- rowcount: 1
+-- end
+
+-- case: range_partition_high_values
+-- source: oracle_ddl::range_partition_high_values
+-- setup: CREATE TABLE part_high (id NUMBER) PARTITION BY RANGE (id) (PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE))
+SELECT partition_name, partition_position, high_value FROM user_tab_partitions WHERE table_name = 'PART_HIGH' ORDER BY partition_position
+-- expect:
+P1 | 1 | 10
+P2 | 2 | MAXVALUE
+-- end
+
+-- case: list_partition_default_route
+-- source: oracle_ddl::list_partition_default_route
+-- setup: CREATE TABLE part_list (id NUMBER, payload VARCHAR2(20)) PARTITION BY LIST (id) (PARTITION p1 VALUES (1, 2), PARTITION pd VALUES (DEFAULT))
+-- setup: INSERT INTO part_list VALUES (1, 'one')
+-- setup: INSERT INTO part_list VALUES (3, 'other')
+SELECT id, payload FROM part_list ORDER BY id
+-- expect:
+1 | one
+3 | other
+-- end
+
+-- case: hash_partition_generated_names_count
+-- source: oracle_ddl::hash_partition_generated_names_count
+-- setup: CREATE TABLE part_hash (id NUMBER) PARTITION BY HASH (id) PARTITIONS 4
+SELECT COUNT(*) FROM user_tab_partitions WHERE table_name = 'PART_HASH'
+-- expect:
+4
+-- end
+

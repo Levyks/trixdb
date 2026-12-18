@@ -1046,7 +1046,7 @@ fn oracle_static_range_missing_values_error_is_partition_ora_14400() {
     run(
         &mut session,
         "CREATE TABLE fp_range_finite (v NUMBER, payload VARCHAR2(20)) \
-         PARTITION BY RANGE (v) (PARTITION p_low VALUES LESS THAN (10))",
+         PARTITION BY RANGE (v) (PARTITION p_low VALUES LESS THAN (10)) ENABLE ROW MOVEMENT",
     );
     run(&mut session, "INSERT INTO fp_range_finite VALUES (9, 'in')");
 
@@ -1555,13 +1555,26 @@ fn oracle_invalid_or_unsupported_static_partition_definitions_fail_explicitly() 
               PARTITION p2 VALUES LESS THAN (MAXVALUE, MAXVALUE))",
             "higher than that of the last partition",
         ),
-        (
-            "CREATE TABLE bad_disable_movement (id NUMBER) PARTITION BY RANGE (id) \
-             (PARTITION p VALUES LESS THAN (10)) DISABLE ROW MOVEMENT",
-            "DISABLE ROW MOVEMENT",
-        ),
     ];
     for (sql, needle) in cases {
         assert_error_contains(&mut session, sql, needle);
+    }
+}
+
+#[test]
+fn oracle_partition_row_movement_is_disabled_by_default_and_explicitly() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    for (name, policy) in [("mv_default", ""), ("mv_disabled", "DISABLE ROW MOVEMENT")] {
+        run(&mut session, &format!(
+            "CREATE TABLE {name} (id NUMBER, payload VARCHAR2(20)) PARTITION BY RANGE (id) \
+             (PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE)) {policy}"
+        ));
+        run(&mut session, &format!("INSERT INTO {name} VALUES (1, 'row')"));
+        run(&mut session, &format!("UPDATE {name} SET id = 2 WHERE id = 1"));
+        let err = session.execute(&format!("UPDATE {name} SET id = 11 WHERE id = 2"), &[])
+            .expect_err("cross-partition update must fail");
+        assert_eq!(trixdb_dialect_oracle::code(&err), 14402);
+        assert_eq!(rows(&mut session, &format!("SELECT id FROM {name}")), vec![vec![Value::Int64(2)]]);
     }
 }
