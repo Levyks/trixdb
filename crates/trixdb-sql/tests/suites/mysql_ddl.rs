@@ -803,16 +803,24 @@ fn mysql_hash_and_key_partitions_route_prune_and_survive_reopen() {
         rows_of(&mut session, "SELECT COUNT(*) FROM fp_key"),
         vec![vec![Value::Int64(8)]]
     );
-    let plan = explain_plan(&mut session, "SELECT payload FROM fp_hash WHERE id = 2");
-    assert!(
-        plan.contains("selected_partitions=1 total_partitions=4 partitions=p"),
-        "complete hash equality key must select one generated partition:\n{plan}"
-    );
-    let plan = explain_plan(&mut session, "SELECT payload FROM fp_key WHERE id = 2");
-    assert!(
-        plan.contains("selected_partitions=1 total_partitions=2 partitions=p"),
-        "complete key equality must select one generated partition:\n{plan}"
-    );
+    // The partitions MySQL 8.4 chooses for the same tables: HASH is the
+    // non-negative MOD of the value, KEY hashes the stored INT bytes.
+    for (sql, partition) in [
+        ("SELECT payload FROM fp_hash WHERE id = 2", "p2"),
+        ("SELECT payload FROM fp_hash WHERE id = -5", "p1"),
+        ("SELECT payload FROM fp_key WHERE id = 2", "p1"),
+        ("SELECT payload FROM fp_key WHERE id = -5", "p1"),
+        ("SELECT payload FROM fp_key WHERE id = 7", "p0"),
+    ] {
+        let plan = explain_plan(&mut session, sql);
+        let total = if sql.contains("fp_hash") { 4 } else { 2 };
+        assert!(
+            plan.contains(&format!(
+                "selected_partitions=1 total_partitions={total} partitions={partition}"
+            )),
+            "{sql} must select MySQL's partition {partition}:\n{plan}"
+        );
+    }
     assert_eq!(
         rows_of(
             &mut session,

@@ -1,6 +1,6 @@
 #[allow(unused_imports)]
 use trixdb_core::{
-    IntervalUnit, PartitionBoundValue, PartitionBounds, PartitionKeyComponent,
+    IntervalUnit, PartitionBoundValue, PartitionBounds, PartitionHashing, PartitionKeyComponent,
     PartitionKeyFunction, PartitionMeta, PartitionMethod, PartitionNullOrder, PartitionSpec, Value,
 };
 use trixdb_ir::CompareOp;
@@ -300,6 +300,7 @@ fn fixed_spec(method: PartitionMethod, columns: &[usize], count: u32) -> Partiti
             .collect(),
         partition_count: count,
         null_order: PartitionNullOrder::Low,
+        hashing: PartitionHashing::Stable,
     }
 }
 
@@ -392,7 +393,7 @@ fn fixed_list_pruning_uses_complete_equality_key() {
 fn fixed_hash_pruning_uses_complete_equality_key() {
     let spec = fixed_spec(PartitionMethod::Hash, &[0], 3);
     let key = [Value::Int64(8)];
-    let index = PartitionSpec::hash_index(&key, 3, false).unwrap();
+    let index = PartitionSpec::hash_index(&PartitionHashing::Stable, &key, 3, false).unwrap();
     let parts: Vec<_> = (0..3)
         .map(|slot| PartitionMeta {
             id: u64::from(slot) + 1,

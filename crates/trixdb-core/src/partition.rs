@@ -175,7 +175,110 @@ pub enum PartitionSpec {
         partition_count: u32,
         /// NULL ordering for RANGE/RANGE COLUMNS membership comparison.
         null_order: PartitionNullOrder,
+        /// Bucket function of HASH/KEY methods; [`PartitionHashing::Stable`]
+        /// for range and list schemes, which never hash.
+        hashing: PartitionHashing,
     },
+}
+
+/// How a hash or key scheme turns a key tuple into a bucket number. Decided
+/// once when the table is created, from the creating dialect and the key
+/// columns' storage domains, and persisted with the scheme: rows land where
+/// the creating vendor would put them, which `PARTITION (p)` selection and
+/// partition metadata make observable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum PartitionHashing {
+    /// TrixDB's stable tuple hash. Used for Oracle hash partitioning and for
+    /// MySQL `KEY` over non-integer columns, whose vendor placement comes
+    /// from internal hash functions applications do not rely on.
+    Stable,
+    /// MySQL `[LINEAR] HASH(expr)`: the integer value itself, NULL as
+    /// `LLONG_MIN`, reduced by a non-negative `MOD` or the linear mask.
+    MysqlValue,
+    /// MySQL `[LINEAR] KEY` over integer columns: MySQL's numeric-field hash
+    /// over each column's stored little-endian bytes, `widths[i]` bytes wide.
+    MysqlKey { widths: Vec<u8> },
+}
+
+/// `latin1_swedish_ci` sort weights. MySQL hashes numeric fields through the
+/// latin1 collation, so each stored byte is folded through this table. Read
+/// from MySQL 8.4 `WEIGHT_STRING` for every byte.
+const LATIN1_SWEDISH_WEIGHTS: [u8; 256] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
+    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F,
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
+    0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F,
+    0x60, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F,
+    0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F,
+    0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F,
+    0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
+    0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,
+    0x41, 0x41, 0x41, 0x41, 0x5C, 0x5B, 0x5C, 0x43, 0x45, 0x45, 0x45, 0x45, 0x49, 0x49, 0x49, 0x49,
+    0x44, 0x4E, 0x4F, 0x4F, 0x4F, 0x4F, 0x5D, 0xD7, 0xD8, 0x55, 0x55, 0x55, 0x59, 0x59, 0xDE, 0xDF,
+    0x41, 0x41, 0x41, 0x41, 0x5C, 0x5B, 0x5C, 0x43, 0x45, 0x45, 0x45, 0x45, 0x49, 0x49, 0x49, 0x49,
+    0x44, 0x4E, 0x4F, 0x4F, 0x4F, 0x4F, 0x5D, 0xF7, 0xD8, 0x55, 0x55, 0x55, 0x59, 0x59, 0xDE, 0xFF,
+];
+
+/// The integer a MySQL hash or key function sees for one key value.
+fn partition_integer(value: &Value) -> Result<i128, DbError> {
+    match value {
+        Value::Int64(v) => Ok(i128::from(*v)),
+        Value::Bool(v) => Ok(i128::from(*v)),
+        Value::Decimal(v) => v.to_i128().ok_or_else(|| {
+            partition_error(format!("partition function value {v} is not an integer"))
+        }),
+        other => Err(partition_error(format!(
+            "partition function requires an integer value, got {other:?}"
+        ))),
+    }
+}
+
+/// MySQL's `KEY` partition hash (`ha_partition::calculate_key_hash_value`,
+/// default algorithm 2): per column, NULL folds `nr1`; otherwise the stored
+/// bytes run through `my_hash_sort_simple` with trailing spaces stripped and
+/// each byte mapped through the collation weights. Truncated to 32 bits.
+fn mysql_key_hash(key: &[Value], widths: &[u8]) -> Result<u64, DbError> {
+    if key.len() != widths.len() {
+        return Err(DbError::Internal(
+            "KEY partition widths do not match the key".into(),
+        ));
+    }
+    let mut nr1: u64 = 1;
+    let mut nr2: u64 = 4;
+    for (value, width) in key.iter().zip(widths) {
+        if value.is_null() {
+            nr1 ^= (nr1 << 1) | 1;
+            continue;
+        }
+        let stored = partition_integer(value)?.to_le_bytes();
+        let mut bytes = &stored[..usize::from(*width).min(stored.len())];
+        while let [rest @ .., b' '] = bytes {
+            bytes = rest;
+        }
+        for byte in bytes {
+            let weight = u64::from(LATIN1_SWEDISH_WEIGHTS[usize::from(*byte)]);
+            nr1 ^= ((nr1 & 63).wrapping_add(nr2))
+                .wrapping_mul(weight)
+                .wrapping_add(nr1 << 8);
+            nr2 = nr2.wrapping_add(3);
+        }
+    }
+    Ok(nr1 & 0xFFFF_FFFF)
+}
+
+/// MySQL's linear reduction: mask with the next power of two, then once with
+/// half of it when the first mask lands past the last partition.
+fn mysql_linear_index(hash: u64, count: u64) -> u64 {
+    let mask = count.next_power_of_two() - 1;
+    let index = hash & mask;
+    if index < count {
+        index
+    } else {
+        hash & (((mask + 1) >> 1) - 1)
+    }
 }
 
 fn partition_error(message: impl Into<String>) -> DbError {
@@ -374,32 +477,59 @@ impl PartitionSpec {
         hash
     }
 
-    /// Hash index in `count` partitions. Linear methods use the documented
-    /// power-of-two folding rule; non-linear methods use a plain remainder.
-    pub fn hash_index(key: &[Value], count: u32, linear: bool) -> Result<u32, DbError> {
+    /// Bucket of `key` among `count` hash partitions under `hashing`. Linear
+    /// methods use MySQL's power-of-two mask; the others a non-negative
+    /// remainder.
+    pub fn hash_index(
+        hashing: &PartitionHashing,
+        key: &[Value],
+        count: u32,
+        linear: bool,
+    ) -> Result<u32, DbError> {
         if count == 0 {
             return Err(partition_error(
                 "hash partition count must be greater than zero",
             ));
         }
-        let hash = Self::hash_key(key);
         let count = u64::from(count);
-        if !linear || count.is_power_of_two() {
-            return u32::try_from(hash % count)
-                .map_err(|_| DbError::Internal("partition index overflow".into()));
-        }
-        let mut power = 1u64;
-        while power < count {
-            power <<= 1;
-        }
-        let mut index = hash & (power - 1);
-        let mut half = power >> 1;
-        while index >= count && half > 0 {
-            index &= half - 1;
-            half >>= 1;
-        }
-        u32::try_from(index % count)
-            .map_err(|_| DbError::Internal("partition index overflow".into()))
+        let index = match hashing {
+            PartitionHashing::Stable => {
+                let hash = Self::hash_key(key);
+                if linear {
+                    mysql_linear_index(hash, count)
+                } else {
+                    hash % count
+                }
+            }
+            PartitionHashing::MysqlValue => {
+                let [value] = key else {
+                    return Err(DbError::Internal(
+                        "HASH partitioning takes one expression".into(),
+                    ));
+                };
+                // The partition expression is a signed 64-bit integer; NULL
+                // takes LLONG_MIN and wider unsigned values wrap.
+                let value = if value.is_null() {
+                    i64::MIN
+                } else {
+                    partition_integer(value)? as i64
+                };
+                if linear {
+                    mysql_linear_index(value as u64, count)
+                } else {
+                    (value % count as i64).unsigned_abs()
+                }
+            }
+            PartitionHashing::MysqlKey { widths } => {
+                let hash = mysql_key_hash(key, widths)?;
+                if linear {
+                    mysql_linear_index(hash, count)
+                } else {
+                    hash % count
+                }
+            }
+        };
+        u32::try_from(index).map_err(|_| DbError::Internal("partition index overflow".into()))
     }
 
     /// Route one row among the physical partitions of a fixed scheme.
@@ -434,6 +564,7 @@ impl PartitionSpec {
             method,
             partition_count,
             null_order,
+            hashing,
             ..
         } = self
         else {
@@ -486,17 +617,7 @@ impl PartitionSpec {
             | PartitionMethod::LinearHash
             | PartitionMethod::Key
             | PartitionMethod::LinearKey => {
-                // MySQL treats a NULL hash/key partitioning expression as
-                // zero. Oracle hashes NULL like any other key value; the
-                // scheme's creation-dialect NULL ordering is the durable
-                // distinction available here.
-                let index =
-                    if *null_order == PartitionNullOrder::Low && key.len() == 1 && key[0].is_null()
-                    {
-                        0
-                    } else {
-                        Self::hash_index(key, *partition_count, method.is_linear())?
-                    };
+                let index = Self::hash_index(hashing, key, *partition_count, method.is_linear())?;
                 Ok(partitions.iter().find(|partition| {
                     matches!(&partition.bounds, PartitionBounds::Hash { index: stored } if *stored == index)
                 }))
@@ -741,6 +862,78 @@ mod tests {
                 .collect(),
             partition_count: count,
             null_order: PartitionNullOrder::Low,
+            hashing: PartitionHashing::Stable,
+        }
+    }
+
+    /// Placements observed on MySQL 8.4.13 for `HASH`, `LINEAR HASH`, `KEY` and
+    /// `LINEAR KEY` partitioned tables over integer columns of each width.
+    #[test]
+    fn mysql_hash_and_key_placement_matches_mysql() {
+        let int = |value: Option<i128>| match value {
+            None => Value::Null,
+            Some(v) => match i64::try_from(v) {
+                Ok(v) => Value::Int64(v),
+                Err(_) => Value::Decimal(v.to_string().parse::<crate::Number>().unwrap()),
+            },
+        };
+        #[allow(clippy::type_complexity)]
+        #[rustfmt::skip]
+        let cases: Vec<(PartitionHashing, bool, u32, Vec<(Option<i128>, u32)>)> = vec![
+        (PartitionHashing::MysqlValue, false, 5, vec![(None, 3), (Some(-129_i128), 4), (Some(-128_i128), 3), (Some(-100_i128), 0), (Some(-17_i128), 2), (Some(-5_i128), 0), (Some(-1_i128), 1), (Some(0_i128), 0), (Some(1_i128), 1), (Some(2_i128), 2), (Some(3_i128), 3), (Some(4_i128), 4), (Some(5_i128), 0), (Some(6_i128), 1), (Some(7_i128), 2), (Some(8_i128), 3), (Some(9_i128), 4), (Some(10_i128), 0), (Some(11_i128), 1), (Some(12_i128), 2), (Some(13_i128), 3), (Some(15_i128), 0), (Some(16_i128), 1), (Some(17_i128), 2), (Some(31_i128), 1), (Some(100_i128), 0), (Some(127_i128), 2), (Some(255_i128), 0), (Some(1000_i128), 0), (Some(65535_i128), 0), (Some(123456_i128), 1), (Some(2147483647_i128), 2)]),
+        (PartitionHashing::MysqlValue, false, 7, vec![(None, 1), (Some(-129_i128), 3), (Some(-128_i128), 2), (Some(-100_i128), 2), (Some(-17_i128), 3), (Some(-5_i128), 5), (Some(-1_i128), 1), (Some(0_i128), 0), (Some(1_i128), 1), (Some(2_i128), 2), (Some(3_i128), 3), (Some(4_i128), 4), (Some(5_i128), 5), (Some(6_i128), 6), (Some(7_i128), 0), (Some(8_i128), 1), (Some(9_i128), 2), (Some(10_i128), 3), (Some(11_i128), 4), (Some(12_i128), 5), (Some(13_i128), 6), (Some(15_i128), 1), (Some(16_i128), 2), (Some(17_i128), 3), (Some(31_i128), 3), (Some(100_i128), 2), (Some(127_i128), 1), (Some(255_i128), 3), (Some(1000_i128), 6), (Some(65535_i128), 1), (Some(123456_i128), 4), (Some(2147483647_i128), 1)]),
+        (PartitionHashing::MysqlKey { widths: vec![8] }, false, 5, vec![(None, 2), (Some(-9223372036854775808_i128), 1), (Some(-129_i128), 0), (Some(-128_i128), 0), (Some(-100_i128), 1), (Some(-17_i128), 2), (Some(-5_i128), 3), (Some(-1_i128), 4), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 1), (Some(3_i128), 4), (Some(4_i128), 1), (Some(5_i128), 4), (Some(6_i128), 1), (Some(7_i128), 4), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 1), (Some(11_i128), 4), (Some(12_i128), 1), (Some(13_i128), 4), (Some(15_i128), 4), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 4), (Some(100_i128), 1), (Some(127_i128), 0), (Some(255_i128), 0), (Some(1000_i128), 2), (Some(65535_i128), 2), (Some(123456_i128), 2), (Some(2147483647_i128), 1), (Some(9223372036854775807_i128), 0)]),
+        (PartitionHashing::MysqlKey { widths: vec![8] }, false, 7, vec![(None, 2), (Some(-9223372036854775808_i128), 5), (Some(-129_i128), 5), (Some(-128_i128), 1), (Some(-100_i128), 2), (Some(-17_i128), 5), (Some(-5_i128), 4), (Some(-1_i128), 3), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 4), (Some(3_i128), 0), (Some(4_i128), 0), (Some(5_i128), 3), (Some(6_i128), 3), (Some(7_i128), 6), (Some(8_i128), 6), (Some(9_i128), 2), (Some(10_i128), 2), (Some(11_i128), 5), (Some(12_i128), 5), (Some(13_i128), 1), (Some(15_i128), 4), (Some(16_i128), 4), (Some(17_i128), 0), (Some(31_i128), 0), (Some(100_i128), 1), (Some(127_i128), 3), (Some(255_i128), 5), (Some(1000_i128), 0), (Some(65535_i128), 0), (Some(123456_i128), 3), (Some(2147483647_i128), 2), (Some(9223372036854775807_i128), 1)]),
+        (PartitionHashing::MysqlKey { widths: vec![4] }, false, 5, vec![(None, 2), (Some(-129_i128), 2), (Some(-128_i128), 4), (Some(-100_i128), 1), (Some(-17_i128), 2), (Some(-5_i128), 2), (Some(-1_i128), 1), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 1), (Some(3_i128), 4), (Some(4_i128), 1), (Some(5_i128), 4), (Some(6_i128), 1), (Some(7_i128), 4), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 1), (Some(11_i128), 4), (Some(12_i128), 1), (Some(13_i128), 4), (Some(15_i128), 4), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 4), (Some(100_i128), 1), (Some(127_i128), 0), (Some(255_i128), 0), (Some(1000_i128), 2), (Some(65535_i128), 2), (Some(123456_i128), 2), (Some(2147483647_i128), 1)]),
+        (PartitionHashing::MysqlKey { widths: vec![4] }, false, 7, vec![(None, 2), (Some(-129_i128), 6), (Some(-128_i128), 6), (Some(-100_i128), 1), (Some(-17_i128), 3), (Some(-5_i128), 1), (Some(-1_i128), 5), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 4), (Some(3_i128), 0), (Some(4_i128), 0), (Some(5_i128), 3), (Some(6_i128), 3), (Some(7_i128), 6), (Some(8_i128), 6), (Some(9_i128), 2), (Some(10_i128), 2), (Some(11_i128), 5), (Some(12_i128), 5), (Some(13_i128), 1), (Some(15_i128), 4), (Some(16_i128), 4), (Some(17_i128), 0), (Some(31_i128), 0), (Some(100_i128), 1), (Some(127_i128), 3), (Some(255_i128), 5), (Some(1000_i128), 0), (Some(65535_i128), 0), (Some(123456_i128), 3), (Some(2147483647_i128), 2)]),
+        (PartitionHashing::MysqlKey { widths: vec![3] }, false, 5, vec![(None, 2), (Some(-129_i128), 2), (Some(-128_i128), 3), (Some(-100_i128), 1), (Some(-17_i128), 3), (Some(-5_i128), 3), (Some(-1_i128), 1), (Some(0_i128), 4), (Some(1_i128), 0), (Some(2_i128), 4), (Some(3_i128), 0), (Some(4_i128), 4), (Some(5_i128), 0), (Some(6_i128), 4), (Some(7_i128), 0), (Some(8_i128), 4), (Some(9_i128), 0), (Some(10_i128), 4), (Some(11_i128), 0), (Some(12_i128), 4), (Some(13_i128), 0), (Some(15_i128), 0), (Some(16_i128), 4), (Some(17_i128), 0), (Some(31_i128), 0), (Some(100_i128), 4), (Some(127_i128), 0), (Some(255_i128), 0), (Some(1000_i128), 0), (Some(65535_i128), 4), (Some(123456_i128), 2)]),
+        (PartitionHashing::MysqlKey { widths: vec![3] }, false, 7, vec![(None, 2), (Some(-129_i128), 4), (Some(-128_i128), 5), (Some(-100_i128), 2), (Some(-17_i128), 5), (Some(-5_i128), 6), (Some(-1_i128), 4), (Some(0_i128), 1), (Some(1_i128), 3), (Some(2_i128), 3), (Some(3_i128), 5), (Some(4_i128), 5), (Some(5_i128), 0), (Some(6_i128), 0), (Some(7_i128), 2), (Some(8_i128), 2), (Some(9_i128), 4), (Some(10_i128), 4), (Some(11_i128), 6), (Some(12_i128), 6), (Some(13_i128), 1), (Some(15_i128), 3), (Some(16_i128), 3), (Some(17_i128), 5), (Some(31_i128), 5), (Some(100_i128), 6), (Some(127_i128), 3), (Some(255_i128), 5), (Some(1000_i128), 3), (Some(65535_i128), 5), (Some(123456_i128), 6)]),
+        (PartitionHashing::MysqlKey { widths: vec![2] }, false, 5, vec![(None, 2), (Some(-129_i128), 0), (Some(-128_i128), 3), (Some(-100_i128), 0), (Some(-17_i128), 4), (Some(-5_i128), 0), (Some(-1_i128), 3), (Some(0_i128), 2), (Some(1_i128), 0), (Some(2_i128), 2), (Some(3_i128), 0), (Some(4_i128), 2), (Some(5_i128), 0), (Some(6_i128), 2), (Some(7_i128), 0), (Some(8_i128), 2), (Some(9_i128), 0), (Some(10_i128), 2), (Some(11_i128), 0), (Some(12_i128), 2), (Some(13_i128), 0), (Some(15_i128), 0), (Some(16_i128), 2), (Some(17_i128), 0), (Some(31_i128), 0), (Some(100_i128), 4), (Some(127_i128), 1), (Some(255_i128), 0), (Some(1000_i128), 2)]),
+        (PartitionHashing::MysqlKey { widths: vec![2] }, false, 7, vec![(None, 2), (Some(-129_i128), 5), (Some(-128_i128), 4), (Some(-100_i128), 6), (Some(-17_i128), 5), (Some(-5_i128), 0), (Some(-1_i128), 4), (Some(0_i128), 3), (Some(1_i128), 5), (Some(2_i128), 4), (Some(3_i128), 6), (Some(4_i128), 5), (Some(5_i128), 0), (Some(6_i128), 6), (Some(7_i128), 1), (Some(8_i128), 0), (Some(9_i128), 2), (Some(10_i128), 1), (Some(11_i128), 3), (Some(12_i128), 2), (Some(13_i128), 4), (Some(15_i128), 5), (Some(16_i128), 4), (Some(17_i128), 6), (Some(31_i128), 6), (Some(100_i128), 3), (Some(127_i128), 3), (Some(255_i128), 6), (Some(1000_i128), 5)]),
+        (PartitionHashing::MysqlKey { widths: vec![1] }, false, 5, vec![(None, 2), (Some(-128_i128), 2), (Some(-100_i128), 2), (Some(-17_i128), 0), (Some(-5_i128), 0), (Some(-1_i128), 0), (Some(0_i128), 2), (Some(1_i128), 0), (Some(2_i128), 2), (Some(3_i128), 0), (Some(4_i128), 2), (Some(5_i128), 0), (Some(6_i128), 2), (Some(7_i128), 0), (Some(8_i128), 2), (Some(9_i128), 0), (Some(10_i128), 2), (Some(11_i128), 0), (Some(12_i128), 2), (Some(13_i128), 0), (Some(15_i128), 0), (Some(16_i128), 2), (Some(17_i128), 0), (Some(31_i128), 0), (Some(100_i128), 2), (Some(127_i128), 0)]),
+        (PartitionHashing::MysqlKey { widths: vec![1] }, false, 7, vec![(None, 2), (Some(-128_i128), 1), (Some(-100_i128), 1), (Some(-17_i128), 4), (Some(-5_i128), 1), (Some(-1_i128), 4), (Some(0_i128), 5), (Some(1_i128), 1), (Some(2_i128), 1), (Some(3_i128), 4), (Some(4_i128), 4), (Some(5_i128), 0), (Some(6_i128), 0), (Some(7_i128), 3), (Some(8_i128), 3), (Some(9_i128), 6), (Some(10_i128), 6), (Some(11_i128), 2), (Some(12_i128), 2), (Some(13_i128), 5), (Some(15_i128), 1), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 4), (Some(100_i128), 2), (Some(127_i128), 1)]),
+        (PartitionHashing::MysqlKey { widths: vec![8] }, false, 5, vec![(None, 2), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 1), (Some(3_i128), 4), (Some(4_i128), 1), (Some(5_i128), 4), (Some(6_i128), 1), (Some(7_i128), 4), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 1), (Some(11_i128), 4), (Some(12_i128), 1), (Some(13_i128), 4), (Some(15_i128), 4), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 4), (Some(100_i128), 1), (Some(127_i128), 0), (Some(255_i128), 0), (Some(1000_i128), 2), (Some(65535_i128), 2), (Some(123456_i128), 2), (Some(2147483647_i128), 1), (Some(18446744073709551615_i128), 4)]),
+        (PartitionHashing::MysqlKey { widths: vec![8] }, false, 7, vec![(None, 2), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 4), (Some(3_i128), 0), (Some(4_i128), 0), (Some(5_i128), 3), (Some(6_i128), 3), (Some(7_i128), 6), (Some(8_i128), 6), (Some(9_i128), 2), (Some(10_i128), 2), (Some(11_i128), 5), (Some(12_i128), 5), (Some(13_i128), 1), (Some(15_i128), 4), (Some(16_i128), 4), (Some(17_i128), 0), (Some(31_i128), 0), (Some(100_i128), 1), (Some(127_i128), 3), (Some(255_i128), 5), (Some(1000_i128), 0), (Some(65535_i128), 0), (Some(123456_i128), 3), (Some(2147483647_i128), 2), (Some(18446744073709551615_i128), 3)]),
+        (PartitionHashing::MysqlValue, true, 5, vec![(None, 0), (Some(-129_i128), 3), (Some(-128_i128), 0), (Some(-100_i128), 4), (Some(-17_i128), 3), (Some(-5_i128), 3), (Some(-1_i128), 3), (Some(0_i128), 0), (Some(1_i128), 1), (Some(2_i128), 2), (Some(3_i128), 3), (Some(4_i128), 4), (Some(5_i128), 1), (Some(6_i128), 2), (Some(7_i128), 3), (Some(8_i128), 0), (Some(9_i128), 1), (Some(10_i128), 2), (Some(11_i128), 3), (Some(12_i128), 4), (Some(13_i128), 1), (Some(15_i128), 3), (Some(16_i128), 0), (Some(17_i128), 1), (Some(31_i128), 3), (Some(100_i128), 4), (Some(127_i128), 3), (Some(255_i128), 3), (Some(1000_i128), 0), (Some(65535_i128), 3), (Some(123456_i128), 0), (Some(2147483647_i128), 3)]),
+        (PartitionHashing::MysqlValue, true, 7, vec![(None, 0), (Some(-129_i128), 3), (Some(-128_i128), 0), (Some(-100_i128), 4), (Some(-17_i128), 3), (Some(-5_i128), 3), (Some(-1_i128), 3), (Some(0_i128), 0), (Some(1_i128), 1), (Some(2_i128), 2), (Some(3_i128), 3), (Some(4_i128), 4), (Some(5_i128), 5), (Some(6_i128), 6), (Some(7_i128), 3), (Some(8_i128), 0), (Some(9_i128), 1), (Some(10_i128), 2), (Some(11_i128), 3), (Some(12_i128), 4), (Some(13_i128), 5), (Some(15_i128), 3), (Some(16_i128), 0), (Some(17_i128), 1), (Some(31_i128), 3), (Some(100_i128), 4), (Some(127_i128), 3), (Some(255_i128), 3), (Some(1000_i128), 0), (Some(65535_i128), 3), (Some(123456_i128), 0), (Some(2147483647_i128), 3)]),
+        (PartitionHashing::MysqlKey { widths: vec![8] }, true, 5, vec![(None, 2), (Some(-9223372036854775808_i128), 1), (Some(-129_i128), 3), (Some(-128_i128), 3), (Some(-100_i128), 3), (Some(-17_i128), 3), (Some(-5_i128), 3), (Some(-1_i128), 3), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 3), (Some(3_i128), 2), (Some(4_i128), 1), (Some(5_i128), 0), (Some(6_i128), 3), (Some(7_i128), 2), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 3), (Some(11_i128), 2), (Some(12_i128), 1), (Some(13_i128), 0), (Some(15_i128), 2), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 2), (Some(100_i128), 1), (Some(127_i128), 2), (Some(255_i128), 2), (Some(1000_i128), 1), (Some(65535_i128), 1), (Some(123456_i128), 2), (Some(2147483647_i128), 3), (Some(9223372036854775807_i128), 3)]),
+        (PartitionHashing::MysqlKey { widths: vec![8] }, true, 7, vec![(None, 2), (Some(-9223372036854775808_i128), 1), (Some(-129_i128), 3), (Some(-128_i128), 3), (Some(-100_i128), 3), (Some(-17_i128), 3), (Some(-5_i128), 3), (Some(-1_i128), 3), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 3), (Some(3_i128), 6), (Some(4_i128), 5), (Some(5_i128), 0), (Some(6_i128), 3), (Some(7_i128), 2), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 3), (Some(11_i128), 6), (Some(12_i128), 5), (Some(13_i128), 0), (Some(15_i128), 2), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 2), (Some(100_i128), 5), (Some(127_i128), 2), (Some(255_i128), 2), (Some(1000_i128), 5), (Some(65535_i128), 5), (Some(123456_i128), 2), (Some(2147483647_i128), 3), (Some(9223372036854775807_i128), 3)]),
+        (PartitionHashing::MysqlKey { widths: vec![4] }, true, 5, vec![(None, 2), (Some(-129_i128), 3), (Some(-128_i128), 3), (Some(-100_i128), 3), (Some(-17_i128), 3), (Some(-5_i128), 3), (Some(-1_i128), 3), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 3), (Some(3_i128), 2), (Some(4_i128), 1), (Some(5_i128), 0), (Some(6_i128), 3), (Some(7_i128), 2), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 3), (Some(11_i128), 2), (Some(12_i128), 1), (Some(13_i128), 0), (Some(15_i128), 2), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 2), (Some(100_i128), 1), (Some(127_i128), 2), (Some(255_i128), 2), (Some(1000_i128), 1), (Some(65535_i128), 1), (Some(123456_i128), 2), (Some(2147483647_i128), 3)]),
+        (PartitionHashing::MysqlKey { widths: vec![4] }, true, 7, vec![(None, 2), (Some(-129_i128), 3), (Some(-128_i128), 3), (Some(-100_i128), 3), (Some(-17_i128), 3), (Some(-5_i128), 3), (Some(-1_i128), 3), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 3), (Some(3_i128), 6), (Some(4_i128), 5), (Some(5_i128), 0), (Some(6_i128), 3), (Some(7_i128), 2), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 3), (Some(11_i128), 6), (Some(12_i128), 5), (Some(13_i128), 0), (Some(15_i128), 2), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 2), (Some(100_i128), 5), (Some(127_i128), 2), (Some(255_i128), 2), (Some(1000_i128), 5), (Some(65535_i128), 5), (Some(123456_i128), 2), (Some(2147483647_i128), 3)]),
+        (PartitionHashing::MysqlKey { widths: vec![3] }, true, 5, vec![(None, 2), (Some(-129_i128), 4), (Some(-128_i128), 4), (Some(-100_i128), 4), (Some(-17_i128), 4), (Some(-5_i128), 4), (Some(-1_i128), 4), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 3), (Some(3_i128), 2), (Some(4_i128), 1), (Some(5_i128), 0), (Some(6_i128), 3), (Some(7_i128), 2), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 3), (Some(11_i128), 2), (Some(12_i128), 1), (Some(13_i128), 0), (Some(15_i128), 2), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 2), (Some(100_i128), 1), (Some(127_i128), 2), (Some(255_i128), 2), (Some(1000_i128), 1), (Some(65535_i128), 1), (Some(123456_i128), 2)]),
+        (PartitionHashing::MysqlKey { widths: vec![3] }, true, 7, vec![(None, 2), (Some(-129_i128), 4), (Some(-128_i128), 4), (Some(-100_i128), 4), (Some(-17_i128), 4), (Some(-5_i128), 4), (Some(-1_i128), 4), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 3), (Some(3_i128), 6), (Some(4_i128), 5), (Some(5_i128), 0), (Some(6_i128), 3), (Some(7_i128), 2), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 3), (Some(11_i128), 6), (Some(12_i128), 5), (Some(13_i128), 0), (Some(15_i128), 2), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 2), (Some(100_i128), 5), (Some(127_i128), 2), (Some(255_i128), 2), (Some(1000_i128), 5), (Some(65535_i128), 5), (Some(123456_i128), 2)]),
+        (PartitionHashing::MysqlKey { widths: vec![2] }, true, 5, vec![(None, 2), (Some(-129_i128), 1), (Some(-128_i128), 1), (Some(-100_i128), 1), (Some(-17_i128), 1), (Some(-5_i128), 1), (Some(-1_i128), 1), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 3), (Some(3_i128), 2), (Some(4_i128), 1), (Some(5_i128), 0), (Some(6_i128), 3), (Some(7_i128), 2), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 3), (Some(11_i128), 2), (Some(12_i128), 1), (Some(13_i128), 0), (Some(15_i128), 2), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 2), (Some(100_i128), 1), (Some(127_i128), 2), (Some(255_i128), 2), (Some(1000_i128), 1)]),
+        (PartitionHashing::MysqlKey { widths: vec![2] }, true, 7, vec![(None, 2), (Some(-129_i128), 5), (Some(-128_i128), 1), (Some(-100_i128), 1), (Some(-17_i128), 1), (Some(-5_i128), 1), (Some(-1_i128), 5), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 3), (Some(3_i128), 6), (Some(4_i128), 5), (Some(5_i128), 0), (Some(6_i128), 3), (Some(7_i128), 2), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 3), (Some(11_i128), 6), (Some(12_i128), 5), (Some(13_i128), 0), (Some(15_i128), 2), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 2), (Some(100_i128), 5), (Some(127_i128), 2), (Some(255_i128), 2), (Some(1000_i128), 5)]),
+        (PartitionHashing::MysqlKey { widths: vec![1] }, true, 5, vec![(None, 2), (Some(-128_i128), 1), (Some(-100_i128), 1), (Some(-17_i128), 4), (Some(-5_i128), 0), (Some(-1_i128), 2), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 3), (Some(3_i128), 2), (Some(4_i128), 1), (Some(5_i128), 0), (Some(6_i128), 3), (Some(7_i128), 2), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 3), (Some(11_i128), 2), (Some(12_i128), 1), (Some(13_i128), 0), (Some(15_i128), 2), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 2), (Some(100_i128), 1), (Some(127_i128), 2)]),
+        (PartitionHashing::MysqlKey { widths: vec![1] }, true, 7, vec![(None, 2), (Some(-128_i128), 1), (Some(-100_i128), 5), (Some(-17_i128), 4), (Some(-5_i128), 0), (Some(-1_i128), 2), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 3), (Some(3_i128), 6), (Some(4_i128), 5), (Some(5_i128), 0), (Some(6_i128), 3), (Some(7_i128), 2), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 3), (Some(11_i128), 6), (Some(12_i128), 5), (Some(13_i128), 0), (Some(15_i128), 2), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 2), (Some(100_i128), 5), (Some(127_i128), 2)]),
+        (PartitionHashing::MysqlKey { widths: vec![8] }, true, 5, vec![(None, 2), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 3), (Some(3_i128), 2), (Some(4_i128), 1), (Some(5_i128), 0), (Some(6_i128), 3), (Some(7_i128), 2), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 3), (Some(11_i128), 2), (Some(12_i128), 1), (Some(13_i128), 0), (Some(15_i128), 2), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 2), (Some(100_i128), 1), (Some(127_i128), 2), (Some(255_i128), 2), (Some(1000_i128), 1), (Some(65535_i128), 1), (Some(123456_i128), 2), (Some(2147483647_i128), 3), (Some(18446744073709551615_i128), 3)]),
+        (PartitionHashing::MysqlKey { widths: vec![8] }, true, 7, vec![(None, 2), (Some(0_i128), 1), (Some(1_i128), 4), (Some(2_i128), 3), (Some(3_i128), 6), (Some(4_i128), 5), (Some(5_i128), 0), (Some(6_i128), 3), (Some(7_i128), 2), (Some(8_i128), 1), (Some(9_i128), 4), (Some(10_i128), 3), (Some(11_i128), 6), (Some(12_i128), 5), (Some(13_i128), 0), (Some(15_i128), 2), (Some(16_i128), 1), (Some(17_i128), 4), (Some(31_i128), 2), (Some(100_i128), 5), (Some(127_i128), 2), (Some(255_i128), 2), (Some(1000_i128), 5), (Some(65535_i128), 5), (Some(123456_i128), 2), (Some(2147483647_i128), 3), (Some(18446744073709551615_i128), 3)]),
+        ];
+        for (hashing, linear, count, placements) in cases {
+            for (value, expected) in placements {
+                let got =
+                    PartitionSpec::hash_index(&hashing, &[int(value)], count, linear).unwrap();
+                assert_eq!(
+                    got, expected,
+                    "{hashing:?} linear={linear} count={count} value={value:?}"
+                );
+            }
+        }
+        let two_columns = PartitionHashing::MysqlKey { widths: vec![4, 8] };
+        for ((a, b), expected) in [
+            ((Some(-1_i128), Some(5_i128)), 0),
+            ((None, Some(3_i128)), 0),
+            ((Some(3_i128), None), 0),
+            ((Some(100_i128), Some(-100_i128)), 0),
+            ((Some(7_i128), Some(70000_i128)), 0),
+            ((Some(0_i128), Some(0_i128)), 1),
+            ((Some(1_i128), Some(1_i128)), 2),
+            ((Some(2_i128), Some(1_i128)), 2),
+            ((None, None), 2),
+            ((Some(1_i128), Some(2_i128)), 4),
+        ] {
+            let got = PartitionSpec::hash_index(&two_columns, &[int(a), int(b)], 5, false).unwrap();
+            assert_eq!(got, expected, "KEY(a, b) with ({a:?}, {b:?})");
         }
     }
 
@@ -822,6 +1015,7 @@ mod tests {
             key,
             partition_count,
             null_order: PartitionNullOrder::High,
+            hashing: PartitionHashing::Stable,
         };
         assert_eq!(
             high.route_fixed_partition(&row, &partitions)
@@ -915,7 +1109,7 @@ mod tests {
         let spec = fixed(PartitionMethod::Hash, vec![0], 5);
         let row = vec![Value::Varchar("abc".into())];
         let key = spec.key_values(&row).unwrap();
-        let index = PartitionSpec::hash_index(&key, 5, false).unwrap();
+        let index = PartitionSpec::hash_index(&PartitionHashing::Stable, &key, 5, false).unwrap();
         let partitions: Vec<_> = (0..5)
             .map(|slot| PartitionMeta {
                 id: u64::from(slot) + 1,
@@ -933,10 +1127,28 @@ mod tests {
         );
     }
 
+    /// MySQL 8.4 routes a NULL `HASH` expression as `LLONG_MIN`: the
+    /// non-negative remainder puts it in p3 of five partitions, not p0.
     #[test]
-    fn mysql_hash_null_routes_like_zero() {
-        let spec = fixed(PartitionMethod::Hash, vec![0], 4);
-        let partitions: Vec<_> = (0..4)
+    fn mysql_hash_null_routes_like_llong_min() {
+        let PartitionSpec::Fixed {
+            method,
+            key,
+            partition_count,
+            null_order,
+            ..
+        } = fixed(PartitionMethod::Hash, vec![0], 5)
+        else {
+            unreachable!()
+        };
+        let spec = PartitionSpec::Fixed {
+            method,
+            key,
+            partition_count,
+            null_order,
+            hashing: PartitionHashing::MysqlValue,
+        };
+        let partitions: Vec<_> = (0..5)
             .map(|slot| PartitionMeta {
                 id: slot + 1,
                 name: format!("p{slot}"),
@@ -948,8 +1160,8 @@ mod tests {
             spec.route_fixed_partition(&[Value::Null], &partitions)
                 .unwrap()
                 .unwrap()
-                .id,
-            1
+                .name,
+            "p3"
         );
     }
 

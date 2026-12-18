@@ -15,8 +15,8 @@ use std::collections::BTreeSet;
 
 use trixdb_core::{
     DataType, DbError, Domain, DomainProvenance, IntervalUnit, LengthUnit, PartitionBoundValue,
-    PartitionBounds, PartitionId, PartitionKeyComponent, PartitionKeyFunction, PartitionMeta,
-    PartitionMethod, PartitionNullOrder, PartitionSpec, TextKind, TextType, Value,
+    PartitionBounds, PartitionHashing, PartitionId, PartitionKeyComponent, PartitionKeyFunction,
+    PartitionMeta, PartitionMethod, PartitionNullOrder, PartitionSpec, TextKind, TextType, Value,
 };
 
 use crate::catalog::{
@@ -1732,6 +1732,35 @@ fn decode_key_component(data: &[u8]) -> Result<PartitionKeyComponent, DbError> {
     })
 }
 
+/// One kind byte, then the per-column storage widths of a MySQL `KEY` hash.
+fn encode_hashing(hashing: &PartitionHashing) -> Vec<u8> {
+    match hashing {
+        PartitionHashing::Stable => vec![1],
+        PartitionHashing::MysqlValue => vec![2],
+        PartitionHashing::MysqlKey { widths } => {
+            let mut out = Vec::with_capacity(1 + widths.len());
+            out.push(3);
+            out.extend_from_slice(widths);
+            out
+        }
+    }
+}
+
+fn decode_hashing(bytes: &[u8], key_len: usize) -> Result<PartitionHashing, DbError> {
+    match bytes {
+        [1] => Ok(PartitionHashing::Stable),
+        [2] => Ok(PartitionHashing::MysqlValue),
+        [3, widths @ ..]
+            if widths.len() == key_len && widths.iter().all(|w| matches!(w, 1..=8)) =>
+        {
+            Ok(PartitionHashing::MysqlKey {
+                widths: widths.to_vec(),
+            })
+        }
+        _ => Err(corrupt("bad partition hashing")),
+    }
+}
+
 fn encode_null_order(null_order: PartitionNullOrder) -> u8 {
     match null_order {
         PartitionNullOrder::Low => 1,
@@ -1786,6 +1815,7 @@ fn encode_partition_spec(spec: &PartitionSpec) -> Vec<u8> {
             key,
             partition_count,
             null_order,
+            hashing,
         } => {
             w.u8f(1, SPEC_KIND_FIXED);
             w.u8f(7, encode_partition_method(*method));
@@ -1793,6 +1823,7 @@ fn encode_partition_spec(spec: &PartitionSpec) -> Vec<u8> {
             let items: Vec<Vec<u8>> = key.iter().map(encode_key_component).collect();
             w.raw(9, &encode_nested_list(&items));
             w.u8f(10, encode_null_order(*null_order));
+            w.raw(11, &encode_hashing(hashing));
         }
     }
     w.out
@@ -1828,13 +1859,13 @@ fn decode_partition_spec(data: &[u8]) -> Result<PartitionSpec, DbError> {
         });
     }
 
-    r.reject_unknown(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
+    r.reject_unknown(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])?;
     if r.u8f(0)? != PARTITION_SPEC_FORMAT_V2 {
         return Err(corrupt("unsupported partition spec format"));
     }
     match r.u8f(1)? {
         SPEC_KIND_INTERVAL => {
-            for tag in [7, 8, 9] {
+            for tag in [7, 8, 9, 10, 11] {
                 if r.fields.contains_key(&tag) {
                     return Err(corrupt("interval partition spec carries fixed fields"));
                 }
@@ -1872,9 +1903,11 @@ fn decode_partition_spec(data: &[u8]) -> Result<PartitionSpec, DbError> {
             if key.is_empty() {
                 return Err(corrupt("fixed partition spec has no key components"));
             }
+            let hashing = decode_hashing(r.required(11)?, key.len())?;
             Ok(PartitionSpec::Fixed {
                 method,
                 key,
+                hashing,
                 partition_count,
                 null_order: decode_null_order(r.u8f(10)?)?,
             })
@@ -2960,6 +2993,7 @@ mod tests {
                 ],
                 partition_count: 0,
                 null_order: PartitionNullOrder::High,
+                hashing: PartitionHashing::Stable,
             },
             PartitionSpec::Fixed {
                 method: PartitionMethod::LinearKey,
@@ -2969,6 +3003,17 @@ mod tests {
                 }],
                 partition_count: 11,
                 null_order: PartitionNullOrder::Low,
+                hashing: PartitionHashing::MysqlKey { widths: vec![4] },
+            },
+            PartitionSpec::Fixed {
+                method: PartitionMethod::Hash,
+                key: vec![PartitionKeyComponent {
+                    column_idx: 0,
+                    function: PartitionKeyFunction::None,
+                }],
+                partition_count: 4,
+                null_order: PartitionNullOrder::Low,
+                hashing: PartitionHashing::MysqlValue,
             },
         ];
         for spec in specs {
@@ -2986,6 +3031,7 @@ mod tests {
             }],
             partition_count: 2,
             null_order: PartitionNullOrder::Low,
+            hashing: PartitionHashing::Stable,
         };
         assert!(decode_partition_spec(&encode_partition_spec(&wrong_count)).is_err());
         wrong_count = PartitionSpec::Fixed {
@@ -2996,6 +3042,7 @@ mod tests {
             }],
             partition_count: 0,
             null_order: PartitionNullOrder::Low,
+            hashing: PartitionHashing::Stable,
         };
         assert!(decode_partition_spec(&encode_partition_spec(&wrong_count)).is_err());
     }

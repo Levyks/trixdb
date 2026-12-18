@@ -32,8 +32,9 @@ pub use error::{
     UniqueKey, VariableFault, Vendor, WindowFrameFault, WriteKind, definition_suffix,
 };
 pub use partition::{
-    IntervalUnit, PartitionBoundValue, PartitionBounds, PartitionId, PartitionKeyComponent,
-    PartitionKeyFunction, PartitionMeta, PartitionMethod, PartitionNullOrder, PartitionSpec,
+    IntervalUnit, PartitionBoundValue, PartitionBounds, PartitionHashing, PartitionId,
+    PartitionKeyComponent, PartitionKeyFunction, PartitionMeta, PartitionMethod,
+    PartitionNullOrder, PartitionSpec,
 };
 pub use password::Password;
 pub use sql_mode::SqlModes;

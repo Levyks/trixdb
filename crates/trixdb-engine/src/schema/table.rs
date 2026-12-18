@@ -19,9 +19,9 @@ use trixdb_compiler_port::schema::{
 };
 use trixdb_compiler_port::{DefinitionExpr, DefinitionRole};
 use trixdb_core::{
-    ColumnMeta, ConstraintState, DataType, DbError, Dialect, PartitionBoundValue, PartitionBounds,
-    PartitionKeyComponent, PartitionKeyFunction, PartitionMeta, PartitionMethod,
-    PartitionNullOrder, PartitionSpec, Row, Rule, TextKind, UniqueNulls, Value,
+    ColumnMeta, ConstraintState, DataType, DbError, Dialect, Domain, PartitionBoundValue,
+    PartitionBounds, PartitionHashing, PartitionKeyComponent, PartitionKeyFunction, PartitionMeta,
+    PartitionMethod, PartitionNullOrder, PartitionSpec, Row, Rule, TextKind, UniqueNulls, Value,
 };
 use trixdb_executor::publish_visible_row;
 use trixdb_ir::expr::{BoundExpr, collect_expr_columns};
@@ -824,6 +824,40 @@ struct ResolvedPartitionKeyPart {
     column: ColumnDef,
 }
 
+/// The bucket function the creating vendor applies to a hash or key scheme.
+/// MySQL `HASH` reduces the integer value and MySQL `KEY` hashes the stored
+/// bytes of integer columns, both reproduced exactly so `PARTITION (p)`
+/// selection and partition metadata agree with MySQL. Oracle hashing and
+/// MySQL `KEY` over other column types use TrixDB's stable hash.
+fn partition_hashing(
+    method: PartitionMethod,
+    key: &[ResolvedPartitionKeyPart],
+    dialect: Dialect,
+) -> PartitionHashing {
+    match (dialect, method) {
+        (Dialect::MySql, PartitionMethod::Hash | PartitionMethod::LinearHash) => {
+            PartitionHashing::MysqlValue
+        }
+        (Dialect::MySql, PartitionMethod::Key | PartitionMethod::LinearKey) => key
+            .iter()
+            .map(
+                |part| match (&part.column.domain, part.component.function) {
+                    (
+                        Domain::Signed { bits } | Domain::Unsigned { bits },
+                        PartitionKeyFunction::None,
+                    ) => Some(bits / 8),
+                    (Domain::Bool, PartitionKeyFunction::None) => Some(1),
+                    _ => None,
+                },
+            )
+            .collect::<Option<Vec<u8>>>()
+            .map_or(PartitionHashing::Stable, |widths| {
+                PartitionHashing::MysqlKey { widths }
+            }),
+        _ => PartitionHashing::Stable,
+    }
+}
+
 fn comparison_partition_tuple(
     values: &[Value],
     key: &[ResolvedPartitionKeyPart],
@@ -1491,8 +1525,10 @@ fn plan_partitions(
             let key_parts = resolve_partition_key(columns, *method, key, primary_key, dialect)?;
             let (partition_count, plans) =
                 plan_fixed_definitions(*method, &key_parts, partitions, mysql, dialect)?;
+            let hashing = partition_hashing(*method, &key_parts, dialect);
             Ok((
                 PartitionSpec::Fixed {
+                    hashing,
                     method: *method,
                     key: key_parts.into_iter().map(|part| part.component).collect(),
                     partition_count,
@@ -2210,6 +2246,7 @@ mod tests {
             key,
             partition_count,
             null_order,
+            hashing,
         } = spec
         else {
             panic!("expected fixed partitioning")
@@ -2219,6 +2256,7 @@ mod tests {
         assert_eq!(key[0].column_idx, 0);
         assert_eq!(partition_count, 0);
         assert_eq!(null_order, PartitionNullOrder::High);
+        assert_eq!(hashing, PartitionHashing::Stable);
         assert_eq!(plans.len(), 2);
         assert_eq!(plans[0].ordinal, 0);
         assert_eq!(plans[1].ordinal, 1);
@@ -2793,6 +2831,7 @@ mod tests {
             }],
             partition_count: 0,
             null_order: PartitionNullOrder::Low,
+            hashing: PartitionHashing::Stable,
         };
         let mut partitions = vec![
             PartitionMeta {
@@ -2905,6 +2944,7 @@ mod tests {
                 }],
                 partition_count: 2,
                 null_order: PartitionNullOrder::Low,
+                hashing: PartitionHashing::MysqlValue,
             }),
             creation: CreationContext::new(dialect, "S", true),
             columns,
