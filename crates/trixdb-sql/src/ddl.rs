@@ -584,6 +584,7 @@ impl Lowering<'_> {
             || create.snapshot
             || create.clone.is_some()
             || create.partition_of.is_some()
+            || create.partition_by.is_some()
             || (create.query.is_some() && create.like.is_some())
         {
             return Err(DbError::Unsupported("unsupported CREATE TABLE form".into()));
