@@ -488,6 +488,7 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         DbError::DeadlockDetected => plain(1213),
         DbError::LockWaitTimeout => plain(1205),
         DbError::Partition(_) => plain(1526),
+        DbError::PartitionMoveDisabled => plain(1105),
         // Private detail never reaches the client; the condition keeps it.
         DbError::Storage(_) => generic("Internal error".to_string()),
         DbError::AuthenticationFailed => plain(1045),
