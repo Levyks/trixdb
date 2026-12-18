@@ -50,15 +50,23 @@ fn oracle_expression_descriptors_keep_char_fixed_length_rules() {
         "SELECT 'abc', UPPER('abc'), LOWER('abc'), REVERSE('abc'), CONCAT('a','b'), 'a'||'b', SUBSTR('abc',1,2), TRIM(' a '), NVL(NULL,'x'), COALESCE(NULL,'x'), CASE WHEN 1=1 THEN 'a' ELSE 'b' END, CAST('abc' AS VARCHAR2(5)), TO_CHAR(123), N'abc', q'[abc]' FROM DUAL",
     );
     let classes: Vec<&str> = cols.iter().map(|(_, dt, _)| class(dt)).collect();
-    // Literals, case mapping and concatenation of fixed text stay CHAR;
-    // COALESCE and CASE describe as VARCHAR2 on Oracle 23.
+    // Literals, case mapping and concatenation of fixed text stay CHAR, and
+    // so do COALESCE and CASE over fixed text of one length.
     assert_eq!(
         classes,
         vec![
             "CHAR", "CHAR", "CHAR", "CHAR", "CHAR", "CHAR", "VARCHAR2", "VARCHAR2", "VARCHAR2",
-            "VARCHAR2", "VARCHAR2", "VARCHAR2", "VARCHAR2", "NCHAR", "CHAR"
+            "CHAR", "CHAR", "VARCHAR2", "VARCHAR2", "NCHAR", "CHAR"
         ]
     );
+    // Alternatives of different lengths describe as VARCHAR2 (Oracle 11g and
+    // 23 alike), as does NVL2 over text.
+    let mixed = query(
+        &mut s,
+        "SELECT CASE WHEN 1=1 THEN 'ok' ELSE 'bad' END, COALESCE(NULL, NULL, 'third', 'fourth'), CASE WHEN 1=0 THEN 'x' END, NVL2('x', 'yes', 'no') FROM DUAL",
+    );
+    let classes: Vec<&str> = mixed.iter().map(|(_, dt, _)| class(dt)).collect();
+    assert_eq!(classes, vec!["VARCHAR2", "VARCHAR2", "CHAR", "VARCHAR2"]);
     let multibyte = query(&mut s, "SELECT 'ok \u{1f680} done' FROM DUAL");
     assert_eq!(
         multibyte[0].1,
@@ -168,20 +176,4 @@ fn oracle_dictionary_columns_report_reference_not_null_metadata() {
         !cursor.schema()[1].nullable,
         "USER_TAB_COLUMNS.DATA_LENGTH is NOT NULL"
     );
-}
-
-/// Oracle 11g keeps CASE and COALESCE over CHAR literals fixed, where Oracle
-/// 23 describes them as VARCHAR2; NVL2 and USER are VARCHAR2 on both.
-#[test]
-fn oracle_11g_keeps_case_and_coalesce_of_char_fixed() {
-    let engine = Engine::in_memory().unwrap();
-    let mut config = SessionConfig::oracle();
-    config.release = trixdb_core::Release::Oracle11;
-    let mut s = engine.session(config);
-    let cols = query(
-        &mut s,
-        "SELECT CASE WHEN 1=1 THEN 'Y' ELSE 'N' END, COALESCE(NULL, 'X'), NVL2('x', 'yes', 'no'), USER FROM DUAL",
-    );
-    let classes: Vec<&str> = cols.iter().map(|(_, dt, _)| class(dt)).collect();
-    assert_eq!(classes, vec!["CHAR", "CHAR", "VARCHAR2", "VARCHAR2"]);
 }

@@ -559,8 +559,8 @@ fn special_call<H: LowerHost + ?Sized>(
                 vec![(BoundExpr::is_null(args.remove(0), true), present)],
                 Some(Box::new(otherwise)),
             );
-            // NVL2 of character data returns VARCHAR2 on every release, even
-            // where a CASE over CHAR stays CHAR.
+            // NVL2 of character data returns VARCHAR2, unlike a CASE over
+            // fixed text of one length.
             if wanted == Kind::Text {
                 BoundExpr::cast(chosen, DataType::Varchar { max_len: None })
             } else {

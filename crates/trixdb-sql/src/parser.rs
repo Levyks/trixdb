@@ -341,13 +341,9 @@ impl Frontend {
     }
 
     /// The described type of an expression under this frontend's result rules.
-    pub fn result_type(
-        &self,
-        expr: &BoundExpr,
-        release: trixdb_core::Release,
-    ) -> trixdb_core::DataType {
+    pub fn result_type(&self, expr: &BoundExpr) -> trixdb_core::DataType {
         match self {
-            Self::Oracle(_) => trixdb_dialect_oracle::typing::result_type(expr, release),
+            Self::Oracle(_) => trixdb_dialect_oracle::typing::result_type(expr),
             Self::MySql(..) => expr.data_type(),
         }
     }
@@ -692,12 +688,8 @@ impl FrontendOps for crate::dialect::Frontend {
         crate::dialect::Frontend::complete(self, host, expr)
     }
 
-    fn result_type(
-        &self,
-        expr: &BoundExpr,
-        release: trixdb_core::Release,
-    ) -> trixdb_core::DataType {
-        crate::dialect::Frontend::result_type(self, expr, release)
+    fn result_type(&self, expr: &BoundExpr) -> trixdb_core::DataType {
+        crate::dialect::Frontend::result_type(self, expr)
     }
 
     fn bind_value(

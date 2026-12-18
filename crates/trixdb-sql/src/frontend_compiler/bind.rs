@@ -1995,9 +1995,7 @@ fn bind_select<'t>(
                 output_column_meta(
                     expr,
                     name.clone(),
-                    ctx.config
-                        .frontend()
-                        .result_type(expr, ctx.config.release()),
+                    ctx.config.frontend().result_type(expr),
                     nullability.nullable(expr),
                     &input_scope,
                 )
@@ -2059,7 +2057,7 @@ fn bind_select<'t>(
                 output_column_meta(
                     expr,
                     name.clone(),
-                    aggregate_aware_type(expr, &specs, ctx.config.frontend(), ctx.config.release()),
+                    aggregate_aware_type(expr, &specs, ctx.config.frontend()),
                     nullability.nullable(expr),
                     &input_scope,
                 )
@@ -2092,9 +2090,7 @@ fn bind_select<'t>(
                 output_column_meta(
                     expr,
                     name.clone(),
-                    ctx.config
-                        .frontend()
-                        .result_type(expr, ctx.config.release()),
+                    ctx.config.frontend().result_type(expr),
                     nullability.nullable(expr),
                     &input_scope,
                 )
@@ -2193,14 +2189,13 @@ fn aggregate_aware_type(
     expr: &BoundExpr,
     specs: &[AggregateSpec],
     frontend: &dyn crate::dialect::FrontendOps,
-    release: trixdb_core::Release,
 ) -> DataType {
     if let ExprKind::AggregateRef(index) = expr.node()
         && let Some(spec) = specs.get(*index)
     {
-        return frontend.result_type(&BoundExpr::aggregate(spec.clone()), release);
+        return frontend.result_type(&BoundExpr::aggregate(spec.clone()));
     }
-    frontend.result_type(expr, release)
+    frontend.result_type(expr)
 }
 
 /// The expressions a window evaluates for each row.
