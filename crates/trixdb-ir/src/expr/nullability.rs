@@ -236,7 +236,8 @@ pub enum Produces {
 fn result_of(func: &ScalarFunc) -> Produces {
     match func {
         ScalarFunc::Coalesce | ScalarFunc::Nvl => Produces::NullFromAll,
-        ScalarFunc::Grouping | ScalarFunc::GroupingBits => Produces::NeverNull,
+        // MySQL describes GROUPING() as nullable in rollup result metadata.
+        ScalarFunc::Grouping | ScalarFunc::GroupingBits => Produces::Nullable,
         ScalarFunc::Abs
         | ScalarFunc::Sign
         | ScalarFunc::Round
