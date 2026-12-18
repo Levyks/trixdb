@@ -302,6 +302,27 @@ fn update_row_effects(
     deferred: Option<&mut Vec<DeferredImage>>,
 ) -> Result<(), DbError> {
     validate_not_null(table, new_values)?;
+    // Resolve movement before deleting or deferring the old image. The table's
+    // creation dialect controls this policy even through another listener.
+    if !in_place
+        && table.partition.is_some()
+        && !env.catalog.table_extras(table.id).map_or(
+            table.creation.dialect != trixdb_core::Dialect::Oracle,
+            |extras| extras.allows_row_movement(table.creation.dialect),
+        )
+    {
+        let target = find_or_create_partition(
+            txn,
+            env.storage,
+            env.catalog,
+            env.live_catalog,
+            table,
+            new_values,
+        )?;
+        if target.id != partition {
+            return Err(DbError::PartitionMoveDisabled);
+        }
+    }
     constraints.row_written(new_values)?;
     constraints.row_replaced(old_values, new_values);
     if in_place {

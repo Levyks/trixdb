@@ -34,6 +34,8 @@ pub enum DbError {
     LockWaitTimeout,
     #[error("partition error: {0}")]
     Partition(String),
+    #[error("updated partition key would move the row to another partition")]
+    PartitionMoveDisabled,
     #[error("storage I/O error: {0}")]
     Storage(String),
     /// ORA-01031.
