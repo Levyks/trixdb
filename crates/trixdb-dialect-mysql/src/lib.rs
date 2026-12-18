@@ -14,6 +14,7 @@ pub mod headings;
 pub mod lexical;
 pub mod mysql_type;
 pub mod naming;
+pub mod partition;
 pub mod raise;
 pub mod relations;
 pub mod script;
