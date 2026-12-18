@@ -1045,6 +1045,8 @@ pub enum ProgramUnitKind {
     Trigger,
     /// A scheduled event.
     Event,
+    /// A user-defined SQL type (`CREATE TYPE ... AS OBJECT|TABLE|VARRAY`).
+    Type,
 }
 
 impl ProgramUnitKind {
@@ -1056,6 +1058,7 @@ impl ProgramUnitKind {
             Self::PackageBody => 4,
             Self::Trigger => 5,
             Self::Event => 6,
+            Self::Type => 7,
         }
     }
 
@@ -1067,6 +1070,7 @@ impl ProgramUnitKind {
             4 => Self::PackageBody,
             5 => Self::Trigger,
             6 => Self::Event,
+            7 => Self::Type,
             _ => return None,
         })
     }
@@ -1080,6 +1084,7 @@ impl ProgramUnitKind {
             Self::PackageBody => "PACKAGE BODY",
             Self::Trigger => "TRIGGER",
             Self::Event => "EVENT",
+            Self::Type => "TYPE",
         }
     }
 }

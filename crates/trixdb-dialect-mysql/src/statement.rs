@@ -5,6 +5,7 @@ use sqlparser::ast::{AssignmentTarget, Expr, Insert, Query, SelectItem, SetExpr,
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 use trixdb_catalog::ViewCheckOption;
+use trixdb_compiler_port::schema::Partitioning;
 use trixdb_core::DbError;
 
 use crate::command::MysqlCommand;
@@ -28,6 +29,8 @@ pub struct MysqlStatement {
     /// The trailing `WITH [CASCADED | LOCAL] CHECK OPTION` sqlparser does not
     /// carry in its `CREATE VIEW` tree.
     pub view_check_option: Option<ViewCheckOption>,
+    /// The `CREATE TABLE` partitioning clause sqlparser cannot represent.
+    pub partition_clause: Option<Partitioning>,
 }
 
 impl MysqlStatement {
@@ -49,6 +52,7 @@ impl MysqlStatement {
             },
             command: Some(Box::new(command)),
             view_check_option: None,
+            partition_clause: None,
         }
     }
 }
@@ -344,6 +348,7 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
                     bind_layout: BindLayout::default(),
                     command: None,
                     view_check_option: None,
+                    partition_clause: None,
                 });
             }
             Some(Show::Create { kind, name }) => {
@@ -359,6 +364,7 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
         }
     }
     let view_check = std::cell::Cell::new(None);
+    let partition_clause = std::cell::Cell::new(None);
     let (mut statements, layout) = crate::grammar::parse_statements(sql, |text| {
         let mut scanned = scan_statement(text, dialect, &crate::binds::RULES)?;
         if !modes.has(SqlModes::IGNORE_SPACE)
@@ -378,6 +384,10 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
         }
         respell_drops(&mut scanned.tokens);
         rewrite_mysql_tokens(&mut scanned.tokens);
+        if let Some(partitioning) = crate::partition::extract_partition_clause(&mut scanned.tokens)?
+        {
+            partition_clause.set(Some(partitioning));
+        }
         if let Some(option) = extract_view_check_option(&mut scanned.tokens) {
             view_check.set(Some(option));
         }
@@ -422,5 +432,6 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
         class,
         command: None,
         view_check_option: view_check.get(),
+        partition_clause: partition_clause.into_inner(),
     })
 }

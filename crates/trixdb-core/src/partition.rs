@@ -506,7 +506,18 @@ impl PartitionSpec {
             | PartitionMethod::LinearHash
             | PartitionMethod::Key
             | PartitionMethod::LinearKey => {
-                let index = Self::hash_index(&key, *partition_count, method.is_linear())?;
+                // MySQL treats a NULL hash/key partitioning expression as
+                // zero. Oracle hashes NULL like any other key value; the
+                // scheme's creation-dialect NULL ordering is the durable
+                // distinction available here.
+                let index = if *null_order == PartitionNullOrder::Low
+                    && key.len() == 1
+                    && key[0].is_null()
+                {
+                    0
+                } else {
+                    Self::hash_index(&key, *partition_count, method.is_linear())?
+                };
                 Ok(partitions.iter().find(|partition| {
                     matches!(&partition.bounds, PartitionBounds::Hash { index: stored } if *stored == index)
                 }))
@@ -600,21 +611,14 @@ pub fn key_in_list(key: &[Value], values: &[Vec<Value>]) -> Result<bool, DbError
         }
         let mut equal = true;
         for (bound, value) in tuple.iter().zip(key) {
-            // SQL comparison is three-valued and reports no ordering for a
-            // NULL/non-NULL pair. Partition membership is two-valued: that
-            // pair is simply not the same listed value, while NULL matches an
-            // explicit NULL entry.
-            let ordering = if bound.is_null() || value.is_null() {
-                if bound.is_null() && value.is_null() {
-                    Ordering::Equal
-                } else {
+            if bound.is_null() || value.is_null() {
+                if bound.is_null() != value.is_null() {
                     equal = false;
                     break;
                 }
-            } else {
-                compare_partition_values(bound, value)?
-            };
-            if ordering != Ordering::Equal {
+                continue;
+            }
+            if compare_partition_values(bound, value)? != Ordering::Equal {
                 equal = false;
                 break;
             }
@@ -885,6 +889,13 @@ mod tests {
                 .id,
             2
         );
+        assert_eq!(
+            spec.route_fixed_partition(&[Value::Int64(1), Value::Int64(2)], &partitions)
+                .unwrap()
+                .unwrap()
+                .id,
+            2
+        );
     }
 
     #[test]
@@ -941,6 +952,26 @@ mod tests {
                 .unwrap()
                 .hash_index(),
             Some(index)
+        );
+    }
+
+    #[test]
+    fn mysql_hash_null_routes_like_zero() {
+        let spec = fixed(PartitionMethod::Hash, vec![0], 4);
+        let partitions: Vec<_> = (0..4)
+            .map(|slot| PartitionMeta {
+                id: slot + 1,
+                name: format!("p{slot}"),
+                ordinal: slot as u32,
+                bounds: PartitionBounds::Hash { index: slot as u32 },
+            })
+            .collect();
+        assert_eq!(
+            spec.route_fixed_partition(&[Value::Null], &partitions)
+                .unwrap()
+                .unwrap()
+                .id,
+            1
         );
     }
 

@@ -33,15 +33,9 @@
 23 select listagg(s,',' on overflow truncate) within group (order by s) from r_t
 23 select id from r_t where s is json
 23 select id from r_t where s is not json
-23 select json_object('a' value 1) from dual
-23 select json_object(key 'a' value 1) from dual
-23 select json_object(*) from r_t
-23 select json_array(1,2) from dual
-23 select json_array(1,2 null on null) from dual
 23 select json_objectagg('a' value id) from r_t
 23 select json_arrayagg(id) from r_t
 23 select json_arrayagg(id order by id) from r_t
-23 select * from json_table('[1,2]','$[*]' columns (a number path '$'))
 23 select json_serialize(s) from r_t where id=1
 23 select json_mergepatch(s,'{}') from r_t where id=1
 23 select json_transform(s, set '$.b' = 2) from r_t where id=1
