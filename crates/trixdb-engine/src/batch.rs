@@ -463,6 +463,7 @@ impl Session {
                     &mut assignments,
                     &mut row,
                     mysql.as_deref(),
+                    false,
                 )?;
                 if let Some(mysql) = &mysql {
                     crate::dml::relax_mysql_nulls(&table, &mut row, mysql)?;

@@ -1282,6 +1282,7 @@ pub fn insert_tracked(
             rowid,
             sequence_currval,
             env.mysql(),
+            writer.triggers.is_some(),
         )?;
         if let Some(mysql) = env.mysql() {
             relax_mysql_nulls(&table, &mut row, mysql)?;
@@ -1534,6 +1535,7 @@ impl InsertProgram {
         rowid: Option<i64>,
         sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
         mysql: Option<&trixdb_ir::mysql::Env>,
+        before_trigger: bool,
     ) -> Result<Vec<Value>, DbError> {
         let mut assign_buf = Vec::new();
         let mut row = Vec::new();
@@ -1546,6 +1548,7 @@ impl InsertProgram {
             &mut assign_buf,
             &mut row,
             mysql,
+            before_trigger,
         )?;
         Ok(row)
     }
@@ -1561,6 +1564,7 @@ impl InsertProgram {
         assignments: &mut Vec<InputCell>,
         row: &mut Vec<Value>,
         mysql: Option<&trixdb_ir::mysql::Env>,
+        before_trigger: bool,
     ) -> Result<(), DbError> {
         let table = &self.table;
         if input.len() != self.target_columns.len() {
@@ -1582,7 +1586,7 @@ impl InsertProgram {
         // MySQL rejects an explicitly supplied NULL for a mandatory column
         // before reporting an omitted column without a default (1048 before
         // 1364), and only IGNORE turns the NULL into a warning.
-        if mysql.is_some_and(|env| env.strict_write()) {
+        if !before_trigger && mysql.is_some_and(|env| env.strict_write()) {
             for (index, column) in table.columns.iter().enumerate() {
                 if column.hidden
                     || column.nullable
@@ -1666,6 +1670,7 @@ impl InsertProgram {
                         applied = true;
                     }
                     if !applied
+                        && !before_trigger
                         && !column.nullable
                         && !column.hidden
                         && !self.virtuals.contains(index)
@@ -2996,6 +3001,7 @@ pub fn merge_tracked(
                     rowid,
                     sequence_currval,
                     env.mysql(),
+                    writer.triggers.is_some(),
                 )?;
                 writer.observe_sequences(sequence_currval);
                 writer.before_insert(txn, &mut new_row, sequence_currval.generated_column())?;
@@ -3184,6 +3190,9 @@ fn emit_multi_into_row<'a>(
     } else {
         None
     };
+    let writer = writers
+        .get_mut(&table.id)
+        .expect("opened before the first row");
     let mut new_row = target.program.prepare_row(
         env.storage,
         env.catalog,
@@ -3191,10 +3200,8 @@ fn emit_multi_into_row<'a>(
         rowid,
         sequence_currval,
         env.mysql(),
+        writer.triggers.is_some(),
     )?;
-    let writer = writers
-        .get_mut(&table.id)
-        .expect("opened before the first row");
     writer.observe_sequences(sequence_currval);
     writer.before_insert(txn, &mut new_row, sequence_currval.generated_column())?;
     writer.insert(txn, env, &new_row)?;
