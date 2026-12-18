@@ -1,0 +1,7 @@
+[Oracle] loaded in 1.6s
+[Oracle Prepared] pk_point                   p50     77500 ns  p99    108400 ns  allocs/op       NaN
+dhat: Total:     1,319,493 bytes in 21,507 blocks
+dhat: At t-gmax: 70,847 bytes in 880 blocks
+dhat: At t-end:  33,622 bytes in 186 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\baseline-2026-12-18\alloc-sites\oracle-pk_point\run.json

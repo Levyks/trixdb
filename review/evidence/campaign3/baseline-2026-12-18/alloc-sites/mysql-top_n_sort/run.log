@@ -1,0 +1,7 @@
+[Mysql] loaded in 20.2s
+[Mysql Prepared] top_n_sort                 p50  10489900 ns  p99  11948700 ns  allocs/op       NaN
+dhat: Total:     55,034,278 bytes in 479,961 blocks
+dhat: At t-gmax: 151,062 bytes in 966 blocks
+dhat: At t-end:  30,356 bytes in 140 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\baseline-2026-12-18\alloc-sites\mysql-top_n_sort\run.json

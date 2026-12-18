@@ -1,0 +1,8 @@
+[Oracle] loaded in 1.6s
+[Oracle Prepared] insert_commit              p50    135700 ns  p99    153400 ns  allocs/op       NaN
+[Oracle Prepared] delete_insert_commit       p50    180700 ns  p99    202400 ns  allocs/op       NaN
+dhat: Total:     5,353,383 bytes in 72,529 blocks
+dhat: At t-gmax: 240,751 bytes in 3,477 blocks
+dhat: At t-end:  139,890 bytes in 1,903 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\baseline-2026-12-18\alloc-sites\oracle-insert_commit\run.json

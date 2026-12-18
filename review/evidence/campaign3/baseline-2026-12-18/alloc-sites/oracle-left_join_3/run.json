@@ -1,0 +1,196 @@
+{
+  "schema_version": 1,
+  "kind": "trixdb.campaign3.query-patterns",
+  "backend": "memory",
+  "seed": 6075999490727354406,
+  "iters": 200,
+  "warmup": 20,
+  "allocator": "system",
+  "profile": "release",
+  "source": {
+    "revision": "40f34c0701d8bb004bc4204422552b6b5bef1d15",
+    "dirty": "false",
+    "dirty_diff_sha256": "",
+    "overlay": null
+  },
+  "harness": {
+    "revision": "40f34c0701d8bb004bc4204422552b6b5bef1d15",
+    "dirty": "true",
+    "diff_sha256": "fb0511b678d38e342e4469633ccdccfc90ffc170610fa2832f670592880faf87"
+  },
+  "tnswire": {
+    "present": true,
+    "revision": "6e1d006f2f61eab4342df97ba197e996672ff05f",
+    "dirty": "false",
+    "patch_sha256": ""
+  },
+  "host": {
+    "os": "windows",
+    "arch": "x86_64",
+    "family": "windows",
+    "cpu_model": {
+      "value": "AMD Ryzen 7 8700F 8-Core Processor",
+      "unavailable": null
+    },
+    "logical_cpus": {
+      "value": 16,
+      "unavailable": null
+    },
+    "ram_bytes": {
+      "value": 33951571968,
+      "unavailable": null
+    },
+    "os_version": {
+      "value": "Microsoft Windows 11 Home",
+      "unavailable": null
+    },
+    "os_build": {
+      "value": "10.0.26300 build 26300",
+      "unavailable": null
+    },
+    "machine_model": {
+      "value": "MAXSUN MS-Terminator B850M PRO",
+      "unavailable": null
+    },
+    "filesystem": {
+      "value": "NTFS Fixed",
+      "unavailable": null
+    },
+    "device": {
+      "value": "PNY CS900 1TB SSD",
+      "unavailable": null
+    },
+    "power_policy": {
+      "value": "GUID do Esquema de Energia: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Alto desempenho)",
+      "unavailable": null
+    },
+    "available_ram_bytes": {
+      "value": 18276352000,
+      "unavailable": null
+    },
+    "background": {
+      "cpu_load_percent": "3.0",
+      "process_count": "347",
+      "timing_window": "unavailable: TRIXDB_TIMING_WINDOW was not set for this run"
+    }
+  },
+  "timer_overhead_ns": 50,
+  "datasets": {
+    "oracle": {
+      "counters": 1000,
+      "customers": 10000,
+      "docs": 100,
+      "order_lines": 100000,
+      "orders": 50000
+    }
+  },
+  "load_seconds": {
+    "oracle": 1.6084323
+  },
+  "samples": [
+    {
+      "dialect": "oracle",
+      "mode": "prepared",
+      "pattern": "left_join_3",
+      "family": "join",
+      "description": "customer LEFT JOIN orders LEFT JOIN order lines, by customer key",
+      "sql": [
+        "SELECT c.id, o.id, l.line_no, l.qty FROM customers c LEFT JOIN orders o ON o.customer_id = c.id LEFT JOIN order_lines l ON l.order_id = o.id WHERE c.id = ?"
+      ],
+      "statements_per_op": 1,
+      "iters": 38,
+      "warmup": 20,
+      "rows_per_op": 10.421052631578947,
+      "checksum": "261a743618dc415d",
+      "latency": {
+        "count": 38,
+        "min_ns": 530059400,
+        "p50_ns": 535243500,
+        "p95_ns": 544945000,
+        "p99_ns": 562563000,
+        "max_ns": 562563000,
+        "mean_ns": 536313131.57894737,
+        "buckets_log2": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          28,
+          10
+        ],
+        "raw_ns": [
+          534618600,
+          544945000,
+          535587300,
+          532560400,
+          531679800,
+          530059400,
+          535583200,
+          532527000,
+          535263000,
+          530638000,
+          535423900,
+          534755900,
+          536123800,
+          535243500,
+          540242000,
+          532830000,
+          537838400,
+          533659600,
+          534242600,
+          537457700,
+          537488800,
+          534858700,
+          534756500,
+          562563000,
+          533315700,
+          535601900,
+          532863400,
+          535017900,
+          536670200,
+          536034000,
+          531503300,
+          536095100,
+          542620900,
+          537724600,
+          542493900,
+          540365800,
+          534676200,
+          533970000
+        ],
+        "raw_truncated": false
+      },
+      "ops_per_sec": 1.8645814914457612,
+      "allocs_per_op": null,
+      "bytes_per_op": null,
+      "high_water_bytes": null,
+      "retained_bytes": null,
+      "alloc_threads": [],
+      "error": null
+    }
+  ]
+}

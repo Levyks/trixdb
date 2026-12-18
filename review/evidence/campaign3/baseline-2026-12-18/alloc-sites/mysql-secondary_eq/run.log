@@ -1,0 +1,7 @@
+[Mysql] loaded in 20.5s
+[Mysql Prepared] secondary_eq               p50    472200 ns  p99    547100 ns  allocs/op       NaN
+dhat: Total:     5,933,507 bytes in 108,954 blocks
+dhat: At t-gmax: 80,033 bytes in 1,051 blocks
+dhat: At t-end:  33,350 bytes in 206 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\baseline-2026-12-18\alloc-sites\mysql-secondary_eq\run.json

@@ -1,0 +1,7 @@
+[Oracle] loaded in 1.7s
+[Oracle Prepared] top_n_sort                 p50  11817400 ns  p99  12592600 ns  allocs/op       NaN
+dhat: Total:     86,665,126 bytes in 579,126 blocks
+dhat: At t-gmax: 195,760 bytes in 1,003 blocks
+dhat: At t-end:  33,294 bytes in 168 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\baseline-2026-12-18\alloc-sites\oracle-top_n_sort\run.json

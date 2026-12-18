@@ -1,0 +1,7 @@
+[Oracle] loaded in 1.6s
+[Oracle Prepared] group_by_status            p50 205376800 ns  p99 219371200 ns  allocs/op       NaN
+dhat: Total:     849,945,762 bytes in 23,630,775 blocks
+dhat: At t-gmax: 93,937 bytes in 775 blocks
+dhat: At t-end:  44,723 bytes in 203 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\baseline-2026-12-18\alloc-sites\oracle-group_by_status\run.json

@@ -1,0 +1,7 @@
+[Mysql] loaded in 20.3s
+[Mysql Prepared] group_by_status            p50 406655900 ns  p99 421741700 ns  allocs/op       NaN
+dhat: Total:     761,017,132 bytes in 34,314,792 blocks
+dhat: At t-gmax: 83,551 bytes in 737 blocks
+dhat: At t-end:  34,635 bytes in 177 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\baseline-2026-12-18\alloc-sites\mysql-group_by_status\run.json

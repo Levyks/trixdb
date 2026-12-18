@@ -1,0 +1,8 @@
+[Mysql] loaded in 20.4s
+[Mysql Prepared] insert_commit              p50    153000 ns  p99    171300 ns  allocs/op       NaN
+[Mysql Prepared] delete_insert_commit       p50    211500 ns  p99    254200 ns  allocs/op       NaN
+dhat: Total:     6,582,676 bytes in 84,769 blocks
+dhat: At t-gmax: 278,447 bytes in 3,719 blocks
+dhat: At t-end:  140,928 bytes in 1,907 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\baseline-2026-12-18\alloc-sites\mysql-insert_commit\run.json

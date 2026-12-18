@@ -1,0 +1,7 @@
+[Oracle] loaded in 1.6s
+[Oracle Prepared] scalar_subquery            p50   2978100 ns  p99   3189900 ns  allocs/op       NaN
+dhat: Total:     52,585,311 bytes in 645,826 blocks
+dhat: At t-gmax: 165,372 bytes in 1,232 blocks
+dhat: At t-end:  94,392 bytes in 432 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\baseline-2026-12-18\alloc-sites\oracle-scalar_subquery\run.json

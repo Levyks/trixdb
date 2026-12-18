@@ -1,0 +1,7 @@
+[Oracle] loaded in 1.6s
+[Oracle Prepared] upsert_commit              p50   5187900 ns  p99   6004900 ns  allocs/op       NaN
+dhat: Total:     161,290,529 bytes in 1,151,083 blocks
+dhat: At t-gmax: 392,197 bytes in 3,316 blocks
+dhat: At t-end:  70,392 bytes in 406 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\baseline-2026-12-18\alloc-sites\oracle-upsert_commit\run.json

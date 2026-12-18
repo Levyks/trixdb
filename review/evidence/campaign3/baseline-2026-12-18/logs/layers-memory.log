@@ -1,0 +1,55 @@
+layer matrix: PK read over 2000 rows
+layer matrix: write chain, 1 row(s) per transaction
+grid point projection=surv10
+grid point numeric=signed
+grid point writes=rows1
+grid point partition=p10_touch1
+  pt: table created, loading 100 rows over 10 partitions
+  pt: loaded
+grid point concurrency=workers2
+grid point environment=warm
+grid point client=embedded_owned
+layer        workload                           variant        ops     p50_ns     p99_ns      ops/s     checksum
+Redb         pk_read                            Close          200        500        800    1552795           ok
+Redb         pk_read                            EndToEnd       200        800       1500    1138952           ok
+OrderedKv    pk_read                            Close          200        500       1200    1686341           ok
+OrderedKv    pk_read                            EndToEnd       200        500        900    1843318           ok
+Transaction  pk_read                            Close          200        400        700    2383790           ok
+Transaction  pk_read                            EndToEnd       200        500       1000    1672241           ok
+RowStore     pk_read                            Close          200       1000       1300     936330           ok
+RowStore     pk_read                            EndToEnd       200       2000       3300     490677           ok
+Physical     pk_read                            Close          200      21000      26700      46953           ok
+Physical     pk_read                            EndToEnd       200      47700      88200      20143           ok
+Session      pk_read                            Close          200       4200       6300     227428           ok
+Session      pk_read                            EndToEnd       200       6600       8000     160282           ok
+Wire         pk_read                            Close          200     221300     367600       4332           ok
+Wire         pk_read                            EndToEnd       200    7876900    9004400        126           ok
+Redb         write_chain                        Close          200      17700      37100      53974           ok
+OrderedKv    write_chain                        Close          200       1100       2800     845309           ok
+Transaction  write_chain                        Close          200       4600       5900     213424           ok
+RowStore     write_chain                        Close          200       6900       8900     141904           ok
+Session      write_chain                        Close          200      13000      20900      73850           ok
+Session      write_chain                        EndToEnd       200      14800      29000      59979           ok
+Wire         write_chain                        Close          200     288600     442100       3331           ok
+Wire         write_chain                        EndToEnd       200    7921800    9012000        126           ok
+RowStore     scan_w12_p3_s10                    Close           40    1092500    1706500        877           ok
+Physical     scan_w12_p3_s10                    Close           40     332500     387100       2909           ok
+Session      scan_w12_p3_s10                    Close           40     306600     344600       3147           ok
+Wire         scan_w12_p3_s10                    Close           40    1244400    1409100        797           ok
+RowStore     scan_g07_num_c_signed              Close           40     872000    1073500       1104           ok
+Physical     scan_g07_num_c_signed              Close           40     424800     571100       2186           ok
+Session      scan_g07_num_c_signed              Close           40     435700     503900       2189           ok
+Redb         write_chain                        Close          200      17300      23300      58598           ok
+OrderedKv    write_chain                        Close          200       1000       3100     852878           ok
+Transaction  write_chain                        Close          200       4800       9800     199681           ok
+RowStore     write_chain                        Close          200       7000       9200     138610           ok
+Session      write_chain                        Close          200      12900      20100      74267           ok
+Session      write_chain                        EndToEnd       200      14800      30200      61931           ok
+Wire         write_chain                        Close          200     291300     497500       3289           ok
+Wire         write_chain                        EndToEnd       200    7955800    9191300        125           ok
+Session      partition_scan_p10_touch1          Close           40      20300      25600      47950           ok
+Session      concurrency_disjoint               Close          400      17600      28200     110988           ok
+Session      pk_read                            Close          200       4200       8300     188661           ok
+Session      pk_read                            Close          200       3900       4200     250031           ok
+Session      scan_w12_p3_s10                    Close           40     306500     407000       3091           ok
+wrote and re-validated C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\baseline-2026-12-18\layers\layers-memory-quick.json (42 samples, 3 unavailable records)

@@ -1,0 +1,7 @@
+[Oracle] loaded in 1.6s
+[Oracle Prepared] lob_read_100k              p50    209300 ns  p99    235800 ns  allocs/op       NaN
+dhat: Total:     91,252,838 bytes in 18,698 blocks
+dhat: At t-gmax: 366,828 bytes in 800 blocks
+dhat: At t-end:  30,072 bytes in 130 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\baseline-2026-12-18\alloc-sites\oracle-lob_read_100k\run.json
