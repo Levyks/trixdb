@@ -110,6 +110,8 @@ pub(super) fn create_index(
         .collect::<Result<Vec<_>, _>>()?;
     if spec.unique {
         super::table::reject_zoned_key(&table.columns, columns.iter().map(|c| c.column_idx))?;
+        let slots: Vec<usize> = columns.iter().map(|column| column.column_idx).collect();
+        super::table::validate_mysql_partition_key_columns(&table, &slots, &index_name)?;
     }
     let index = IndexDef {
         id: next_index_id(&table),
