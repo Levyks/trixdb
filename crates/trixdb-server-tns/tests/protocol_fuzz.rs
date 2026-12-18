@@ -74,11 +74,16 @@ fn tns_wire_frame_decoders_never_panic_on_fuzzed_payloads() {
         let payload = rng.bytes(128);
         let sql_text = String::from_utf8_lossy(&payload).into_owned();
         let binds = fuzz_bind_values(&payload);
-        let bind_types = [
+        let national = wire::BindType {
+            oracle_type: 1,
+            national: true,
+        };
+        let bind_types: [Vec<wire::BindType>; 5] = [
             Vec::new(),
-            vec![1u8],
-            vec![2u8, 1u8],
-            vec![1u8, 23u8, 12u8, 102u8],
+            vec![1.into()],
+            vec![2.into(), 1.into()],
+            vec![1.into(), 23.into(), 12.into(), 102.into()],
+            vec![national, 23.into()],
         ];
         let func_code = payload.get(3).copied().unwrap_or(0);
 

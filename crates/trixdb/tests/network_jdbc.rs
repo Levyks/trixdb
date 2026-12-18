@@ -118,31 +118,36 @@ fn ensure_ojdbc_jar() -> Result<PathBuf, String> {
     Ok(jar)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jdbc_thin_connects_and_executes_over_tns() {
+/// Compile `tests/java_jdbc/<probe>.java` against ojdbc and run it against a
+/// fresh TrixDB TNS listener; the probe prints `marker` when every check
+/// passed. `None` when no JDK or driver is available.
+async fn run_probe(probe: &str, jvm: &[&str], args: &[&str], marker: &str) -> Option<()> {
     let Some(javac) = java_tool("javac") else {
-        eprintln!("skipping JDBC probe: javac is unavailable");
-        return;
+        eprintln!("skipping {probe}: javac is unavailable");
+        return None;
     };
     let Some(java) = java_tool("java") else {
-        eprintln!("skipping JDBC probe: java is unavailable");
-        return;
+        eprintln!("skipping {probe}: java is unavailable");
+        return None;
     };
     let jar = match ensure_ojdbc_jar() {
         Ok(jar) => jar,
         Err(error) => {
-            eprintln!("skipping JDBC probe: {error}");
-            return;
+            eprintln!("skipping {probe}: {error}");
+            return None;
         }
     };
 
-    let classes = target_dir().join("jdbc-probe-classes");
+    // One class directory per run: probes of the same name run concurrently.
+    static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let classes = target_dir().join(format!("jdbc-{probe}-{run}-classes"));
     if classes.exists() {
         std::fs::remove_dir_all(&classes).unwrap();
     }
     std::fs::create_dir_all(&classes).unwrap();
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/java_jdbc/JdbcProbe.java")
+        .join(format!("tests/java_jdbc/{probe}.java"))
         .to_string_lossy()
         .into_owned();
     let compile = run_command(
@@ -174,30 +179,56 @@ async fn jdbc_thin_connects_and_executes_over_tns() {
         separator,
         classes.to_string_lossy()
     );
-    let output = run_command(
-        &java,
-        &[
-            "-cp".to_string(),
-            classpath,
-            "JdbcProbe".to_string(),
-            port.to_string(),
-            facade::accounts::DEVELOPER.to_string(),
-            facade::accounts::DEVELOPER_PASSWORD.to_string(),
-        ],
-        Duration::from_secs(35),
-    )
-    .expect("java probe could not be supervised");
-
-    if !output.status.success() {
-        listener.stop().await;
-        panic!(
-            "JDBC probe failed with {:?}\nstdout:\n{}\nstderr:\n{}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("JDBC_OK"), "unexpected output: {stdout}");
+    let mut command: Vec<String> = jvm.iter().map(|option| option.to_string()).collect();
+    command.extend([
+        "-cp".to_string(),
+        classpath,
+        probe.to_string(),
+        port.to_string(),
+    ]);
+    command.extend(args.iter().map(|arg| arg.to_string()));
+    command.push(facade::accounts::DEVELOPER.to_string());
+    command.push(facade::accounts::DEVELOPER_PASSWORD.to_string());
+    let output = run_command(&java, &command, Duration::from_secs(60))
+        .expect("java probe could not be supervised");
     listener.stop().await;
+    assert!(
+        output.status.success(),
+        "{probe} failed with {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(marker),
+        "unexpected {probe} output: {stdout}"
+    );
+    Some(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jdbc_thin_connects_and_executes_over_tns() {
+    run_probe("JdbcProbe", &[], &[], "JDBC_OK").await;
+}
+
+/// CLOB, NCLOB and BLOB columns through ojdbc: described as LOBs, written
+/// with plain binds, read through LOB prefetch and locator reads. The same
+/// probe passes against Oracle 23.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jdbc_thin_round_trips_lobs_over_tns() {
+    run_probe("LobProbe", &[], &["TRIXDB"], "LOB_OK").await;
+}
+
+/// The same LOB workload with ojdbc's LOB prefetch disabled: no define, bare
+/// locators, and every length and read through the LOB operation RPC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jdbc_thin_reads_lobs_through_locators_without_prefetch() {
+    run_probe(
+        "LobProbe",
+        &["-Doracle.jdbc.defaultLobPrefetchSize=-1"],
+        &["TRIXDB"],
+        "LOB_OK",
+    )
+    .await;
 }
