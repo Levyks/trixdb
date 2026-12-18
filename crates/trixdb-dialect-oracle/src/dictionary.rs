@@ -725,7 +725,10 @@ fn virtual_schema_raw(table: VirtualTable) -> Vec<ColumnMeta> {
                 meta("TABLE_NAME", varchar()),
                 meta("PARTITION_NAME", varchar()),
                 meta("PARTITION_POSITION", int()),
-                meta("HIGH_VALUE", varchar()),
+                meta(
+                    "HIGH_VALUE",
+                    DataType::Text(trixdb_core::TextType::new(TextKind::Long, None, false)),
+                ),
             ]);
             cols
         }
