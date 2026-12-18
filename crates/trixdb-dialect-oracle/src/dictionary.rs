@@ -1192,7 +1192,9 @@ fn temporal_partition_text(micros: i64, data_type: Option<&DataType>) -> String 
             signed_timestamp_text(micros)
         ),
         Some(
-            DataType::Timestamp { .. } | DataType::TimestampTz { .. } | DataType::TimestampLtz { .. },
+            DataType::Timestamp { .. }
+            | DataType::TimestampTz { .. }
+            | DataType::TimestampLtz { .. },
         ) => format!("TIMESTAMP'{}'", signed_timestamp_text(micros)),
         _ => timestamp_to_string(micros),
     }
@@ -1227,15 +1229,18 @@ fn partition_high_value(table: &TableDef, partition: &PartitionMeta) -> Value {
     let key_types = partition_key_types(table);
     let type_at = |index: usize| key_types.get(index).copied();
     match &partition.bounds {
-        PartitionBounds::Timestamp { high_bound, .. } => Value::Varchar(
-            temporal_partition_text(*high_bound, key_types.first().copied()),
-        ),
+        PartitionBounds::Timestamp { high_bound, .. } => Value::Varchar(temporal_partition_text(
+            *high_bound,
+            key_types.first().copied(),
+        )),
         PartitionBounds::RangeUpper(values) => Value::Varchar(
             values
                 .iter()
                 .enumerate()
                 .map(|(index, value)| match value {
-                    PartitionBoundValue::Value(value) => partition_value_text(value, type_at(index)),
+                    PartitionBoundValue::Value(value) => {
+                        partition_value_text(value, type_at(index))
+                    }
                     PartitionBoundValue::MaxValue => "MAXVALUE".into(),
                 })
                 .collect::<Vec<_>>()
@@ -1257,7 +1262,10 @@ fn partition_high_value(table: &TableDef, partition: &PartitionMeta) -> Value {
                                     tuple
                                         .iter()
                                         .enumerate()
-                                        .map(|(index, value)| partition_value_text(value, type_at(index)))
+                                        .map(|(index, value)| partition_value_text(
+                                            value,
+                                            type_at(index)
+                                        ))
                                         .collect::<Vec<_>>()
                                         .join(", ")
                                 )
