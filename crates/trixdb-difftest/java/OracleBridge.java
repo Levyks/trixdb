@@ -166,6 +166,16 @@ public class OracleBridge {
     }
 
     static String cell(ResultSet rows, int i, String type) throws SQLException {
+        // LONG streams must be consumed once, in column order. A preliminary
+        // getObject closes the stream before the second getter.
+        if ("LONG".equals(type)) {
+            String text = rows.getString(i);
+            return text == null ? "N" : "t" + hex(text);
+        }
+        if ("LONG RAW".equals(type)) {
+            byte[] bytes = rows.getBytes(i);
+            return bytes == null ? "N" : "b" + HexFormat.of().formatHex(bytes);
+        }
         if (rows.getObject(i) == null) {
             return "N";
         }
