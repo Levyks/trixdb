@@ -511,6 +511,9 @@ pub fn parse(sql: &str, release: Release) -> Result<OracleStatement, DbError> {
     let parsed = grammar::parse_statements(sql, plain, parse_with, |text| {
         Ok(scan_statement(text, &OracleDialect {}, &crate::binds::RULES)?.layout)
     })?;
+    if parsed.partition_clause.is_some() {
+        create_hints.row_movement = crate::partition::row_movement(sql)?;
+    }
     let mut statements = parsed.statements;
     if statements.len() != 1 {
         return Err(DbError::Syntax(format!(

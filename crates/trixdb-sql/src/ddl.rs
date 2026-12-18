@@ -111,11 +111,20 @@ pub(crate) fn lower(
     }
     Ok(Some(Command::Schema(match &parsed.statement {
         Statement::CreateTable(create) => {
-            SchemaCommand::CreateTable(Box::new(lowering.create_table(
+            let mut table = lowering.create_table(
                 create,
                 parsed.partition_clause.as_ref(),
                 &parsed.create_hints,
-            )?))
+            )?;
+            if parsed.partition_clause.is_some() {
+                let movement = if parsed.create_hints.row_movement == Some(true) {
+                    "ENABLED"
+                } else {
+                    "DISABLED"
+                };
+                table.options.recorded.insert("ROW_MOVEMENT".into(), movement.into());
+            }
+            SchemaCommand::CreateTable(Box::new(table))
         }
         Statement::CreateView(create) if create.materialized => {
             SchemaCommand::CreateTable(Box::new(lowering.create_materialized_view(create)?))
