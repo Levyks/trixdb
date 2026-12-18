@@ -663,7 +663,7 @@ fn resolve_target_columns(
             .columns
             .iter()
             .enumerate()
-            .filter_map(|(idx, col)| (!col.hidden).then_some(idx))
+            .filter_map(|(idx, col)| (!col.hidden && !col.invisible).then_some(idx))
             .collect());
     }
     let mut out = Vec::with_capacity(column_names.len());
@@ -1493,7 +1493,7 @@ fn insert_target_columns(
             .columns
             .iter()
             .enumerate()
-            .filter(|(_, column)| !column.hidden)
+            .filter(|(_, column)| !column.hidden && !column.invisible)
             .map(|(index, _)| index)
             .collect());
     }

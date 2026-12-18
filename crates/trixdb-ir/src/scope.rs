@@ -10,6 +10,9 @@ pub struct ScopeColumn {
     pub qualifier: Option<String>,
     pub data_type: DataType,
     pub hidden: bool,
+    /// Declared `INVISIBLE`: omitted from `*` and columnless `INSERT`, but
+    /// still resolvable by name.
+    pub invisible: bool,
     /// Set on the common column a USING or NATURAL join exposes: a qualified
     /// reference to a key of such a join is an error. `true` for NATURAL.
     pub join_key: Option<bool>,
@@ -41,6 +44,11 @@ impl ScopeColumn {
         self
     }
 
+    pub fn with_invisible(mut self, invisible: bool) -> Self {
+        self.invisible = invisible;
+        self
+    }
+
     pub fn with_not_null_from_key(mut self, not_null_from_key: bool) -> Self {
         self.not_null_from_key = not_null_from_key;
         self
@@ -62,6 +70,7 @@ impl ScopeColumn {
             qualifier,
             data_type,
             hidden,
+            invisible: false,
             join_key: None,
             spelling: None,
             declared: String::new(),

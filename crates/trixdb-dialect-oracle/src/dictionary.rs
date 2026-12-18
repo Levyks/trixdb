@@ -760,6 +760,7 @@ fn virtual_schema_raw(table: VirtualTable) -> Vec<ColumnMeta> {
                 meta("DEFAULT_LENGTH", int()),
                 meta("DATA_DEFAULT", varchar()),
                 meta("CHAR_LENGTH", int()),
+                meta_nn("HIDDEN_COLUMN", varchar()),
                 meta_nn("VIRTUAL_COLUMN", varchar()),
                 meta_nn("USER_GENERATED", varchar()),
                 meta_nn("IDENTITY_COLUMN", varchar()),
@@ -1250,7 +1251,11 @@ fn build_tab_column_row(
         Value::Varchar(base_type_name(&column.data_type)),
         Value::Int64(data_len),
         Value::Varchar(if column.nullable { "Y" } else { "N" }.into()),
-        Value::Int64(column_id),
+        if column.invisible {
+            Value::Null
+        } else {
+            Value::Int64(column_id)
+        },
         precision,
         scale,
         char_len,
@@ -1282,7 +1287,7 @@ fn build_tab_col_row(
     };
     let nullable = if column.nullable { "Y" } else { "N" };
     let user_generated = if column.hidden { "NO" } else { "YES" };
-    let mut values = Vec::with_capacity(if all { 17 } else { 16 });
+    let mut values = Vec::with_capacity(if all { 18 } else { 17 });
     if all {
         values.push(Value::Varchar(owner.to_string()));
     }
@@ -1296,7 +1301,7 @@ fn build_tab_col_row(
         precision,
         scale,
         Value::Varchar(nullable.into()),
-        if column.hidden {
+        if column.hidden || column.invisible {
             Value::Null
         } else {
             Value::Int64(column_id)
@@ -1304,6 +1309,14 @@ fn build_tab_col_row(
         default_len,
         default_text,
         char_len,
+        Value::Varchar(
+            if column.hidden || column.invisible {
+                "YES"
+            } else {
+                "NO"
+            }
+            .into(),
+        ),
         Value::Varchar("NO".into()),
         Value::Varchar(user_generated.into()),
         Value::Varchar(if identity { "YES" } else { "NO" }.into()),
@@ -2273,7 +2286,9 @@ impl OracleCursor {
                         if col.hidden {
                             continue;
                         }
-                        self.visible_col_id += 1;
+                        if !col.invisible {
+                            self.visible_col_id += 1;
+                        }
                         return Some(build_tab_column_row(
                             all,
                             &t.schema,
@@ -2308,7 +2323,12 @@ impl OracleCursor {
                 if let Some(t) = self.tables.get(self.idx) {
                     if let Some(col) = t.columns.get(self.sub_idx) {
                         self.sub_idx += 1;
-                        if !col.hidden {
+                        // `_ROWID` is TrixDB's heap implementation detail, not
+                        // a user column Oracle exposes through TAB_COLS.
+                        if col.name == "_ROWID" {
+                            continue;
+                        }
+                        if !col.hidden && !col.invisible {
                             self.visible_col_id += 1;
                         }
                         return Some(build_tab_col_row(
