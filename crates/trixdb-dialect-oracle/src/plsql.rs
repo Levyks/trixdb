@@ -6986,12 +6986,15 @@ mod staged {
             let state_key = runtime.state_key.clone();
             let declarations = runtime.declarations.clone();
             let init = runtime.init.clone();
+            let saved_state = self
+                .host
+                .package_state()
+                .and_then(|state| state.get(&state_key));
+            let already_initialized = saved_state.is_some();
             self.scopes.push(ScopeFrame::default());
             let init_result = (|| -> Result<(), ExecSignal> {
                 self.register_declarations(&declarations)?;
-                if let Some(state) = self.host.package_state()
-                    && let Some(saved) = state.get(&state_key)
-                {
+                if let Some(saved) = saved_state {
                     let frame = self.current_frame_mut();
                     for (name, value) in saved {
                         if let Some(slot) = frame.vars.get_mut(&name)
@@ -7001,7 +7004,7 @@ mod staged {
                         }
                     }
                 }
-                if let Some(block) = &init {
+                if !already_initialized && let Some(block) = &init {
                     match self.exec_block_inner(block)? {
                         ExecFlow::Normal | ExecFlow::Return => {}
                         ExecFlow::Exit(_) | ExecFlow::Continue(_) => {

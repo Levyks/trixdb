@@ -752,6 +752,37 @@ fn package_variables_hold_session_state_and_reset() {
 }
 
 #[test]
+fn package_initialization_runs_once_per_session_instantiation() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    for sql in [
+        "CREATE OR REPLACE PACKAGE pk_init AS \
+         FUNCTION get_value RETURN NUMBER; PROCEDURE set_value(v NUMBER); END;",
+        "CREATE OR REPLACE PACKAGE BODY pk_init AS \
+         g NUMBER; \
+         FUNCTION get_value RETURN NUMBER IS BEGIN RETURN g; END; \
+         PROCEDURE set_value(v NUMBER) IS BEGIN g := v; END; \
+         BEGIN g := 3; \
+         END;",
+    ] {
+        session
+            .execute(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(
+        query_single_scalar(&mut session, "SELECT pk_init.get_value() FROM DUAL"),
+        Value::Int64(3)
+    );
+    session
+        .execute("BEGIN pk_init.set_value(8); END;", &[])
+        .unwrap();
+    assert_eq!(
+        query_single_scalar(&mut session, "SELECT pk_init.get_value() FROM DUAL"),
+        Value::Int64(8)
+    );
+}
+
+#[test]
 fn plsql_collections_forall_and_bulk_collect() {
     let mut session = fixture();
     session
