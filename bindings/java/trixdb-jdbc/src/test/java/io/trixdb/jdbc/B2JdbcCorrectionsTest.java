@@ -398,8 +398,14 @@ class B2JdbcCorrectionsTest {
                 st.executeUpdate("INSERT INTO fetch_err VALUES (" + i + ")");
             }
             st.setFetchSize(2);
+            // A data error raised by the third row only. MySQL division by zero
+            // in a SELECT yields NULL with a warning, so MySQL overflows BIGINT
+            // instead (error 1690, SQLSTATE 22003).
+            String failing = dialect == SqlDialect.ORACLE
+                    ? "1 / (id - 3)"
+                    : "9223372036854775807 + (id - 2) * (id > 2)";
             try (ResultSet rs = st.executeQuery(
-                    "SELECT id, 1 / (id - 3) FROM fetch_err ORDER BY id")) {
+                    "SELECT id, " + failing + " FROM fetch_err ORDER BY id")) {
                 assertTrue(rs.next());
                 assertEquals(1, rs.getInt(1));
                 assertTrue(rs.next());

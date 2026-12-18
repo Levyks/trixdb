@@ -49,6 +49,23 @@ public final class TrixErrorMapper {
             case HANDLE_CLOSED, SESSION_INVALIDATED, SESSION_POISONED,
                     COMMIT_OUTCOME_UNKNOWN, RECOVERY_REQUIRED, WRONG_ENGINE ->
                     new SQLNonTransientConnectionException(msg, state, vendor, err);
+            default -> bySqlStateClass(msg, state, vendor, err);
+        };
+    }
+
+    /**
+     * Vendor errors carry the vendor's own SQLSTATE; pick the JDBC subclass
+     * from its class, as the JDBC specification and the vendor drivers do.
+     */
+    private static SQLException bySqlStateClass(String msg, String state, int vendor, TrixError err) {
+        String stateClass = state == null || state.length() < 2 ? "" : state.substring(0, 2);
+        return switch (stateClass) {
+            case "22" -> new SQLDataException(msg, state, vendor, err);
+            case "23" -> new SQLIntegrityConstraintViolationException(msg, state, vendor, err);
+            case "42" -> new SQLSyntaxErrorException(msg, state, vendor, err);
+            case "40" -> new SQLTransactionRollbackException(msg, state, vendor, err);
+            case "08" -> new SQLNonTransientConnectionException(msg, state, vendor, err);
+            case "0A" -> new SQLFeatureNotSupportedException(msg, state, vendor, err);
             default -> new SQLException(msg, state, vendor, err);
         };
     }
