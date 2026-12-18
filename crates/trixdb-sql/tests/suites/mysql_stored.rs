@@ -304,10 +304,25 @@ fn user_variable_descriptor_follows_declared_out_and_assignments() {
 #[test]
 fn before_insert_can_fill_mandatory_null_and_failure_rolls_back() {
     let mut s = session();
-    run(&mut s, "CREATE TABLE trigger_null (id INT PRIMARY KEY, n INT NOT NULL)");
-    run(&mut s, "CREATE TRIGGER fill_n BEFORE INSERT ON trigger_null FOR EACH ROW SET NEW.n = 5");
+    run(
+        &mut s,
+        "CREATE TABLE trigger_null (id INT PRIMARY KEY, n INT NOT NULL)",
+    );
+    run(
+        &mut s,
+        "CREATE TRIGGER fill_n BEFORE INSERT ON trigger_null FOR EACH ROW SET NEW.n = 5",
+    );
     run(&mut s, "INSERT INTO trigger_null VALUES (1, NULL)");
-    assert_eq!(rows(&mut s, "SELECT n FROM trigger_null"), vec![vec![Value::Int64(5)]]);
-    assert!(s.execute("INSERT INTO trigger_null VALUES (2, NULL), (1, NULL)", &[]).is_err());
-    assert_eq!(rows(&mut s, "SELECT id FROM trigger_null ORDER BY id"), vec![vec![Value::Int64(1)]]);
+    assert_eq!(
+        rows(&mut s, "SELECT n FROM trigger_null"),
+        vec![vec![Value::Int64(5)]]
+    );
+    assert!(
+        s.execute("INSERT INTO trigger_null VALUES (2, NULL), (1, NULL)", &[])
+            .is_err()
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM trigger_null ORDER BY id"),
+        vec![vec![Value::Int64(1)]]
+    );
 }

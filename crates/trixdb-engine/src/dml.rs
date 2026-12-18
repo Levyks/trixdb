@@ -304,10 +304,13 @@ fn update_row_effects(
     validate_not_null(table, new_values)?;
     // Resolve movement before deleting or deferring the old image. The table's
     // creation dialect controls this policy even through another listener.
-    let legacy_interval = matches!(table.partition, Some(trixdb_core::PartitionSpec::Interval { .. }))
-        && env.catalog.table_extras(table.id).is_none_or(|extras| {
-            !extras.options.contains_key("ROW_MOVEMENT")
-        });
+    let legacy_interval = matches!(
+        table.partition,
+        Some(trixdb_core::PartitionSpec::Interval { .. })
+    ) && env
+        .catalog
+        .table_extras(table.id)
+        .is_none_or(|extras| !extras.options.contains_key("ROW_MOVEMENT"));
     if !in_place
         && table.partition.is_some()
         && !legacy_interval
@@ -836,8 +839,7 @@ fn apply_referential_actions<'a>(
                             return Err(refused());
                         }
                         DeleteRule::Cascade => {
-                            let mut writer =
-                                TableWriter::new(env, std::sync::Arc::clone(&child))?;
+                            let mut writer = TableWriter::new(env, std::sync::Arc::clone(&child))?;
                             writer.cascaded = true;
                             writer.before_statement(txn, TriggerEvent::Update, &key.columns)?;
                             for row in matches {
@@ -867,10 +869,8 @@ fn apply_referential_actions<'a>(
                                 else {
                                     continue;
                                 };
-                                let Some((_, new_parent)) = removed
-                                    .replaced
-                                    .iter()
-                                    .find(|(before, _)| {
+                                let Some((_, new_parent)) =
+                                    removed.replaced.iter().find(|(before, _)| {
                                         crate::constraints::key_values_for(
                                             &parent,
                                             &key.parent_columns,
@@ -904,8 +904,7 @@ fn apply_referential_actions<'a>(
                             writer.after_statement(txn, TriggerEvent::Update, &key.columns)?;
                         }
                         DeleteRule::SetNull => {
-                            let mut writer =
-                                TableWriter::new(env, std::sync::Arc::clone(&child))?;
+                            let mut writer = TableWriter::new(env, std::sync::Arc::clone(&child))?;
                             writer.cascaded = true;
                             writer.before_statement(txn, TriggerEvent::Update, &key.columns)?;
                             for row in matches {
@@ -1596,7 +1595,10 @@ impl InsertProgram {
                 {
                     continue;
                 }
-                if matches!(assignments.get(index), Some(InputCell::Supplied(Value::Null))) {
+                if matches!(
+                    assignments.get(index),
+                    Some(InputCell::Supplied(Value::Null))
+                ) {
                     return Err(DbError::NotNullViolation(NotNullColumn {
                         description: format!("{}.{}", table.qualified_name(), column.name),
                         column: Some(column.display_spelling().to_string()),
@@ -1627,8 +1629,7 @@ impl InsertProgram {
             let auto = self.auto.as_ref().filter(|(at, _)| *at == index);
             let generates = |value: &Value| match auto {
                 Some(_) => {
-                    value.is_null()
-                        || (self.generate_zero && value.as_i64_lossless() == Some(0))
+                    value.is_null() || (self.generate_zero && value.as_i64_lossless() == Some(0))
                 }
                 None => self.on_null[index] && value.is_null(),
             };
@@ -2200,16 +2201,17 @@ fn existing_row_partition(
             Ok(parts
                 .iter()
                 .find(|part| {
-                    part.timestamp_bounds().is_some_and(|(low, high)| {
-                        low <= *timestamp && *timestamp < high
-                    })
+                    part.timestamp_bounds()
+                        .is_some_and(|(low, high)| low <= *timestamp && *timestamp < high)
                 })
                 .map(|part| part.id))
         }
         trixdb_core::PartitionSpec::Fixed { .. } => {
             let parts = table.partition_comparison_bounds(&parts)?;
             let row = table.partition_comparison_row(row)?;
-            Ok(spec.route_fixed_partition(&row, &parts)?.map(|partition| partition.id))
+            Ok(spec
+                .route_fixed_partition(&row, &parts)?
+                .map(|partition| partition.id))
         }
     }
 }
@@ -2247,8 +2249,7 @@ fn update_join_tracked(
         let mut writer = TableWriter::compiled(env, target)?;
         writer.defer_uniqueness(config.semantics().deferred_uniqueness);
         writer.before_statement(txn, TriggerEvent::Update, &changed)?;
-        let mut processed: std::collections::HashSet<Vec<u8>> =
-            std::collections::HashSet::new();
+        let mut processed: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         let mut consumed = vec![false; rows.len()];
         let mut matched = 0u64;
         let mut changed_rows = 0u64;
@@ -2273,15 +2274,12 @@ fn update_join_tracked(
                 consumed[row_index] = true;
                 continue;
             }
-            let Some(partition) =
-                existing_row_partition(txn, catalog, &table, &extracted)?
-            else {
+            let Some(partition) = existing_row_partition(txn, catalog, &table, &extracted)? else {
                 consumed[row_index] = true;
                 continue;
             };
             writer.lock_existing(txn, env, partition, &identity, &extracted)?;
-            let Some(old_values) =
-                writer.current_image(txn, partition, &identity, extracted)?
+            let Some(old_values) = writer.current_image(txn, partition, &identity, extracted)?
             else {
                 consumed[row_index] = true;
                 continue;
@@ -2377,11 +2375,7 @@ fn update_join_tracked(
             // values, while this target updates each identity once.
             for duplicate_index in matching_rows {
                 consumed[duplicate_index] = true;
-                set_join_target_columns(
-                    &mut rows[duplicate_index].values,
-                    &columns,
-                    &stored,
-                )?;
+                set_join_target_columns(&mut rows[duplicate_index].values, &columns, &stored)?;
             }
             matched += 1;
             if stored != old_values {
@@ -2427,30 +2421,25 @@ fn delete_join_tracked(
         let mut writer = TableWriter::compiled(env, target)?;
         writer.defer_uniqueness(config.semantics().deferred_uniqueness);
         writer.before_statement(txn, TriggerEvent::Delete, &[])?;
-        let mut processed: std::collections::HashSet<Vec<u8>> =
-            std::collections::HashSet::new();
+        let mut processed: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         let mut affected = 0u64;
         for (row_index, row) in rows.iter().enumerate() {
             env.note_row(row_index);
             if row_index.is_multiple_of(256) {
                 env.cancel.check()?;
             }
-            let extracted =
-                extract_join_target_row(row, &columns, table.columns.len())?;
+            let extracted = extract_join_target_row(row, &columns, table.columns.len())?;
             let Some(identity) = join_row_identity(&table, &extracted)? else {
                 continue;
             };
             if !processed.insert(identity.clone()) {
                 continue;
             }
-            let Some(partition) =
-                existing_row_partition(txn, catalog, &table, &extracted)?
-            else {
+            let Some(partition) = existing_row_partition(txn, catalog, &table, &extracted)? else {
                 continue;
             };
             writer.lock_existing(txn, env, partition, &identity, &extracted)?;
-            let Some(old_values) =
-                writer.current_image(txn, partition, &identity, extracted)?
+            let Some(old_values) = writer.current_image(txn, partition, &identity, extracted)?
             else {
                 continue;
             };
@@ -2695,10 +2684,7 @@ fn compile_insert_program_for_columns(
             .iter()
             .position(|column| identity(column).is_some()),
         auto,
-        generate_zero: lowering
-            .config
-            .dialect()
-            != trixdb_core::Dialect::MySql
+        generate_zero: lowering.config.dialect() != trixdb_core::Dialect::MySql
             || !lowering
                 .config
                 .mysql()

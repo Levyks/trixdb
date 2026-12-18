@@ -287,7 +287,10 @@ impl Ty {
                     scale.map_or(0, |scale| scale.max(0) as u8),
                 );
                 if precision.is_none() && scale.is_none() {
-                    Self { dec: NOT_FIXED, ..decimal }
+                    Self {
+                        dec: NOT_FIXED,
+                        ..decimal
+                    }
                 } else {
                     decimal
                 }

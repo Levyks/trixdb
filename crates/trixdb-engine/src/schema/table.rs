@@ -14,13 +14,14 @@ use trixdb_catalog::{
 use trixdb_compiler_port::dml::{DmlSourceQuery, SourceQuery};
 use trixdb_compiler_port::schema::{
     CreateTable, FixedPartitionDefinitions, IdentityColumn, IndexKey, NewIndex, ObjectTarget,
-    PartitionKeyInput, PartitionRangeBound, Partitioning, TableColumn, TableConstraint, TableSource,
+    PartitionKeyInput, PartitionRangeBound, Partitioning, TableColumn, TableConstraint,
+    TableSource,
 };
 use trixdb_compiler_port::{DefinitionExpr, DefinitionRole};
 use trixdb_core::{
     ColumnMeta, ConstraintState, DataType, DbError, Dialect, PartitionBoundValue, PartitionBounds,
-    PartitionKeyComponent, PartitionKeyFunction, PartitionMeta, PartitionMethod, PartitionNullOrder,
-    PartitionSpec, Row, Rule, TextKind, UniqueNulls, Value,
+    PartitionKeyComponent, PartitionKeyFunction, PartitionMeta, PartitionMethod,
+    PartitionNullOrder, PartitionSpec, Row, Rule, TextKind, UniqueNulls, Value,
 };
 use trixdb_executor::publish_visible_row;
 use trixdb_ir::expr::{BoundExpr, collect_expr_columns};
@@ -56,7 +57,9 @@ pub(super) fn create_table(
             let (table, _, _) = define_table(txn, env, create, &create.columns, None)?;
             Ok(Some(table))
         }
-        TableSource::Like(source) => create_like(txn, env, create, source).map(|(table, _)| Some(table)),
+        TableSource::Like(source) => {
+            create_like(txn, env, create, source).map(|(table, _)| Some(table))
+        }
         TableSource::Query {
             query,
             fold_names,
@@ -104,11 +107,18 @@ pub(super) fn create_session_temporary(
     create: &CreateTable,
 ) -> Result<(), DbError> {
     let (schema, name) = (&create.name.schema, &create.name.name);
-    if env.session_temporaries.lock().unwrap_or_else(|e| e.into_inner()).contains(schema, name) {
+    if env
+        .session_temporaries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(schema, name)
+    {
         if create.if_not_exists {
             return Ok(());
         }
-        return Err(DbError::TableAlreadyExists(format!("table {schema}.{name}")));
+        return Err(DbError::TableAlreadyExists(format!(
+            "table {schema}.{name}"
+        )));
     }
     let (table, extras) = match &create.source {
         TableSource::Columns => {
@@ -142,7 +152,10 @@ pub(super) fn create_session_temporary(
             (table, extras)
         }
     };
-    env.session_temporaries.lock().unwrap_or_else(|e| e.into_inner()).insert(table, extras);
+    env.session_temporaries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(table, extras);
     Ok(())
 }
 
@@ -436,10 +449,7 @@ fn define_table(
         if let Some(comment) = &column.options.comment {
             column_comments.push((column.name.clone(), comment.clone()));
         }
-        if column.default_on_null
-            || column.options.stored
-            || column.options.on_update_now
-        {
+        if column.default_on_null || column.options.stored || column.options.on_update_now {
             let extra = extras.columns.entry(column.name.clone()).or_default();
             extra.default_on_null |= column.default_on_null;
             extra.stored |= column.options.stored;
@@ -582,7 +592,12 @@ fn define_table(
                 table.checks.push(check);
             }
             TableConstraint::ForeignKey { .. } => {
-                let key = define_foreign_key(env.catalog, env.config.semantics().dialect, &table, constraint)?;
+                let key = define_foreign_key(
+                    env.catalog,
+                    env.config.semantics().dialect,
+                    &table,
+                    constraint,
+                )?;
                 backing_foreign_key_index(
                     &mut table,
                     env.config.semantics().dialect,
@@ -753,9 +768,9 @@ pub(super) fn validate_fulltext_columns(
                 "descending columns are not supported on FULLTEXT indexes".into(),
             ));
         }
-        let column = columns.get(part.column_idx).ok_or_else(|| {
-            DbError::Internal("FULLTEXT index column is out of range".into())
-        })?;
+        let column = columns
+            .get(part.column_idx)
+            .ok_or_else(|| DbError::Internal("FULLTEXT index column is out of range".into()))?;
         if column.hidden || !column.data_type.is_text() {
             return Err(DbError::Unsupported(format!(
                 "FULLTEXT index column `{}` must be a character column",
@@ -809,7 +824,10 @@ struct ResolvedPartitionKeyPart {
     column: ColumnDef,
 }
 
-fn comparison_partition_tuple(values: &[Value], key: &[ResolvedPartitionKeyPart]) -> Result<Vec<Value>, DbError> {
+fn comparison_partition_tuple(
+    values: &[Value],
+    key: &[ResolvedPartitionKeyPart],
+) -> Result<Vec<Value>, DbError> {
     values.iter().zip(key).map(|(value, part)| {
         if !value.is_null() && matches!(part.column.data_type, DataType::Collated { collation, .. } if !collation.key_is_text()) {
             part.column.domain.canonical_key(value)
@@ -979,9 +997,7 @@ fn resolve_partition_key(
         let slot = columns
             .iter()
             .position(|column| !column.hidden && column.name == input.column)
-            .ok_or_else(|| {
-                DbError::ColumnNotFound(format!("partition column {}", input.column))
-            })?;
+            .ok_or_else(|| DbError::ColumnNotFound(format!("partition column {}", input.column)))?;
         if !seen.insert(slot) {
             return Err(DbError::Partition(format!(
                 "duplicate partitioning column {}",
@@ -1135,15 +1151,11 @@ fn plan_range_partitions(
                 PartitionRangeBound::MaxValue => PartitionBoundValue::MaxValue,
                 PartitionRangeBound::Value(value) => {
                     if value.is_null() {
-                        return Err(DbError::Partition(
-                            "partition bound cannot be NULL".into(),
-                        ));
+                        return Err(DbError::Partition("partition bound cannot be NULL".into()));
                     }
                     let value = coerce_partition_literal(value.clone(), part, mysql)?;
                     if value.is_null() {
-                        return Err(DbError::Partition(
-                            "partition bound cannot be NULL".into(),
-                        ));
+                        return Err(DbError::Partition("partition bound cannot be NULL".into()));
                     }
                     PartitionBoundValue::Value(value)
                 }
@@ -1153,7 +1165,11 @@ fn plan_range_partitions(
         let mut comparison_upper = upper.clone();
         for (bound, part) in comparison_upper.iter_mut().zip(key) {
             if let PartitionBoundValue::Value(value) = bound {
-                *value = comparison_partition_tuple(std::slice::from_ref(value), std::slice::from_ref(part))?.remove(0);
+                *value = comparison_partition_tuple(
+                    std::slice::from_ref(value),
+                    std::slice::from_ref(part),
+                )?
+                .remove(0);
             }
         }
         if let Some(previous) = &previous {
@@ -1217,7 +1233,12 @@ fn plan_list_partitions(
     if partitions.is_empty() {
         return Err(DbError::Syntax("partition list cannot be empty".into()));
     }
-    if partitions.iter().filter(|partition| partition.default).count() > 1 {
+    if partitions
+        .iter()
+        .filter(|partition| partition.default)
+        .count()
+        > 1
+    {
         return Err(DbError::Partition(
             "only one DEFAULT partition can be specified".into(),
         ));
@@ -1265,7 +1286,10 @@ fn plan_list_partitions(
                 .collect::<Result<Vec<_>, DbError>>()?;
             let comparison_tuple = comparison_partition_tuple(&tuple, key)?;
             for known in values.iter().chain(all_values.iter()) {
-                if partition_tuple_equal(&comparison_tuple, &comparison_partition_tuple(known, key)?)? {
+                if partition_tuple_equal(
+                    &comparison_tuple,
+                    &comparison_partition_tuple(known, key)?,
+                )? {
                     return Err(DbError::Partition(format!(
                         "list value {} specified twice in partition {}",
                         display_partition_value(&tuple[0]),
@@ -1304,11 +1328,8 @@ fn display_partition_value(value: &Value) -> String {
 fn plan_hash_partitions(
     hash: &trixdb_compiler_port::schema::HashPartitioning,
 ) -> Result<(u32, Vec<PartitionPlan>), DbError> {
-    let invalid_count = || {
-        DbError::Partition(
-            "invalid number of partitions specified in PARTITIONS clause".into(),
-        )
-    };
+    let invalid_count =
+        || DbError::Partition("invalid number of partitions specified in PARTITIONS clause".into());
     let named_count = hash
         .partition_names
         .as_ref()
@@ -1467,17 +1488,13 @@ fn plan_partitions(
             key,
             partitions,
         } => {
-            let key_parts =
-                resolve_partition_key(columns, *method, key, primary_key, dialect)?;
+            let key_parts = resolve_partition_key(columns, *method, key, primary_key, dialect)?;
             let (partition_count, plans) =
                 plan_fixed_definitions(*method, &key_parts, partitions, mysql, dialect)?;
             Ok((
                 PartitionSpec::Fixed {
                     method: *method,
-                    key: key_parts
-                        .into_iter()
-                        .map(|part| part.component)
-                        .collect(),
+                    key: key_parts.into_iter().map(|part| part.component).collect(),
                     partition_count,
                     null_order: match dialect {
                         Dialect::Oracle => PartitionNullOrder::High,
@@ -1711,9 +1728,7 @@ fn partition_of(
         ));
     }
     match trixdb_rowstore::partition_runtime::locate_partition(spec, partitions, row)? {
-        trixdb_rowstore::partition_runtime::PartitionRoute::Existing(partition) => {
-            Ok(partition.id)
-        }
+        trixdb_rowstore::partition_runtime::PartitionRoute::Existing(partition) => Ok(partition.id),
         trixdb_rowstore::partition_runtime::PartitionRoute::IntervalBucket { low, high, name } => {
             let partition = new_partition(txn, storage, table, name, low, high)?;
             let id = partition.id;
@@ -1919,7 +1934,6 @@ pub(super) fn type_family(data_type: &DataType) -> u8 {
     }
 }
 
-
 /// MySQL keeps an index behind every foreign key: when none starts with the
 /// child columns, the server creates one named after the constraint. It is a
 /// real index in the catalog, so every scan and dictionary row sees it.
@@ -1930,7 +1944,10 @@ pub(super) fn backing_foreign_key_index(
     nulls: UniqueNulls,
 ) {
     if dialect != Dialect::MySql
-        || table.indexes.iter().any(|index| index.starts_with(&key.columns))
+        || table
+            .indexes
+            .iter()
+            .any(|index| index.starts_with(&key.columns))
     {
         return;
     }
@@ -1945,7 +1962,13 @@ pub(super) fn backing_foreign_key_index(
     } else {
         (key.name.clone(), key.spelling.clone())
     };
-    let id = table.indexes.iter().map(|index| index.id).max().unwrap_or(0) + 1;
+    let id = table
+        .indexes
+        .iter()
+        .map(|index| index.id)
+        .max()
+        .unwrap_or(0)
+        + 1;
     table.indexes.push(IndexDef {
         id,
         name,
@@ -2221,12 +2244,7 @@ mod tests {
     fn fixed_list_columns_planning_preserves_tuples_nulls_and_default() {
         let mut columns = vec![
             column("A", DataType::Int64),
-            column(
-                "B",
-                DataType::Varchar {
-                    max_len: Some(20),
-                },
-            ),
+            column("B", DataType::Varchar { max_len: Some(20) }),
         ];
         let clause = Partitioning::Fixed {
             method: PartitionMethod::ListColumns,
@@ -2297,11 +2315,7 @@ mod tests {
                 panic!("expected fixed partitioning")
             };
             assert_eq!(partition_count, 3);
-            let stored = persist_roundtrip(
-                if oracle_generated { 73 } else { 74 },
-                plans,
-                dialect,
-            );
+            let stored = persist_roundtrip(if oracle_generated { 73 } else { 74 }, plans, dialect);
             assert_eq!(stored.len(), 3);
             for (ordinal, partition) in stored.iter().enumerate() {
                 assert_eq!(partition.ordinal, ordinal as u32);
@@ -2322,7 +2336,10 @@ mod tests {
             key: Vec::new(),
             partitions: hash_definitions(2),
         };
-        let mut columns = vec![column("ID", DataType::Int64), column("TENANT", DataType::Int64)];
+        let mut columns = vec![
+            column("ID", DataType::Int64),
+            column("TENANT", DataType::Int64),
+        ];
         let (spec, _) = plan(&mut columns, &clause, Some(&[1, 0]), Dialect::MySql).unwrap();
         let PartitionSpec::Fixed { key, .. } = spec else {
             panic!("expected fixed partitioning")
@@ -2427,11 +2444,7 @@ mod tests {
                 max_len: Some(10),
                 collation: trixdb_core::CollationId::UTF8MB4_0900_AI_CI,
             },
-            DataType::Text(trixdb_core::TextType::new(
-                TextKind::Varchar2,
-                None,
-                false,
-            )),
+            DataType::Text(trixdb_core::TextType::new(TextKind::Varchar2, None, false)),
         ] {
             let mut unsupported_columns = vec![column("DOC", unsupported)];
             let unsupported_key = Partitioning::Fixed {
@@ -2440,7 +2453,12 @@ mod tests {
                 partitions: hash_definitions(1),
             };
             assert_plan_error_contains(
-                plan(&mut unsupported_columns, &unsupported_key, None, Dialect::MySql),
+                plan(
+                    &mut unsupported_columns,
+                    &unsupported_key,
+                    None,
+                    Dialect::MySql,
+                ),
                 "cannot be a partitioning key",
             );
         }
@@ -2461,7 +2479,13 @@ mod tests {
             }]),
         };
         assert!(
-            plan(&mut binary_text_columns, &binary_text_key, None, Dialect::MySql).is_ok(),
+            plan(
+                &mut binary_text_columns,
+                &binary_text_key,
+                None,
+                Dialect::MySql
+            )
+            .is_ok(),
             "binary-collated bounded text has the same ordering as its stored value"
         );
 
@@ -2471,7 +2495,12 @@ mod tests {
             partitions: hash_definitions(1),
         };
         assert_plan_error_contains(
-            plan(&mut binary_text_columns, &text_hash_key, None, Dialect::MySql),
+            plan(
+                &mut binary_text_columns,
+                &text_hash_key,
+                None,
+                Dialect::MySql,
+            ),
             "cannot be a partitioning key",
         );
 
@@ -2784,17 +2813,39 @@ mod tests {
         let storage = Storage::in_memory().unwrap();
         let mut txn = storage.begin().unwrap();
         assert_eq!(
-            partition_of(&mut txn, &storage, 99, &spec, &mut partitions, &[Value::Int64(9)])
-                .unwrap(),
+            partition_of(
+                &mut txn,
+                &storage,
+                99,
+                &spec,
+                &mut partitions,
+                &[Value::Int64(9)]
+            )
+            .unwrap(),
             11
         );
         assert_eq!(
-            partition_of(&mut txn, &storage, 99, &spec, &mut partitions, &[Value::Int64(10)])
-                .unwrap(),
+            partition_of(
+                &mut txn,
+                &storage,
+                99,
+                &spec,
+                &mut partitions,
+                &[Value::Int64(10)]
+            )
+            .unwrap(),
             12
         );
         assert_eq!(
-            partition_of(&mut txn, &storage, 99, &spec, &mut partitions, &[Value::Null]).unwrap(),
+            partition_of(
+                &mut txn,
+                &storage,
+                99,
+                &spec,
+                &mut partitions,
+                &[Value::Null]
+            )
+            .unwrap(),
             11
         );
 
@@ -2808,11 +2859,18 @@ mod tests {
             &[Value::Int64(10)],
         )
         .unwrap_err();
-        assert!(error.to_string().contains("Table has no partition for value"));
+        assert!(
+            error
+                .to_string()
+                .contains("Table has no partition for value")
+        );
     }
 
     fn unique_key_table(dialect: Dialect, unique_columns: Vec<usize>) -> TableDef {
-        let columns = vec![column("ID", DataType::Int64), column("EMAIL", DataType::Int64)];
+        let columns = vec![
+            column("ID", DataType::Int64),
+            column("EMAIL", DataType::Int64),
+        ];
         TableDef {
             id: 1,
             schema: "S".into(),
@@ -2861,7 +2919,11 @@ mod tests {
     fn mysql_unique_key_partition_coverage_is_dialect_scoped() {
         let narrow = unique_key_table(Dialect::MySql, vec![1]);
         let error = validate_mysql_partition_key_coverage(&narrow).unwrap_err();
-        assert!(error.to_string().contains("does not include partitioning column"));
+        assert!(
+            error
+                .to_string()
+                .contains("does not include partitioning column")
+        );
 
         let covering = unique_key_table(Dialect::MySql, vec![0, 1]);
         validate_mysql_partition_key_coverage(&covering).unwrap();

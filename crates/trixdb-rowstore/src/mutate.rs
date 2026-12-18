@@ -58,22 +58,24 @@ pub fn find_or_create_partition(
     let parts = scan_partitions_visible(txn, catalog, table.id)?;
     let comparison_parts = table.partition_comparison_bounds(&parts)?;
     let comparison_row = table.partition_comparison_row(row)?;
-    let (low, high, name) = match crate::partition_runtime::locate_partition(spec, &comparison_parts, &comparison_row)? {
-        crate::partition_runtime::PartitionRoute::Existing(part) => return Ok(part),
-        crate::partition_runtime::PartitionRoute::IntervalBucket { low, high, name } => {
-            (low, high, name)
-        }
-        crate::partition_runtime::PartitionRoute::Missing => {
-            let key = spec
-                .key_values(row)?
-                .first()
-                .cloned()
-                .unwrap_or(Value::Null);
-            return Err(DbError::Partition(format!(
-                "Table has no partition for value {key:?}"
-            )));
-        }
-    };
+    let (low, high, name) =
+        match crate::partition_runtime::locate_partition(spec, &comparison_parts, &comparison_row)?
+        {
+            crate::partition_runtime::PartitionRoute::Existing(part) => return Ok(part),
+            crate::partition_runtime::PartitionRoute::IntervalBucket { low, high, name } => {
+                (low, high, name)
+            }
+            crate::partition_runtime::PartitionRoute::Missing => {
+                let key = spec
+                    .key_values(row)?
+                    .first()
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Err(DbError::Partition(format!(
+                    "Table has no partition for value {key:?}"
+                )));
+            }
+        };
     let ts = interval_ts.ok_or_else(|| {
         DbError::Internal("fixed partition routing produced an interval bucket".into())
     })?;
@@ -118,11 +120,7 @@ fn create_interval_partition_committed(
         if let Some(existing) = committed
             .iter()
             .find(|part| timestamp_contains(part, ts))
-            .or_else(|| {
-                committed
-                    .iter()
-                    .find(|part| timestamp_is(part, low, high))
-            })
+            .or_else(|| committed.iter().find(|part| timestamp_is(part, low, high)))
         {
             return Ok(existing.clone());
         }

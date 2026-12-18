@@ -21,8 +21,8 @@ use trixdb_catalog::{
 use trixdb_compiler_port::schema::{
     AlterOperation, AlterTable, ColumnChange, ColumnEdit, ColumnPosition, ColumnRedefinition,
     CreateIndex, CreateProgramUnit, CreateTable, CreateView, DropKind, DropObjects, IdentityColumn,
-    IndexKey, NewIndex, NewObject, ObjectTarget, Partitioning, SequenceChange,
-    TableColumn, TableConstraint, TableOptions, TableSource,
+    IndexKey, NewIndex, NewObject, ObjectTarget, Partitioning, SequenceChange, TableColumn,
+    TableConstraint, TableOptions, TableSource,
 };
 use trixdb_compiler_port::{
     AnalyzeTable, BindLayout, Command, CompileInput, CreateSequence, LockTables, RenameTable,
@@ -35,8 +35,8 @@ use trixdb_dialect_oracle::ddl::{
 };
 use trixdb_dialect_oracle::raise;
 use trixdb_frontend_support::ddl::{
-    ColumnChange as ChangeSpec, ColumnEdit as EditSpec, ColumnSpec, ConstraintSpec, INVISIBLE_INDEX,
-    IdentityKind, IndexSpec, KeySpec, index_attributes,
+    ColumnChange as ChangeSpec, ColumnEdit as EditSpec, ColumnSpec, ConstraintSpec,
+    INVISIBLE_INDEX, IdentityKind, IndexSpec, KeySpec, index_attributes,
 };
 use trixdb_frontend_support::expr_bind::Binder;
 use trixdb_ir::Scope;
@@ -91,10 +91,8 @@ pub(crate) fn lower(
                     }
                     let name = ObjectName::from(vec![lock.table.clone()]);
                     let ObjectTarget { schema, name } = lowering.resolved(&name)?;
-                    let write = matches!(
-                        lock.lock_type,
-                        sqlparser::ast::LockTableType::Write { .. }
-                    );
+                    let write =
+                        matches!(lock.lock_type, sqlparser::ast::LockTableType::Write { .. });
                     locks.push(SessionTableLock {
                         schema,
                         name,
@@ -122,7 +120,10 @@ pub(crate) fn lower(
                     Some(Partitioning::Fixed { method, key, .. }) if method.is_key() && key.is_empty()
                 )
             {
-                table.options.recorded.insert("MYSQL_IMPLICIT_PARTITION_KEY".into(), "YES".into());
+                table
+                    .options
+                    .recorded
+                    .insert("MYSQL_IMPLICIT_PARTITION_KEY".into(), "YES".into());
             }
             if parsed.partition_clause.is_some()
                 && input.config.dialect() == trixdb_core::Dialect::Oracle
@@ -132,7 +133,10 @@ pub(crate) fn lower(
                 } else {
                     "DISABLED"
                 };
-                table.options.recorded.insert("ROW_MOVEMENT".into(), movement.into());
+                table
+                    .options
+                    .recorded
+                    .insert("ROW_MOVEMENT".into(), movement.into());
             }
             SchemaCommand::CreateTable(Box::new(table))
         }
@@ -795,10 +799,7 @@ impl Lowering<'_> {
                 .catalog
                 .principal(&user)
                 .filter(|principal| principal.kind == trixdb_catalog::PrincipalKind::User);
-            if explicit_definer
-                && !user.eq_ignore_ascii_case(&caller)
-                && principal.is_none()
-            {
+            if explicit_definer && !user.eq_ignore_ascii_case(&caller) && principal.is_none() {
                 return Err(DbError::Rule(trixdb_core::Rule::DefinerMissing {
                     user: user.to_string(),
                     host: host.to_string(),
@@ -900,10 +901,9 @@ impl Lowering<'_> {
             || !create.include.is_empty()
             || !create.with.is_empty()
             || create.predicate.is_some()
-            || create
-                .index_options
-                .iter()
-                .any(|option| !matches!(option, IndexOption::Comment(text) if text == INVISIBLE_INDEX))
+            || create.index_options.iter().any(
+                |option| !matches!(option, IndexOption::Comment(text) if text == INVISIBLE_INDEX),
+            )
             || !create.alter_options.is_empty()
         {
             return Err(DbError::Unsupported(
@@ -944,9 +944,7 @@ impl Lowering<'_> {
                                 .0
                                 .last()
                                 .and_then(|part| part.as_ident())
-                                .ok_or_else(|| {
-                                    DbError::Syntax(format!("index key `{call}`"))
-                                })?;
+                                .ok_or_else(|| DbError::Syntax(format!("index key `{call}`")))?;
                             IndexKey::Column {
                                 name: self.name(name),
                                 prefix: Some(prefix),
@@ -1239,9 +1237,7 @@ impl Lowering<'_> {
             .map(|edit| match edit {
                 EditSpec::NotNull => ColumnEdit::NotNull,
                 EditSpec::Null => ColumnEdit::Null,
-                EditSpec::Default(expr) => {
-                    ColumnEdit::Default(self.text(written.as_deref(), expr))
-                }
+                EditSpec::Default(expr) => ColumnEdit::Default(self.text(written.as_deref(), expr)),
             })
             .collect();
         AlterOperation::ModifyColumn(ColumnChange {
@@ -1488,12 +1484,10 @@ impl Lowering<'_> {
                 target: self.target(name)?,
                 reordered: Vec::new(),
             },
-            OracleDdlCommand::AlterTrigger { name, disabled } => {
-                SchemaCommand::AlterTrigger {
-                    target: self.target(name)?,
-                    disabled: *disabled,
-                }
-            }
+            OracleDdlCommand::AlterTrigger { name, disabled } => SchemaCommand::AlterTrigger {
+                target: self.target(name)?,
+                disabled: *disabled,
+            },
         }))
     }
 

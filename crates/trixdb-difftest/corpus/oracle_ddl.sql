@@ -353,4 +353,3 @@ SELECT COUNT(*) FROM user_tab_partitions WHERE table_name = 'PART_HASH'
 -- expect:
 4
 -- end
-

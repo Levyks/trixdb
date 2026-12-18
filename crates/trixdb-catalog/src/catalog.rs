@@ -619,9 +619,15 @@ impl ForeignKeyDef {
 impl TableDef {
     /// Convert text partition components to their comparison weights. Bounds
     /// retain their original spelling in the catalog for metadata rendering.
-    pub fn partition_key_value(&self, column: usize, value: &trixdb_core::Value) -> Result<trixdb_core::Value, DbError> {
+    pub fn partition_key_value(
+        &self,
+        column: usize,
+        value: &trixdb_core::Value,
+    ) -> Result<trixdb_core::Value, DbError> {
         let definition = &self.columns[column];
-        if value.is_null() || !matches!(definition.data_type, DataType::Collated { collation, .. } if !collation.key_is_text()) {
+        if value.is_null()
+            || !matches!(definition.data_type, DataType::Collated { collation, .. } if !collation.key_is_text())
+        {
             return Ok(value.clone());
         }
         definition.domain.canonical_key(value)
@@ -629,8 +635,13 @@ impl TableDef {
 
     /// Produce comparison-only bounds for schemes containing weighted text.
     /// Other schemes borrow their catalog bounds unchanged.
-    pub fn partition_comparison_bounds<'a>(&self, parts: &'a [PartitionMeta]) -> Result<std::borrow::Cow<'a, [PartitionMeta]>, DbError> {
-        let Some(PartitionSpec::Fixed { key, .. }) = &self.partition else { return Ok(parts.into()); };
+    pub fn partition_comparison_bounds<'a>(
+        &self,
+        parts: &'a [PartitionMeta],
+    ) -> Result<std::borrow::Cow<'a, [PartitionMeta]>, DbError> {
+        let Some(PartitionSpec::Fixed { key, .. }) = &self.partition else {
+            return Ok(parts.into());
+        };
         if !key.iter().any(|part| matches!(self.columns[part.column_idx].data_type, DataType::Collated { collation, .. } if !collation.key_is_text())) {
             return Ok(parts.into());
         }
@@ -657,7 +668,10 @@ impl TableDef {
         Ok(normalized.into())
     }
 
-    pub fn partition_comparison_row<'a>(&self, row: &'a [trixdb_core::Value]) -> Result<std::borrow::Cow<'a, [trixdb_core::Value]>, DbError> {
+    pub fn partition_comparison_row<'a>(
+        &self,
+        row: &'a [trixdb_core::Value],
+    ) -> Result<std::borrow::Cow<'a, [trixdb_core::Value]>, DbError> {
         let mut row = std::borrow::Cow::Borrowed(row);
         if let Some(PartitionSpec::Fixed { key, .. }) = &self.partition {
             for component in key {
@@ -751,7 +765,11 @@ impl TableDef {
             .iter()
             .filter(|index| index.constraint.is_some())
             .map(|index| (index.name.as_str(), index.state))
-            .chain(self.checks.iter().map(|check| (check.name.as_str(), check.state)))
+            .chain(
+                self.checks
+                    .iter()
+                    .map(|check| (check.name.as_str(), check.state)),
+            )
             .chain(
                 self.foreign_keys
                     .iter()
@@ -1489,7 +1507,9 @@ impl CatalogState {
 
     /// Whether `table_id` is one of this cut's session-local temporary tables.
     pub fn is_session_temporary(&self, table_id: u32) -> bool {
-        self.session_tables.values().any(|table| table.id == table_id)
+        self.session_tables
+            .values()
+            .any(|table| table.id == table_id)
     }
 
     pub fn generation(&self) -> u64 {

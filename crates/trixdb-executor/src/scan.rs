@@ -62,7 +62,11 @@ pub fn partitions_for_scan(
         trixdb_core::PartitionSpec::Fixed { .. } => {
             let comparison_parts = table.partition_comparison_bounds(&parts)?;
             let selected = prune_fixed_partitions(spec, &comparison_parts, bounds)?;
-            parts.iter().filter(|part| selected.iter().any(|selected| selected.id == part.id)).cloned().collect()
+            parts
+                .iter()
+                .filter(|part| selected.iter().any(|selected| selected.id == part.id))
+                .cloned()
+                .collect()
         }
     };
     if let Some(instr) = instr {
