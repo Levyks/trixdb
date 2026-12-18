@@ -830,8 +830,14 @@ fn partition_column_supported(column: &ColumnDef, interval: bool) -> bool {
         | DataType::Date
         | DataType::DateOnly
         | DataType::Timestamp { .. } => true,
-        DataType::Varchar { max_len } | DataType::Collated { max_len, .. } => {
+        DataType::Varchar { max_len } => {
             matches!(max_len, Some(len) if *len != DataType::CLOB_LENGTH)
+        }
+        DataType::Collated { max_len, collation } => {
+            // Weighted collations do not compare like the bare stored text
+            // values available to the partition router.
+            matches!(max_len, Some(len) if *len != DataType::CLOB_LENGTH)
+                && collation.key_is_text()
         }
         DataType::Bool | DataType::Unsigned { .. } | DataType::Year => true,
         DataType::Text(text) => {
@@ -2308,6 +2314,10 @@ mod tests {
             DataType::Varchar { max_len: None },
             DataType::Collated {
                 max_len: None,
+                collation: trixdb_core::CollationId::UTF8MB4_0900_BIN,
+            },
+            DataType::Collated {
+                max_len: Some(10),
                 collation: trixdb_core::CollationId::UTF8MB4_0900_AI_CI,
             },
             DataType::Text(trixdb_core::TextType::new(
@@ -2327,6 +2337,23 @@ mod tests {
                 "cannot be a partitioning key",
             );
         }
+
+        let mut binary_text_columns = vec![column(
+            "DOC",
+            DataType::Collated {
+                max_len: Some(10),
+                collation: trixdb_core::CollationId::UTF8MB4_0900_BIN,
+            },
+        )];
+        let binary_text_key = Partitioning::Fixed {
+            method: PartitionMethod::Hash,
+            key: vec![key("DOC")],
+            partitions: hash_definitions(1),
+        };
+        assert!(
+            plan(&mut binary_text_columns, &binary_text_key, None, Dialect::MySql).is_ok(),
+            "binary-collated bounded text has the same ordering as its stored value"
+        );
 
         let mismatched_definitions = Partitioning::Fixed {
             method: PartitionMethod::Range,
