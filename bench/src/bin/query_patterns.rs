@@ -751,9 +751,11 @@ fn fnv(s: &str) -> u64 {
 }
 
 fn main() -> Result<()> {
-    #[cfg(feature = "dhat-heap")]
-    let _profiler = dhat::Profiler::new_heap();
     let a = args()?;
+    #[cfg(feature = "dhat-heap")]
+    if a.dialects.len() != 1 {
+        bail!("a dhat-heap build profiles one dialect per run: pass --dialect oracle or mysql");
+    }
     let dir = tempfile::tempdir()?;
     let mut datasets = BTreeMap::new();
     let mut load_seconds = BTreeMap::new();
@@ -775,6 +777,10 @@ fn main() -> Result<()> {
         load_seconds.insert(format!("{dialect:?}").to_lowercase(), started.elapsed().as_secs_f64());
         datasets.insert(format!("{dialect:?}").to_lowercase(), sizes);
         eprintln!("[{dialect:?}] loaded in {:.1}s", started.elapsed().as_secs_f64());
+        // Profile allocation sites from here, so the dataset load is left out;
+        // dhat writes dhat-heap.json in the working directory when this drops.
+        #[cfg(feature = "dhat-heap")]
+        let _profiler = dhat::Profiler::new_heap();
         for &mode in &a.modes {
             for pattern in &selected {
                 let deadline = a
