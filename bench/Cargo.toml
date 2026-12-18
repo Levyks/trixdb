@@ -22,6 +22,9 @@ instrument = ["trixdb-sql/test-support", "trixdb-engine/test-support", "trixdb-c
 duckdb = ["dep:duckdb"]
 jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["dep:mimalloc"]
+# Allocation-site profiling (dhat heap profiler as the global allocator) for
+# `query_patterns`; replaces the counting allocator, so it is never a timing build.
+dhat-heap = ["dep:dhat"]
 
 [profile.dev]
 incremental = true
@@ -49,6 +52,7 @@ oracle-rs = { version = "0.1", optional = true }
 duckdb = { version = "1.20001.0", optional = true }
 tikv-jemallocator = { version = "0.6", optional = true }
 mimalloc = { version = "0.1", optional = true }
+dhat = { version = "0.3", optional = true }
 gluesql = { version = "0.21.0", default-features = false, features = [
     "gluesql_memory_storage",
     "gluesql-redb-storage",
