@@ -965,8 +965,14 @@ fn oracle_static_range_routes_multi_column_keys_nulls_and_updated_rows() {
            PARTITION p2 VALUES LESS THAN (2, 0), \
            PARTITION pm VALUES LESS THAN (MAXVALUE, MAXVALUE))",
     );
-    run(&mut session, "INSERT INTO fp_range_mixed_max VALUES (1, 999, 'max component')");
-    run(&mut session, "INSERT INTO fp_range_mixed_max VALUES (2, 0, 'boundary')");
+    run(
+        &mut session,
+        "INSERT INTO fp_range_mixed_max VALUES (1, 999, 'max component')",
+    );
+    run(
+        &mut session,
+        "INSERT INTO fp_range_mixed_max VALUES (2, 0, 'boundary')",
+    );
     let plan = oracle_explain(
         &mut session,
         "SELECT payload FROM fp_range_mixed_max WHERE a = 1 AND b = 999",
@@ -988,10 +994,7 @@ fn oracle_static_range_routes_multi_column_keys_nulls_and_updated_rows() {
                 Value::Varchar("P1".into()),
                 Value::Varchar("1, MAXVALUE".into()),
             ],
-            vec![
-                Value::Varchar("P2".into()),
-                Value::Varchar("2, 0".into()),
-            ],
+            vec![Value::Varchar("P2".into()), Value::Varchar("2, 0".into()),],
             vec![
                 Value::Varchar("PM".into()),
                 Value::Varchar("MAXVALUE, MAXVALUE".into()),
@@ -1011,7 +1014,10 @@ fn oracle_static_range_quoted_identifiers_preserve_case() {
            PARTITION \"pLow\" VALUES LESS THAN (10), \
            PARTITION \"pMax\" VALUES LESS THAN (MAXVALUE))",
     );
-    run(&mut session, "INSERT INTO fp_quoted_range VALUES (1, 'low')");
+    run(
+        &mut session,
+        "INSERT INTO fp_quoted_range VALUES (1, 'low')",
+    );
     let plan = oracle_explain(
         &mut session,
         "SELECT payload FROM fp_quoted_range WHERE \"a\" = 1",
@@ -1024,10 +1030,7 @@ fn oracle_static_range_quoted_identifiers_preserve_case() {
              WHERE table_name = 'FP_QUOTED_RANGE' ORDER BY partition_position",
         ),
         vec![
-            vec![
-                Value::Varchar("pLow".into()),
-                Value::Varchar("10".into()),
-            ],
+            vec![Value::Varchar("pLow".into()), Value::Varchar("10".into()),],
             vec![
                 Value::Varchar("pMax".into()),
                 Value::Varchar("MAXVALUE".into()),
@@ -1082,7 +1085,7 @@ fn oracle_static_range_temporal_and_string_literals_are_typed() {
         &mut session,
         "CREATE TABLE fp_range_date (d DATE, payload VARCHAR2(20)) \
          PARTITION BY RANGE (d) (\
-           PARTITION p_before VALUES LESS THAN (DATE '2024-02-01'), \
+           PARTITION p_before VALUES LESS THAN (TO_DATE('01-FEB-2024','DD-MON-YYYY')), \
            PARTITION pmax VALUES LESS THAN (MAXVALUE))",
     );
     run(
@@ -1123,8 +1126,14 @@ fn oracle_static_range_temporal_and_string_literals_are_typed() {
            PARTITION pl VALUES LESS THAN ('M'), \
            PARTITION pm VALUES LESS THAN (MAXVALUE))",
     );
-    run(&mut session, "INSERT INTO fp_range_text VALUES ('A', 'low')");
-    run(&mut session, "INSERT INTO fp_range_text VALUES ('Z', 'high')");
+    run(
+        &mut session,
+        "INSERT INTO fp_range_text VALUES ('A', 'low')",
+    );
+    run(
+        &mut session,
+        "INSERT INTO fp_range_text VALUES ('Z', 'high')",
+    );
     let plan = oracle_explain(
         &mut session,
         "SELECT payload FROM fp_range_text WHERE s = 'A'",
@@ -1194,7 +1203,10 @@ fn oracle_static_list_routes_explicit_null_default_and_validates_definitions() {
            PARTITION pn VALUES (NULL), \
            PARTITION pd VALUES (DEFAULT))",
     );
-    run(&mut session, "INSERT INTO fp_list VALUES ('NY', 'explicit')");
+    run(
+        &mut session,
+        "INSERT INTO fp_list VALUES ('NY', 'explicit')",
+    );
     run(&mut session, "INSERT INTO fp_list VALUES (NULL, 'null')");
     run(&mut session, "INSERT INTO fp_list VALUES ('CA', 'default')");
     assert_eq!(
@@ -1241,19 +1253,38 @@ fn oracle_static_list_routes_explicit_null_default_and_validates_definitions() {
         "CREATE TABLE fp_list_multi (a NUMBER, b VARCHAR2(5), payload VARCHAR2(20)) \
          PARTITION BY LIST (a, b) (\
            PARTITION pxy VALUES ((1, 'X'), (NULL, 'Y')), \
+           PARTITION pz VALUES (2, 'Z'), \
            PARTITION pd VALUES (DEFAULT))",
     );
-    run(&mut session, "INSERT INTO fp_list_multi VALUES (1, 'X', 'tuple')");
-    run(&mut session, "INSERT INTO fp_list_multi VALUES (NULL, 'Y', 'nulltuple')");
-    run(&mut session, "INSERT INTO fp_list_multi VALUES (2, 'Z', 'default')");
+    run(
+        &mut session,
+        "INSERT INTO fp_list_multi VALUES (1, 'X', 'tuple')",
+    );
+    run(
+        &mut session,
+        "INSERT INTO fp_list_multi VALUES (NULL, 'Y', 'nulltuple')",
+    );
+    run(
+        &mut session,
+        "INSERT INTO fp_list_multi VALUES (2, 'Z', 'flat tuple')",
+    );
+    run(
+        &mut session,
+        "INSERT INTO fp_list_multi VALUES (3, 'W', 'default')",
+    );
     let plan = oracle_explain(
         &mut session,
         "SELECT payload FROM fp_list_multi WHERE a = 1 AND b = 'X'",
     );
-    assert_partition_choice(&plan, "PXY", 2);
+    assert_partition_choice(&plan, "PXY", 3);
+    let plan = oracle_explain(
+        &mut session,
+        "SELECT payload FROM fp_list_multi WHERE a = 2 AND b = 'Z'",
+    );
+    assert_partition_choice(&plan, "PZ", 3);
     assert_eq!(
         rows(&mut session, "SELECT COUNT(*) FROM fp_list_multi"),
-        vec![vec![Value::Int64(3)]]
+        vec![vec![Value::Int64(4)]]
     );
     assert_eq!(
         rows(
@@ -1265,6 +1296,10 @@ fn oracle_static_list_routes_explicit_null_default_and_validates_definitions() {
             vec![
                 Value::Varchar("PXY".into()),
                 Value::Varchar("( 1, 'X' ), ( NULL, 'Y' )".into()),
+            ],
+            vec![
+                Value::Varchar("PZ".into()),
+                Value::Varchar("( 2, 'Z' )".into()),
             ],
             vec![
                 Value::Varchar("PD".into()),
@@ -1347,7 +1382,10 @@ fn oracle_static_hash_count_and_named_partitions_route_and_render_metadata() {
         let Value::Varchar(name) = &row[0] else {
             panic!("generated partition name was {:?}", row[0])
         };
-        assert!(name.starts_with("SYS_P"), "unexpected generated name {name}");
+        assert!(
+            name.starts_with("SYS_P"),
+            "unexpected generated name {name}"
+        );
         assert_eq!(row[1], Value::Int64(index as i64 + 1));
         assert_eq!(row[2], Value::Null);
     }
@@ -1367,16 +1405,8 @@ fn oracle_static_hash_count_and_named_partitions_route_and_render_metadata() {
              ORDER BY partition_position",
         ),
         vec![
-            vec![
-                Value::Varchar("HA".into()),
-                Value::Int64(1),
-                Value::Null,
-            ],
-            vec![
-                Value::Varchar("HB".into()),
-                Value::Int64(2),
-                Value::Null,
-            ],
+            vec![Value::Varchar("HA".into()), Value::Int64(1), Value::Null,],
+            vec![Value::Varchar("HB".into()), Value::Int64(2), Value::Null,],
         ]
     );
 
@@ -1421,10 +1451,7 @@ fn oracle_static_partitioning_survives_reopen_and_interval_behavior_regresses_ne
             )),
             vec!["high", "low"]
         );
-        let plan = oracle_explain(
-            &mut session,
-            "SELECT payload FROM fp_durable WHERE v = 1",
-        );
+        let plan = oracle_explain(&mut session, "SELECT payload FROM fp_durable WHERE v = 1");
         assert_partition_choice(&plan, "PL", 2);
         assert_eq!(
             rows(
@@ -1446,7 +1473,10 @@ fn oracle_static_partitioning_survives_reopen_and_interval_behavior_regresses_ne
                 ],
             ]
         );
-        run(&mut session, "INSERT INTO fp_durable VALUES (30, 'after reopen')");
+        run(
+            &mut session,
+            "INSERT INTO fp_durable VALUES (30, 'after reopen')",
+        );
         assert_eq!(
             rows(&mut session, "SELECT COUNT(*) FROM fp_durable"),
             vec![vec![Value::Int64(3)]]

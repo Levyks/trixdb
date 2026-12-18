@@ -221,7 +221,11 @@ fn lex_clause(text: &str) -> Result<Vec<Token>, DbError> {
                 i = scan_number(bytes, i);
                 out.push(Token::Number(text[start..i].to_string()));
             }
-            b'+' | b'-' if bytes.get(i + 1).is_some_and(|next| next.is_ascii_digit()) => {
+            b'+' | b'-'
+                if bytes.get(i + 1).is_some_and(|next| next.is_ascii_digit())
+                    || (bytes.get(i + 1) == Some(&b'.')
+                        && bytes.get(i + 2).is_some_and(|next| next.is_ascii_digit())) =>
+            {
                 let start = i;
                 i = scan_number(bytes, i + 1);
                 out.push(Token::Number(text[start..i].to_string()));
@@ -416,34 +420,9 @@ fn parse_list_clause(tokens: &[Token], pos: &mut usize) -> Result<Partitioning, 
             *pos += 1;
             default = true;
             expect_token(tokens, pos, &Token::RParen)?;
-        } else {
+        } else if key_len == 1 {
             loop {
-                // Oracle spells multi-column list entries as row values:
-                // `VALUES ((1, 'x'), (2, 'y'))`. A one-column key keeps the
-                // traditional flat literal list `VALUES (1, 2)`.
-                let item = if key_len == 1 {
-                    vec![parse_value_literal(tokens, pos)?]
-                } else {
-                    expect_token(tokens, pos, &Token::LParen)?;
-                    let mut tuple = Vec::new();
-                    loop {
-                        tuple.push(parse_value_literal(tokens, pos)?);
-                        if matches!(tokens.get(*pos), Some(Token::Comma)) {
-                            *pos += 1;
-                            continue;
-                        }
-                        expect_token(tokens, pos, &Token::RParen)?;
-                        break;
-                    }
-                    if tuple.len() != key_len {
-                        return Err(DbError::Syntax(format!(
-                            "multi-column LIST partition tuple has {} values for {key_len} key columns",
-                            tuple.len()
-                        )));
-                    }
-                    tuple
-                };
-                values.push(item);
+                values.push(vec![parse_value_literal(tokens, pos)?]);
                 if matches!(tokens.get(*pos), Some(Token::Comma)) {
                     *pos += 1;
                     continue;
@@ -451,6 +430,57 @@ fn parse_list_clause(tokens: &[Token], pos: &mut usize) -> Result<Partitioning, 
                 expect_token(tokens, pos, &Token::RParen)?;
                 break;
             }
+        } else if matches!(tokens.get(*pos), Some(Token::LParen)) {
+            // Oracle spells multi-column list entries as row values:
+            // `VALUES ((1, 'x'), (2, 'y'))`.
+            loop {
+                expect_token(tokens, pos, &Token::LParen)?;
+                let mut tuple = Vec::new();
+                loop {
+                    tuple.push(parse_value_literal(tokens, pos)?);
+                    if matches!(tokens.get(*pos), Some(Token::Comma)) {
+                        *pos += 1;
+                        continue;
+                    }
+                    expect_token(tokens, pos, &Token::RParen)?;
+                    break;
+                }
+                if tuple.len() != key_len {
+                    return Err(DbError::Syntax(format!(
+                        "multi-column LIST partition tuple has {} values for {key_len} key columns",
+                        tuple.len()
+                    )));
+                }
+                values.push(tuple);
+                if matches!(tokens.get(*pos), Some(Token::Comma)) {
+                    *pos += 1;
+                    continue;
+                }
+                expect_token(tokens, pos, &Token::RParen)?;
+                break;
+            }
+        } else {
+            // Oracle also accepts one row value without the inner parentheses:
+            // `VALUES ('NY', 'D')` for a two-column key. Without those
+            // parentheses there is no delimiter between successive tuples, so
+            // exactly one complete tuple is representable in this spelling.
+            let mut tuple = Vec::new();
+            loop {
+                tuple.push(parse_value_literal(tokens, pos)?);
+                if matches!(tokens.get(*pos), Some(Token::Comma)) {
+                    *pos += 1;
+                    continue;
+                }
+                expect_token(tokens, pos, &Token::RParen)?;
+                break;
+            }
+            if tuple.len() != key_len {
+                return Err(DbError::Syntax(format!(
+                    "multi-column LIST partition tuple has {} values for {key_len} key columns",
+                    tuple.len()
+                )));
+            }
+            values.push(tuple);
         }
         partitions.push(ListPartition {
             name,
@@ -642,12 +672,32 @@ fn parse_value_literal(tokens: &[Token], pos: &mut usize) -> Result<Value, DbErr
                         "temporal partition conversion format must be a string literal".into(),
                     ));
                 };
-                format = Some(format_text.clone());
+                let mut format_text = format_text.clone();
+                // The dictionary spells positive DATE high values through
+                // SYYYY, whose sign position is blank. The timestamp parser
+                // already trims that blank, so the remaining model is YYYY.
+                if format_text
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SYYYY"))
+                {
+                    format_text.remove(0);
+                }
+                format = Some(format_text);
                 *pos += 1;
                 if matches!(tokens.get(*pos), Some(Token::Comma)) {
-                    return Err(DbError::Unsupported(
-                        "NLS parameters in temporal partition literals are not supported".into(),
-                    ));
+                    *pos += 1;
+                    let Some(Token::Str(nls)) = tokens.get(*pos) else {
+                        return Err(DbError::Syntax(
+                            "temporal partition conversion NLS parameter must be a string literal"
+                                .into(),
+                        ));
+                    };
+                    if !nls.eq_ignore_ascii_case("NLS_CALENDAR=GREGORIAN") {
+                        return Err(DbError::Unsupported(format!(
+                            "unsupported NLS parameter `{nls}` in temporal partition literal"
+                        )));
+                    }
+                    *pos += 1;
                 }
             }
             expect_token(tokens, pos, &Token::RParen)?;
@@ -877,22 +927,26 @@ mod tests {
         };
         assert_eq!(method, PartitionMethod::Range);
         assert_eq!(
-            key.iter().map(|part| part.column.as_str()).collect::<Vec<_>>(),
+            key.iter()
+                .map(|part| part.column.as_str())
+                .collect::<Vec<_>>(),
             ["A", "B"]
         );
         assert_eq!(partitions.len(), 2);
         assert_eq!(partitions[0].upper.len(), 2);
-        assert!(partitions[1]
-            .upper
-            .iter()
-            .all(|bound| matches!(bound, PartitionRangeBound::MaxValue)));
+        assert!(
+            partitions[1]
+                .upper
+                .iter()
+                .all(|bound| matches!(bound, PartitionRangeBound::MaxValue))
+        );
     }
 
     #[test]
     fn extracts_static_range_temporal_string_and_numeric_literals() {
         let (_, clause) = extract_partition_clause(
             "CREATE TABLE t (d DATE, n NUMBER, s VARCHAR2(10)) PARTITION BY RANGE (d, n, s) \
-             (PARTITION p1 VALUES LESS THAN (DATE '2020-01-01', -12.5, 'abc'), \
+             (PARTITION p1 VALUES LESS THAN (DATE '2020-01-01', -.5, 'abc'), \
               PARTITION p2 VALUES LESS THAN (TO_TIMESTAMP('2021-01-01 00:00:00','YYYY-MM-DD HH24:MI:SS'), 2e2, 'def'))",
         )
         .unwrap();
@@ -911,6 +965,33 @@ mod tests {
             partitions[1].upper[0],
             PartitionRangeBound::Value(Value::Timestamp(_))
         ));
+        let PartitionRangeBound::Value(Value::Decimal(number)) = &partitions[0].upper[1] else {
+            panic!("expected decimal range bound");
+        };
+        assert_eq!(number.to_string(), "-0.5");
+    }
+
+    #[test]
+    fn extracts_dictionary_spelled_to_date_bound() {
+        let (_, clause) = extract_partition_clause(
+            "CREATE TABLE t (d DATE) PARTITION BY RANGE (d) \
+             (PARTITION p VALUES LESS THAN (TO_DATE(' 2024-02-01 00:00:00', \
+              'SYYYY-MM-DD HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN')))",
+        )
+        .unwrap();
+        let Partitioning::Fixed {
+            partitions: FixedPartitionDefinitions::Range(partitions),
+            ..
+        } = clause.unwrap()
+        else {
+            panic!("expected static range partitioning");
+        };
+        assert_eq!(
+            partitions[0].upper[0],
+            PartitionRangeBound::Value(Value::Timestamp(
+                parse_timestamp("2024-02-01 00:00:00").unwrap()
+            ))
+        );
     }
 
     #[test]
@@ -938,7 +1019,7 @@ mod tests {
     #[test]
     fn extracts_multi_column_list_tuple_values() {
         let (_, clause) = extract_partition_clause(
-            "CREATE TABLE t (a NUMBER, b VARCHAR2(10)) PARTITION BY LIST (a, b)              (PARTITION p1 VALUES ((1, 'x'), (NULL, 'y')), PARTITION pd VALUES (DEFAULT))",
+            "CREATE TABLE t (a NUMBER, b VARCHAR2(10)) PARTITION BY LIST (a, b)              (PARTITION p1 VALUES ((1, 'x'), (NULL, 'y')), PARTITION pf VALUES (2, 'z'), PARTITION pd VALUES (DEFAULT))",
         )
         .unwrap();
         let Partitioning::Fixed {
@@ -955,7 +1036,10 @@ mod tests {
         assert!(partitions[0].values.iter().all(|tuple| tuple.len() == 2));
         assert_eq!(partitions[0].values[1][0], Value::Null);
         assert_eq!(partitions[0].values[1][1], Value::Varchar("y".into()));
-        assert!(partitions[1].default);
+        assert_eq!(partitions.len(), 3);
+        assert!(matches!(partitions[1].values[0][0], Value::Decimal(_)));
+        assert_eq!(partitions[1].values[0][1], Value::Varchar("z".into()));
+        assert!(partitions[2].default);
     }
 
     #[test]
