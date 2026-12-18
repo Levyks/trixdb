@@ -518,6 +518,7 @@ functions! {
     "INET_ATON" Func::InetAton, 1, 1;
     "INET_NTOA" Func::InetNtoa, 1, 1;
     "INSERT" Func::Insert, 4, 4;
+    "INSTR" Func::Locate, 2, 2;
     "INTERVAL" Func::Interval, 2, ANY;
     "ISNULL" Func::IsNull, 1, 1;
     "IS_IPV4" Func::IsIpv4, 1, 1;
