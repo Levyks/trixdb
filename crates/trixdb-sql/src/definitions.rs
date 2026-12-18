@@ -201,6 +201,7 @@ fn object_exists(catalog: &CatalogState, schema: &str, name: &str) -> bool {
             ProgramUnitKind::Procedure,
             ProgramUnitKind::Function,
             ProgramUnitKind::PackageSpec,
+            ProgramUnitKind::Type,
         ]
         .into_iter()
         .any(|kind| {

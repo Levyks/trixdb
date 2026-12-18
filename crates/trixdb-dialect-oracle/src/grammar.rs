@@ -33,10 +33,15 @@ pub fn parse_statements<L>(
     layout_of: impl Fn(&str) -> Result<L, DbError>,
 ) -> Result<OracleParse<L>, DbError> {
     let (base_sql, partition_clause, for_update_wait) = if plain {
-        (json_clause::fold(&preprocess_hidden_rowid(sql)), None, None)
+        (
+            json_clause::fold_constructor_keys(&json_clause::fold(&preprocess_hidden_rowid(sql))),
+            None,
+            None,
+        )
     } else {
         let sql = normalize_explain_plan_for(sql);
         let sql = json_clause::fold(&preprocess_hidden_rowid(&sql));
+        let sql = json_clause::fold_constructor_keys(&sql);
         let sql = blank_cascade_constraints(&sql)?.unwrap_or(sql);
         let (base_sql, partition_clause) = extract_partition_clause(&sql)?;
         let (base_sql, for_update_wait) = extract_for_update_wait(&base_sql)?;
@@ -355,14 +360,17 @@ fn lex_ddl_words(sql: &str) -> Vec<DdlWord> {
     out
 }
 
-/// Oracle constraint-state keywords that spell exactly this engine's only
-/// behavior — constraints are always enforced and always validated — so they
-/// can be blanked without semantic change.
+/// Oracle constraint-state keywords that sqlparser 0.62 has no representation
+/// for, so they are blanked and their meaning is carried or refused elsewhere.
+/// `DEFERRABLE`/`INITIALLY` are absent: sqlparser parses those constraint
+/// characteristics natively, and blanking them would silently catalog an
+/// ALTER-added deferrable constraint as not deferrable or accept an
+/// INITIALLY DEFERRED one the lowering is supposed to refuse.
 const CONSTRAINT_STATE_NOOP: &[&str] = &["ENABLE", "VALIDATE", "DISABLE", "NOVALIDATE"];
 
 /// Constraint modes sqlparser cannot represent and this engine does not
 /// implement; they fail honestly rather than being silently accepted.
-const CONSTRAINT_STATE_UNSUPPORTED: &[&str] = &["DEFERRABLE", "NORELY", "RELY"];
+const CONSTRAINT_STATE_UNSUPPORTED: &[&str] = &["NORELY", "RELY"];
 
 /// Does this comma-separated DDL item contain a constraint the state suffix
 /// can attach to?

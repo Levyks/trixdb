@@ -39,11 +39,12 @@ pub use staged::{
 pub use staged::{execute_block_with_host, try_dbms_metadata_get_ddl};
 
 mod staged {
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
     use sqlparser::ast::{
-        Expr as AstExpr, SelectItem, SetExpr, Statement as AstStatement, TableFactor,
-        Value as AstValue, visit_expressions,
+        Expr as AstExpr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart,
+        SelectItem, SetExpr, Statement as AstStatement, TableFactor, Value as AstValue,
+        visit_expressions,
     };
     use sqlparser::dialect::OracleDialect;
     use sqlparser::parser::Parser as SqlParser;
@@ -652,6 +653,33 @@ mod staged {
         handlers: Vec<ExceptionHandler>,
     }
 
+    #[derive(Debug, Clone)]
+    struct ParsedPackage {
+        name: String,
+        declarations: Vec<StagedDecl>,
+        init: Option<StagedBlock>,
+        subs: Vec<StoredSub>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ParsedPackageSpec {
+        name: String,
+        declarations: Vec<StagedDecl>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct CompoundSection {
+        timing: TriggerTiming,
+        for_each_row: bool,
+        block: StagedBlock,
+    }
+
+    #[derive(Debug, Clone)]
+    struct CompoundProgram {
+        declarations: Vec<StagedDecl>,
+        sections: Vec<CompoundSection>,
+    }
+
     /// Bound on the definition names a diagnostic carries for the outer
     /// caller (G13.C). The error variant and vendor code are preserved; only
     /// the message gains them.
@@ -689,6 +717,13 @@ mod staged {
         CustomType(String),
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CollectionKind {
+        Associative,
+        Nested,
+        Varray,
+    }
+
     #[derive(Debug, Clone)]
     enum StagedDecl {
         Var {
@@ -716,12 +751,18 @@ mod staged {
             name: String,
             fields: Vec<(String, StagedType)>,
         },
+        CollectionType {
+            name: String,
+            kind: CollectionKind,
+            max_len: Option<usize>,
+        },
     }
 
     #[derive(Debug, Clone)]
     enum StagedTarget {
         Var(String),
         Field(String, String),
+        Index(String, PlsqlExpr),
         Bind(String),
     }
 
@@ -798,6 +839,7 @@ mod staged {
         SelectInto {
             select_sql: String,
             targets: Vec<StagedTarget>,
+            bulk_collect: bool,
         },
         OpenFor {
             var: String,
@@ -812,6 +854,7 @@ mod staged {
         Fetch {
             cursor: String,
             targets: Vec<StagedTarget>,
+            bulk_collect: bool,
         },
         Close {
             cursor: String,
@@ -841,7 +884,23 @@ mod staged {
             name: String,
             args: Vec<CallArg>,
         },
+        Forall {
+            var: String,
+            range: ForallRange,
+            body: Box<StagedStmt>,
+        },
         TxnControl(TxnOp),
+    }
+
+    #[derive(Debug, Clone)]
+    enum ForallRange {
+        Range {
+            low: PlsqlExpr,
+            high: PlsqlExpr,
+            reverse: bool,
+        },
+        Indices(String),
+        Values(String),
     }
 
     #[derive(Debug, Clone)]
@@ -1288,6 +1347,16 @@ mod staged {
                         "unexpected end of PL/SQL DECLARE section before BEGIN".into(),
                     ));
                 }
+                self.parse_declaration_item(&mut decls)?;
+            }
+            Ok(decls)
+        }
+
+        fn parse_declaration_item(
+            &mut self,
+            decls: &mut Vec<StagedDecl>,
+        ) -> Result<(), DbError> {
+            {
                 if self.eat_word("PRAGMA") {
                     let pragma_name = self.next_ident()?;
                     match pragma_name.as_str() {
@@ -1354,7 +1423,7 @@ mod staged {
                             )));
                         }
                     }
-                    continue;
+                    return Ok(());
                 }
 
                 if self.eat_word("CURSOR") {
@@ -1435,7 +1504,7 @@ mod staged {
                         select_sql,
                         for_update,
                     });
-                    continue;
+                    return Ok(());
                 }
 
                 if self.eat_word("TYPE") {
@@ -1467,10 +1536,71 @@ mod staged {
                         self.pos += 1;
                         self.expect_semi()?;
                         decls.push(StagedDecl::RecordType { name, fields });
-                        continue;
+                        return Ok(());
+                    }
+                    if self.eat_word("TABLE") {
+                        self.expect_word("OF")?;
+                        let _element = self.parse_type_spec_stopping(&["INDEX"])?;
+                        let (kind, max_len) = if self.eat_word("INDEX") {
+                            self.expect_word("BY")?;
+                            // The associative index type does not change the
+                            // stored values; skip it through the semicolon.
+                            let mut depth = 0i32;
+                            while let Some(tok) = self.peek() {
+                                match tok.kind {
+                                    STokKind::LParen => depth += 1,
+                                    STokKind::RParen => depth -= 1,
+                                    STokKind::Semicolon if depth == 0 => break,
+                                    _ => {}
+                                }
+                                self.pos += 1;
+                            }
+                            (CollectionKind::Associative, None)
+                        } else {
+                            (CollectionKind::Nested, None)
+                        };
+                        self.expect_semi()?;
+                        decls.push(StagedDecl::CollectionType {
+                            name,
+                            kind,
+                            max_len,
+                        });
+                        return Ok(());
+                    }
+                    if self.eat_word("VARRAY") || self.eat_word("VARYING") {
+                        if self.is_word("ARRAY") {
+                            self.pos += 1;
+                        }
+                        let mut max_len = None;
+                        if matches!(self.peek().map(|t| &t.kind), Some(STokKind::LParen)) {
+                            self.pos += 1;
+                            if let Some(STokKind::Number(n)) = self.peek().map(|t| &t.kind) {
+                                max_len = n.parse::<usize>().ok();
+                                self.pos += 1;
+                            } else {
+                                return Err(DbError::Syntax(
+                                    "expected integer size in VARRAY declaration".into(),
+                                ));
+                            }
+                            if !matches!(self.peek().map(|t| &t.kind), Some(STokKind::RParen)) {
+                                return Err(DbError::Syntax(
+                                    "expected `)` closing VARRAY size".into(),
+                                ));
+                            }
+                            self.pos += 1;
+                        }
+                        self.expect_word("OF")?;
+                        let _element = self.parse_type_spec_stopping(&["NOT"])?;
+                        self.expect_semi()?;
+                        decls.push(StagedDecl::CollectionType {
+                            name,
+                            kind: CollectionKind::Varray,
+                            max_len,
+                        });
+                        return Ok(());
                     }
                     return Err(DbError::Unsupported(format!(
-                        "PL/SQL TYPE `{name}` form beyond RECORD is not supported"
+                        "PL/SQL TYPE `{name}` form is not supported"
                     )));
                 }
 
@@ -1479,7 +1609,7 @@ mod staged {
                 if self.eat_word("EXCEPTION") {
                     self.expect_semi()?;
                     decls.push(StagedDecl::Exception { name });
-                    continue;
+                    return Ok(());
                 }
                 let is_constant = self.eat_word("CONSTANT");
                 let type_spec = self.parse_type_spec()?;
@@ -1506,10 +1636,17 @@ mod staged {
                     default,
                 });
             }
-            Ok(decls)
+            Ok(())
         }
 
         fn parse_type_spec(&mut self) -> Result<StagedType, DbError> {
+            self.parse_type_spec_stopping(&[])
+        }
+
+        fn parse_type_spec_stopping(
+            &mut self,
+            extra_stops: &[&str],
+        ) -> Result<StagedType, DbError> {
             // Check for %TYPE / %ROWTYPE by looking ahead across dotted idents
             let save = self.pos;
             if let Ok(first) = self.next_ident() {
@@ -1545,7 +1682,13 @@ mod staged {
                         | STokKind::RParen => {
                             break;
                         }
-                        STokKind::Word { upper, .. } if upper == "DEFAULT" || upper == "NOT" => {
+                        STokKind::Word { upper, .. }
+                            if upper == "DEFAULT"
+                                || upper == "NOT"
+                                || extra_stops
+                                    .iter()
+                                    .any(|stop| upper.eq_ignore_ascii_case(stop)) =>
+                        {
                             break;
                         }
                         _ => {}
@@ -1728,6 +1871,9 @@ mod staged {
             if self.is_word("WHILE") {
                 return self.parse_while(None);
             }
+            if self.is_word("FORALL") {
+                return self.parse_forall();
+            }
             if self.is_word("FOR") {
                 return self.parse_for(None);
             }
@@ -1816,10 +1962,18 @@ mod staged {
 
             if self.eat_word("FETCH") {
                 let cursor = self.next_ident()?;
+                let bulk_collect = self.eat_word("BULK");
+                if bulk_collect {
+                    self.expect_word("COLLECT")?;
+                }
                 self.expect_word("INTO")?;
                 let targets = self.parse_target_list()?;
                 self.expect_semi()?;
-                return Ok(StagedStmt::Fetch { cursor, targets });
+                return Ok(StagedStmt::Fetch {
+                    cursor,
+                    targets,
+                    bulk_collect,
+                });
             }
 
             if self.eat_word("CLOSE") {
@@ -1953,6 +2107,53 @@ mod staged {
                         target: StagedTarget::Field(first, col),
                         expr,
                     });
+                }
+                // `coll(index) := expr;` — only when the closing parenthesis
+                // is followed by `:=`; otherwise this is a procedure call.
+                if matches!(self.peek().map(|t| &t.kind), Some(STokKind::LParen)) {
+                    let mut depth = 0i32;
+                    let mut after = self.pos;
+                    let mut is_assign = false;
+                    while let Some(tok) = self.tokens.get(after) {
+                        match tok.kind {
+                            STokKind::LParen => depth += 1,
+                            STokKind::RParen => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    is_assign = matches!(
+                                        self.tokens.get(after + 1).map(|t| &t.kind),
+                                        Some(STokKind::Assign)
+                                    );
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        after += 1;
+                    }
+                    if is_assign {
+                        let indices = self.parse_paren_expr_list()?;
+                        if indices.len() != 1 {
+                            return Err(DbError::Syntax(
+                                "collection subscript assignment expects one index".into(),
+                            ));
+                        }
+                        if !matches!(
+                            self.peek().map(|t| &t.kind),
+                            Some(STokKind::Assign)
+                        ) {
+                            return Err(DbError::Syntax(
+                                "expected `:=` after collection subscript".into(),
+                            ));
+                        }
+                        self.pos += 1;
+                        let expr = self.parse_expr()?;
+                        self.expect_semi()?;
+                        return Ok(StagedStmt::Assign {
+                            target: StagedTarget::Index(first, indices[0].clone()),
+                            expr,
+                        });
+                    }
                 }
                 // `var := expr;`
                 if matches!(self.peek().map(|t| &t.kind), Some(STokKind::Assign)) {
@@ -2090,6 +2291,147 @@ mod staged {
             let body = self.parse_stmt_list(&["END"])?;
             self.expect_end_loop(label.as_deref())?;
             Ok(StagedStmt::While { label, cond, body })
+        }
+
+        fn is_timing_point_start(&self) -> bool {
+            if !(self.is_word("BEFORE") || self.is_word("AFTER")) {
+                return false;
+            }
+            matches!(
+                self.peek_at(1).map(|t| &t.kind),
+                Some(STokKind::Word { upper, .. }) if upper == "STATEMENT" || upper == "EACH"
+            )
+        }
+
+        fn parse_compound_body(&mut self) -> Result<CompoundProgram, DbError> {
+            self.expect_word("COMPOUND")?;
+            self.expect_word("TRIGGER")?;
+            let mut declarations = Vec::new();
+            while !self.is_word("END") && !self.is_timing_point_start() {
+                if self.peek().is_none() {
+                    return Err(DbError::Syntax(
+                        "unexpected end of compound trigger declarations".into(),
+                    ));
+                }
+                self.parse_declaration_item(&mut declarations)?;
+            }
+            let mut sections = Vec::new();
+            while self.is_timing_point_start() {
+                let timing = if self.eat_word("BEFORE") {
+                    TriggerTiming::Before
+                } else {
+                    self.expect_word("AFTER")?;
+                    TriggerTiming::After
+                };
+                let for_each_row = if self.eat_word("EACH") {
+                    self.expect_word("ROW")?;
+                    true
+                } else {
+                    self.expect_word("STATEMENT")?;
+                    false
+                };
+                if !self.eat_word("IS") {
+                    self.expect_word("AS")?;
+                }
+                let mut section_declarations = Vec::new();
+                while !self.is_word("BEGIN") {
+                    if self.peek().is_none() {
+                        return Err(DbError::Syntax(
+                            "unexpected end of compound trigger timing declaration".into(),
+                        ));
+                    }
+                    self.parse_declaration_item(&mut section_declarations)?;
+                }
+                self.expect_word("BEGIN")?;
+                let (statements, spans) = self.parse_block_body()?;
+                let handlers = if self.eat_word("EXCEPTION") {
+                    self.parse_exception_section()?
+                } else {
+                    Vec::new()
+                };
+                self.expect_word("END")?;
+                if self.is_word("BEFORE") || self.is_word("AFTER") {
+                    self.pos += 1;
+                    if self.eat_word("EACH") {
+                        self.expect_word("ROW")?;
+                    } else {
+                        let _ = self.eat_word("STATEMENT");
+                    }
+                }
+                self.expect_semi()?;
+                sections.push(CompoundSection {
+                    timing,
+                    for_each_row,
+                    block: StagedBlock {
+                        declarations: section_declarations,
+                        statements,
+                        spans,
+                        handlers,
+                    },
+                });
+            }
+            if sections.is_empty() {
+                return Err(DbError::Syntax(
+                    "compound trigger requires a timing point".into(),
+                ));
+            }
+            self.expect_word("END")?;
+            if matches!(
+                self.peek().map(|t| &t.kind),
+                Some(STokKind::Word { .. } | STokKind::QuotedIdent(_))
+            ) {
+                self.pos += 1;
+            }
+            if matches!(self.peek().map(|t| &t.kind), Some(STokKind::Semicolon)) {
+                self.pos += 1;
+            }
+            if matches!(self.peek().map(|t| &t.kind), Some(STokKind::Slash)) {
+                self.pos += 1;
+            }
+            if let Some(tok) = self.peek() {
+                return Err(DbError::Syntax(format!(
+                    "unexpected tokens after compound trigger: {:?}",
+                    tok.kind
+                )));
+            }
+            Ok(CompoundProgram {
+                declarations,
+                sections,
+            })
+        }
+
+        fn parse_forall(&mut self) -> Result<StagedStmt, DbError> {
+            self.expect_word("FORALL")?;
+            let var = self.next_ident()?;
+            self.expect_word("IN")?;
+            let range = if self.eat_word("INDICES") {
+                self.expect_word("OF")?;
+                ForallRange::Indices(self.next_ident()?)
+            } else if self.eat_word("VALUES") {
+                self.expect_word("OF")?;
+                ForallRange::Values(self.next_ident()?)
+            } else {
+                let reverse = self.eat_word("REVERSE");
+                let low = self.parse_expr()?;
+                if !matches!(self.peek().map(|t| &t.kind), Some(STokKind::DotDot)) {
+                    return Err(DbError::Syntax(
+                        "expected `..` in FORALL range".into(),
+                    ));
+                }
+                self.pos += 1;
+                let high = self.parse_expr()?;
+                ForallRange::Range {
+                    low,
+                    high,
+                    reverse,
+                }
+            };
+            let body = self.parse_stmt()?;
+            Ok(StagedStmt::Forall {
+                var,
+                range,
+                body: Box::new(body),
+            })
         }
 
         fn parse_for(&mut self, label: Option<String>) -> Result<StagedStmt, DbError> {
@@ -2291,8 +2633,20 @@ mod staged {
                     "expected target variable after INTO in SELECT".into(),
                 ));
             }
+            let bulk_collect = into_idx >= start + 2
+                && matches!(
+                    (
+                        &self.tokens[into_idx - 2].kind,
+                        &self.tokens[into_idx - 1].kind
+                    ),
+                    (
+                        STokKind::Word { upper: first, .. },
+                        STokKind::Word { upper: second, .. }
+                    ) if first == "BULK" && second == "COLLECT"
+                );
+            let query_end = if bulk_collect { into_idx - 2 } else { into_idx };
             let targets = parse_target_slice(&self.tokens[into_idx + 1..targets_end])?;
-            let before_into = self.slice_sql(start, into_idx);
+            let before_into = self.slice_sql(start, query_end);
             let after_into = self.slice_sql(targets_end, end);
             let select_sql = if after_into.is_empty() {
                 before_into
@@ -2302,6 +2656,7 @@ mod staged {
             Ok(StagedStmt::SelectInto {
                 select_sql,
                 targets,
+                bulk_collect,
             })
         }
 
@@ -3252,9 +3607,89 @@ mod staged {
         })
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum CollectionKey {
+        Int(i64),
+        Str(String),
+    }
+
+    #[derive(Debug, Clone)]
+    struct CollectionVal {
+        kind: CollectionKind,
+        values: BTreeMap<CollectionKey, Value>,
+    }
+
+    impl CollectionVal {
+        fn new(kind: CollectionKind) -> Self {
+            Self {
+                kind,
+                values: BTreeMap::new(),
+            }
+        }
+
+        fn from_values(
+            kind: CollectionKind,
+            values: Vec<Value>,
+        ) -> Result<Self, ExecSignal> {
+            let mut coll = Self::new(kind);
+            for (index, value) in values.into_iter().enumerate() {
+                coll.values.insert(CollectionKey::Int(index as i64 + 1), value);
+            }
+            Ok(coll)
+        }
+
+        fn count(&self) -> i64 {
+            self.values.len() as i64
+        }
+
+        fn first_key(&self) -> Option<CollectionKey> {
+            self.values.keys().next().cloned()
+        }
+
+        fn last_key(&self) -> Option<CollectionKey> {
+            self.values.keys().next_back().cloned()
+        }
+
+        fn next_key(&self, key: &CollectionKey) -> Option<CollectionKey> {
+            self.values
+                .keys()
+                .find(|candidate| *candidate > key)
+                .cloned()
+        }
+
+        fn prior_key(&self, key: &CollectionKey) -> Option<CollectionKey> {
+            self.values
+                .keys()
+                .rev()
+                .find(|candidate| *candidate < key)
+                .cloned()
+        }
+    }
+
+    fn collection_key_to_value(key: &CollectionKey) -> Value {
+        match key {
+            CollectionKey::Int(value) => Value::Int64(*value),
+            CollectionKey::Str(value) => Value::Varchar(value.clone()),
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct CollectionTypeDef {
+        kind: CollectionKind,
+        max_len: Option<usize>,
+    }
+
+    struct PackageRuntime {
+        declarations: Vec<StagedDecl>,
+        init: Option<StagedBlock>,
+        subs: Vec<std::sync::Arc<StoredSub>>,
+        state_key: String,
+    }
+
     enum RuntimeVal {
         Scalar(Value),
         Record(RecordVal),
+        Collection(CollectionVal),
         RefCursor(Option<RefCursorState>),
     }
 
@@ -3308,6 +3743,7 @@ mod staged {
         cursors: HashMap<String, ExplicitCursorState>,
         exceptions: HashMap<String, ExceptionDecl>,
         record_types: HashMap<String, Vec<String>>,
+        collection_types: HashMap<String, CollectionTypeDef>,
     }
 
     #[derive(Debug, Clone)]
@@ -3384,6 +3820,7 @@ mod staged {
             call_depth: 0,
             subprograms: HashMap::new(),
             packages: HashMap::new(),
+            package_frames: HashMap::new(),
             current_package: None,
             causes: Vec::new(),
             fault_span: None,
@@ -3429,7 +3866,10 @@ mod staged {
             p.pos += 1;
             p.next_ident()?;
         }
-        let timing = if p.eat_word("BEFORE") {
+        let for_form = p.eat_word("FOR");
+        let timing = if for_form {
+            TriggerTiming::After
+        } else if p.eat_word("BEFORE") {
             TriggerTiming::Before
         } else if p.eat_word("AFTER") {
             TriggerTiming::After
@@ -3519,9 +3959,54 @@ mod staged {
                 disabled = true;
             } else if p.eat_word("FOLLOWS") || p.eat_word("PRECEDES") {
                 p.next_ident()?;
+            } else if p.is_word("COMPOUND") {
+                let index = p.pos;
+                p.expect_word("COMPOUND")?;
+                p.expect_word("TRIGGER")?;
+                let start = p.tokens[index].start;
+                let body = source[start..]
+                    .trim()
+                    .trim_end_matches('/')
+                    .trim()
+                    .to_string();
+                let mut checker = StagedParser::new(&body)?;
+                let program = checker.parse_compound_body()?;
+                let mut sections = trixdb_compiler_port::CompoundTriggerSections::default();
+                for section in &program.sections {
+                    match (section.timing, section.for_each_row) {
+                        (TriggerTiming::Before, false) => sections.before_statement = true,
+                        (TriggerTiming::After, false) => sections.after_statement = true,
+                        (TriggerTiming::Before, true) => sections.before_each_row = true,
+                        (TriggerTiming::After, true) => sections.after_each_row = true,
+                        (TriggerTiming::InsteadOf, _) => unreachable!(),
+                    }
+                }
+                return Ok(TriggerHeader {
+                    timing,
+                    events,
+                    table,
+                    old_alias,
+                    new_alias,
+                    for_each_row: false,
+                    compound: Some(sections),
+                    when,
+                    body,
+                    order: 0,
+                    disabled,
+                    rules: trixdb_compiler_port::TriggerRules {
+                        reads_own_table: false,
+                        fires_on_cascade: true,
+                        sees_generated_key: true,
+                    },
+                });
             } else {
                 break;
             }
+        }
+        if for_form {
+            return Err(DbError::Syntax(
+                "expected COMPOUND TRIGGER after FOR trigger event".into(),
+            ));
         }
         let Some(start) = p.peek().map(|t| t.start) else {
             return Err(DbError::Syntax("trigger has no body".into()));
@@ -3533,6 +4018,7 @@ mod staged {
             old_alias,
             new_alias,
             for_each_row,
+            compound: None,
             when,
             body: source[start..].trim().to_string(),
             order: 0,
@@ -3609,7 +4095,8 @@ mod staged {
     /// cursor analysis travel with the header; execution never re-parses.
     pub struct CompiledTrigger {
         header: TriggerHeader,
-        block: StagedBlock,
+        block: Option<StagedBlock>,
+        compound: Option<std::sync::Arc<CompoundProgram>>,
         wco_cursors: HashSet<String>,
         prefix_len: usize,
         source_body: String,
@@ -3624,8 +4111,27 @@ mod staged {
     /// Compile a trigger body at creation time.
     pub fn compile_trigger(header: &TriggerHeader) -> Result<CompiledTrigger, DbError> {
         let aliases = [header.old_alias.as_str(), header.new_alias.as_str()];
-        let body = strip_row_colons(&header.body, &aliases);
-        let body = body.trim_end().trim_end_matches(';');
+        let stripped = strip_row_colons(&header.body, &aliases);
+        if header.compound.is_some() {
+            let mut parser = StagedParser::new(&stripped)?;
+            let program = parser.parse_compound_body()?;
+            let mut wco_cursors = HashSet::new();
+            for section in &program.sections {
+                collect_wco_cursors(&section.block.statements, &mut wco_cursors);
+                for handler in &section.block.handlers {
+                    collect_wco_cursors(&handler.body, &mut wco_cursors);
+                }
+            }
+            return Ok(CompiledTrigger {
+                header: header.clone(),
+                block: None,
+                compound: Some(std::sync::Arc::new(program)),
+                wco_cursors,
+                prefix_len: 0,
+                source_body: header.body.clone(),
+            });
+        }
+        let body = stripped.trim_end().trim_end_matches(';');
         let prefix_len = header
             .when
             .as_ref()
@@ -3640,7 +4146,8 @@ mod staged {
         collect_wco_cursors(&block.statements, &mut wco_cursors);
         Ok(CompiledTrigger {
             header: header.clone(),
-            block,
+            block: Some(block),
+            compound: None,
             wco_cursors,
             prefix_len,
             source_body: header.body.clone(),
@@ -3654,50 +4161,42 @@ mod staged {
         host: &mut dyn ProceduralHost,
         compiled: &CompiledTrigger,
         event: TriggerEvent,
+        phase: trixdb_compiler_port::TriggerPhase,
         old: Option<Vec<(String, Value)>>,
         new: Option<Vec<(String, Value)>>,
         (definition, source): (&str, &str),
     ) -> Result<Option<Vec<(String, Value)>>, DbError> {
         let header = &compiled.header;
-        let block = &compiled.block;
-        let mut frame = ScopeFrame::default();
-        let mut record = |alias: &str, image: Option<Vec<(String, Value)>>| {
-            if let Some(image) = image {
-                let mut rec = RecordVal::new(image.iter().map(|(name, _)| name.clone()).collect());
-                for (name, value) in image {
-                    rec.fields.insert(name, value);
-                }
-                frame.vars.insert(
-                    alias.to_string(),
-                    VarSlot {
-                        val: RuntimeVal::Record(rec),
-                        is_constant: false,
-                        not_null: false,
-                    },
-                );
-            }
+        let compound_program = compiled.compound.as_deref();
+        let section_block = if let Some(program) = compound_program {
+            Some(
+                &program
+                    .sections
+                    .iter()
+                    .find(|section| {
+                        section.timing == phase.timing()
+                            && section.for_each_row == phase.for_each_row()
+                    })
+                    .ok_or_else(|| {
+                        DbError::Internal(format!(
+                            "compound trigger has no section for {phase:?}"
+                        ))
+                    })?
+                    .block,
+            )
+        } else {
+            None
         };
-        record(&header.old_alias, old);
-        record(&header.new_alias, new);
-        // The `INSERTING`, `UPDATING` and `DELETING` event predicates.
-        for (name, wanted) in [
-            ("INSERTING", TriggerEvent::Insert),
-            ("UPDATING", TriggerEvent::Update),
-            ("DELETING", TriggerEvent::Delete),
-        ] {
-            frame.vars.insert(
-                name.to_string(),
-                VarSlot {
-                    val: RuntimeVal::Scalar(Value::Bool(event == wanted)),
-                    is_constant: true,
-                    not_null: false,
-                },
-            );
-        }
+        let frame_key = definition.to_string();
+        let saved_frame = if compound_program.is_some() {
+            host.trigger_frame(&frame_key)
+        } else {
+            None
+        };
         let mut rt = PlsqlRuntime {
             host,
             binds: &[],
-            scopes: vec![frame],
+            scopes: vec![ScopeFrame::default()],
             out_binds: Vec::new(),
             active_exception: None,
             last_sql_rowcount: None,
@@ -3707,11 +4206,90 @@ mod staged {
             call_depth: 0,
             subprograms: HashMap::new(),
             packages: HashMap::new(),
+            package_frames: HashMap::new(),
             current_package: None,
             causes: Vec::new(),
             fault_span: None,
         };
-        let failed = match rt.exec_block(block) {
+        if let Some(program) = compound_program {
+            if let Err(signal) = rt.register_declarations(&program.declarations) {
+                return Err(match signal {
+                    ExecSignal::CompileErr(error) => error,
+                    ExecSignal::RuntimeErr(active) => {
+                        with_causes(active.error, &rt.causes)
+                    }
+                });
+            }
+            if let Some(saved) = saved_frame {
+                for (name, value) in saved {
+                    if let Some(slot) = rt.scopes[0].vars.get_mut(&name)
+                        && matches!(slot.val, RuntimeVal::Scalar(_))
+                    {
+                        slot.val = RuntimeVal::Scalar(value);
+                    }
+                }
+            }
+        }
+        {
+            let root = &mut rt.scopes[0];
+            let record = |root: &mut ScopeFrame,
+                          alias: &str,
+                          image: Option<Vec<(String, Value)>>| {
+                if let Some(image) = image {
+                    let mut rec =
+                        RecordVal::new(image.iter().map(|(name, _)| name.clone()).collect());
+                    for (name, value) in image {
+                        rec.fields.insert(name, value);
+                    }
+                    root.vars.insert(
+                        alias.to_string(),
+                        VarSlot {
+                            val: RuntimeVal::Record(rec),
+                            is_constant: false,
+                            not_null: false,
+                        },
+                    );
+                }
+            };
+            record(root, &header.old_alias, old);
+            record(root, &header.new_alias, new);
+            for (name, wanted) in [
+                ("INSERTING", TriggerEvent::Insert),
+                ("UPDATING", TriggerEvent::Update),
+                ("DELETING", TriggerEvent::Delete),
+            ] {
+                root.vars.insert(
+                    name.to_string(),
+                    VarSlot {
+                        val: RuntimeVal::Scalar(Value::Bool(event == wanted)),
+                        is_constant: true,
+                        not_null: false,
+                    },
+                );
+            }
+        }
+        let block = if let Some(block) = section_block {
+            block
+        } else if let Some(block) = &compiled.block {
+            block
+        } else {
+            return Err(DbError::Internal(
+                "compiled trigger has no body".into(),
+            ));
+        };
+        let exec_result = rt.exec_block(block);
+        if compound_program.is_some() {
+            let values: Vec<(String, Value)> = rt.scopes[0]
+                .vars
+                .iter()
+                .filter_map(|(name, slot)| match &slot.val {
+                    RuntimeVal::Scalar(value) => Some((name.clone(), value.clone())),
+                    _ => None,
+                })
+                .collect();
+            rt.host.store_trigger_frame(&frame_key, values);
+        }
+        let failed = match exec_result {
             Ok(_) => None,
             Err(ExecSignal::CompileErr(e)) => Some(e),
             Err(ExecSignal::RuntimeErr(active)) => Some(with_causes(active.error, &rt.causes)),
@@ -3766,7 +4344,18 @@ mod staged {
         definition: (&str, &str),
     ) -> Result<Option<Vec<(String, Value)>>, DbError> {
         let compiled = compile_trigger(header)?;
-        run_compiled_trigger(host, &compiled, event, old, new, definition)
+        let phase = if header.for_each_row {
+            if header.timing == TriggerTiming::Before {
+                trixdb_compiler_port::TriggerPhase::BeforeRow
+            } else {
+                trixdb_compiler_port::TriggerPhase::AfterRow
+            }
+        } else if header.timing == TriggerTiming::Before {
+            trixdb_compiler_port::TriggerPhase::BeforeStatement
+        } else {
+            trixdb_compiler_port::TriggerPhase::AfterStatement
+        };
+        run_compiled_trigger(host, &compiled, event, phase, old, new, definition)
     }
 
     /// A stored procedure or function, parsed once per definition.
@@ -3778,14 +4367,22 @@ mod staged {
             .get_or_try_init(|| StagedParser::new(&definition.source)?.parse_stored_sub())
     }
 
-    /// The members of a package body, parsed once per definition. Each use
-    /// sets the qualifier it resolved the package by.
+    /// The declarations and members of a package body, parsed once per
+    /// definition. Each use sets the qualifier it resolved the package by.
     fn parsed_package(
         definition: &trixdb_catalog::ProgramUnitDef,
-    ) -> Result<std::sync::Arc<Vec<StoredSub>>, DbError> {
+    ) -> Result<std::sync::Arc<ParsedPackage>, DbError> {
         definition
             .compiled
-            .get_or_try_init(|| parse_package_body(&definition.source, "").map(|(_, subs)| subs))
+            .get_or_try_init(|| parse_package_body(&definition.source, ""))
+    }
+
+    fn parsed_package_spec(
+        definition: &trixdb_catalog::ProgramUnitDef,
+    ) -> Result<std::sync::Arc<ParsedPackageSpec>, DbError> {
+        definition
+            .compiled
+            .get_or_try_init(|| parse_package_spec(&definition.source))
     }
 
     pub fn compile_subprogram(definition: &trixdb_catalog::ProgramUnitDef) -> Result<(), DbError> {
@@ -3807,6 +4404,7 @@ mod staged {
             super::StoredCode::Package { definition, .. } => {
                 let member = name.rsplit('.').next().unwrap_or(name);
                 parsed_package(definition)?
+                    .subs
                     .iter()
                     .find(|sub| sub.name == member)
                     .ok_or_else(|| DbError::Syntax(format!("`{name}` is not in the package")))?
@@ -3822,13 +4420,76 @@ mod staged {
         parse_package_body(source, "").map(|_| ())
     }
 
-    /// Parse a `CREATE PACKAGE BODY` into its subprograms. Only subprograms
-    /// are supported: package-level variables, cursors and initialisation
-    /// sections would need state that outlives a call.
+    /// Parse a `CREATE PACKAGE SPECIFICATION` into its package-level
+    /// declarations. Subprogram specifications are validated structurally but
+    /// their bodies live in the package body.
+    fn parse_package_spec(source: &str) -> Result<ParsedPackageSpec, DbError> {
+        let mut p = StagedParser::new(source)?;
+        p.expect_word("CREATE")?;
+        if p.eat_word("OR") {
+            p.expect_word("REPLACE")?;
+        }
+        if !p.eat_word("EDITIONABLE") {
+            p.eat_word("NONEDITIONABLE");
+        }
+        p.expect_word("PACKAGE")?;
+        let mut name = p.next_ident()?;
+        while matches!(p.peek().map(|t| &t.kind), Some(STokKind::Dot)) {
+            p.pos += 1;
+            name = p.next_ident()?;
+        }
+        // Optional AUTHID clause before IS/AS.
+        while !p.is_word("IS") && !p.is_word("AS") {
+            if p.peek().is_none() {
+                return Err(DbError::Syntax("expected IS or AS in package specification".into()));
+            }
+            p.pos += 1;
+        }
+        p.pos += 1;
+        let mut declarations = Vec::new();
+        loop {
+            if p.is_word("END") {
+                break;
+            }
+            if p.is_word("FUNCTION") || p.is_word("PROCEDURE") {
+                // Skip the subprogram specification through its semicolon.
+                p.pos += 1;
+                let mut depth = 0usize;
+                while let Some(tok) = p.tokens.get(p.pos) {
+                    match &tok.kind {
+                        STokKind::LParen => depth += 1,
+                        STokKind::RParen => depth = depth.saturating_sub(1),
+                        STokKind::Semicolon if depth == 0 => {
+                            p.pos += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    p.pos += 1;
+                }
+                continue;
+            }
+            p.parse_declaration_item(&mut declarations)?;
+        }
+        p.expect_word("END")?;
+        if matches!(
+            p.peek().map(|t| &t.kind),
+            Some(STokKind::Word { .. } | STokKind::QuotedIdent(_))
+        ) {
+            p.pos += 1;
+        }
+        if matches!(p.peek().map(|t| &t.kind), Some(STokKind::Semicolon)) {
+            p.pos += 1;
+        }
+        Ok(ParsedPackageSpec { name, declarations })
+    }
+
+    /// Parse a `CREATE PACKAGE BODY` into its package-level declarations,
+    /// optional initialization block and subprograms.
     fn parse_package_body(
         source: &str,
         qualifier: &str,
-    ) -> Result<(String, Vec<StoredSub>), DbError> {
+    ) -> Result<ParsedPackage, DbError> {
         let mut p = StagedParser::new(source)?;
         p.expect_word("CREATE")?;
         if p.eat_word("OR") {
@@ -3847,53 +4508,92 @@ mod staged {
         if !p.eat_word("IS") {
             p.expect_word("AS")?;
         }
+        let mut declarations = Vec::new();
         let mut subs = Vec::new();
+        let mut init = None;
         loop {
-            let is_function = if p.eat_word("FUNCTION") {
-                true
-            } else if p.eat_word("PROCEDURE") {
-                false
-            } else if p.is_word("END") {
+            if p.is_word("END") {
                 break;
-            } else {
-                return Err(DbError::Unsupported(format!(
-                    "package bodies may contain only procedures and functions (at {:?})",
-                    p.peek().map(|t| &t.kind)
-                )));
-            };
-            // A forward declaration ends in `;` before any `IS`/`AS`.
-            let mut ahead = p.pos;
-            let mut depth = 0usize;
-            let mut forward = false;
-            while let Some(tok) = p.tokens.get(ahead) {
-                match &tok.kind {
-                    STokKind::LParen => depth += 1,
-                    STokKind::RParen => depth = depth.saturating_sub(1),
-                    STokKind::Semicolon if depth == 0 => {
-                        forward = true;
-                        break;
-                    }
-                    STokKind::Word { upper, .. }
-                        if depth == 0 && (upper == "IS" || upper == "AS") =>
-                    {
-                        break;
-                    }
-                    _ => {}
-                }
-                ahead += 1;
             }
-            if forward {
-                p.pos = ahead + 1;
+            if p.is_word("FUNCTION") || p.is_word("PROCEDURE") {
+                let is_function = p.is_word("FUNCTION");
+                p.pos += 1;
+                // A forward declaration ends in `;` before any `IS`/`AS`.
+                let mut ahead = p.pos;
+                let mut depth = 0usize;
+                let mut forward = false;
+                while let Some(tok) = p.tokens.get(ahead) {
+                    match &tok.kind {
+                        STokKind::LParen => depth += 1,
+                        STokKind::RParen => depth = depth.saturating_sub(1),
+                        STokKind::Semicolon if depth == 0 => {
+                            forward = true;
+                            break;
+                        }
+                        STokKind::Word { upper, .. }
+                            if depth == 0 && (upper == "IS" || upper == "AS") =>
+                        {
+                            break;
+                        }
+                        _ => {}
+                    }
+                    ahead += 1;
+                }
+                if forward {
+                    p.pos = ahead + 1;
+                    continue;
+                }
+                let mut sub = p.parse_subprogram(is_function)?;
+                sub.package = Some(qualifier.to_string());
+                subs.push(sub);
+                if matches!(p.peek().map(|t| &t.kind), Some(STokKind::Semicolon)) {
+                    p.pos += 1;
+                }
                 continue;
             }
-            let mut sub = p.parse_subprogram(is_function)?;
-            sub.package = Some(qualifier.to_string());
-            subs.push(sub);
-            if matches!(p.peek().map(|t| &t.kind), Some(STokKind::Semicolon)) {
+            if p.is_word("BEGIN") {
                 p.pos += 1;
+                let (statements, spans) = p.parse_block_body()?;
+                let handlers = if p.eat_word("EXCEPTION") {
+                    p.parse_exception_section()?
+                } else {
+                    Vec::new()
+                };
+                init = Some(StagedBlock {
+                    declarations: Vec::new(),
+                    statements,
+                    spans,
+                    handlers,
+                });
+                continue;
             }
+            p.parse_declaration_item(&mut declarations)?;
         }
-        Ok((name, subs))
+        p.expect_word("END")?;
+        if matches!(
+            p.peek().map(|t| &t.kind),
+            Some(STokKind::Word { .. } | STokKind::QuotedIdent(_))
+        ) {
+            p.pos += 1;
+        }
+        if matches!(p.peek().map(|t| &t.kind), Some(STokKind::Semicolon)) {
+            p.pos += 1;
+        }
+        if matches!(p.peek().map(|t| &t.kind), Some(STokKind::Slash)) {
+            p.pos += 1;
+        }
+        if let Some(tok) = p.peek() {
+            return Err(DbError::Syntax(format!(
+                "unexpected tokens after package body: {:?}",
+                tok.kind
+            )));
+        }
+        Ok(ParsedPackage {
+            name,
+            declarations,
+            init,
+            subs,
+        })
     }
 
     /// Whether the header of a stored unit (the text before its first `IS` or
@@ -3961,6 +4661,7 @@ mod staged {
             call_depth: 0,
             subprograms: HashMap::new(),
             packages: HashMap::new(),
+            package_frames: HashMap::new(),
             current_package: None,
             causes: Vec::new(),
             fault_span: None,
@@ -3998,8 +4699,10 @@ mod staged {
         call_depth: usize,
         /// Parsed stored subprograms by call name; `None` records a miss.
         subprograms: HashMap<String, Option<std::sync::Arc<StoredSub>>>,
-        /// Parsed package bodies by qualifier.
-        packages: HashMap<String, std::sync::Arc<Vec<std::sync::Arc<StoredSub>>>>,
+        /// Loaded packages by qualifier.
+        packages: HashMap<String, std::sync::Arc<PackageRuntime>>,
+        /// Package frames not currently active on the scope stack.
+        package_frames: HashMap<String, ScopeFrame>,
         /// The package whose member is running, for sibling calls.
         current_package: Option<String>,
         /// Units the unhandled error has left, innermost first, each with the
@@ -4020,7 +4723,37 @@ mod staged {
 
         fn exec_block_inner(&mut self, block: &StagedBlock) -> Result<ExecFlow, ExecSignal> {
             // 1. Register declarations in order
-            for decl in &block.declarations {
+            self.register_declarations(&block.declarations)?;
+
+            // 2. Execute body statements; catch runtime errors if handlers exist
+            let body_res = self.exec_block_statements(block);
+            match body_res {
+                Ok(flow) => Ok(flow),
+                Err(ExecSignal::RuntimeErr(active)) if !block.handlers.is_empty() => {
+                    for handler in &block.handlers {
+                        if self.handler_matches(&handler.names, &active) {
+                            // Handled: the units it left are no longer part
+                            // of any diagnostic.
+                            self.causes.clear();
+                            self.fault_span = None;
+                            self.host.clear_origin();
+                            let prev_active = self.active_exception.replace(active);
+                            let h_res = self.exec_stmt_list(&handler.body);
+                            self.active_exception = prev_active;
+                            return h_res;
+                        }
+                    }
+                    Err(ExecSignal::RuntimeErr(active))
+                }
+                Err(other) => Err(other),
+            }
+        }
+
+        fn register_declarations(
+            &mut self,
+            declarations: &[StagedDecl],
+        ) -> Result<(), ExecSignal> {
+            for decl in declarations {
                 match decl {
                     StagedDecl::PragmaAutonomousTransaction => {}
                     StagedDecl::Exception { name } => {
@@ -4056,6 +4789,20 @@ mod staged {
                         self.current_frame_mut()
                             .record_types
                             .insert(name.clone(), field_names);
+                    }
+                    StagedDecl::CollectionType {
+                        name,
+                        kind,
+                        max_len,
+                        ..
+                    } => {
+                        self.current_frame_mut().collection_types.insert(
+                            name.clone(),
+                            CollectionTypeDef {
+                                kind: *kind,
+                                max_len: *max_len,
+                            },
+                        );
                     }
                     StagedDecl::Cursor {
                         name,
@@ -4104,29 +4851,7 @@ mod staged {
                     }
                 }
             }
-
-            // 2. Execute body statements; catch runtime errors if handlers exist
-            let body_res = self.exec_block_statements(block);
-            match body_res {
-                Ok(flow) => Ok(flow),
-                Err(ExecSignal::RuntimeErr(active)) if !block.handlers.is_empty() => {
-                    for handler in &block.handlers {
-                        if self.handler_matches(&handler.names, &active) {
-                            // Handled: the units it left are no longer part
-                            // of any diagnostic.
-                            self.causes.clear();
-                            self.fault_span = None;
-                            self.host.clear_origin();
-                            let prev_active = self.active_exception.replace(active);
-                            let h_res = self.exec_stmt_list(&handler.body);
-                            self.active_exception = prev_active;
-                            return h_res;
-                        }
-                    }
-                    Err(ExecSignal::RuntimeErr(active))
-                }
-                Err(other) => Err(other),
-            }
+            Ok(())
         }
 
         fn current_frame_mut(&mut self) -> &mut ScopeFrame {
@@ -4147,6 +4872,34 @@ mod staged {
                 StagedType::CustomType(type_name) => {
                     if let Some(fields) = self.lookup_record_type(type_name) {
                         Ok(RuntimeVal::Record(RecordVal::new(fields)))
+                    } else if let Some(def) = self.lookup_collection_type(type_name) {
+                        let coll = match default {
+                            Some(e) => match self.eval_runtime_expr(e)? {
+                                RuntimeVal::Collection(coll) => coll,
+                                RuntimeVal::Scalar(v) if v.is_null() => {
+                                    CollectionVal::new(def.kind)
+                                }
+                                _ => {
+                                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                                        format!(
+                                            "collection variable of type `{type_name}` requires a collection value"
+                                        ),
+                                    )));
+                                }
+                            },
+                            None => CollectionVal::new(def.kind),
+                        };
+                        if let Some(max_len) = def.max_len
+                            && coll.values.len() > max_len
+                        {
+                            return Err(ExecSignal::RuntimeErr(ActiveException {
+                                error: crate::raise::plsql_value_error(format!(
+                                    ": VARRAY index exceeds limit {max_len}"
+                                )),
+                                user_exc_id: None,
+                            }));
+                        }
+                        Ok(RuntimeVal::Collection(coll))
                     } else {
                         let v = match default {
                             Some(e) => self.eval_expr(e)?,
@@ -4208,6 +4961,164 @@ mod staged {
                 .iter()
                 .rev()
                 .find_map(|f| f.record_types.get(name).cloned())
+        }
+
+        fn lookup_collection_type(&self, name: &str) -> Option<CollectionTypeDef> {
+            self.scopes
+                .iter()
+                .rev()
+                .find_map(|f| f.collection_types.get(name).cloned())
+        }
+
+        fn collection_key(
+            &self,
+            kind: CollectionKind,
+            index: &Value,
+        ) -> Result<CollectionKey, ExecSignal> {
+            match index {
+                Value::Null => Err(ExecSignal::RuntimeErr(ActiveException {
+                    error: crate::raise::no_data_found(),
+                    user_exc_id: None,
+                })),
+                Value::Varchar(text) => Ok(CollectionKey::Str(text.clone())),
+                other => {
+                    if kind != CollectionKind::Associative && matches!(other, Value::Varchar(_)) {
+                        return Err(ExecSignal::RuntimeErr(ActiveException {
+                            error: crate::raise::plsql_value_error(
+                                ": invalid collection index type",
+                            ),
+                            user_exc_id: None,
+                        }));
+                    }
+                    let n = value_to_plsql_i64(other)?;
+                    if kind != CollectionKind::Associative && n < 1 {
+                        return Err(ExecSignal::RuntimeErr(ActiveException {
+                            error: crate::raise::plsql_value_error(format!(
+                                ": collection index {n} is out of range"
+                            )),
+                            user_exc_id: None,
+                        }));
+                    }
+                    Ok(CollectionKey::Int(n))
+                }
+            }
+        }
+
+        fn collection_get(
+            &mut self,
+            name: &str,
+            index: Value,
+        ) -> Result<Value, ExecSignal> {
+            let (kind, value) = {
+                let Some(slot) = self.lookup_var(name) else {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                        "identifier `{name}` must be declared"
+                    ))));
+                };
+                let RuntimeVal::Collection(coll) = &slot.val else {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                        "`{name}` is not a collection"
+                    ))));
+                };
+                let key = self.collection_key(coll.kind, &index)?;
+                let value = coll.values.get(&key).cloned().ok_or_else(|| {
+                    ExecSignal::RuntimeErr(ActiveException {
+                        error: crate::raise::no_data_found(),
+                        user_exc_id: None,
+                    })
+                })?;
+                (coll.kind, value)
+            };
+            let _ = kind;
+            Ok(value)
+        }
+
+        fn collection_set(
+            &mut self,
+            name: &str,
+            index: Value,
+            value: Value,
+        ) -> Result<(), ExecSignal> {
+            let key = {
+                let Some(slot) = self.lookup_var(name) else {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                        "identifier `{name}` must be declared"
+                    ))));
+                };
+                let RuntimeVal::Collection(coll) = &slot.val else {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                        "`{name}` is not a collection"
+                    ))));
+                };
+                self.collection_key(coll.kind, &index)?
+            };
+            let Some(slot) = self.lookup_var_mut(name) else {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "identifier `{name}` must be declared"
+                ))));
+            };
+            if slot.is_constant {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "expression `{name}` cannot be used as an assignment target"
+                ))));
+            }
+            let RuntimeVal::Collection(coll) = &mut slot.val else {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "`{name}` is not a collection"
+                ))));
+            };
+            if coll.kind == CollectionKind::Varray
+                && matches!(key, CollectionKey::Int(n) if n > coll.values.len() as i64 + 1)
+            {
+                return Err(ExecSignal::RuntimeErr(ActiveException {
+                    error: crate::raise::plsql_value_error(
+                        ": VARRAY subscript beyond count",
+                    ),
+                    user_exc_id: None,
+                }));
+            }
+            coll.values.insert(key, value);
+            Ok(())
+        }
+
+        fn eval_runtime_expr(&mut self, expr: &PlsqlExpr) -> Result<RuntimeVal, ExecSignal> {
+            match expr {
+                PlsqlExpr::FuncCall {
+                    name,
+                    args,
+                    raw_sql: _,
+                } if self.lookup_collection_type(name).is_some() => {
+                    let Some(def) = self.lookup_collection_type(name) else {
+                        unreachable!()
+                    };
+                    let mut values = Vec::with_capacity(args.len());
+                    for arg in args {
+                        values.push(self.eval_expr(arg)?);
+                    }
+                    if let Some(max_len) = def.max_len
+                        && values.len() > max_len
+                    {
+                        return Err(ExecSignal::RuntimeErr(ActiveException {
+                            error: crate::raise::plsql_value_error(format!(
+                                ": VARRAY index exceeds limit {max_len}"
+                            )),
+                            user_exc_id: None,
+                        }));
+                    }
+                    Ok(RuntimeVal::Collection(CollectionVal::from_values(
+                        def.kind, values,
+                    )?))
+                }
+                PlsqlExpr::Var(name) => {
+                    if let Some(slot) = self.lookup_var(name)
+                        && let RuntimeVal::Collection(coll) = &slot.val
+                    {
+                        return Ok(RuntimeVal::Collection(coll.clone()));
+                    }
+                    Ok(RuntimeVal::Scalar(self.eval_expr(expr)?))
+                }
+                _ => Ok(RuntimeVal::Scalar(self.eval_expr(expr)?)),
+            }
         }
 
         fn lookup_var(&self, name: &str) -> Option<&VarSlot> {
@@ -4466,8 +5377,9 @@ mod staged {
                 StagedStmt::SelectInto {
                     select_sql,
                     targets,
+                    bulk_collect,
                 } => {
-                    self.exec_select_into(select_sql, targets)?;
+                    self.exec_select_into(select_sql, targets, *bulk_collect)?;
                     Ok(ExecFlow::Normal)
                 }
                 StagedStmt::OpenFor {
@@ -4483,8 +5395,12 @@ mod staged {
                     self.exec_open_cursor(name, args)?;
                     Ok(ExecFlow::Normal)
                 }
-                StagedStmt::Fetch { cursor, targets } => {
-                    self.exec_fetch(cursor, targets)?;
+                StagedStmt::Fetch {
+                    cursor,
+                    targets,
+                    bulk_collect,
+                } => {
+                    self.exec_fetch(cursor, targets, *bulk_collect)?;
                     Ok(ExecFlow::Normal)
                 }
                 StagedStmt::Close { cursor } => {
@@ -4531,6 +5447,10 @@ mod staged {
                     self.exec_proc_call(name, args)?;
                     Ok(ExecFlow::Normal)
                 }
+                StagedStmt::Forall { var, range, body } => {
+                    self.exec_forall(var, range, body)?;
+                    Ok(ExecFlow::Normal)
+                }
                 StagedStmt::TxnControl(op) => {
                     let sql = match op {
                         TxnOp::Commit => "COMMIT".to_string(),
@@ -4542,6 +5462,121 @@ mod staged {
                     Ok(ExecFlow::Normal)
                 }
             }
+        }
+
+        fn exec_forall(
+            &mut self,
+            var: &str,
+            range: &ForallRange,
+            body: &StagedStmt,
+        ) -> Result<(), ExecSignal> {
+            let indices: Vec<i64> = match range {
+                ForallRange::Range {
+                    low,
+                    high,
+                    reverse,
+                } => {
+                    let lo = value_to_plsql_i64(&self.eval_expr(low)?)?;
+                    let hi = value_to_plsql_i64(&self.eval_expr(high)?)?;
+                    if lo > hi {
+                        Vec::new()
+                    } else if *reverse {
+                        (lo..=hi).rev().collect()
+                    } else {
+                        (lo..=hi).collect()
+                    }
+                }
+                ForallRange::Indices(coll_name) => {
+                    let keys = self.collection_keys(coll_name)?;
+                    let mut indices = Vec::with_capacity(keys.len());
+                    for key in keys {
+                        match key {
+                            CollectionKey::Int(n) => indices.push(n),
+                            CollectionKey::Str(s) => {
+                                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                                    format!(
+                                        "FORALL index over VARCHAR2 collection `{coll_name}` (key `{s}`) is not supported"
+                                    ),
+                                )));
+                            }
+                        }
+                    }
+                    indices
+                }
+                ForallRange::Values(coll_name) => {
+                    let values = self.collection_values(coll_name)?;
+                    let mut indices = Vec::with_capacity(values.len());
+                    for value in values {
+                        indices.push(value_to_plsql_i64(&value)?);
+                    }
+                    indices
+                }
+            };
+            if indices.is_empty() {
+                self.last_sql_rowcount = Some(0);
+                return Ok(());
+            }
+            let mut frame = ScopeFrame::default();
+            frame.vars.insert(
+                var.to_string(),
+                VarSlot {
+                    val: RuntimeVal::Scalar(Value::Int64(indices[0])),
+                    is_constant: true,
+                    not_null: true,
+                },
+            );
+            self.scopes.push(frame);
+            let mut total = 0u64;
+            let mut failure = None;
+            for index in indices {
+                if let Some(slot) = self.scopes.last_mut().and_then(|f| f.vars.get_mut(var)) {
+                    slot.val = RuntimeVal::Scalar(Value::Int64(index));
+                }
+                self.last_sql_rowcount = Some(0);
+                match self.exec_stmt(body) {
+                    Ok(_) => {
+                        total += self.last_sql_rowcount.unwrap_or(0);
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            self.scopes.pop();
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            self.last_sql_rowcount = Some(total);
+            Ok(())
+        }
+
+        fn collection_keys(&self, name: &str) -> Result<Vec<CollectionKey>, ExecSignal> {
+            let Some(slot) = self.lookup_var(name) else {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "identifier `{name}` must be declared"
+                ))));
+            };
+            let RuntimeVal::Collection(coll) = &slot.val else {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "`{name}` is not a collection"
+                ))));
+            };
+            Ok(coll.values.keys().cloned().collect())
+        }
+
+        fn collection_values(&self, name: &str) -> Result<Vec<Value>, ExecSignal> {
+            let Some(slot) = self.lookup_var(name) else {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "identifier `{name}` must be declared"
+                ))));
+            };
+            let RuntimeVal::Collection(coll) = &slot.val else {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "`{name}` is not a collection"
+                ))));
+            };
+            Ok(coll.values.values().cloned().collect())
         }
 
         fn run_numeric_for(
@@ -4617,8 +5652,8 @@ mod staged {
                 return Ok(());
             }
 
-            let val = self.eval_expr(expr)?;
-            self.assign_target_value(target, val)
+            let val = self.eval_runtime_expr(expr)?;
+            self.assign_target_runtime(target, val)
         }
 
         fn record_out_bind(&mut self, label: &str, value: VarValue) {
@@ -4637,8 +5672,24 @@ mod staged {
             target: &StagedTarget,
             val: Value,
         ) -> Result<(), ExecSignal> {
+            self.assign_target_runtime(target, RuntimeVal::Scalar(val))
+        }
+
+        fn assign_target_runtime(
+            &mut self,
+            target: &StagedTarget,
+            val: RuntimeVal,
+        ) -> Result<(), ExecSignal> {
             match target {
                 StagedTarget::Bind(label) => {
+                    let val = match val {
+                        RuntimeVal::Scalar(val) => val,
+                        _ => {
+                            return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                                "a collection cannot be bound to an OUT bind".into(),
+                            )));
+                        }
+                    };
                     let out_val = if val.is_null() {
                         VarValue::Null
                     } else {
@@ -4658,25 +5709,89 @@ mod staged {
                             "expression `{name}` cannot be used as an assignment target"
                         ))));
                     }
-                    if slot.not_null && val.is_null() {
+                    if slot.not_null && is_runtime_val_null(&val) {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
                             error: crate::raise::plsql_null_assigned_to_not_null(),
                             user_exc_id: None,
                         }));
                     }
-                    match &mut slot.val {
-                        RuntimeVal::Scalar(v) => {
-                            *v = val;
+                    match (&mut slot.val, val) {
+                        (RuntimeVal::Scalar(slot_val), RuntimeVal::Scalar(value)) => {
+                            *slot_val = value;
                             Ok(())
                         }
-                        RuntimeVal::Record(_) | RuntimeVal::RefCursor(_) => {
-                            Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
-                                "cannot assign scalar value to composite/cursor `{name}`"
-                            ))))
+                        (RuntimeVal::Collection(slot_val), RuntimeVal::Collection(value)) => {
+                            *slot_val = value;
+                            Ok(())
                         }
+                        (RuntimeVal::Record(_), RuntimeVal::Scalar(Value::Null))
+                        | (RuntimeVal::RefCursor(_), RuntimeVal::Scalar(Value::Null)) => Ok(()),
+                        _ => Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                            "cannot assign this value to `{name}`"
+                        )))),
                     }
                 }
                 StagedTarget::Field(rec_name, col_name) => {
+                    let value = match val {
+                        RuntimeVal::Scalar(value) => value,
+                        _ => {
+                            return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                                "cannot assign a collection to `{rec_name}.{col_name}`"
+                            ))));
+                        }
+                    };
+                    if self.lookup_var(rec_name).is_none() {
+                        let qualifier = rec_name.to_uppercase();
+                        if !self.packages.contains_key(&qualifier) {
+                            self.load_package(&qualifier)?;
+                        }
+                        if self.packages.contains_key(&qualifier) {
+                            self.ensure_package_frame(&qualifier)?;
+                            let short = {
+                                let Some(frame) = self.package_frames.get_mut(&qualifier) else {
+                                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                                        format!("package `{qualifier}` is not available"),
+                                    )));
+                                };
+                                let Some(slot) = frame.vars.get_mut(col_name) else {
+                                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                                        format!("component `{col_name}` must be declared"),
+                                    )));
+                                };
+                                if slot.is_constant {
+                                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                                        format!(
+                                            "expression `{qualifier}.{col_name}` cannot be used as an assignment target"
+                                        ),
+                                    )));
+                                }
+                                let not_null = slot.not_null;
+                                if not_null && value.is_null() {
+                                    return Err(ExecSignal::RuntimeErr(ActiveException {
+                                        error: crate::raise::plsql_null_assigned_to_not_null(),
+                                        user_exc_id: None,
+                                    }));
+                                }
+                                match &mut slot.val {
+                                    RuntimeVal::Scalar(slot_value) => {
+                                        *slot_value = value.clone();
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            if short {
+                                if let Some(values) = self
+                                    .package_frames
+                                    .get(&qualifier)
+                                    .map(Self::package_frame_scalars)
+                                {
+                                    self.persist_package_values(&qualifier, values);
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
                     let Some(slot) = self.lookup_var_mut(rec_name) else {
                         return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
                             "identifier `{rec_name}` must be declared"
@@ -4689,12 +5804,24 @@ mod staged {
                     }
                     match &mut slot.val {
                         RuntimeVal::Record(rec) => {
-                            rec.set(col_name, val).map_err(ExecSignal::CompileErr)
+                            rec.set(col_name, value).map_err(ExecSignal::CompileErr)
                         }
                         _ => Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
                             "`{rec_name}` is not a record variable"
                         )))),
                     }
+                }
+                StagedTarget::Index(name, index_expr) => {
+                    let index = self.eval_expr(index_expr)?;
+                    let value = match val {
+                        RuntimeVal::Scalar(value) => value,
+                        _ => {
+                            return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                                "collection elements must be scalar values".into(),
+                            )));
+                        }
+                    };
+                    self.collection_set(name, index, value)
                 }
             }
         }
@@ -4736,6 +5863,7 @@ mod staged {
             &mut self,
             select_sql: &str,
             targets: &[StagedTarget],
+            bulk_collect: bool,
         ) -> Result<(), ExecSignal> {
             // Validate targets are declared before executing SQL
             self.validate_targets_declared(targets)?;
@@ -4744,6 +5872,10 @@ mod staged {
                 .host
                 .query_rows(&rendered, &sql_binds)
                 .map_err(sql_runtime_err)?;
+            if bulk_collect {
+                self.last_sql_rowcount = Some(rows.len() as u64);
+                return self.fill_collection_targets(targets, &schema, &rows);
+            }
             if rows.is_empty() {
                 self.last_sql_rowcount = Some(0);
                 return Err(ExecSignal::RuntimeErr(ActiveException {
@@ -4759,11 +5891,82 @@ mod staged {
             self.assign_row_to_targets(targets, &schema, &rows[0])
         }
 
+        fn fill_collection_targets(
+            &mut self,
+            targets: &[StagedTarget],
+            schema: &[ColumnMeta],
+            rows: &[Row],
+        ) -> Result<(), ExecSignal> {
+            let fill = |slot: &mut VarSlot, name: &str, values: Vec<Value>| -> Result<(), ExecSignal> {
+                if slot.is_constant {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                        "expression `{name}` cannot be used as an assignment target"
+                    ))));
+                }
+                let RuntimeVal::Collection(coll) = &mut slot.val else {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                        "BULK COLLECT target `{name}` must be a collection"
+                    ))));
+                };
+                coll.values.clear();
+                for (index, value) in values.into_iter().enumerate() {
+                    coll.values
+                        .insert(CollectionKey::Int(index as i64 + 1), value);
+                }
+                Ok(())
+            };
+            if targets.len() == 1 && schema.len() == 1 {
+                let StagedTarget::Var(name) = &targets[0] else {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                        "BULK COLLECT INTO requires a collection variable".into(),
+                    )));
+                };
+                let values: Vec<Value> = rows
+                    .iter()
+                    .map(|row| row.values.first().cloned().unwrap_or(Value::Null))
+                    .collect();
+                let Some(slot) = self.lookup_var_mut(name) else {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                        "identifier `{name}` must be declared"
+                    ))));
+                };
+                fill(slot, name, values)?;
+                return Ok(());
+            }
+            if targets.len() != schema.len() {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "wrong number of targets in BULK COLLECT INTO: expected {}, got {}",
+                    schema.len(),
+                    targets.len()
+                ))));
+            }
+            for (column, target) in targets.iter().enumerate() {
+                let StagedTarget::Var(name) = target else {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                        "BULK COLLECT INTO requires collection variables".into(),
+                    )));
+                };
+                let values: Vec<Value> = rows
+                    .iter()
+                    .map(|row| row.values.get(column).cloned().unwrap_or(Value::Null))
+                    .collect();
+                let Some(slot) = self.lookup_var_mut(name) else {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                        "identifier `{name}` must be declared"
+                    ))));
+                };
+                fill(slot, name, values)?;
+            }
+            Ok(())
+        }
+
         fn validate_targets_declared(&self, targets: &[StagedTarget]) -> Result<(), ExecSignal> {
             for t in targets {
                 match t {
                     StagedTarget::Bind(_) => {}
-                    StagedTarget::Var(name) | StagedTarget::Field(name, _) => {
+                    StagedTarget::Var(name)
+                    | StagedTarget::Field(name, _)
+                    | StagedTarget::Index(name, _) => {
                         if self.lookup_var(name).is_none() {
                             return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
                                 "identifier `{name}` must be declared"
@@ -5027,11 +6230,37 @@ mod staged {
             &mut self,
             cursor_name: &str,
             targets: &[StagedTarget],
+            bulk_collect: bool,
         ) -> Result<(), ExecSignal> {
             self.validate_targets_declared(targets)?;
 
             // Check explicit declared cursor first, then SYS_REFCURSOR variable
             if self.lookup_cursor(cursor_name).is_some() {
+                if bulk_collect {
+                    let (schema, rows) = {
+                        let c = self.lookup_cursor_mut(cursor_name).expect("cursor present");
+                        if !c.is_open {
+                            return Err(ExecSignal::RuntimeErr(ActiveException {
+                                error: crate::raise::invalid_cursor(format!(
+                                    "invalid cursor `{cursor_name}`"
+                                )),
+                                user_exc_id: None,
+                            }));
+                        }
+                        let mut rows = Vec::new();
+                        while let Some(mut full_row) = c.rows.pop_front() {
+                            full_row.values.truncate(c.schema.len());
+                            rows.push(full_row);
+                        }
+                        let found = !rows.is_empty();
+                        c.found = Some(found);
+                        c.rowcount += rows.len() as u64;
+                        c.current_locator = None;
+                        (c.schema.clone(), rows)
+                    };
+                    self.last_sql_rowcount = Some(rows.len() as u64);
+                    return self.fill_collection_targets(targets, &schema, &rows);
+                }
                 let (schema, next_row, locator) = {
                     let c = self.lookup_cursor_mut(cursor_name).expect("cursor present");
                     if !c.is_open {
@@ -5066,6 +6295,38 @@ mod staged {
             }
 
             // RefCursor variable (`FETCH rc INTO ...`)
+            if bulk_collect {
+                let (schema, rows) = {
+                    let Some(slot) = self.lookup_var_mut(cursor_name) else {
+                        return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                            "cursor `{cursor_name}` must be declared"
+                        ))));
+                    };
+                    let RuntimeVal::RefCursor(opt_rc) = &mut slot.val else {
+                        return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                            "cursor `{cursor_name}` must be declared"
+                        ))));
+                    };
+                    let Some(rc) = opt_rc.as_mut() else {
+                        return Err(ExecSignal::RuntimeErr(ActiveException {
+                            error: crate::raise::invalid_cursor(format!(
+                                "invalid cursor `{cursor_name}`"
+                            )),
+                            user_exc_id: None,
+                        }));
+                    };
+                    let schema = rc.cursor.schema().to_vec();
+                    let mut rows_rows = Vec::new();
+                    while let Some(row) = rc.cursor.next_row().map_err(sql_runtime_err)? {
+                        rows_rows.push(row);
+                    }
+                    rc.found = Some(!rows_rows.is_empty());
+                    rc.rowcount += rows_rows.len() as u64;
+                    (schema, rows_rows)
+                };
+                self.last_sql_rowcount = Some(rows.len() as u64);
+                return self.fill_collection_targets(targets, &schema, &rows);
+            }
             if let Some(slot) = self.lookup_var_mut(cursor_name)
                 && let RuntimeVal::RefCursor(opt_rc) = &mut slot.val
             {
@@ -5434,6 +6695,13 @@ mod staged {
         }
 
         fn exec_proc_call(&mut self, name: &str, args: &[CallArg]) -> Result<(), ExecSignal> {
+            if let Some((base, method)) = name.split_once('.')
+                && self
+                    .lookup_var(base)
+                    .is_some_and(|slot| matches!(slot.val, RuntimeVal::Collection(_)))
+            {
+                return self.exec_collection_method_call(base, method, args);
+            }
             match name {
                 "DBMS_OUTPUT.ENABLE" => {
                     let size = if let Some(arg) = find_call_arg(args, 0, "BUFFER_SIZE") {
@@ -5598,6 +6866,192 @@ mod staged {
             }
         }
 
+        fn install_package(
+            &mut self,
+            qualifier: &str,
+            unit: &super::UnitIdentity,
+            definition: &std::sync::Arc<trixdb_catalog::ProgramUnitDef>,
+            spec_definition: Option<&std::sync::Arc<trixdb_catalog::ProgramUnitDef>>,
+            state_key: String,
+        ) -> Result<std::sync::Arc<PackageRuntime>, ExecSignal> {
+            if let Some(runtime) = self.packages.get(qualifier) {
+                return Ok(std::sync::Arc::clone(runtime));
+            }
+            let parsed_body = parsed_package(definition).map_err(|error| {
+                self.host.note_origin(trixdb_core::DefinitionFrame {
+                    definition: format!("{}.{}", unit.owner, unit.name),
+                    span: None,
+                });
+                ExecSignal::CompileErr(with_definition_cause(
+                    error,
+                    &unit.owner,
+                    &unit.name,
+                ))
+            })?;
+            let mut declarations = Vec::new();
+            if let Some(spec) = spec_definition {
+                let parsed_spec = parsed_package_spec(spec).map_err(|error| {
+                    self.host.note_origin(trixdb_core::DefinitionFrame {
+                        definition: format!("{}.{}", unit.owner, unit.name),
+                        span: None,
+                    });
+                    ExecSignal::CompileErr(with_definition_cause(
+                        error,
+                        &unit.owner,
+                        &unit.name,
+                    ))
+                })?;
+                if !parsed_spec.name.eq_ignore_ascii_case(&parsed_body.name) {
+                    return Err(ExecSignal::CompileErr(DbError::Syntax(format!(
+                        "package body name `{}` does not match specification `{}`",
+                        parsed_body.name, parsed_spec.name
+                    ))));
+                }
+                declarations.extend(parsed_spec.declarations.iter().cloned());
+            }
+            declarations.extend(parsed_body.declarations.iter().cloned());
+            let subs: Vec<_> = parsed_body
+                .subs
+                .iter()
+                .map(|sub| {
+                    let mut sub = sub.clone();
+                    sub.package = Some(qualifier.to_string());
+                    sub.unit = Some(unit.clone());
+                    std::sync::Arc::new(sub)
+                })
+                .collect();
+            let runtime = std::sync::Arc::new(PackageRuntime {
+                declarations,
+                init: parsed_body.init.clone(),
+                subs,
+                state_key,
+            });
+            self.packages
+                .insert(qualifier.to_string(), std::sync::Arc::clone(&runtime));
+            Ok(runtime)
+        }
+
+        fn load_package(&mut self, qualifier: &str) -> Result<(), ExecSignal> {
+            if self.packages.contains_key(qualifier) {
+                return Ok(());
+            }
+            let probe = format!("{qualifier}.__TRIXDB_PACKAGE_LOAD");
+            let Some(super::StoredCode::Package {
+                qualifier: package,
+                unit,
+                definition,
+                spec_definition,
+                state_key,
+                ..
+            }) = self
+                .host
+                .stored_subprogram(&probe)
+                .map_err(ExecSignal::CompileErr)?
+            else {
+                return Ok(());
+            };
+            self.install_package(
+                &package,
+                &unit,
+                &definition,
+                spec_definition.as_ref(),
+                state_key,
+            )?;
+            if package != qualifier {
+                let runtime = self.packages[&package].clone();
+                self.packages.insert(qualifier.to_string(), runtime);
+            }
+            Ok(())
+        }
+
+        fn ensure_package_frame(&mut self, qualifier: &str) -> Result<(), ExecSignal> {
+            if self.package_frames.contains_key(qualifier) {
+                return Ok(());
+            }
+            if self.current_package.as_deref() == Some(qualifier)
+                && self
+                    .scopes
+                    .first()
+                    .is_some()
+            {
+                // The package frame is active on the scope stack of the
+                // running member; nothing to instantiate.
+                return Ok(());
+            }
+            let Some(runtime) = self.packages.get(qualifier).cloned() else {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "package `{qualifier}` is not loaded"
+                ))));
+            };
+            let state_key = runtime.state_key.clone();
+            let declarations = runtime.declarations.clone();
+            let init = runtime.init.clone();
+            let saved_state = self
+                .host
+                .package_state()
+                .and_then(|state| state.get(&state_key));
+            let already_initialized = saved_state.is_some();
+            self.scopes.push(ScopeFrame::default());
+            let init_result = (|| -> Result<(), ExecSignal> {
+                self.register_declarations(&declarations)?;
+                if let Some(saved) = saved_state {
+                    let frame = self.current_frame_mut();
+                    for (name, value) in saved {
+                        if let Some(slot) = frame.vars.get_mut(&name)
+                            && matches!(slot.val, RuntimeVal::Scalar(_))
+                        {
+                            slot.val = RuntimeVal::Scalar(value);
+                        }
+                    }
+                }
+                if !already_initialized && let Some(block) = &init {
+                    match self.exec_block_inner(block)? {
+                        ExecFlow::Normal | ExecFlow::Return => {}
+                        ExecFlow::Exit(_) | ExecFlow::Continue(_) => {
+                            return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                                "EXIT or CONTINUE cannot be used outside a loop".into(),
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            let frame = self.scopes.pop().expect("package frame present");
+            init_result?;
+            self.persist_package_frame(qualifier, &frame);
+            self.package_frames.insert(qualifier.to_string(), frame);
+            Ok(())
+        }
+
+        fn package_frame_scalars(frame: &ScopeFrame) -> Vec<(String, Value)> {
+            frame
+                .vars
+                .iter()
+                .filter_map(|(name, slot)| match &slot.val {
+                    RuntimeVal::Scalar(value) => Some((name.clone(), value.clone())),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn persist_package_values(&mut self, qualifier: &str, values: Vec<(String, Value)>) {
+            let state_key = self
+                .packages
+                .get(qualifier)
+                .map(|runtime| runtime.state_key.clone());
+            let Some(state_key) = state_key else {
+                return;
+            };
+            if let Some(state) = self.host.package_state() {
+                state.set(&state_key, values);
+            }
+        }
+
+        fn persist_package_frame(&mut self, qualifier: &str, frame: &ScopeFrame) {
+            let values = Self::package_frame_scalars(frame);
+            self.persist_package_values(qualifier, values);
+        }
+
         /// Find, parse and cache the stored subprogram a call names.
         fn load_subprogram(
             &mut self,
@@ -5648,37 +7102,19 @@ mod staged {
                     qualifier,
                     unit,
                     definition,
+                    spec_definition,
+                    state_key,
                     ..
                 }) => {
-                    if !self.packages.contains_key(&qualifier) {
-                        let parsed = parsed_package(&definition).map_err(|error| {
-                            self.host.note_origin(trixdb_core::DefinitionFrame {
-                                definition: format!("{}.{}", unit.owner, unit.name),
-                                span: None,
-                            });
-                            ExecSignal::CompileErr(with_definition_cause(
-                                error,
-                                &unit.owner,
-                                &unit.name,
-                            ))
-                        })?;
-                        let subs: Vec<_> = parsed
-                            .iter()
-                            .map(|sub| {
-                                let mut sub = sub.clone();
-                                sub.package = Some(qualifier.clone());
-                                sub.unit = Some(unit.clone());
-                                std::sync::Arc::new(sub)
-                            })
-                            .collect();
-                        self.packages
-                            .insert(qualifier.clone(), std::sync::Arc::new(subs));
-                    }
+                    let runtime = self.install_package(
+                        &qualifier,
+                        &unit,
+                        &definition,
+                        spec_definition.as_ref(),
+                        state_key,
+                    )?;
                     let member = name.rsplit('.').next().unwrap_or(name);
-                    self.packages[&qualifier]
-                        .iter()
-                        .find(|sub| sub.name == member)
-                        .cloned()
+                    runtime.subs.iter().find(|sub| sub.name == member).cloned()
                 }
             };
             self.subprograms.insert(name.to_string(), parsed.clone());
@@ -5772,8 +7208,31 @@ mod staged {
             let mut callee_wco = HashSet::new();
             collect_wco_cursors(&sub.block.statements, &mut callee_wco);
             self.wco_cursors.extend(callee_wco);
-            // The callee sees only its own scope: no dynamic access to the caller's.
-            let saved_scopes = std::mem::replace(&mut self.scopes, vec![frame]);
+            let package_for_call = sub.package.clone();
+            let active_same_package = package_for_call
+                .as_deref()
+                .is_some_and(|package| self.current_package.as_deref() == Some(package));
+            if let Some(package) = &package_for_call
+                && !active_same_package
+            {
+                self.ensure_package_frame(package)?;
+            }
+            // The callee sees only its own scope and its package frame:
+            // no dynamic access to the caller's locals.
+            let mut saved_scopes = std::mem::replace(&mut self.scopes, Vec::new());
+            let mut package_from_saved = false;
+            let package_frame = match &package_for_call {
+                Some(_) if active_same_package && !saved_scopes.is_empty() => {
+                    package_from_saved = true;
+                    Some(saved_scopes.remove(0))
+                }
+                Some(package) => self.package_frames.remove(package),
+                None => None,
+            };
+            self.scopes = match package_frame {
+                Some(package_frame) => vec![package_frame, frame],
+                None => vec![frame],
+            };
             let saved_exception = self.active_exception.take();
             let saved_return = self.return_value.take();
             let saved_package = std::mem::replace(&mut self.current_package, sub.package.clone());
@@ -5783,7 +7242,18 @@ mod staged {
             if let Some(unit) = &sub.unit
                 && let Err(error) = self.host.enter_routine(unit)
             {
-                self.scopes = saved_scopes;
+                let call_scopes = std::mem::replace(&mut self.scopes, saved_scopes);
+                if let Some(package) = &package_for_call {
+                    let mut call_scopes = call_scopes.into_iter();
+                    let package_frame = call_scopes.next().unwrap_or_default();
+                    if package_from_saved {
+                        self.scopes.insert(0, package_frame);
+                    } else {
+                        self.persist_package_frame(package, &package_frame);
+                        self.package_frames
+                            .insert(package.clone(), package_frame);
+                    }
+                }
                 self.active_exception = saved_exception;
                 self.return_value = saved_return;
                 self.current_package = saved_package;
@@ -5805,10 +7275,13 @@ mod staged {
                 self.host.leave_routine();
             }
             self.current_package = saved_package;
+            let mut executed_scopes = std::mem::replace(&mut self.scopes, saved_scopes);
+            let param_index = usize::from(package_for_call.is_some());
+            let param_frame = executed_scopes.get(param_index);
             let outs: Vec<Value> = copy_back
                 .iter()
                 .map(
-                    |(param, _)| match self.scopes.first().and_then(|f| f.vars.get(param)) {
+                    |(param, _)| match param_frame.and_then(|f| f.vars.get(param)) {
                         Some(VarSlot {
                             val: RuntimeVal::Scalar(v),
                             ..
@@ -5818,8 +7291,20 @@ mod staged {
                 )
                 .collect();
             let returned = std::mem::replace(&mut self.return_value, saved_return);
-            self.scopes = saved_scopes;
             self.active_exception = saved_exception;
+            if let Some(package) = &package_for_call {
+                let package_frame = executed_scopes
+                    .drain(..)
+                    .next()
+                    .unwrap_or_default();
+                if package_from_saved {
+                    self.scopes.insert(0, package_frame);
+                } else {
+                    self.persist_package_frame(package, &package_frame);
+                    self.package_frames
+                        .insert(package.clone(), package_frame);
+                }
+            }
             match flow? {
                 ExecFlow::Normal | ExecFlow::Return => {}
                 ExecFlow::Exit(_) | ExecFlow::Continue(_) => {
@@ -5874,7 +7359,7 @@ mod staged {
                     };
                     match &slot.val {
                         RuntimeVal::Scalar(v) => Ok(v.clone()),
-                        RuntimeVal::Record(_) | RuntimeVal::RefCursor(_) => {
+                        RuntimeVal::Record(_) | RuntimeVal::RefCursor(_) | RuntimeVal::Collection(_) => {
                             Err(ExecSignal::CompileErr(DbError::Unsupported(format!(
                                 "composite/cursor variable `{name}` cannot be read as a scalar value"
                             ))))
@@ -5888,6 +7373,9 @@ mod staged {
                             let sequence = rec_name.replace('"', "\"\"");
                             return self.eval_sql_fallback(&format!("\"{sequence}\".{col_name}"));
                         }
+                        if let Some(value) = self.eval_package_field(rec_name, col_name)? {
+                            return Ok(value);
+                        }
                         return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
                             "identifier `{rec_name}` must be declared"
                         ))));
@@ -5896,6 +7384,20 @@ mod staged {
                         RuntimeVal::Record(rec) => {
                             rec.get(col_name).cloned().map_err(ExecSignal::CompileErr)
                         }
+                        RuntimeVal::Collection(coll) => match col_name.as_str() {
+                            "COUNT" => Ok(Value::Int64(coll.count())),
+                            "FIRST" => Ok(coll
+                                .first_key()
+                                .map(|key| collection_key_to_value(&key))
+                                .unwrap_or(Value::Null)),
+                            "LAST" => Ok(coll
+                                .last_key()
+                                .map(|key| collection_key_to_value(&key))
+                                .unwrap_or(Value::Null)),
+                            other => Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                                "unknown collection attribute `{other}` on `{rec_name}`"
+                            )))),
+                        },
                         _ => Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
                             "`{rec_name}` is not a record variable"
                         )))),
@@ -6125,6 +7627,185 @@ mod staged {
             ))))
         }
 
+        fn eval_collection_method(
+            &mut self,
+            name: &str,
+            method: &str,
+            args: &[PlsqlExpr],
+        ) -> Result<Value, ExecSignal> {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(self.eval_expr(arg)?);
+            }
+            let Some(slot) = self.lookup_var(name) else {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "identifier `{name}` must be declared"
+                ))));
+            };
+            let RuntimeVal::Collection(coll) = &slot.val else {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "`{name}` is not a collection"
+                ))));
+            };
+            match method {
+                "EXISTS" => {
+                    let Some(index) = values.first() else {
+                        return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                            "EXISTS requires one index".into(),
+                        )));
+                    };
+                    let key = self.collection_key(coll.kind, index)?;
+                    Ok(Value::Bool(coll.values.contains_key(&key)))
+                }
+                "NEXT" | "PRIOR" => {
+                    let Some(index) = values.first() else {
+                        return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                            "{method} requires one index"
+                        ))));
+                    };
+                    let key = self.collection_key(coll.kind, index)?;
+                    let next = if method == "NEXT" {
+                        coll.next_key(&key)
+                    } else {
+                        coll.prior_key(&key)
+                    };
+                    Ok(next
+                        .map(|key| collection_key_to_value(&key))
+                        .unwrap_or(Value::Null))
+                }
+                "COUNT" => Ok(Value::Int64(coll.count())),
+                "FIRST" => Ok(coll
+                    .first_key()
+                    .map(|key| collection_key_to_value(&key))
+                    .unwrap_or(Value::Null)),
+                "LAST" => Ok(coll
+                    .last_key()
+                    .map(|key| collection_key_to_value(&key))
+                    .unwrap_or(Value::Null)),
+                other => Err(ExecSignal::CompileErr(DbError::Unsupported(format!(
+                    "collection method `{other}` is not supported in an expression"
+                )))),
+            }
+        }
+
+        fn exec_collection_method_call(
+            &mut self,
+            name: &str,
+            method: &str,
+            args: &[CallArg],
+        ) -> Result<(), ExecSignal> {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(self.eval_expr(&arg.expr)?);
+            }
+            let kind = {
+                let Some(slot) = self.lookup_var(name) else {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                        "identifier `{name}` must be declared"
+                    ))));
+                };
+                let RuntimeVal::Collection(coll) = &slot.val else {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                        "`{name}` is not a collection"
+                    ))));
+                };
+                coll.kind
+            };
+            let keys = match method {
+                "DELETE" if values.len() == 1 => Some(vec![self.collection_key(kind, &values[0])?]),
+                "DELETE" if values.len() >= 2 => Some(vec![
+                    self.collection_key(kind, &values[0])?,
+                    self.collection_key(kind, &values[1])?,
+                ]),
+                _ => None,
+            };
+            let slot = self.lookup_var_mut(name).ok_or_else(|| {
+                ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "identifier `{name}` must be declared"
+                )))
+            })?;
+            if slot.is_constant {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "expression `{name}` cannot be used as an assignment target"
+                ))));
+            }
+            let RuntimeVal::Collection(coll) = &mut slot.val else {
+                return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "`{name}` is not a collection"
+                ))));
+            };
+            match method {
+                "EXTEND" => {
+                    let count = match values.first() {
+                        Some(value) => value_to_plsql_i64(value)?.max(0) as usize,
+                        None => 1,
+                    };
+                    let mut next = match coll.last_key() {
+                        Some(CollectionKey::Int(n)) => n + 1,
+                        _ => 1,
+                    };
+                    for _ in 0..count {
+                        coll.values.insert(CollectionKey::Int(next), Value::Null);
+                        next += 1;
+                    }
+                    Ok(())
+                }
+                "TRIM" => {
+                    let count = match values.first() {
+                        Some(value) => value_to_plsql_i64(value)?.max(0) as usize,
+                        None => 1,
+                    };
+                    for _ in 0..count {
+                        let Some(last) = coll.last_key() else {
+                            break;
+                        };
+                        coll.values.remove(&last);
+                    }
+                    Ok(())
+                }
+                "DELETE" => {
+                    if values.is_empty() {
+                        coll.values.clear();
+                    } else if let Some(keys) = keys {
+                        if keys.len() == 1 {
+                            coll.values.remove(&keys[0]);
+                        } else {
+                            let (low, high) = (&keys[0], &keys[1]);
+                            coll.values.retain(|key, _| key < low || key > high);
+                        }
+                    }
+                    Ok(())
+                }
+                other => Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                    "collection method `{other}` is not supported"
+                )))),
+            }
+        }
+
+        fn eval_package_field(
+            &mut self,
+            package: &str,
+            field: &str,
+        ) -> Result<Option<Value>, ExecSignal> {
+            let qualifier = package.to_uppercase();
+            if !self.packages.contains_key(&qualifier) {
+                self.load_package(&qualifier)?;
+            }
+            if !self.packages.contains_key(&qualifier) {
+                return Ok(None);
+            }
+            self.ensure_package_frame(&qualifier)?;
+            let value = self
+                .package_frames
+                .get(&qualifier)
+                .and_then(|frame| frame.vars.get(field))
+                .and_then(|slot| match &slot.val {
+                    RuntimeVal::Scalar(value) => Some(value.clone()),
+                    _ => None,
+                });
+            Ok(value)
+        }
+
         fn eval_binary(
             &mut self,
             op: BinOp,
@@ -6185,6 +7866,30 @@ mod staged {
             args: &[PlsqlExpr],
             raw_sql: &str,
         ) -> Result<Value, ExecSignal> {
+            if let Some((base, method)) = name.split_once('.')
+                && self
+                    .lookup_var(base)
+                    .is_some_and(|slot| matches!(slot.val, RuntimeVal::Collection(_)))
+            {
+                return self.eval_collection_method(base, method, args);
+            }
+            if self
+                .lookup_var(name)
+                .is_some_and(|slot| matches!(slot.val, RuntimeVal::Collection(_)))
+            {
+                if args.len() != 1 {
+                    return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                        "collection `{name}` index requires one argument"
+                    ))));
+                }
+                let index = self.eval_expr(&args[0])?;
+                return self.collection_get(name, index);
+            }
+            if self.lookup_collection_type(name).is_some() {
+                return Err(ExecSignal::CompileErr(DbError::Unsupported(format!(
+                    "collection constructor `{name}` cannot be used as a scalar value"
+                ))));
+            }
             match name {
                 "NVL" if args.len() == 2 => {
                     let a = self.eval_expr(&args[0])?;
@@ -6477,7 +8182,7 @@ mod staged {
         // SQL Variable & Bind Substitution
         // --------------------------------------------------------------------
 
-        fn prepare_sql_with_vars(&self, sql: &str) -> Result<(String, Vec<Value>), ExecSignal> {
+        fn prepare_sql_with_vars(&mut self, sql: &str) -> Result<(String, Vec<Value>), ExecSignal> {
             let pre = preprocess_rowid_word(sql);
             let parsed = SqlParser::parse_sql(&OracleDialect {}, &pre);
             let Ok(mut stmts) = parsed else {
@@ -6496,6 +8201,7 @@ mod staged {
             let mut sql_binds: Vec<Value> = Vec::new();
             // (start, end) in `pre` of each replaced reference, with its bind.
             let mut edits: Vec<(usize, usize, usize)> = Vec::new();
+            let mut covered: Vec<(usize, usize)> = Vec::new();
             let mut unplaced = false;
             let mut failure: Option<ExecSignal> = None;
 
@@ -6514,7 +8220,11 @@ mod staged {
                                 });
                                 Some((v.clone(), range))
                             }
-                            Some(RuntimeVal::Record(_) | RuntimeVal::RefCursor(_)) => {
+                            Some(
+                                RuntimeVal::Record(_)
+                                | RuntimeVal::RefCursor(_)
+                                | RuntimeVal::Collection(_),
+                            ) => {
                                 failure = Some(ExecSignal::CompileErr(DbError::Unsupported(
                                     format!(
                                         "PL/SQL composite/cursor `{key}` cannot be substituted directly into SQL"
@@ -6551,7 +8261,98 @@ mod staged {
                                     }
                                 }
                             }
+                            Some(RuntimeVal::Collection(_)) => {
+                                failure = Some(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                                    "PL/SQL: ORA-00984: column not allowed here".into(),
+                                )));
+                                None
+                            }
                             _ => None,
+                        }
+                    }
+                    AstExpr::Function(function) => {
+                        let mut parts = function.name.0.iter().map(|part| match part {
+                            ObjectNamePart::Identifier(ident) => {
+                                Some(ident.value.to_uppercase())
+                            }
+                            _ => None,
+                        });
+                        let base = match (parts.next(), parts.next()) {
+                            (Some(Some(base)), None) => base,
+                            _ => return std::ops::ControlFlow::<()>::Continue(()),
+                        };
+                        if !self
+                            .lookup_var(&base)
+                            .is_some_and(|slot| matches!(slot.val, RuntimeVal::Collection(_)))
+                        {
+                            return std::ops::ControlFlow::<()>::Continue(());
+                        }
+                        let Some(first) = function.name.0.first() else {
+                            return std::ops::ControlFlow::<()>::Continue(());
+                        };
+                        let ObjectNamePart::Identifier(ident) = first else {
+                            return std::ops::ControlFlow::<()>::Continue(());
+                        };
+                        let Some(start) = offset(ident.span.start) else {
+                            unplaced = true;
+                            return std::ops::ControlFlow::<()>::Continue(());
+                        };
+                        let Some(end) = call_paren_end(&pre, start) else {
+                            unplaced = true;
+                            return std::ops::ControlFlow::<()>::Continue(());
+                        };
+                        let arguments = match &function.args {
+                            FunctionArguments::List(list)
+                                if list.args.len() == 1
+                                    && matches!(
+                                        list.args.first(),
+                                        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(_)))
+                                    ) => list,
+                            _ => {
+                                failure = Some(ExecSignal::CompileErr(DbError::PlsqlCompile(
+                                    format!(
+                                        "collection `{base}` index in SQL requires one argument"
+                                    ),
+                                )));
+                                return std::ops::ControlFlow::<()>::Continue(());
+                            }
+                        };
+                        let _ = arguments;
+                        let Some(open) = pre[start..end].find('(').map(|at| start + at) else {
+                            unplaced = true;
+                            return std::ops::ControlFlow::<()>::Continue(());
+                        };
+                        let inner = &pre[open + 1..end - 1];
+                        let index = match StagedParser::new(inner)
+                            .and_then(|mut parser| parser.parse_expr())
+                        {
+                            Ok(expr) => match self.eval_expr(&expr) {
+                                Ok(value) => value,
+                                Err(ExecSignal::CompileErr(error)) => {
+                                    failure = Some(ExecSignal::CompileErr(error));
+                                    return std::ops::ControlFlow::<()>::Continue(());
+                                }
+                                Err(ExecSignal::RuntimeErr(active)) => {
+                                    failure = Some(ExecSignal::RuntimeErr(active));
+                                    return std::ops::ControlFlow::<()>::Continue(());
+                                }
+                            },
+                            Err(error) => {
+                                failure = Some(ExecSignal::CompileErr(error));
+                                return std::ops::ControlFlow::<()>::Continue(());
+                            }
+                        };
+                        match self.collection_get(&base, index) {
+                            Ok(value) => {
+                                covered.push((start, end));
+                                sql_binds.push(value);
+                                edits.push((start, end, sql_binds.len()));
+                                None
+                            }
+                            Err(signal) => {
+                                failure = Some(signal);
+                                None
+                            }
                         }
                     }
                     AstExpr::Value(v) => match &v.value {
@@ -6578,7 +8379,12 @@ mod staged {
                 };
                 match found {
                     Some((value, Some((start, end)))) => {
-                        if !edits.iter().any(|edit| edit.0 == start) {
+                        let inside = covered
+                            .iter()
+                            .any(|(outer_start, outer_end)| {
+                                start >= *outer_start && end <= *outer_end
+                            });
+                        if !inside && !edits.iter().any(|edit| edit.0 == start) {
                             sql_binds.push(value);
                             edits.push((start, end, sql_binds.len()));
                         }
@@ -6708,6 +8514,61 @@ mod staged {
     // ------------------------------------------------------------------------
     // Pure Helper Functions
     // ------------------------------------------------------------------------
+
+    /// End offset (after the closing parenthesis) of the call whose name
+    /// begins at `start` in `sql`.
+    fn call_paren_end(sql: &str, start: usize) -> Option<usize> {
+        let bytes = sql.as_bytes();
+        let mut i = start;
+        while i < bytes.len() && bytes[i] != b'(' {
+            if is_word_byte(bytes[i]) || bytes[i].is_ascii_whitespace() {
+                i += 1;
+            } else {
+                return None;
+            }
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let mut depth = 0i32;
+        let mut single = false;
+        let mut double = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if single {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if double {
+                if b == b'"' {
+                    double = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' => single = true,
+                b'"' => double = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
 
     /// The end of the name or number written at `start`.
     fn written_name_end(sql: &str, start: usize) -> Option<usize> {

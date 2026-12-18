@@ -237,7 +237,10 @@ pub(crate) fn unit_compiles(unit: &Arc<ProgramUnitDef>) -> bool {
             plsql::compile_subprogram(unit).is_ok()
         }
         ProgramUnitKind::PackageBody => plsql::compile_package_body(unit).is_ok(),
-        ProgramUnitKind::PackageSpec | ProgramUnitKind::Trigger | ProgramUnitKind::Event => true,
+        ProgramUnitKind::PackageSpec
+        | ProgramUnitKind::Trigger
+        | ProgramUnitKind::Event
+        | ProgramUnitKind::Type => true,
     }
 }
 
@@ -260,6 +263,7 @@ fn mysql_trigger_header(unit: &ProgramUnitDef) -> Result<TriggerHeader, DbError>
         events: vec![(*event, Vec::new())],
         timing: *timing,
         for_each_row: true,
+        compound: None,
         old_alias: "OLD".into(),
         new_alias: "NEW".into(),
         when: None,
@@ -379,6 +383,7 @@ impl ProceduralRuntime for SqlProcedures {
             host,
             compiled,
             run.event,
+            run.phase,
             run.old,
             run.new,
             (&definition, run.source),

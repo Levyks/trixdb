@@ -32,7 +32,7 @@ pub fn is_program_unit_ddl(sql: &str) -> bool {
     // The routine name may follow immediately, as in `PROCEDURE p(x NUMBER)`.
     matches!(
         next.as_deref(),
-        Some("PROCEDURE" | "FUNCTION" | "PACKAGE" | "TRIGGER")
+        Some("PROCEDURE" | "FUNCTION" | "PACKAGE" | "TRIGGER" | "TYPE")
     )
 }
 

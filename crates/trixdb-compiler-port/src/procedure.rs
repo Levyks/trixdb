@@ -3,8 +3,8 @@
 //! engine uses to run one.
 
 use std::any::Any;
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use trixdb_catalog::{CatalogState, ProgramUnitKind};
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
@@ -85,7 +85,50 @@ pub enum StoredCode {
         source: String,
         unit: UnitIdentity,
         definition: Arc<trixdb_catalog::ProgramUnitDef>,
+        /// The package specification that supplies package-level declarations.
+        spec_definition: Option<Arc<trixdb_catalog::ProgramUnitDef>>,
+        /// Per-session package state identity: changes when either half is
+        /// replaced so old state cannot be reused.
+        state_key: String,
     },
+}
+
+/// Per-session package-level variable state. Keyed by package identity and
+/// definition versions so replacing or dropping a package resets its state.
+#[derive(Debug, Default)]
+pub struct PackageState {
+    globals: Mutex<BTreeMap<String, BTreeMap<String, Value>>>,
+}
+
+impl PackageState {
+    pub fn get(&self, key: &str) -> Option<Vec<(String, Value)>> {
+        let globals = self.globals.lock().unwrap_or_else(|e| e.into_inner());
+        globals.get(key).map(|vars| {
+            vars.iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        })
+    }
+
+    pub fn set(&self, key: &str, values: Vec<(String, Value)>) {
+        let mut globals = self.globals.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = globals.entry(key.to_string()).or_default();
+        entry.clear();
+        entry.extend(values);
+    }
+
+    pub fn clear(&self) {
+        self.globals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+impl PartialEq for PackageState {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 impl StoredCode {
@@ -433,6 +476,22 @@ pub trait ProceduralHost {
         let (schema, rows) = self.query_rows(sql, binds)?;
         Ok(Box::new(MaterializedCursor::new(schema, rows)))
     }
+
+    /// The session's package-level variable state, when the host keeps one
+    /// across statements. `None` uses runtime-local package state.
+    fn package_state(&self) -> Option<Arc<PackageState>> {
+        None
+    }
+
+    /// Persistent scalar variables of a compound trigger's declaration frame
+    /// for one firing statement. `None` starts a fresh frame.
+    fn trigger_frame(&mut self, _key: &str) -> Option<Vec<(String, Value)>> {
+        None
+    }
+
+    /// Save the scalar variables of a compound trigger frame after one timing
+    /// point, so later timing points of the same statement share them.
+    fn store_trigger_frame(&mut self, _key: &str, _values: Vec<(String, Value)>) {}
 }
 
 /// What the call name `name` refers to, resolved the way Oracle does: a
@@ -467,14 +526,21 @@ pub fn resolve_callable(
                 // AUTHID sits on the package specification.
                 let spec = catalog.program_unit(schema, ProgramUnitKind::PackageSpec, package);
                 let mut unit = identity(&body);
-                if let Some(spec) = spec {
+                if let Some(spec) = &spec {
                     unit.rights = spec.rights;
                 }
+                let state_key = format!(
+                    "{schema}.{package}:{}:{}",
+                    spec.as_ref().map_or(0, |s| s.definition_version),
+                    body.definition_version
+                );
                 StoredCode::Package {
                     qualifier,
                     source: body.source.clone(),
                     unit,
                     definition: body,
+                    spec_definition: spec,
+                    state_key,
                 }
             })
     };
@@ -496,6 +562,7 @@ pub type RowImage = Vec<(String, Value)>;
 pub struct TriggerRun<'a> {
     pub trigger: &'a CompiledTrigger,
     pub event: TriggerEvent,
+    pub phase: crate::trigger::TriggerPhase,
     pub old: Option<RowImage>,
     pub new: Option<RowImage>,
     /// Owner, name and stored text of the definition, for failure origins.

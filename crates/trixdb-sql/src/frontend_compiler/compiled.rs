@@ -71,6 +71,11 @@ pub(super) enum Node {
         needed: Option<Vec<bool>>,
         filters: Vec<trixdb_catalog::ColumnFilter>,
     },
+    TableFunction {
+        plan: trixdb_ir::table_function::TableFunctionPlan,
+        args: Vec<BoundExpr>,
+        schema: Vec<ColumnMeta>,
+    },
     Nested(Box<CompiledQuery>),
     View {
         view: Arc<ViewDef>,
@@ -439,6 +444,24 @@ fn open_node(
             },
             ctx,
         )?)),
+        Node::TableFunction { plan, args, schema } => {
+            if frame.is_describing() || ctx.explain_only {
+                return Ok(Opened::leaf(PhysicalPlan::EmptyVec {
+                    schema: schema.clone(),
+                }));
+            }
+            let args = frame.exprs(args)?;
+            let empty = Row::new(Vec::new());
+            let values = args
+                .iter()
+                .map(|arg| arg.eval(&empty))
+                .collect::<Result<Vec<_>, _>>()?;
+            let rows = trixdb_ir::table_function::eval_table_function(plan, &values)?;
+            Opened::leaf(PhysicalPlan::Materialized {
+                rows: Arc::new(rows),
+                schema: schema.clone(),
+            })
+        }
         Node::Nested(query) => open_block(query, ctx, frame)?.0,
         Node::View { view, env, query } => {
             let view_ctx = view_context(ctx, env.as_ref(), view);

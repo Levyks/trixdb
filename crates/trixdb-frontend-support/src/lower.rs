@@ -36,6 +36,13 @@ pub trait LowerHost {
     /// Bind an operand with the shared binder.
     fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError>;
 
+    /// Read a resolved input column as the session presents it. Frontends use
+    /// this when one of their constructs expands columns itself, rather than
+    /// binding an identifier the shared binder can see.
+    fn column_read(&self, index: usize, column: &trixdb_ir::ScopeColumn) -> BoundExpr {
+        BoundExpr::column(index, column.data_type.clone(), column.declared.clone())
+    }
+
     fn session_value(&mut self, value: SessionValue) -> BoundExpr;
 
     /// Whether the vendor extensions of the language are hidden.
