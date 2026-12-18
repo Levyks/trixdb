@@ -1108,10 +1108,6 @@ fn plan_range_partitions(
                 ));
             }
         }
-            return Err(DbError::Partition(
-                "partition bound must be higher than that of the last partition".into(),
-            ));
-        }
         previous = Some(upper.clone());
         plans.push(PartitionPlan {
             name: Some(partition.name.clone()),
