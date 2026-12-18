@@ -136,6 +136,17 @@ impl PartitionMethod {
     }
 }
 
+
+/// Vendor ordering of NULL in a RANGE partitioning key comparison. MySQL
+/// treats NULL as below every finite bound; Oracle treats it as above every
+/// finite bound. The ordering is a property of the table's creation dialect,
+/// not of the session querying the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum PartitionNullOrder {
+    Low,
+    High,
+}
+
 /// The persisted partitioning scheme of a table. Individual partition
 /// definitions (names, ordinals and bounds) are [`PartitionMeta`] rows.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -163,6 +174,8 @@ pub enum PartitionSpec {
         /// Number of generated partitions for hash-like methods; zero for
         /// range and list schemes.
         partition_count: u32,
+        /// NULL ordering for RANGE/RANGE COLUMNS membership comparison.
+        null_order: PartitionNullOrder,
     },
 }
 
@@ -402,6 +415,7 @@ impl PartitionSpec {
         let Self::Fixed {
             method,
             partition_count,
+            null_order,
             ..
         } = self
         else {
@@ -424,7 +438,7 @@ impl PartitionSpec {
                             "range partition has a non-range boundary".into(),
                         ));
                     };
-                    if key_less_than(&key, bounds)? {
+                    if key_less_than(&key, bounds, *null_order)? {
                         return Ok(Some(partition));
                     }
                 }
@@ -512,15 +526,23 @@ fn compare_partition_values(left: &Value, right: &Value) -> Result<Ordering, DbE
 }
 
 /// Lexicographic `key < bound` test for RANGE bounds. `MAXVALUE` is above
-/// every key, including NULL; NULL is below every finite bound component.
-pub fn key_less_than(key: &[Value], bound: &[PartitionBoundValue]) -> Result<bool, DbError> {
+/// every key, including NULL. Finite NULL ordering is dialect-dependent:
+/// MySQL partitions NULL low and Oracle partitions NULL high.
+pub fn key_less_than(
+    key: &[Value],
+    bound: &[PartitionBoundValue],
+    null_order: PartitionNullOrder,
+) -> Result<bool, DbError> {
     for (index, limit) in bound.iter().enumerate() {
         let value = key.get(index).unwrap_or(&Value::Null);
         let PartitionBoundValue::Value(limit) = limit else {
             return Ok(true);
         };
         if value.is_null() {
-            return Ok(true);
+            return Ok(match null_order {
+                PartitionNullOrder::Low => true,
+                PartitionNullOrder::High => false,
+            });
         }
         match compare_partition_values(value, limit)? {
             Ordering::Less => return Ok(true),
@@ -683,6 +705,7 @@ mod tests {
                 })
                 .collect(),
             partition_count: count,
+            null_order: PartitionNullOrder::Low,
         }
     }
 
@@ -720,6 +743,57 @@ mod tests {
                 .unwrap()
                 .id,
             10
+        );
+    }
+
+    #[test]
+    fn range_null_order_is_a_scheme_property() {
+        let partitions = vec![
+            PartitionMeta {
+                id: 1,
+                name: "finite".into(),
+                ordinal: 0,
+                bounds: PartitionBounds::RangeUpper(vec![PartitionBoundValue::Value(
+                    Value::Int64(10),
+                )]),
+            },
+            PartitionMeta {
+                id: 2,
+                name: "max".into(),
+                ordinal: 1,
+                bounds: PartitionBounds::RangeUpper(vec![PartitionBoundValue::MaxValue]),
+            },
+        ];
+        let row = vec![Value::Null];
+        let low = fixed(PartitionMethod::Range, vec![0], 0);
+        assert_eq!(
+            low.route_fixed_partition(&row, &partitions)
+                .unwrap()
+                .unwrap()
+                .id,
+            1
+        );
+        let PartitionSpec::Fixed {
+            method,
+            key,
+            partition_count,
+            ..
+        } = low
+        else {
+            unreachable!()
+        };
+        let high = PartitionSpec::Fixed {
+            method,
+            key,
+            partition_count,
+            null_order: PartitionNullOrder::High,
+        };
+        assert_eq!(
+            high.route_fixed_partition(&row, &partitions)
+                .unwrap()
+                .unwrap()
+                .id,
+            2
         );
     }
 

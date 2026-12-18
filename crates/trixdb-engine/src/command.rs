@@ -41,12 +41,7 @@ pub fn execute_truncate(
     let available = if table.partition.is_some() {
         scan_partitions(txn, table.id)?
     } else {
-        vec![PartitionMeta {
-            id: 0,
-            name: "P0".into(),
-            low_bound: i64::MIN,
-            high_bound: i64::MAX,
-        }]
+        vec![PartitionMeta::unpartitioned()]
     };
     let selected: Vec<PartitionMeta> = match &command.partitions {
         Some(names) => {

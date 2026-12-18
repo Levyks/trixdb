@@ -93,7 +93,7 @@ fn fulltext_index_kind_roundtrips() {
 #[test]
 fn table_with_partition_roundtrip() {
     let mut table = fixture_table();
-    table.partition = Some(PartitionSpec {
+    table.partition = Some(PartitionSpec::Interval {
         column_idx: 2,
         interval_unit: IntervalUnit::Day,
         interval_count: 1,
@@ -223,12 +223,7 @@ fn legacy_program_unit_source_decodes_with_oracle_context_and_roundtrips() {
 
 #[test]
 fn partition_meta_roundtrip_and_golden() {
-    let meta = PartitionMeta {
-        id: 42,
-        name: "P2024_01".into(),
-        low_bound: -1,
-        high_bound: i64::MAX,
-    };
+    let meta = PartitionMeta::timestamp(42, "P2024_01", 0, -1, i64::MAX);
     let bytes = encode_partition_meta(&meta);
     assert_eq!(&bytes[..2], &[1, 4], "version + partition kind");
     assert_eq!(decode_partition_meta(&bytes).unwrap(), meta);

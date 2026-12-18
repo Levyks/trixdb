@@ -18,7 +18,8 @@ use trixdb_catalog::{
 };
 use trixdb_core::datetime::timestamp_to_string;
 use trixdb_core::{
-    ColumnMeta, ConstraintState, DataType, DbError, PartitionMeta, Row, TextKind, Value,
+    ColumnMeta, ConstraintState, DataType, DbError, PartitionBoundValue, PartitionBounds,
+    PartitionMeta, Row, TextKind, Value,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1154,6 +1155,74 @@ fn visible_synonyms(
 // Shared row constructors (zero duplication between lazy & fallback paths)
 // ---------------------------------------------------------------------------
 
+fn partition_value_text(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".into(),
+        Value::Bool(value) => {
+            if *value { "1".into() } else { "0".into() }
+        }
+        Value::Int64(value) => value.to_string(),
+        Value::Decimal(value) => value.to_string(),
+        Value::Float64(value) => value.to_string(),
+        Value::Varchar(value) => format!("'{}'", value.replace('\'', "''")),
+        Value::Timestamp(value) => timestamp_to_string(*value),
+        Value::TimestampTz { utc_micros, .. } => timestamp_to_string(*utc_micros),
+        Value::Bytes(value) => value.iter().map(|byte| format!("{byte:02X}")).collect(),
+        Value::Time(value) => value.to_string(),
+        Value::IntervalYm(value) => value.to_string(),
+        Value::IntervalDs(value) => value.to_string(),
+        Value::Uuid(value) => value.iter().map(|byte| format!("{byte:02X}")).collect(),
+    }
+}
+
+/// Oracle's dictionary `HIGH_VALUE` rendering for one physical partition.
+/// Timestamp bounds keep the established interval rendering; static bounds
+/// use the compact comma-separated text Oracle exposes for range/list rows.
+fn partition_high_value(partition: &PartitionMeta) -> Value {
+    match &partition.bounds {
+        PartitionBounds::Timestamp { high_bound, .. } => {
+            Value::Varchar(timestamp_to_string(*high_bound))
+        }
+        PartitionBounds::RangeUpper(values) => Value::Varchar(
+            values
+                .iter()
+                .map(|value| match value {
+                    PartitionBoundValue::Value(value) => partition_value_text(value),
+                    PartitionBoundValue::MaxValue => "MAXVALUE".into(),
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        PartitionBounds::List { values, default } => {
+            if *default {
+                Value::Varchar("default".into())
+            } else {
+                Value::Varchar(
+                    values
+                        .iter()
+                        .map(|tuple| {
+                            if tuple.len() == 1 {
+                                partition_value_text(&tuple[0])
+                            } else {
+                                format!(
+                                    "({})",
+                                    tuple
+                                        .iter()
+                                        .map(partition_value_text)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            }
+        }
+        PartitionBounds::Hash { .. } => Value::Null,
+    }
+}
+
 fn build_tab_column_row(
     all: bool,
     owner: &str,
@@ -2187,7 +2256,7 @@ impl OracleCursor {
                     Value::Varchar(table_name.clone()),
                     Value::Varchar(part.name.clone()),
                     Value::Int64(pos),
-                    Value::Varchar(timestamp_to_string(part.high_bound)),
+                    partition_high_value(part),
                 ]);
                 return Some(Row::new(values));
             },

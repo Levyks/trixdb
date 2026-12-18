@@ -68,12 +68,7 @@ impl FulltextSource for SqlFulltextSource {
             .find(|candidate| candidate.id == index && candidate.kind == IndexKind::Fulltext)
             .ok_or_else(|| DbError::Rule(trixdb_core::Rule::FulltextIndexMissing))?;
         let partitions = if definition.partition.is_none() {
-            vec![PartitionMeta {
-                id: 0,
-                name: "P0".into(),
-                low_bound: i64::MIN,
-                high_bound: i64::MAX,
-            }]
+            vec![PartitionMeta::unpartitioned()]
         } else {
             let storage = self
                 .storage

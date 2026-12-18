@@ -30,12 +30,7 @@ fn assert_consistent(engine: &Engine, table_name: &str) {
     let table = catalog.table("DEFAULT", table_name).expect("table exists");
     let mut partitions = catalog.partitions(table.id);
     if partitions.is_empty() {
-        partitions = vec![trixdb_core::PartitionMeta {
-            id: 0,
-            name: "P0".to_string(),
-            low_bound: i64::MIN,
-            high_bound: i64::MAX,
-        }];
+        partitions = vec![trixdb_core::PartitionMeta::unpartitioned()];
     }
     let txn = engine.storage().begin().expect("read txn");
     let report = check_table_consistency(&txn, &table, &partitions).expect("checker runs");

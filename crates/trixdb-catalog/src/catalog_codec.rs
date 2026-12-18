@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use trixdb_core::{
     DataType, DbError, Domain, DomainProvenance, IntervalUnit, LengthUnit, PartitionBoundValue,
     PartitionBounds, PartitionId, PartitionKeyComponent, PartitionKeyFunction, PartitionMeta,
-    PartitionMethod, PartitionSpec, TextKind, TextType, Value,
+    PartitionMethod, PartitionNullOrder, PartitionSpec, TextKind, TextType, Value,
 };
 
 use crate::catalog::{
@@ -1735,6 +1735,21 @@ fn decode_key_component(data: &[u8]) -> Result<PartitionKeyComponent, DbError> {
     })
 }
 
+fn encode_null_order(null_order: PartitionNullOrder) -> u8 {
+    match null_order {
+        PartitionNullOrder::Low => 1,
+        PartitionNullOrder::High => 2,
+    }
+}
+
+fn decode_null_order(tag: u8) -> Result<PartitionNullOrder, DbError> {
+    match tag {
+        1 => Ok(PartitionNullOrder::Low),
+        2 => Ok(PartitionNullOrder::High),
+        other => Err(corrupt(format!("unknown partition NULL ordering tag {other}"))),
+    }
+}
+
 /// Encode the table-owned partitioning scheme.
 ///
 /// The nested payload is explicitly format-tagged at field zero. Payloads
@@ -1771,12 +1786,14 @@ fn encode_partition_spec(spec: &PartitionSpec) -> Vec<u8> {
             method,
             key,
             partition_count,
+            null_order,
         } => {
             w.u8f(1, SPEC_KIND_FIXED);
             w.u8f(7, encode_partition_method(*method));
             w.u32f(8, *partition_count);
             let items: Vec<Vec<u8>> = key.iter().map(encode_key_component).collect();
             w.raw(9, &encode_nested_list(&items));
+            w.u8f(10, encode_null_order(*null_order));
         }
     }
     w.out
@@ -1812,7 +1829,7 @@ fn decode_partition_spec(data: &[u8]) -> Result<PartitionSpec, DbError> {
         });
     }
 
-    r.reject_unknown(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])?;
+    r.reject_unknown(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
     if r.u8f(0)? != PARTITION_SPEC_FORMAT_V2 {
         return Err(corrupt("unsupported partition spec format"));
     }
@@ -1860,6 +1877,7 @@ fn decode_partition_spec(data: &[u8]) -> Result<PartitionSpec, DbError> {
                 method,
                 key,
                 partition_count,
+                null_order: decode_null_order(r.u8f(10)?)?,
             })
         }
         other => Err(corrupt(format!("unknown partition spec kind {other}"))),
@@ -2942,6 +2960,7 @@ mod tests {
                     },
                 ],
                 partition_count: 0,
+                null_order: PartitionNullOrder::High,
             },
             PartitionSpec::Fixed {
                 method: PartitionMethod::LinearKey,
@@ -2950,6 +2969,7 @@ mod tests {
                     function: PartitionKeyFunction::ToDays,
                 }],
                 partition_count: 11,
+                null_order: PartitionNullOrder::Low,
             },
         ];
         for spec in specs {
@@ -2963,6 +2983,7 @@ mod tests {
                 function: PartitionKeyFunction::None,
             }],
             partition_count: 2,
+            null_order: PartitionNullOrder::Low,
         };
         assert!(decode_partition_spec(&encode_partition_spec(&wrong_count)).is_err());
         wrong_count = PartitionSpec::Fixed {
@@ -2972,6 +2993,7 @@ mod tests {
                 function: PartitionKeyFunction::None,
             }],
             partition_count: 0,
+            null_order: PartitionNullOrder::Low,
         };
         assert!(decode_partition_spec(&encode_partition_spec(&wrong_count)).is_err());
     }

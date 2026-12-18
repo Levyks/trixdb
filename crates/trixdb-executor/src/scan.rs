@@ -37,12 +37,7 @@ pub fn partitions_for_scan(
     instr: Option<&PlanInstrumentation>,
 ) -> Result<Vec<PartitionMeta>, DbError> {
     if table.partition.is_none() {
-        return Ok(vec![PartitionMeta {
-            id: 0,
-            name: "P0".into(),
-            low_bound: i64::MIN,
-            high_bound: i64::MAX,
-        }]);
+        return Ok(vec![PartitionMeta::unpartitioned()]);
     }
     let parts = scan_partitions_visible(txn, catalog, table.id)?;
     if instr.is_some_and(|instr| instr.controls.disable_pruning) {

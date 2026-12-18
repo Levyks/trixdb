@@ -334,10 +334,8 @@ fn update_row_effects(
 fn update_dependency_columns(table: &TableDef) -> std::collections::HashSet<usize> {
     let mut dependencies = std::collections::HashSet::new();
     dependencies.extend(table.primary_key.iter().copied());
-    if let Some(partition_column) = table.partition_column_name()
-        && let Some(slot) = table.column_index(partition_column)
-    {
-        dependencies.insert(slot);
+    if let Some(spec) = &table.partition {
+        dependencies.extend(spec.key_columns());
     }
     for index in table.physical_indexes() {
         for column in &index.columns {
@@ -2162,14 +2160,25 @@ fn existing_row_partition(
     let Some(spec) = &table.partition else {
         return Ok(Some(0));
     };
-    let Some(Value::Timestamp(timestamp)) = row.get(spec.column_idx) else {
-        return Ok(None);
-    };
     let parts = crate::catalog::scan_partitions_visible(txn, catalog, table.id)?;
-    Ok(parts
-        .iter()
-        .find(|part| part.low_bound <= *timestamp && *timestamp < part.high_bound)
-        .map(|part| part.id))
+    match spec {
+        trixdb_core::PartitionSpec::Interval { column_idx, .. } => {
+            let Some(Value::Timestamp(timestamp)) = row.get(*column_idx) else {
+                return Ok(None);
+            };
+            Ok(parts
+                .iter()
+                .find(|part| {
+                    part.timestamp_bounds().is_some_and(|(low, high)| {
+                        low <= *timestamp && *timestamp < high
+                    })
+                })
+                .map(|part| part.id))
+        }
+        trixdb_core::PartitionSpec::Fixed { .. } => Ok(spec
+            .route_fixed_partition(row, &parts)?
+            .map(|partition| partition.id)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

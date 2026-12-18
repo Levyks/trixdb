@@ -33,7 +33,7 @@ pub use error::{
 };
 pub use partition::{
     IntervalUnit, PartitionBoundValue, PartitionBounds, PartitionId, PartitionKeyComponent,
-    PartitionKeyFunction, PartitionMeta, PartitionMethod, PartitionSpec,
+    PartitionKeyFunction, PartitionMeta, PartitionMethod, PartitionNullOrder, PartitionSpec,
 };
 pub use password::Password;
 pub use sql_mode::SqlModes;

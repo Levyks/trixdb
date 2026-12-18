@@ -362,12 +362,7 @@ fn table_partitions(txn: &Transaction, table: &TableDef) -> Result<Vec<Partition
     if table.partition.is_some() {
         scan_partitions(txn, table.id)
     } else {
-        Ok(vec![PartitionMeta {
-            id: 0,
-            name: "P0".into(),
-            low_bound: i64::MIN,
-            high_bound: i64::MAX,
-        }])
+        Ok(vec![PartitionMeta::unpartitioned()])
     }
 }
 

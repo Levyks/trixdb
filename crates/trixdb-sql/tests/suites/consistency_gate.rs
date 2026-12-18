@@ -12,12 +12,7 @@ fn check_now(engine: &Engine, schema: &str, table_name: &str) {
     let table = catalog.table(schema, table_name).expect("table exists");
     let partitions = catalog.partitions(table.id);
     let partitions = if partitions.is_empty() {
-        vec![trixdb_core::PartitionMeta {
-            id: 0,
-            name: "P0".to_string(),
-            low_bound: i64::MIN,
-            high_bound: i64::MAX,
-        }]
+        vec![trixdb_core::PartitionMeta::unpartitioned()]
     } else {
         partitions
     };
@@ -99,12 +94,7 @@ fn checker_classifies_injected_corruption() {
 
     let catalog = engine.catalog();
     let table = catalog.table("DEFAULT", "GATE").unwrap();
-    let partitions = vec![trixdb_core::PartitionMeta {
-        id: 0,
-        name: "P0".to_string(),
-        low_bound: i64::MIN,
-        high_bound: i64::MAX,
-    }];
+    let partitions = vec![trixdb_core::PartitionMeta::unpartitioned()];
 
     // Inject a stale secondary entry: a key shape no row justifies.
     let mut txn = engine.storage().begin().unwrap();

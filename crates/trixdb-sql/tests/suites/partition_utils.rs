@@ -21,12 +21,7 @@ fn midnight(year: i32, month: u32, day: u32) -> i64 {
 }
 
 fn part(id: u64, low_bound: i64, high_bound: i64) -> PartitionMeta {
-    PartitionMeta {
-        id,
-        name: format!("P{id}"),
-        low_bound,
-        high_bound,
-    }
+    PartitionMeta::timestamp(id, format!("P{id}"), 0, low_bound, high_bound)
 }
 
 fn part_ids(parts: &[PartitionMeta]) -> Vec<u64> {

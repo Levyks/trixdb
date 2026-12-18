@@ -546,7 +546,7 @@ pub fn run_retention_pass(
         let Some(spec) = &table.partition else {
             continue;
         };
-        let Some((unit, count)) = spec.retention else {
+        let Some((unit, count)) = spec.retention() else {
             continue;
         };
         let cutoff = retention_cutoff(now, unit, count)?;

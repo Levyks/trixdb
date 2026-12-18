@@ -63,12 +63,7 @@ fn every_scan_form_reads_the_same_rows() {
     let amount = |row: &[Value]| row[1].as_i64_lossless().expect("an integral amount");
     assert_eq!(decoded.iter().map(|row| amount(row)).sum::<i64>(), total);
 
-    let partitions = vec![PartitionMeta {
-        id: 0,
-        name: "P0".into(),
-        low_bound: i64::MIN,
-        high_bound: i64::MAX,
-    }];
+    let partitions = vec![PartitionMeta::unpartitioned()];
     let scan = |needed: Option<Vec<bool>>| {
         LazyScan::new(
             Arc::new(FrozenReadView::capture(&txn)),

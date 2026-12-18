@@ -784,11 +784,17 @@ impl TableDef {
             .collect()
     }
 
-    pub fn partition_column_name(&self) -> Option<&str> {
+    pub fn partition_column_names(&self) -> Vec<&str> {
         self.partition
             .as_ref()
-            .and_then(|spec| self.columns.get(spec.primary_column()))
-            .map(|column| column.name.as_str())
+            .map(|spec| {
+                spec.key_columns()
+                    .into_iter()
+                    .filter_map(|slot| self.columns.get(slot))
+                    .map(|column| column.name.as_str())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Replace one dependency edge kind from local definition records and
@@ -819,12 +825,15 @@ impl TableDef {
                 definition_version: self.definition_version,
             });
         }
-        if self.partition.is_some()
-            && let Some(column) = self.partition_column_name()
-        {
+        let partition_columns: Vec<String> = self
+            .partition_column_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        for column in partition_columns {
             self.dependencies.push(ObjectDependency {
                 kind: DependencyKind::Partition,
-                name: column.to_string(),
+                name: column,
                 target_id: None,
                 definition_version: self.definition_version,
             });

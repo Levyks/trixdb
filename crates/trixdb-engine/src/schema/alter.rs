@@ -1259,7 +1259,7 @@ impl Alteration<'_> {
             .table
             .partition
             .as_ref()
-            .is_some_and(|spec| slots.contains(&spec.column_idx))
+            .is_some_and(|spec| spec.key_columns().iter().any(|slot| slots.contains(slot)))
         {
             return Err(DbError::Partition(
                 "cannot drop partitioning key column".into(),
@@ -1349,7 +1349,7 @@ impl Alteration<'_> {
             }
         }
         if let Some(spec) = &mut self.table.partition {
-            spec.column_idx = keeps(spec.column_idx);
+            spec.remap_columns(|slot| keeps(slot));
         }
         self.remap_references(txn, &old, &moved, cascade)?;
 
@@ -1429,7 +1429,7 @@ impl Alteration<'_> {
             .table
             .partition
             .as_ref()
-            .is_some_and(|spec| slots.contains(&spec.column_idx))
+            .is_some_and(|spec| spec.key_columns().iter().any(|slot| slots.contains(slot)))
         {
             return Err(DbError::Partition(
                 "cannot set unused partitioning key column".into(),
@@ -1597,7 +1597,7 @@ impl Alteration<'_> {
             .table
             .partition
             .as_ref()
-            .is_some_and(|spec| spec.column_idx == slot)
+            .is_some_and(|spec| spec.contains_column(slot))
         {
             return Err(DbError::Unsupported(
                 "cannot modify data type of partitioning column".into(),
