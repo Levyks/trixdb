@@ -850,6 +850,52 @@ fn partition_column_supported(column: &ColumnDef, interval: bool) -> bool {
     }
 }
 
+/// MySQL's type restriction is method-dependent: non-COLUMNS RANGE, LIST and
+/// HASH expressions must produce an integer; COLUMNS methods admit integer,
+/// date/datetime and bounded string columns; KEY accepts broader input because
+/// the server-side hash produces the integer. Temporal extraction functions
+/// already prove their integer result, and their input type is checked before
+/// this method-specific test.
+fn mysql_partition_column_supported(
+    column: &ColumnDef,
+    method: PartitionMethod,
+    function: PartitionKeyFunction,
+) -> bool {
+    if function.is_temporal() {
+        return true;
+    }
+    let integer = matches!(
+        &column.data_type,
+        DataType::Int64 | DataType::Unsigned { .. } | DataType::Bool | DataType::Year
+    );
+    if integer {
+        return true;
+    }
+    if method.is_key() {
+        return matches!(
+            &column.data_type,
+            DataType::Decimal { .. }
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Date
+                | DataType::DateOnly
+                | DataType::Timestamp { .. }
+                | DataType::Varchar { .. }
+                | DataType::Collated { .. }
+        );
+    }
+    if method.is_columns() {
+        return matches!(
+            &column.data_type,
+            DataType::Date | DataType::DateOnly | DataType::Timestamp { .. }
+        ) || matches!(
+            &column.data_type,
+            DataType::Varchar { .. } | DataType::Collated { .. }
+        );
+    }
+    false
+}
+
 /// Resolve key column names to slots and validate the shape the method can
 /// evaluate. An empty KEY() list is special: it means the declared primary key
 /// in the lowering input, never the hidden rowid fallback the engine adds for
@@ -859,6 +905,7 @@ fn resolve_partition_key(
     method: PartitionMethod,
     key: &[PartitionKeyInput],
     primary_key: Option<&[usize]>,
+    dialect: Dialect,
 ) -> Result<Vec<ResolvedPartitionKeyPart>, DbError> {
     let mut primary_inputs = Vec::new();
     if key.is_empty() {
@@ -893,7 +940,18 @@ fn resolve_partition_key(
     }
     let key = if key.is_empty() { &primary_inputs } else { key };
 
-    let expression_method = !method.is_columns() && !method.is_key();
+    // MySQL's plain RANGE/LIST/HASH methods evaluate one expression, while
+    // its COLUMNS and KEY families are explicit column tuples. Oracle uses
+    // the same RANGE/LIST/HASH method names for ordered column tuples
+    // instead; the creation dialect therefore owns this validation
+    // distinction. The stored key and physical comparison shape are identical
+    // either way.
+    let oracle_column_tuple = matches!(dialect, Dialect::Oracle)
+        && matches!(
+            method,
+            PartitionMethod::Range | PartitionMethod::List | PartitionMethod::Hash
+        );
+    let expression_method = !method.is_columns() && !method.is_key() && !oracle_column_tuple;
     if expression_method && key.len() != 1 {
         return Err(DbError::Partition(format!(
             "{} partitioning supports exactly one key expression",
@@ -925,7 +983,7 @@ fn resolve_partition_key(
         let column = &columns[slot];
         let function = input.function.unwrap_or(PartitionKeyFunction::None);
         if function.is_temporal() {
-            if !expression_method {
+            if dialect == Dialect::Oracle || !expression_method {
                 return Err(DbError::Unsupported(format!(
                     "partition key functions are not supported for {}",
                     method.name()
@@ -938,7 +996,10 @@ fn resolve_partition_key(
                 )));
             }
         }
-        if !partition_column_supported(column, false) {
+        if !partition_column_supported(column, false)
+            || (dialect == Dialect::MySql
+                && !mysql_partition_column_supported(column, method, function))
+        {
             return Err(DbError::TypeMismatch(format!(
                 "column {} cannot be a partitioning key",
                 column.name
@@ -975,6 +1036,18 @@ fn coerce_partition_literal(
     coerce_column(value, &target, mysql)
 }
 
+/// Oracle stops evaluating a multicolumn RANGE bound at its first MAXVALUE:
+/// `(MAXVALUE, 0)` and `(MAXVALUE, MAXVALUE)` are the same effective upper
+/// bound. Truncate validation input the same way so a later finite or
+/// MAXVALUE suffix cannot make an already unbounded tuple appear higher.
+fn oracle_effective_range_bound(bound: &[PartitionBoundValue]) -> &[PartitionBoundValue] {
+    let end = bound
+        .iter()
+        .position(|value| matches!(value, PartitionBoundValue::MaxValue))
+        .map_or(bound.len(), |index| index + 1);
+    &bound[..end]
+}
+
 fn compare_range_bound_tuples(
     left: &[PartitionBoundValue],
     right: &[PartitionBoundValue],
@@ -1007,6 +1080,7 @@ fn plan_range_partitions(
     partitions: &[trixdb_compiler_port::schema::RangePartition],
     key: &[ResolvedPartitionKeyPart],
     mysql: Option<&trixdb_ir::mysql::Env>,
+    dialect: Dialect,
 ) -> Result<Vec<PartitionPlan>, DbError> {
     if partitions.is_empty() {
         return Err(DbError::Syntax("partition list cannot be empty".into()));
@@ -1029,7 +1103,15 @@ fn plan_range_partitions(
                 key.len()
             )));
         }
-        if ordinal + 1 != partitions.len()
+        // Oracle multi-component bounds are lexicographic:
+        // `(1, MAXVALUE) < (2, 0)`, so a MAXVALUE in a later component is
+        // valid before another partition. Other fixed-range forms keep the
+        // stricter terminal-marker rule. Once Oracle sees MAXVALUE, however,
+        // the rest of that bound is irrelevant; the comparison below uses the
+        // same effective prefix, making a first-component MAXVALUE terminal.
+        let maxvalue_requires_final = key.len() == 1 || dialect != Dialect::Oracle;
+        if maxvalue_requires_final
+            && ordinal + 1 != partitions.len()
             && partition
                 .upper
                 .iter()
@@ -1060,12 +1142,20 @@ fn plan_range_partitions(
             };
             upper.push(bound);
         }
-        if let Some(previous) = &previous
-            && compare_range_bound_tuples(&upper, previous)? != std::cmp::Ordering::Greater
-        {
-            return Err(DbError::Partition(
-                "partition bound must be higher than that of the last partition".into(),
-            ));
+        if let Some(previous) = &previous {
+            let ordering = if dialect == Dialect::Oracle {
+                compare_range_bound_tuples(
+                    oracle_effective_range_bound(&upper),
+                    oracle_effective_range_bound(previous),
+                )?
+            } else {
+                compare_range_bound_tuples(&upper, previous)?
+            };
+            if ordering != std::cmp::Ordering::Greater {
+                return Err(DbError::Partition(
+                    "partition bound must be higher than that of the last partition".into(),
+                ));
+            }
         }
         previous = Some(upper.clone());
         plans.push(PartitionPlan {
@@ -1254,12 +1344,13 @@ fn plan_fixed_definitions(
     key: &[ResolvedPartitionKeyPart],
     partitions: &FixedPartitionDefinitions,
     mysql: Option<&trixdb_ir::mysql::Env>,
+    dialect: Dialect,
 ) -> Result<(u32, Vec<PartitionPlan>), DbError> {
     match (method, partitions) {
         (
             PartitionMethod::Range | PartitionMethod::RangeColumns,
             FixedPartitionDefinitions::Range(partitions),
-        ) => Ok((0, plan_range_partitions(partitions, key, mysql)?)),
+        ) => Ok((0, plan_range_partitions(partitions, key, mysql, dialect)?)),
         (
             PartitionMethod::List | PartitionMethod::ListColumns,
             FixedPartitionDefinitions::List(partitions),
@@ -1361,9 +1452,10 @@ fn plan_partitions(
             key,
             partitions,
         } => {
-            let key_parts = resolve_partition_key(columns, *method, key, primary_key)?;
+            let key_parts =
+                resolve_partition_key(columns, *method, key, primary_key, dialect)?;
             let (partition_count, plans) =
-                plan_fixed_definitions(*method, &key_parts, partitions, mysql)?;
+                plan_fixed_definitions(*method, &key_parts, partitions, mysql, dialect)?;
             Ok((
                 PartitionSpec::Fixed {
                     method: *method,
@@ -2346,13 +2438,26 @@ mod tests {
             },
         )];
         let binary_text_key = Partitioning::Fixed {
-            method: PartitionMethod::Hash,
+            method: PartitionMethod::RangeColumns,
             key: vec![key("DOC")],
-            partitions: hash_definitions(1),
+            partitions: FixedPartitionDefinitions::Range(vec![RangePartition {
+                name: "P".into(),
+                upper: vec![PartitionRangeBound::Value(Value::Varchar("z".into()))],
+            }]),
         };
         assert!(
             plan(&mut binary_text_columns, &binary_text_key, None, Dialect::MySql).is_ok(),
             "binary-collated bounded text has the same ordering as its stored value"
+        );
+
+        let text_hash_key = Partitioning::Fixed {
+            method: PartitionMethod::Hash,
+            key: vec![key("DOC")],
+            partitions: hash_definitions(1),
+        };
+        assert_plan_error_contains(
+            plan(&mut binary_text_columns, &text_hash_key, None, Dialect::MySql),
+            "cannot be a partitioning key",
         );
 
         let mismatched_definitions = Partitioning::Fixed {

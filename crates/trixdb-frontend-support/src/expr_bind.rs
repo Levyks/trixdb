@@ -2047,6 +2047,10 @@ impl LowerHost for Binder<'_> {
         Binder::bind(self, expr, scope)
     }
 
+    fn column_read(&self, index: usize, column: &ScopeColumn) -> BoundExpr {
+        Binder::column_read(self, index, column)
+    }
+
     fn grouping_index(&self, expr: &BoundExpr) -> Option<usize> {
         self.grouping_group_exprs
             .as_ref()?

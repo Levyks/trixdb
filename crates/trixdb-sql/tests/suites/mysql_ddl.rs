@@ -564,7 +564,24 @@ fn mysql_ctas_copies_key_implied_not_null() {
     );
 }
 
+fn explain_plan(session: &mut Session, sql: &str) -> String {
+    let result = rows_of(session, &format!("EXPLAIN {sql}"));
+    match &result[0][0] {
+        Value::Varchar(text) => text.clone(),
+        other => panic!("explain output was {other:?}"),
+    }
+}
+
+fn assert_partition_choice(plan: &str, partition: &str, total: usize) {
+    let needle = format!("selected_partitions=1 total_partitions={total} partitions={partition}");
+    assert!(
+        plan.contains(&needle),
+        "expected {needle} in partition plan:\n{plan}"
+    );
+}
+
 #[test]
+<<<<<<< HEAD
 fn fixed_range_columns_route_tuples_and_updates_move_rows() {
     let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
     session
@@ -626,10 +643,100 @@ fn fixed_range_columns_route_tuples_and_updates_move_rows() {
     assert_eq!(
         rows_of(&mut session, "SELECT COUNT(*) FROM fp_rc"),
         vec![vec![Value::Int64(4)]]
+=======
+fn mysql_range_partitions_route_update_prune_and_render_metadata() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE fp_range (id INT, payload VARCHAR(20)) \
+             PARTITION BY RANGE (id) (\
+               PARTITION p0 VALUES LESS THAN (10), \
+               PARTITION p1 VALUES LESS THAN (20), \
+               PARTITION pm VALUES LESS THAN MAXVALUE)",
+            &[],
+        )
+        .unwrap();
+    for sql in [
+        "INSERT INTO fp_range VALUES (5, 'low')",
+        "INSERT INTO fp_range VALUES (15, 'middle')",
+        "INSERT INTO fp_range VALUES (25, 'high')",
+        "INSERT INTO fp_range VALUES (NULL, 'null low')",
+    ] {
+        session.execute(sql, &[]).unwrap();
+    }
+    assert_eq!(
+        rows_of(&mut session, "SELECT COUNT(*) FROM fp_range"),
+        vec![vec![Value::Int64(4)]]
+    );
+    for (key, partition) in [(5, "p0"), (15, "p1"), (25, "pm")] {
+        let plan = explain_plan(
+            &mut session,
+            &format!("SELECT payload FROM fp_range WHERE id = {key}"),
+        );
+        assert_partition_choice(&plan, partition, 3);
+    }
+
+    session
+        .execute("UPDATE fp_range SET id = 15 WHERE payload = 'low'", &[])
+        .unwrap();
+    assert_eq!(
+        rows_of(&mut session, "SELECT COUNT(*) FROM fp_range WHERE id = 15"),
+        vec![vec![Value::Int64(2)]]
+    );
+    let plan = explain_plan(
+        &mut session,
+        "SELECT payload FROM fp_range WHERE id = 15",
+    );
+    assert_partition_choice(&plan, "p1", 3);
+
+    assert_eq!(
+        rows_of(
+            &mut session,
+            "SELECT partition_name, partition_ordinal_position, partition_method, \
+                    partition_expression, partition_description \
+             FROM information_schema.partitions WHERE table_name = 'fp_range' \
+             ORDER BY partition_ordinal_position",
+        ),
+        vec![
+            vec![
+                Value::Varchar("p0".into()),
+                Value::Int64(1),
+                Value::Varchar("RANGE".into()),
+                Value::Varchar("`id`".into()),
+                Value::Varchar("10".into()),
+            ],
+            vec![
+                Value::Varchar("p1".into()),
+                Value::Int64(2),
+                Value::Varchar("RANGE".into()),
+                Value::Varchar("`id`".into()),
+                Value::Varchar("20".into()),
+            ],
+            vec![
+                Value::Varchar("pm".into()),
+                Value::Int64(3),
+                Value::Varchar("RANGE".into()),
+                Value::Varchar("`id`".into()),
+                Value::Varchar("MAXVALUE".into()),
+            ],
+        ]
+    );
+
+    let show = rows_of(&mut session, "SHOW CREATE TABLE fp_range");
+    let Value::Varchar(ddl) = &show[0][1] else {
+        panic!("SHOW CREATE ddl was {:?}", show[0]);
+    };
+    assert!(
+        ddl.contains("PARTITION BY RANGE (id)")
+            && ddl.contains("PARTITION p0 VALUES LESS THAN (10) ENGINE = InnoDB"),
+        "SHOW CREATE did not preserve the partition clause:\n{ddl}"
+>>>>>>> 30e4106f
     );
 }
 
 #[test]
+<<<<<<< HEAD
 fn fixed_list_columns_accept_null_and_reject_duplicate_or_missing_values() {
     let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
     session
@@ -639,10 +746,20 @@ fn fixed_list_columns_accept_null_and_reject_duplicate_or_missing_values() {
                PARTITION p0 VALUES IN ((1, 1), (NULL, 2)), \
                PARTITION p1 VALUES IN ((3, 3))\
              )",
+=======
+fn mysql_range_null_routes_low_and_missing_high_is_error_1526() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE fp_finite (id INT, payload VARCHAR(10)) \
+             PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10))",
+>>>>>>> 30e4106f
             &[],
         )
         .unwrap();
     session
+<<<<<<< HEAD
         .execute("INSERT INTO fp_list VALUES (NULL, 2)", &[])
         .unwrap();
     session
@@ -995,6 +1112,210 @@ fn fixed_partitions_survive_close_and_reopen() {
         assert!(
             ddl.contains("/*!50100 PARTITION BY RANGE (id)"),
             "{ddl}"
+=======
+        .execute("INSERT INTO fp_finite VALUES (NULL, 'null low')", &[])
+        .unwrap();
+    assert_eq!(
+        rows_of(&mut session, "SELECT COUNT(*) FROM fp_finite"),
+        vec![vec![Value::Int64(1)]]
+    );
+    for sql in [
+        "INSERT INTO fp_finite VALUES (10, 'out')",
+        "UPDATE fp_finite SET id = 10 WHERE payload = 'null low'",
+    ] {
+        let error = session.execute(sql, &[]).unwrap_err();
+        assert_eq!(trixdb_sql::mysql::code(&error), 1526, "{sql}: {error:?}");
+    }
+}
+
+#[test]
+fn mysql_list_columns_route_and_render_tuple_metadata() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE fp_list (a INT, b INT, payload VARCHAR(10)) \
+             PARTITION BY LIST COLUMNS(a, b) (\
+               PARTITION pxy VALUES IN ((1, 2), (NULL, 3)), \
+               PARTITION pz VALUES IN ((4, 5)))",
+            &[],
+        )
+        .unwrap();
+    for sql in [
+        "INSERT INTO fp_list VALUES (1, 2, 'xy')",
+        "INSERT INTO fp_list VALUES (NULL, 3, 'null xy')",
+        "INSERT INTO fp_list VALUES (4, 5, 'z')",
+    ] {
+        session.execute(sql, &[]).unwrap();
+    }
+    let error = session
+        .execute("INSERT INTO fp_list VALUES (9, 9, 'missing')", &[])
+        .unwrap_err();
+    assert_eq!(trixdb_sql::mysql::code(&error), 1526);
+
+    let plan = explain_plan(
+        &mut session,
+        "SELECT payload FROM fp_list WHERE a = 1 AND b = 2",
+    );
+    assert_partition_choice(&plan, "pxy", 2);
+    let plan = explain_plan(
+        &mut session,
+        "SELECT payload FROM fp_list WHERE a = 4 AND b = 5",
+    );
+    assert_partition_choice(&plan, "pz", 2);
+    assert_eq!(
+        rows_of(
+            &mut session,
+            "SELECT partition_name, partition_method, partition_expression, partition_description \
+             FROM information_schema.partitions WHERE table_name = 'fp_list' \
+             ORDER BY partition_ordinal_position",
+        ),
+        vec![
+            vec![
+                Value::Varchar("pxy".into()),
+                Value::Varchar("LIST COLUMNS".into()),
+                Value::Varchar("`a`,`b`".into()),
+                Value::Varchar("(1,2),(NULL,3)".into()),
+            ],
+            vec![
+                Value::Varchar("pz".into()),
+                Value::Varchar("LIST COLUMNS".into()),
+                Value::Varchar("`a`,`b`".into()),
+                Value::Varchar("(4,5)".into()),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn mysql_hash_and_key_partitions_route_prune_and_survive_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mysql-fixed-partitions");
+    {
+        let engine = Engine::open(&path).unwrap();
+        let mut session = engine.session(SessionConfig::mysql());
+        session
+            .execute(
+                "CREATE TABLE fp_hash (id INT, payload VARCHAR(10)) \
+                 PARTITION BY HASH(id) PARTITIONS 4",
+                &[],
+            )
+            .unwrap();
+        session
+            .execute(
+                "CREATE TABLE fp_key (id INT PRIMARY KEY, payload VARCHAR(10)) \
+                 PARTITION BY KEY() PARTITIONS 2",
+                &[],
+            )
+            .unwrap();
+        for id in 0..8 {
+            session
+                .execute(&format!("INSERT INTO fp_hash VALUES ({id}, 'h{id}')"), &[])
+                .unwrap();
+            session
+                .execute(&format!("INSERT INTO fp_key VALUES ({id}, 'k{id}')"), &[])
+                .unwrap();
+        }
+        session.commit().unwrap();
+    }
+
+    let engine = Engine::open(&path).unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    assert_eq!(
+        rows_of(&mut session, "SELECT COUNT(*) FROM fp_hash"),
+        vec![vec![Value::Int64(8)]]
+    );
+    assert_eq!(
+        rows_of(&mut session, "SELECT COUNT(*) FROM fp_key"),
+        vec![vec![Value::Int64(8)]]
+    );
+    let plan = explain_plan(
+        &mut session,
+        "SELECT payload FROM fp_hash WHERE id = 2",
+    );
+    assert!(
+        plan.contains("selected_partitions=1 total_partitions=4 partitions=p"),
+        "complete hash equality key must select one generated partition:\n{plan}"
+    );
+    let plan = explain_plan(&mut session, "SELECT payload FROM fp_key WHERE id = 2");
+    assert!(
+        plan.contains("selected_partitions=1 total_partitions=2 partitions=p"),
+        "complete key equality must select one generated partition:\n{plan}"
+    );
+    assert_eq!(
+        rows_of(
+            &mut session,
+            "SELECT partition_name, partition_method, partition_expression, partition_description \
+             FROM information_schema.partitions WHERE table_name = 'fp_hash' \
+             ORDER BY partition_ordinal_position",
+        ),
+        vec![
+            vec![
+                Value::Varchar("p0".into()),
+                Value::Varchar("HASH".into()),
+                Value::Varchar("`id`".into()),
+                Value::Null,
+            ],
+            vec![
+                Value::Varchar("p1".into()),
+                Value::Varchar("HASH".into()),
+                Value::Varchar("`id`".into()),
+                Value::Null,
+            ],
+            vec![
+                Value::Varchar("p2".into()),
+                Value::Varchar("HASH".into()),
+                Value::Varchar("`id`".into()),
+                Value::Null,
+            ],
+            vec![
+                Value::Varchar("p3".into()),
+                Value::Varchar("HASH".into()),
+                Value::Varchar("`id`".into()),
+                Value::Null,
+            ],
+        ]
+    );
+}
+
+#[test]
+fn mysql_information_schema_partitions_has_null_row_for_unpartitioned_tables() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    session
+        .execute("CREATE TABLE fp_plain (id INT)", &[])
+        .unwrap();
+    assert_eq!(
+        rows_of(
+            &mut session,
+            "SELECT partition_name, partition_ordinal_position, partition_method, \
+                    partition_expression, partition_description \
+             FROM information_schema.partitions WHERE table_name = 'fp_plain'",
+        ),
+        vec![vec![
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]]
+    );
+}
+
+#[test]
+fn mysql_unsupported_partition_syntax_still_fails_explicitly() {
+    let engine = Engine::in_memory().unwrap();
+    let mut mysql = engine.session(SessionConfig::mysql());
+    for sql in [
+        "CREATE TABLE fp_expr (id INT) PARTITION BY RANGE (id + 1) (PARTITION p0 VALUES LESS THAN (10))",
+        "CREATE TABLE fp_sub (id INT) PARTITION BY HASH(id) SUBPARTITION BY HASH(id)",
+        "CREATE TABLE fp_alg (id INT PRIMARY KEY) PARTITION BY KEY ALGORITHM = 2 PARTITIONS 2",
+    ] {
+        let result = mysql.execute(sql, &[]);
+        assert!(
+            result.is_err(),
+            "unsupported partition DDL must not be silently ignored: {sql}"
+>>>>>>> 30e4106f
         );
     }
 }

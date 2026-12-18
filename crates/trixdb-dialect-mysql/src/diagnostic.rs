@@ -425,6 +425,9 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
                     target, action
                 ),
             ),
+            // MySQL has no deferrable constraint runtime; the parser rule only
+            // reaches this dialect through shared metadata.
+            Rule::ConstraintNotDeferrable => (1064, rule.to_string()),
             // Every other rule is Oracle-only or has no MySQL number
             // established; needs reference evidence.
             _ => generic(error.to_string()),

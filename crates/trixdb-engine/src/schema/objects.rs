@@ -360,6 +360,7 @@ fn unit_object_kind(kind: ProgramUnitKind) -> ObjectKind {
         ProgramUnitKind::PackageBody => ObjectKind::PackageBody,
         ProgramUnitKind::Trigger => ObjectKind::Trigger,
         ProgramUnitKind::Event => ObjectKind::Event,
+        ProgramUnitKind::Type => ObjectKind::Type,
     }
 }
 

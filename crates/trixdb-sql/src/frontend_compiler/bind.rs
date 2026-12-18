@@ -38,7 +38,11 @@ use super::{
 };
 use trixdb_planner::logical::{
     ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalLockTarget, LogicalRightJoinCandidate,
-    LogicalSysRelScan, LogicalTableScan, RowLockWait,
+    LogicalSysRelScan, LogicalTableFunction, LogicalTableScan, RowLockWait,
+};
+use trixdb_ir::table_function::{
+    JsonFallback, JsonTableColumnSpec, JsonTableFunction, TableFunctionKind, TableFunctionPlan,
+    validate_json_path,
 };
 
 struct BoundRelation {
@@ -4093,9 +4097,12 @@ fn ast_column_belongs_to_qualifier(
     expr: &Expr,
     qualifier: &str,
     dialect: trixdb_core::Dialect,
+    unqualified_is_local: bool,
 ) -> bool {
-    let Expr::CompoundIdentifier(parts) = expr else {
-        return false;
+    let parts = match expr {
+        Expr::Identifier(_) if unqualified_is_local => return true,
+        Expr::CompoundIdentifier(parts) => parts,
+        _ => return false,
     };
     let normalized = parts
         .iter()
@@ -4121,6 +4128,7 @@ fn simple_local_scan_predicate(
     expr: &Expr,
     qualifier: &str,
     dialect: trixdb_core::Dialect,
+    unqualified_is_local: bool,
 ) -> bool {
     match expr {
         Expr::BinaryOp {
@@ -4133,9 +4141,15 @@ fn simple_local_scan_predicate(
                 | BinaryOperator::LtEq,
             right,
         } => {
-            (ast_column_belongs_to_qualifier(left, qualifier, dialect) && constant_ast_expr(right))
+            (ast_column_belongs_to_qualifier(left, qualifier, dialect, unqualified_is_local)
+                && constant_ast_expr(right))
                 || (constant_ast_expr(left)
-                    && ast_column_belongs_to_qualifier(right, qualifier, dialect))
+                    && ast_column_belongs_to_qualifier(
+                        right,
+                        qualifier,
+                        dialect,
+                        unqualified_is_local,
+                    ))
         }
         Expr::Between {
             expr,
@@ -4143,7 +4157,7 @@ fn simple_local_scan_predicate(
             low,
             high,
         } => {
-            ast_column_belongs_to_qualifier(expr, qualifier, dialect)
+            ast_column_belongs_to_qualifier(expr, qualifier, dialect, unqualified_is_local)
                 && constant_ast_expr(low)
                 && constant_ast_expr(high)
         }
@@ -4166,6 +4180,7 @@ fn extract_scan_pushdown(
     selection: &Expr,
     qualifier: &str,
     dialect: trixdb_core::Dialect,
+    unqualified_is_local: bool,
 ) -> (Option<Expr>, Option<ConjunctId>) {
     let mut conjuncts = Vec::new();
     collect_ast_conjuncts(selection, &mut conjuncts);
@@ -4173,13 +4188,174 @@ fn extract_scan_pushdown(
     let mut taken = 0usize;
     let mut only = None;
     for (position, conjunct) in conjuncts.into_iter().enumerate() {
-        if simple_local_scan_predicate(conjunct, qualifier, dialect) {
+        if simple_local_scan_predicate(conjunct, qualifier, dialect, unqualified_is_local) {
             extracted = combine_ast_conjunct(extracted, conjunct.clone());
             taken += 1;
             only = Some(ConjunctId(position as u32));
         }
     }
     (extracted, only.filter(|_| taken == 1))
+}
+
+fn table_function_relation(
+    plan: TableFunctionPlan,
+    args: Vec<BoundExpr>,
+    columns: Vec<ColumnMeta>,
+    qualifier: Option<String>,
+) -> BoundRelation {
+    let scope = Scope {
+        columns: columns
+            .iter()
+            .map(|column| {
+                ScopeColumn::new(
+                    column.name.clone(),
+                    qualifier.clone(),
+                    column.data_type.clone(),
+                    false,
+                )
+                .with_nullable(column.nullable)
+            })
+            .collect(),
+        fulltext_indexes: Vec::new(),
+    };
+    BoundRelation {
+        plan: LogicalPlan::TableFunction(Box::new(LogicalTableFunction {
+            plan,
+            args,
+            scope: scope.clone(),
+            output_schema: columns.clone(),
+        })),
+        scope,
+        filter: None,
+        output_schema: columns,
+    }
+}
+
+fn json_table_fallback(
+    handling: Option<&sqlparser::ast::JsonTableColumnErrorHandling>,
+    binder: &mut Binder<'_>,
+    args: &mut Vec<BoundExpr>,
+) -> Result<JsonFallback, DbError> {
+    Ok(match handling {
+        None | Some(sqlparser::ast::JsonTableColumnErrorHandling::Null) => JsonFallback::Null,
+        Some(sqlparser::ast::JsonTableColumnErrorHandling::Error) => JsonFallback::Error,
+        Some(sqlparser::ast::JsonTableColumnErrorHandling::Default(value)) => {
+            let expr = Expr::Value(value.clone());
+            let bound = binder.bind(&expr, &Scope::empty_row())?;
+            let index = args.len();
+            args.push(bound);
+            JsonFallback::Default(index)
+        }
+    })
+}
+
+fn bind_json_table_columns(
+    columns: &[sqlparser::ast::JsonTableColumn],
+    ctx: &ReadContext<'_, '_>,
+    binder: &mut Binder<'_>,
+    args: &mut Vec<BoundExpr>,
+    spec: &mut Vec<JsonTableColumnSpec>,
+    output: &mut Vec<ColumnMeta>,
+) -> Result<(), DbError> {
+    for column in columns {
+        match column {
+            sqlparser::ast::JsonTableColumn::ForOrdinality(ident) => {
+                let name = normalize_ident(ident, ctx.config.dialect());
+                spec.push(JsonTableColumnSpec::Ordinality { name: name.clone() });
+                output.push(ColumnMeta::new(name, DataType::Int64, true));
+            }
+            sqlparser::ast::JsonTableColumn::Named(named) => {
+                let name = normalize_ident(&named.name, ctx.config.dialect());
+                let data_type = ctx.config.frontend().data_type(&named.r#type)?;
+                let path = named
+                    .path
+                    .value
+                    .clone()
+                    .into_string()
+                    .ok_or_else(|| DbError::Syntax("JSON_TABLE path must be a string".into()))?;
+                validate_json_path(&path)?;
+                let on_empty = json_table_fallback(named.on_empty.as_ref(), binder, args)?;
+                let on_error = json_table_fallback(named.on_error.as_ref(), binder, args)?;
+                spec.push(JsonTableColumnSpec::Path {
+                    name: name.clone(),
+                    path,
+                    data_type: data_type.clone(),
+                    exists: named.exists,
+                    on_empty,
+                    on_error,
+                });
+                output.push(ColumnMeta::new(name, data_type, true));
+            }
+            sqlparser::ast::JsonTableColumn::Nested(nested) => {
+                let path = nested
+                    .path
+                    .value
+                    .clone()
+                    .into_string()
+                    .ok_or_else(|| DbError::Syntax("JSON_TABLE path must be a string".into()))?;
+                validate_json_path(&path)?;
+                let mut nested_spec = Vec::new();
+                bind_json_table_columns(
+                    &nested.columns,
+                    ctx,
+                    binder,
+                    args,
+                    &mut nested_spec,
+                    output,
+                )?;
+                spec.push(JsonTableColumnSpec::Nested {
+                    path,
+                    columns: nested_spec,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bind_json_table(
+    json_expr: &Expr,
+    json_path: &sqlparser::ast::ValueWithSpan,
+    columns: &[sqlparser::ast::JsonTableColumn],
+    alias: Option<&sqlparser::ast::TableAlias>,
+    ctx: &ReadContext<'_, '_>,
+    binder: &mut Binder<'_>,
+) -> Result<Option<BoundRelation>, DbError> {
+    if ctx.config.dialect() != Dialect::Oracle {
+        return Err(DbError::Unsupported(
+            "JSON_TABLE is implemented with Oracle semantics".into(),
+        ));
+    }
+    let document = binder.bind(json_expr, &Scope::empty_row())?;
+    let path = json_path
+        .value
+        .clone()
+        .into_string()
+        .ok_or_else(|| DbError::Syntax("JSON_TABLE path must be a string".into()))?;
+    validate_json_path(&path)?;
+    let mut args = vec![document];
+    let mut specs = Vec::new();
+    let mut output = Vec::new();
+    bind_json_table_columns(columns, ctx, binder, &mut args, &mut specs, &mut output)?;
+    let qualifier = alias.map(|alias| normalize_ident(&alias.name, ctx.config.dialect()));
+    if let Some(alias) = alias
+        && !alias.columns.is_empty()
+    {
+        if alias.columns.len() != output.len() {
+            return Err(DbError::Rule(trixdb_core::Rule::AliasColumnCount));
+        }
+        for (column, name) in output.iter_mut().zip(&alias.columns) {
+            column.name = normalize_ident(&name.name, ctx.config.dialect());
+        }
+    }
+    let plan = TableFunctionPlan {
+        kind: TableFunctionKind::Json(JsonTableFunction {
+            document_arg: 0,
+            path,
+            columns: specs,
+        }),
+    };
+    Ok(Some(table_function_relation(plan, args, output, qualifier)))
 }
 
 fn bind_table_factor<'t>(
@@ -4256,6 +4432,23 @@ fn bind_table_factor<'t>(
         }));
     }
 
+    match factor {
+        TableFactor::JsonTable {
+            json_expr,
+            json_path,
+            columns,
+            alias,
+        } => {
+            return bind_json_table(json_expr, json_path, columns, alias.as_ref(), ctx, binder);
+        }
+        TableFactor::XmlTable { .. } => {
+            return Err(DbError::Unsupported(
+                "XMLTABLE is not supported".into(),
+            ));
+        }
+        _ => {}
+    }
+
     let TableFactor::Table {
         name,
         alias,
@@ -4284,7 +4477,12 @@ fn bind_table_factor<'t>(
         .unwrap_or_else(|| table_name.clone());
     let (extracted_selection, pushed_conjunct) = match selection {
         Some(expr) if !mode.owns_selection => {
-            extract_scan_pushdown(expr, &qualifier, ctx.config.dialect())
+            extract_scan_pushdown(
+                expr,
+                &qualifier,
+                ctx.config.dialect(),
+                mode.whole_selection_in_scope,
+            )
         }
         _ => (None, None),
     };

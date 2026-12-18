@@ -19,7 +19,7 @@ use trixdb_catalog::{
 use trixdb_core::datetime::timestamp_to_string;
 use trixdb_core::{
     ColumnMeta, ConstraintState, DataType, DbError, PartitionBoundValue, PartitionBounds,
-    PartitionMeta, Row, TextKind, Value,
+    PartitionMeta, PartitionSpec, Row, TextKind, Value,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +64,9 @@ enum VirtualTable {
     UserTabCols,
     AllTabCols,
     DbaTabCols,
+    UserTypes,
     AllTypes,
+    DbaTypes,
     AllTriggerCols,
     UserTabPrivs,
     AllTabPrivs,
@@ -115,6 +117,7 @@ impl VirtualTable {
             | Self::UserConstraints
             | Self::UserConsColumns
             | Self::UserTabCols
+            | Self::UserTypes
             | Self::UserTabPrivs
             | Self::UserTabComments
             | Self::UserColComments
@@ -134,6 +137,7 @@ impl VirtualTable {
             | Self::DbaConstraints
             | Self::DbaConsColumns
             | Self::DbaTabCols
+            | Self::DbaTypes
             | Self::DbaTabPrivs
             | Self::DbaTabComments
             | Self::DbaColComments
@@ -192,7 +196,9 @@ fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "USER_TAB_COLS" => Some(VirtualTable::UserTabCols),
         "ALL_TAB_COLS" => Some(VirtualTable::AllTabCols),
         "DBA_TAB_COLS" => Some(VirtualTable::DbaTabCols),
+        "USER_TYPES" => Some(VirtualTable::UserTypes),
         "ALL_TYPES" => Some(VirtualTable::AllTypes),
+        "DBA_TYPES" => Some(VirtualTable::DbaTypes),
         "ALL_TRIGGER_COLS" => Some(VirtualTable::AllTriggerCols),
         "USER_TAB_PRIVS" => Some(VirtualTable::UserTabPrivs),
         "ALL_TAB_PRIVS" => Some(VirtualTable::AllTabPrivs),
@@ -458,7 +464,9 @@ fn oracle_view_name(table: VirtualTable) -> &'static str {
         VirtualTable::UserTabCols => "USER_TAB_COLS",
         VirtualTable::AllTabCols => "ALL_TAB_COLS",
         VirtualTable::DbaTabCols => "DBA_TAB_COLS",
+        VirtualTable::UserTypes => "USER_TYPES",
         VirtualTable::AllTypes => "ALL_TYPES",
+        VirtualTable::DbaTypes => "DBA_TYPES",
         VirtualTable::AllTriggerCols => "ALL_TRIGGER_COLS",
         VirtualTable::UserTabPrivs => "USER_TAB_PRIVS",
         VirtualTable::AllTabPrivs => "ALL_TAB_PRIVS",
@@ -527,7 +535,9 @@ fn reference_not_null(view: &str) -> &'static [&'static str] {
         "USER_TAB_COLS" => &["TABLE_NAME", "COLUMN_NAME", "DATA_LENGTH", "INTERNAL_COLUMN_ID"],
         "ALL_TAB_COLS" => &["OWNER", "TABLE_NAME", "COLUMN_NAME", "DATA_LENGTH", "INTERNAL_COLUMN_ID"],
         "DBA_TAB_COLS" => &["OWNER", "TABLE_NAME", "COLUMN_NAME", "DATA_LENGTH", "INTERNAL_COLUMN_ID"],
-        "ALL_TYPES" => &[],
+        "USER_TYPES" => &["TYPE_NAME", "TYPE_OID", "TYPEID"],
+        "ALL_TYPES" => &["OWNER", "TYPE_NAME", "TYPE_OID", "TYPEID"],
+        "DBA_TYPES" => &["OWNER", "TYPE_NAME", "TYPE_OID", "TYPEID"],
         "ALL_TRIGGER_COLS" => &[],
         "USER_TAB_PRIVS" => &[],
         "ALL_TAB_PRIVS" => &[],
@@ -767,15 +777,30 @@ fn virtual_schema_raw(table: VirtualTable) -> Vec<ColumnMeta> {
             ]);
             cols
         }
-        // ALL_TYPES: user-defined types do not exist in this engine, so the
-        // relation is honestly EMPTY — every row the driver might decode
-        // through it falls back to the generic jdbc type. Columns match the
-        // names the driver subquery reads.
-        VirtualTable::AllTypes => vec![
-            meta("OWNER", varchar()),
-            meta_nn("TYPE_NAME", varchar()),
-            meta("TYPECODE", varchar()),
-        ],
+        VirtualTable::UserTypes | VirtualTable::AllTypes | VirtualTable::DbaTypes => {
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta_nn("OWNER", varchar()));
+            }
+            cols.extend([
+                meta_nn("TYPE_NAME", varchar()),
+                meta_nn("TYPE_OID", DataType::Raw { max_len: 16 }),
+                meta("TYPECODE", varchar()),
+                meta("ATTRIBUTES", int()),
+                meta("METHODS", int()),
+                meta("PREDEFINED", varchar()),
+                meta("INCOMPLETE", varchar()),
+                meta("FINAL", varchar()),
+                meta("INSTANTIABLE", varchar()),
+                meta("PERSISTABLE", varchar()),
+                meta("SUPERTYPE_OWNER", varchar()),
+                meta("SUPERTYPE_NAME", varchar()),
+                meta("LOCAL_ATTRIBUTES", int()),
+                meta("LOCAL_METHODS", int()),
+                meta_nn("TYPEID", DataType::Raw { max_len: 16 }),
+            ]);
+            cols
+        }
         // ALL_TRIGGER_COLS: trigger infrastructure does not exist, so the
         // relation is honestly empty — but its reference column layout must
         // resolve because the driver's getVersionColumns join binds against
@@ -1156,7 +1181,49 @@ fn visible_synonyms(
 // Shared row constructors (zero duplication between lazy & fallback paths)
 // ---------------------------------------------------------------------------
 
-fn partition_value_text(value: &Value) -> String {
+fn partition_key_types(table: &TableDef) -> Vec<&DataType> {
+    let Some(spec) = &table.partition else {
+        return Vec::new();
+    };
+    match spec {
+        PartitionSpec::Interval { column_idx, .. } => table
+            .columns
+            .get(*column_idx)
+            .map(|column| vec![&column.data_type])
+            .unwrap_or_default(),
+        PartitionSpec::Fixed { key, .. } => key
+            .iter()
+            .filter_map(|component| table.columns.get(component.column_idx))
+            .map(|column| &column.data_type)
+            .collect(),
+    }
+}
+
+/// Oracle renders positive high-value years through the signed `SYYYY`
+/// format, leaving one leading blank for the absent plus sign.
+fn signed_timestamp_text(micros: i64) -> String {
+    let text = timestamp_to_string(micros);
+    if text.starts_with('-') {
+        text
+    } else {
+        format!(" {text}")
+    }
+}
+
+fn temporal_partition_text(micros: i64, data_type: Option<&DataType>) -> String {
+    match data_type {
+        Some(DataType::Date | DataType::DateOnly) => format!(
+            "TO_DATE('{}', 'SYYYY-MM-DD HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN')",
+            signed_timestamp_text(micros)
+        ),
+        Some(
+            DataType::Timestamp { .. } | DataType::TimestampTz { .. } | DataType::TimestampLtz { .. },
+        ) => format!("TIMESTAMP'{}'", signed_timestamp_text(micros)),
+        _ => timestamp_to_string(micros),
+    }
+}
+
+fn partition_value_text(value: &Value, data_type: Option<&DataType>) -> String {
     match value {
         Value::Null => "NULL".into(),
         Value::Bool(value) => {
@@ -1166,8 +1233,8 @@ fn partition_value_text(value: &Value) -> String {
         Value::Decimal(value) => value.to_string(),
         Value::Float64(value) => value.to_string(),
         Value::Varchar(value) => format!("'{}'", value.replace('\'', "''")),
-        Value::Timestamp(value) => timestamp_to_string(*value),
-        Value::TimestampTz { utc_micros, .. } => timestamp_to_string(*utc_micros),
+        Value::Timestamp(value) => temporal_partition_text(*value, data_type),
+        Value::TimestampTz { utc_micros, .. } => temporal_partition_text(*utc_micros, data_type),
         Value::Bytes(value) => value.iter().map(|byte| format!("{byte:02X}")).collect(),
         Value::Time(value) => value.to_string(),
         Value::IntervalYm(value) => value.to_string(),
@@ -1177,18 +1244,23 @@ fn partition_value_text(value: &Value) -> String {
 }
 
 /// Oracle's dictionary `HIGH_VALUE` rendering for one physical partition.
-/// Timestamp bounds keep the established interval rendering; static bounds
-/// use the compact comma-separated text Oracle exposes for range/list rows.
-fn partition_high_value(partition: &PartitionMeta) -> Value {
+/// Bounds are rendered in the type of their partitioning key component:
+/// Oracle exposes DATE through its canonical `TO_DATE` call, TIMESTAMP as a
+/// timestamp literal, strings quoted, list `DEFAULT` uppercase, and hash
+/// partitions as a genuine NULL high value.
+fn partition_high_value(table: &TableDef, partition: &PartitionMeta) -> Value {
+    let key_types = partition_key_types(table);
+    let type_at = |index: usize| key_types.get(index).copied();
     match &partition.bounds {
-        PartitionBounds::Timestamp { high_bound, .. } => {
-            Value::Varchar(timestamp_to_string(*high_bound))
-        }
+        PartitionBounds::Timestamp { high_bound, .. } => Value::Varchar(
+            temporal_partition_text(*high_bound, key_types.first().copied()),
+        ),
         PartitionBounds::RangeUpper(values) => Value::Varchar(
             values
                 .iter()
-                .map(|value| match value {
-                    PartitionBoundValue::Value(value) => partition_value_text(value),
+                .enumerate()
+                .map(|(index, value)| match value {
+                    PartitionBoundValue::Value(value) => partition_value_text(value, type_at(index)),
                     PartitionBoundValue::MaxValue => "MAXVALUE".into(),
                 })
                 .collect::<Vec<_>>()
@@ -1196,20 +1268,21 @@ fn partition_high_value(partition: &PartitionMeta) -> Value {
         ),
         PartitionBounds::List { values, default } => {
             if *default {
-                Value::Varchar("default".into())
+                Value::Varchar("DEFAULT".into())
             } else {
                 Value::Varchar(
                     values
                         .iter()
                         .map(|tuple| {
                             if tuple.len() == 1 {
-                                partition_value_text(&tuple[0])
+                                partition_value_text(&tuple[0], type_at(0))
                             } else {
                                 format!(
-                                    "({})",
+                                    "( {} )",
                                     tuple
                                         .iter()
-                                        .map(partition_value_text)
+                                        .enumerate()
+                                        .map(|(index, value)| partition_value_text(value, type_at(index)))
                                         .collect::<Vec<_>>()
                                         .join(", ")
                                 )
@@ -1385,8 +1458,8 @@ fn build_constraint_row(
         r_constraint_name,
         delete_rule,
         Value::Varchar(if state.enabled { "ENABLED" } else { "DISABLED" }.into()),
-        Value::Varchar("NOT DEFERRABLE".into()),
-        Value::Varchar("IMMEDIATE".into()),
+        Value::Varchar(if state.deferrable { "DEFERRABLE" } else { "NOT DEFERRABLE" }.into()),
+        Value::Varchar(if state.deferred { "DEFERRED" } else { "IMMEDIATE" }.into()),
         Value::Varchar(
             if state.enabled && state.validated {
                 "VALIDATED"
@@ -1513,7 +1586,7 @@ struct OracleCursor {
     tables: Vec<Arc<TableDef>>,
     views: Vec<Arc<ViewDef>>,
     sequences: Vec<Arc<SequenceDef>>,
-    partitions: Vec<(String, String, Vec<PartitionMeta>)>,
+    partitions: Vec<(Arc<TableDef>, Vec<PartitionMeta>)>,
     /// Views of this scan with a reference that no longer resolves.
     invalid_views: HashSet<u32>,
     static_rows: std::vec::IntoIter<Row>,
@@ -1720,7 +1793,47 @@ impl OracleCursor {
                     ]));
                 }
             }
-            VirtualTable::AllTypes | VirtualTable::AllTriggerCols | VirtualTable::AllArguments => {}
+            VirtualTable::AllTriggerCols | VirtualTable::AllArguments => {}
+            VirtualTable::UserTypes | VirtualTable::AllTypes | VirtualTable::DbaTypes => {
+                let all = table.includes_owner();
+                for unit in visible_program_units(catalog, scope, user)
+                    .iter()
+                    .filter(|unit| unit.kind == ProgramUnitKind::Type)
+                {
+                    let header = crate::ddl::parse_oracle_type_header(&unit.source)
+                        .ok();
+                    let (typecode, attributes) = match header {
+                        Some(crate::ddl::OracleTypeHeader {
+                            kind: crate::ddl::OracleTypeKind::Object,
+                            attributes,
+                        }) => ("OBJECT", attributes as i64),
+                        Some(_) => ("COLLECTION", 0),
+                        None => ("OBJECT", 0),
+                    };
+                    let mut values = Vec::new();
+                    if all {
+                        values.push(Value::Varchar(unit.schema.clone()));
+                    }
+                    values.extend([
+                        Value::Varchar(unit.name.clone()),
+                        Value::Null,
+                        Value::Varchar(typecode.into()),
+                        Value::Int64(attributes),
+                        Value::Int64(0),
+                        Value::Varchar("NO".into()),
+                        Value::Varchar("NO".into()),
+                        Value::Varchar("YES".into()),
+                        Value::Varchar("YES".into()),
+                        Value::Varchar("YES".into()),
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                    ]);
+                    static_rows.push(Row::new(values));
+                }
+            }
             VirtualTable::AllProcedures => {
                 for (index, unit) in visible_program_units(catalog, scope, user)
                     .iter()
@@ -1765,6 +1878,11 @@ impl OracleCursor {
                     } else {
                         " STATEMENT"
                     };
+                    let trigger_type = if header.compound {
+                        "COMPOUND".to_string()
+                    } else {
+                        format!("{timing}{level}")
+                    };
                     let events = header.events.join(" OR ");
                     let referencing = format!(
                         "REFERENCING NEW AS {} OLD AS {}",
@@ -1776,11 +1894,11 @@ impl OracleCursor {
                     }
                     values.extend([
                         Value::Varchar(unit.name.clone()),
-                        Value::Varchar(format!("{timing}{level}")),
+                        Value::Varchar(trigger_type),
                         Value::Varchar(events.clone()),
                         Value::Varchar(table_owner),
                         Value::Varchar(if on_view { "VIEW" } else { "TABLE" }.into()),
-                        Value::Varchar(table_name),
+                        Value::Varchar(table_name.clone()),
                         Value::Null,
                         Value::Varchar(referencing),
                         header.when.clone().map_or(Value::Null, Value::Varchar),
@@ -1789,18 +1907,20 @@ impl OracleCursor {
                         } else {
                             "ENABLED".into()
                         }),
-                        Value::Varchar(format!("{} {timing} {events}", unit.name)),
+                        Value::Varchar(if header.compound {
+                            format!("{} FOR {} ON {} ", unit.name, events, table_name)
+                        } else {
+                            format!("{} {timing} {events}", unit.name)
+                        }),
                         Value::Varchar("PL/SQL     ".into()),
                         Value::Varchar(header.body.clone()),
-                        // Oracle reports `NO` here and for every per-part
-                        // flag of a simple (non-compound) trigger.
                         Value::Varchar("NO".into()),
+                        Value::Varchar(if header.before_statement { "YES" } else { "NO" }.into()),
+                        Value::Varchar(if header.before_row { "YES" } else { "NO" }.into()),
+                        Value::Varchar(if header.after_row { "YES" } else { "NO" }.into()),
+                        Value::Varchar(if header.after_statement { "YES" } else { "NO" }.into()),
                         Value::Varchar("NO".into()),
-                        Value::Varchar("NO".into()),
-                        Value::Varchar("NO".into()),
-                        Value::Varchar("NO".into()),
-                        Value::Varchar("NO".into()),
-                        Value::Varchar("YES".into()),
+                        Value::Varchar(if header.fire_once { "YES" } else { "NO" }.into()),
                         Value::Varchar("NO".into()),
                     ]);
                     static_rows.push(Row::new(values));
@@ -1985,7 +2105,7 @@ impl OracleCursor {
                         continue;
                     }
                     let parts = host.partitions(table_def.id)?;
-                    partitions.push((table_def.schema.clone(), table_def.name.clone(), parts));
+                    partitions.push((table_def, parts));
                 }
             }
         }
@@ -2092,7 +2212,9 @@ impl OracleCursor {
             | VirtualTable::UserTabPrivs
             | VirtualTable::AllTabPrivs
             | VirtualTable::DbaTabPrivs
+            | VirtualTable::UserTypes
             | VirtualTable::AllTypes
+            | VirtualTable::DbaTypes
             | VirtualTable::AllTriggerCols
             | VirtualTable::AllProcedures
             | VirtualTable::AllArguments
@@ -2253,7 +2375,7 @@ impl OracleCursor {
             VirtualTable::UserTabPartitions
             | VirtualTable::AllTabPartitions
             | VirtualTable::DbaTabPartitions => loop {
-                let (owner, table_name, parts) = self.partitions.get(self.idx)?;
+                let (table, parts) = self.partitions.get(self.idx)?;
                 let Some(part) = parts.get(self.sub_idx) else {
                     self.idx += 1;
                     self.sub_idx = 0;
@@ -2263,13 +2385,13 @@ impl OracleCursor {
                 self.sub_idx += 1;
                 let mut values = Vec::with_capacity(if all { 5 } else { 4 });
                 if all {
-                    values.push(Value::Varchar(owner.clone()));
+                    values.push(Value::Varchar(table.schema.clone()));
                 }
                 values.extend([
-                    Value::Varchar(table_name.clone()),
+                    Value::Varchar(table.name.clone()),
                     Value::Varchar(part.name.clone()),
                     Value::Int64(pos),
-                    partition_high_value(part),
+                    partition_high_value(table, part),
                 ]);
                 return Some(Row::new(values));
             },

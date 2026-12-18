@@ -42,7 +42,7 @@ pub use effects::Effects;
 pub use frame::Frame;
 pub use plsql::{PlsqlOutBind, VarValue};
 pub use policy::{DISPLAY_PARAMETER_DEFAULTS, display_parameter_default, is_display_parameter};
-pub use procedure::{ProceduralHost, ProceduralRuntime, TriggerRun};
+pub use procedure::{PackageState, ProceduralHost, ProceduralRuntime, TriggerRun};
 pub use profile::{
     AnalyzeTable, Command, CreateSequence, DialectPolicy, DialectPolicyOp, DialectPolicyResult,
     RenameTable, SessionChange, SettingScope, Target, TruncateTable, TxnAction, VariableScope,
@@ -57,6 +57,6 @@ pub use statement::{
     StatementClass, StatementSource,
 };
 pub use trigger::{
-    CompiledTrigger, RowFire, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerRules,
-    TriggerTiming,
+    CompiledTrigger, CompoundTriggerSections, RowFire, TriggerCompiler, TriggerEvent,
+    TriggerHeader, TriggerPhase, TriggerRules, TriggerTiming,
 };

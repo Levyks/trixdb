@@ -18,7 +18,7 @@ use trixdb_compiler_port::procedure::{
 };
 use trixdb_compiler_port::{
     BindInputs, CompiledTrigger, Effects, Program, QueryRoutineHost, Source, Statement,
-    StatementAction, TriggerEvent, TriggerTiming,
+    StatementAction, TriggerEvent, TriggerPhase, TriggerTiming,
 };
 use trixdb_core::{ColumnMeta, DbError, DefinitionFrame, Row, Rule, Value};
 use trixdb_executor::seqproj::SequenceCurrval;
@@ -55,6 +55,9 @@ pub(crate) struct NestedState {
     /// Tables whose row-level trigger is currently running; a nested body may
     /// not read them (ORA-04091).
     mutating: Vec<MutatingTable>,
+    /// Compound trigger declaration frames shared by the timing points of one
+    /// firing statement.
+    trigger_frames: HashMap<String, Vec<(String, Value)>>,
 }
 
 /// A table the statement that fired a running trigger is changing.
@@ -149,7 +152,15 @@ impl StatementTriggers<'_, '_> {
             let old = row.old.map(image).transpose()?;
             let new = row.new.map(image).transpose()?;
             for (trigger, unit) in &triggers {
-                self.run(txn, unit, trigger, write.event, old.clone(), new.clone())?;
+                self.run(
+                    txn,
+                    unit,
+                    trigger,
+                    write.event,
+                    TriggerPhase::BeforeRow,
+                    old.clone(),
+                    new.clone(),
+                )?;
             }
             affected += 1;
         }
@@ -175,6 +186,7 @@ impl TriggerDriver for StatementTriggers<'_, '_> {
         unit: &ProgramUnitDef,
         trigger: &CompiledTrigger,
         event: TriggerEvent,
+        phase: TriggerPhase,
         old: Option<RowImage>,
         new: Option<RowImage>,
     ) -> Result<Option<RowImage>, DbError> {
@@ -193,7 +205,7 @@ impl TriggerDriver for StatementTriggers<'_, '_> {
             .rights
             .trigger_frame(&unit.schema, unit.owner_id, &unit.creation);
         let header = &trigger.header;
-        let mutating = (header.for_each_row && header.timing != TriggerTiming::InsteadOf)
+        let mutating = (phase.for_each_row() && header.timing != TriggerTiming::InsteadOf)
             .then(|| header.target(&unit.creation.schema))
             .flatten()
             .map(|(schema, table)| MutatingTable {
@@ -222,6 +234,7 @@ impl TriggerDriver for StatementTriggers<'_, '_> {
             TriggerRun {
                 trigger,
                 event,
+                phase,
                 old,
                 new,
                 owner: &unit.schema,
@@ -621,6 +634,27 @@ impl ProceduralHost for TriggerHost<'_, '_> {
 
     fn clear_origin(&mut self) {
         self.env.rights.output.clear_origin();
+    }
+
+    fn package_state(&self) -> Option<Arc<trixdb_compiler_port::procedure::PackageState>> {
+        Some(Arc::clone(&self.env.config.package_state))
+    }
+
+    fn trigger_frame(&mut self, key: &str) -> Option<Vec<(String, Value)>> {
+        self.env
+            .nested
+            .borrow()
+            .trigger_frames
+            .get(key)
+            .cloned()
+    }
+
+    fn store_trigger_frame(&mut self, key: &str, values: Vec<(String, Value)>) {
+        self.env
+            .nested
+            .borrow_mut()
+            .trigger_frames
+            .insert(key.to_string(), values);
     }
 }
 
