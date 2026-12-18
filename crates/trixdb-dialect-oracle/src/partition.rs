@@ -32,6 +32,23 @@ pub fn extract_partition_clause(sql: &str) -> Result<(String, Option<Partitionin
     Ok((base, Some(partitioning)))
 }
 
+pub(crate) fn row_movement(sql: &str) -> Result<Option<bool>, DbError> {
+    let Some(start) = find_top_level_partition_by(sql) else {
+        return Ok(None);
+    };
+    let tokens = lex_clause(&sql[start..])?;
+    let end = tokens.len() - usize::from(matches!(tokens.last(), Some(Token::Semicolon)));
+    if end >= 3 && peek_word(&tokens, end - 2, "ROW") && peek_word(&tokens, end - 1, "MOVEMENT") {
+        if peek_word(&tokens, end - 3, "ENABLE") {
+            return Ok(Some(true));
+        }
+        if peek_word(&tokens, end - 3, "DISABLE") {
+            return Ok(Some(false));
+        }
+    }
+    Ok(None)
+}
+
 fn find_top_level_partition_by(sql: &str) -> Option<usize> {
     let bytes = sql.as_bytes();
     let mut depth = 0usize;
@@ -301,18 +318,14 @@ fn parse_partition_suffix(suffix: &str) -> Result<Partitioning, DbError> {
             "unsupported Oracle partitioning method {method}"
         )));
     };
-    // Fixed-partition updates move rows in the engine, so Oracle's explicit
-    // ENABLE spelling is redundant but valid. DISABLE would require the
-    // opposite write policy and cannot be represented in the compile-time
-    // partitioning contract.
     if peek_word(&tokens, pos, "ENABLE") {
         pos += 1;
         expect_word(&tokens, &mut pos, "ROW")?;
         expect_word(&tokens, &mut pos, "MOVEMENT")?;
     } else if peek_word(&tokens, pos, "DISABLE") {
-        return Err(DbError::Unsupported(
-            "DISABLE ROW MOVEMENT for partitioned tables is not supported".into(),
-        ));
+        pos += 1;
+        expect_word(&tokens, &mut pos, "ROW")?;
+        expect_word(&tokens, &mut pos, "MOVEMENT")?;
     }
     if matches!(tokens.get(pos), Some(Token::Semicolon)) {
         pos += 1;
