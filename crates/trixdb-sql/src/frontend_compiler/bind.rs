@@ -4093,9 +4093,12 @@ fn ast_column_belongs_to_qualifier(
     expr: &Expr,
     qualifier: &str,
     dialect: trixdb_core::Dialect,
+    unqualified_is_local: bool,
 ) -> bool {
-    let Expr::CompoundIdentifier(parts) = expr else {
-        return false;
+    let parts = match expr {
+        Expr::Identifier(_) if unqualified_is_local => return true,
+        Expr::CompoundIdentifier(parts) => parts,
+        _ => return false,
     };
     let normalized = parts
         .iter()
@@ -4121,6 +4124,7 @@ fn simple_local_scan_predicate(
     expr: &Expr,
     qualifier: &str,
     dialect: trixdb_core::Dialect,
+    unqualified_is_local: bool,
 ) -> bool {
     match expr {
         Expr::BinaryOp {
@@ -4133,9 +4137,15 @@ fn simple_local_scan_predicate(
                 | BinaryOperator::LtEq,
             right,
         } => {
-            (ast_column_belongs_to_qualifier(left, qualifier, dialect) && constant_ast_expr(right))
+            (ast_column_belongs_to_qualifier(left, qualifier, dialect, unqualified_is_local)
+                && constant_ast_expr(right))
                 || (constant_ast_expr(left)
-                    && ast_column_belongs_to_qualifier(right, qualifier, dialect))
+                    && ast_column_belongs_to_qualifier(
+                        right,
+                        qualifier,
+                        dialect,
+                        unqualified_is_local,
+                    ))
         }
         Expr::Between {
             expr,
@@ -4143,7 +4153,7 @@ fn simple_local_scan_predicate(
             low,
             high,
         } => {
-            ast_column_belongs_to_qualifier(expr, qualifier, dialect)
+            ast_column_belongs_to_qualifier(expr, qualifier, dialect, unqualified_is_local)
                 && constant_ast_expr(low)
                 && constant_ast_expr(high)
         }
@@ -4166,6 +4176,7 @@ fn extract_scan_pushdown(
     selection: &Expr,
     qualifier: &str,
     dialect: trixdb_core::Dialect,
+    unqualified_is_local: bool,
 ) -> (Option<Expr>, Option<ConjunctId>) {
     let mut conjuncts = Vec::new();
     collect_ast_conjuncts(selection, &mut conjuncts);
@@ -4173,7 +4184,7 @@ fn extract_scan_pushdown(
     let mut taken = 0usize;
     let mut only = None;
     for (position, conjunct) in conjuncts.into_iter().enumerate() {
-        if simple_local_scan_predicate(conjunct, qualifier, dialect) {
+        if simple_local_scan_predicate(conjunct, qualifier, dialect, unqualified_is_local) {
             extracted = combine_ast_conjunct(extracted, conjunct.clone());
             taken += 1;
             only = Some(ConjunctId(position as u32));
@@ -4284,7 +4295,12 @@ fn bind_table_factor<'t>(
         .unwrap_or_else(|| table_name.clone());
     let (extracted_selection, pushed_conjunct) = match selection {
         Some(expr) if !mode.owns_selection => {
-            extract_scan_pushdown(expr, &qualifier, ctx.config.dialect())
+            extract_scan_pushdown(
+                expr,
+                &qualifier,
+                ctx.config.dialect(),
+                mode.whole_selection_in_scope,
+            )
         }
         _ => (None, None),
     };

@@ -13,6 +13,7 @@ pub const VIRTUAL_RELATIONS: &[&str] = &[
     "TABLE_CONSTRAINTS",
     "KEY_COLUMN_USAGE",
     "VIEWS",
+    "PARTITIONS",
     "CHARACTER_SETS",
     "COLLATIONS",
     "ROUTINES",
