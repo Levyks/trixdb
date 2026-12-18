@@ -195,7 +195,7 @@ fn concurrent_independent_ddl_and_partition_allocation_do_not_conflict() {
     setup
         .execute(
             "CREATE TABLE concurrent_part_t (id INTEGER, ts TIMESTAMP NOT NULL) \
-             PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) ENABLE ROW MOVEMENT",
+             PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
             &[],
         )
         .unwrap();
@@ -819,7 +819,7 @@ fn update_partition_key_moves_row_to_target_interval_partition() {
     session
         .execute(
             "CREATE TABLE moving_events (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, email VARCHAR2(30) UNIQUE) \
-             PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
+             PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) ENABLE ROW MOVEMENT",
             &[],
         )
         .unwrap();
