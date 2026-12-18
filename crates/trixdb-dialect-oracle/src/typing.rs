@@ -137,9 +137,12 @@ fn combine_text(types: &[DataType], concat: bool) -> Option<DataType> {
 fn result_type_ref(expr: ExprRef<'_>) -> DataType {
     let default = expr.data_type();
     match expr.node() {
+        // A literal is CHAR sized in bytes of the database character set
+        // (AL32UTF8): drivers trim fixed text to the described length, so a
+        // character count would cut a multibyte literal short.
         ExprKind::Literal(Value::Varchar(text)) => {
-            let len = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
-            char_text(TextKind::Char, Some(len))
+            let len = u32::try_from(text.len()).unwrap_or(u32::MAX);
+            DataType::Text(TextType::new(TextKind::Char, Some(len), true))
         }
         ExprKind::Cast { data_type, .. } => data_type.clone(),
         ExprKind::Binary {

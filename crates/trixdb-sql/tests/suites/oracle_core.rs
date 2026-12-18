@@ -59,6 +59,12 @@ fn oracle_expression_descriptors_keep_char_fixed_length_rules() {
             "VARCHAR2", "VARCHAR2", "VARCHAR2", "VARCHAR2", "NCHAR", "CHAR"
         ]
     );
+    let multibyte = query(&mut s, "SELECT 'ok \u{1f680} done' FROM DUAL");
+    assert_eq!(
+        multibyte[0].1,
+        DataType::Text(trixdb_core::TextType::new(trixdb_core::TextKind::Char, Some(12), true)),
+        "a literal is sized in AL32UTF8 bytes"
+    );
     let session_text = query(
         &mut s,
         "SELECT USER, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), SESSIONTIMEZONE, DBTIMEZONE, CONCAT('x', NULL) FROM DUAL",
