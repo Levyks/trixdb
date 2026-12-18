@@ -116,6 +116,14 @@ pub(crate) fn lower(
                 parsed.partition_clause.as_ref(),
                 &parsed.create_hints,
             )?;
+            if input.config.dialect() == trixdb_core::Dialect::MySql
+                && matches!(
+                    &table.partitioning,
+                    Some(Partitioning::Fixed { method, key, .. }) if method.is_key() && key.is_empty()
+                )
+            {
+                table.options.recorded.insert("MYSQL_IMPLICIT_PARTITION_KEY".into(), "YES".into());
+            }
             if parsed.partition_clause.is_some()
                 && input.config.dialect() == trixdb_core::Dialect::Oracle
             {

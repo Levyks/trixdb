@@ -809,6 +809,16 @@ struct ResolvedPartitionKeyPart {
     column: ColumnDef,
 }
 
+fn comparison_partition_tuple(values: &[Value], key: &[ResolvedPartitionKeyPart]) -> Result<Vec<Value>, DbError> {
+    values.iter().zip(key).map(|(value, part)| {
+        if !value.is_null() && matches!(part.column.data_type, DataType::Collated { collation, .. } if !collation.key_is_text()) {
+            part.column.domain.canonical_key(value)
+        } else {
+            Ok(value.clone())
+        }
+    }).collect()
+}
+
 /// Types with a deterministic stored comparison/equality representation that
 /// the fixed router can evaluate honestly. Large/loosely typed payloads and
 /// vendor types whose values do not compare in SQL remain unsupported rather
@@ -834,10 +844,8 @@ fn partition_column_supported(column: &ColumnDef, interval: bool) -> bool {
             matches!(max_len, Some(len) if *len != DataType::CLOB_LENGTH)
         }
         DataType::Collated { max_len, collation } => {
-            // Weighted collations do not compare like the bare stored text
-            // values available to the partition router.
+            let _ = collation;
             matches!(max_len, Some(len) if *len != DataType::CLOB_LENGTH)
-                && collation.key_is_text()
         }
         DataType::Bool | DataType::Unsigned { .. } | DataType::Year => true,
         DataType::Text(text) => {
@@ -1142,14 +1150,20 @@ fn plan_range_partitions(
             };
             upper.push(bound);
         }
+        let mut comparison_upper = upper.clone();
+        for (bound, part) in comparison_upper.iter_mut().zip(key) {
+            if let PartitionBoundValue::Value(value) = bound {
+                *value = comparison_partition_tuple(std::slice::from_ref(value), std::slice::from_ref(part))?.remove(0);
+            }
+        }
         if let Some(previous) = &previous {
             let ordering = if dialect == Dialect::Oracle {
                 compare_range_bound_tuples(
-                    oracle_effective_range_bound(&upper),
+                    oracle_effective_range_bound(&comparison_upper),
                     oracle_effective_range_bound(previous),
                 )?
             } else {
-                compare_range_bound_tuples(&upper, previous)?
+                compare_range_bound_tuples(&comparison_upper, previous)?
             };
             if ordering != std::cmp::Ordering::Greater {
                 return Err(DbError::Partition(
@@ -1157,7 +1171,7 @@ fn plan_range_partitions(
                 ));
             }
         }
-        previous = Some(upper.clone());
+        previous = Some(comparison_upper);
         plans.push(PartitionPlan {
             name: Some(partition.name.clone()),
             ordinal: u32::try_from(ordinal)
@@ -1249,8 +1263,9 @@ fn plan_list_partitions(
                 .zip(key)
                 .map(|(value, part)| coerce_partition_literal(value.clone(), part, mysql))
                 .collect::<Result<Vec<_>, DbError>>()?;
+            let comparison_tuple = comparison_partition_tuple(&tuple, key)?;
             for known in values.iter().chain(all_values.iter()) {
-                if partition_tuple_equal(&tuple, known)? {
+                if partition_tuple_equal(&comparison_tuple, &comparison_partition_tuple(known, key)?)? {
                     return Err(DbError::Partition(format!(
                         "list value {} specified twice in partition {}",
                         display_partition_value(&tuple[0]),

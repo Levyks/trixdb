@@ -3,6 +3,18 @@
 use trixdb_core::Value;
 use trixdb_sql::{Engine, EngineExt as _, Outcome, Session, SessionConfig};
 
+#[test]
+fn list_columns_uses_declared_collation_for_routing_and_pruning() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    session.execute("CREATE TABLE collated_parts (region VARCHAR(10)) PARTITION BY LIST COLUMNS (region) (PARTITION pa VALUES IN ('cafe'), PARTITION pb VALUES IN ('other'))", &[]).unwrap();
+    session.execute("INSERT INTO collated_parts VALUES ('CAFÉ'), ('other')", &[]).unwrap();
+    assert_eq!(rows_of(&mut session, "SELECT region FROM collated_parts WHERE region = 'cafe'"), vec![vec![Value::Varchar("CAFÉ".into())]]);
+    let plan = explain_plan(&mut session, "SELECT region FROM collated_parts WHERE region = 'cafe'");
+    assert_partition_choice(&plan, "pa", 2);
+    assert!(session.execute("CREATE TABLE duplicate_parts (region VARCHAR(10)) PARTITION BY LIST COLUMNS (region) (PARTITION pa VALUES IN ('cafe'), PARTITION pb VALUES IN ('CAFÉ'))", &[]).is_err());
+}
+
 fn rows_of(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     let execution = session
         .execute(sql, &[])
@@ -914,7 +926,7 @@ fn fixed_range_columns_route_tuples_and_updates_move_rows() {
 
     let plan = explain_plan(
         &mut session,
-        "EXPLAIN SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 10",
+        "SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 10",
     );
     assert!(
         plan.contains("selected_partitions=1 total_partitions=2 partitions=p1"),
@@ -936,7 +948,7 @@ fn fixed_range_columns_route_tuples_and_updates_move_rows() {
     );
     let moved = explain_plan(
         &mut session,
-        "EXPLAIN SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 5",
+        "SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 5",
     );
     assert!(
         moved.contains("selected_partitions=1 total_partitions=2 partitions=p0"),

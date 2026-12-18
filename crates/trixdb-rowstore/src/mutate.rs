@@ -56,7 +56,9 @@ pub fn find_or_create_partition(
         None
     };
     let parts = scan_partitions_visible(txn, catalog, table.id)?;
-    let (low, high, name) = match crate::partition_runtime::locate_partition(spec, &parts, row)? {
+    let comparison_parts = table.partition_comparison_bounds(&parts)?;
+    let comparison_row = table.partition_comparison_row(row)?;
+    let (low, high, name) = match crate::partition_runtime::locate_partition(spec, &comparison_parts, &comparison_row)? {
         crate::partition_runtime::PartitionRoute::Existing(part) => return Ok(part),
         crate::partition_runtime::PartitionRoute::IntervalBucket { low, high, name } => {
             (low, high, name)

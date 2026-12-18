@@ -617,6 +617,60 @@ impl ForeignKeyDef {
 }
 
 impl TableDef {
+    /// Convert text partition components to their comparison weights. Bounds
+    /// retain their original spelling in the catalog for metadata rendering.
+    pub fn partition_key_value(&self, column: usize, value: &trixdb_core::Value) -> Result<trixdb_core::Value, DbError> {
+        let definition = &self.columns[column];
+        if value.is_null() || !matches!(definition.data_type, DataType::Collated { collation, .. } if !collation.key_is_text()) {
+            return Ok(value.clone());
+        }
+        definition.domain.canonical_key(value)
+    }
+
+    /// Produce comparison-only bounds for schemes containing weighted text.
+    /// Other schemes borrow their catalog bounds unchanged.
+    pub fn partition_comparison_bounds<'a>(&self, parts: &'a [PartitionMeta]) -> Result<std::borrow::Cow<'a, [PartitionMeta]>, DbError> {
+        let Some(PartitionSpec::Fixed { key, .. }) = &self.partition else { return Ok(parts.into()); };
+        if !key.iter().any(|part| matches!(self.columns[part.column_idx].data_type, DataType::Collated { collation, .. } if !collation.key_is_text())) {
+            return Ok(parts.into());
+        }
+        let mut normalized = parts.to_vec();
+        for partition in &mut normalized {
+            match &mut partition.bounds {
+                trixdb_core::PartitionBounds::RangeUpper(bounds) => {
+                    for (bound, component) in bounds.iter_mut().zip(key) {
+                        if let trixdb_core::PartitionBoundValue::Value(value) = bound {
+                            *value = self.partition_key_value(component.column_idx, value)?;
+                        }
+                    }
+                }
+                trixdb_core::PartitionBounds::List { values, .. } => {
+                    for tuple in values {
+                        for (value, component) in tuple.iter_mut().zip(key) {
+                            *value = self.partition_key_value(component.column_idx, value)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(normalized.into())
+    }
+
+    pub fn partition_comparison_row<'a>(&self, row: &'a [trixdb_core::Value]) -> Result<std::borrow::Cow<'a, [trixdb_core::Value]>, DbError> {
+        let mut row = std::borrow::Cow::Borrowed(row);
+        if let Some(PartitionSpec::Fixed { key, .. }) = &self.partition {
+            for component in key {
+                if component.function == trixdb_core::PartitionKeyFunction::None
+                    && matches!(self.columns[component.column_idx].data_type, DataType::Collated { collation, .. } if !collation.key_is_text())
+                {
+                    let value = &mut row.to_mut()[component.column_idx];
+                    *value = self.partition_key_value(component.column_idx, value)?;
+                }
+            }
+        }
+        Ok(row)
+    }
     pub fn qualified_name(&self) -> String {
         format!("{}.{}", self.schema, self.name)
     }

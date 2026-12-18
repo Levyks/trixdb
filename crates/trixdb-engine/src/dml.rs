@@ -2201,9 +2201,11 @@ fn existing_row_partition(
                 })
                 .map(|part| part.id))
         }
-        trixdb_core::PartitionSpec::Fixed { .. } => Ok(spec
-            .route_fixed_partition(row, &parts)?
-            .map(|partition| partition.id)),
+        trixdb_core::PartitionSpec::Fixed { .. } => {
+            let parts = table.partition_comparison_bounds(&parts)?;
+            let row = table.partition_comparison_row(row)?;
+            Ok(spec.route_fixed_partition(&row, &parts)?.map(|partition| partition.id))
+        }
     }
 }
 

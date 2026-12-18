@@ -60,7 +60,9 @@ pub fn partitions_for_scan(
             prune_partitions(&parts, &bounds_from_comparisons(&comparisons))
         }
         trixdb_core::PartitionSpec::Fixed { .. } => {
-            prune_fixed_partitions(spec, &parts, bounds)?
+            let comparison_parts = table.partition_comparison_bounds(&parts)?;
+            let selected = prune_fixed_partitions(spec, &comparison_parts, bounds)?;
+            parts.iter().filter(|part| selected.iter().any(|selected| selected.id == part.id)).cloned().collect()
         }
     };
     if let Some(instr) = instr {
