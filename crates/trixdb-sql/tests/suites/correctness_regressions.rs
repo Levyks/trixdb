@@ -195,7 +195,7 @@ fn concurrent_independent_ddl_and_partition_allocation_do_not_conflict() {
     setup
         .execute(
             "CREATE TABLE concurrent_part_t (id INTEGER, ts TIMESTAMP NOT NULL) \
-             PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
+             PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) ENABLE ROW MOVEMENT",
             &[],
         )
         .unwrap();

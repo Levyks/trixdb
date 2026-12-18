@@ -1213,10 +1213,13 @@ impl TableExtras {
     /// Oracle tables disallow cross-partition updates unless explicitly enabled.
     /// Other creation dialects retain unrestricted row movement.
     pub fn allows_row_movement(&self, dialect: trixdb_core::Dialect) -> bool {
+        if dialect != trixdb_core::Dialect::Oracle {
+            return true;
+        }
         match self.options.get("ROW_MOVEMENT").map(String::as_str) {
             Some("ENABLED") => true,
             Some("DISABLED") => false,
-            _ => dialect != trixdb_core::Dialect::Oracle,
+            _ => false,
         }
     }
 

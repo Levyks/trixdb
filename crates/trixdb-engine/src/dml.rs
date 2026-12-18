@@ -304,8 +304,13 @@ fn update_row_effects(
     validate_not_null(table, new_values)?;
     // Resolve movement before deleting or deferring the old image. The table's
     // creation dialect controls this policy even through another listener.
+    let legacy_interval = matches!(table.partition, Some(trixdb_core::PartitionSpec::Interval { .. }))
+        && env.catalog.table_extras(table.id).is_none_or(|extras| {
+            !extras.options.contains_key("ROW_MOVEMENT")
+        });
     if !in_place
         && table.partition.is_some()
+        && !legacy_interval
         && !env.catalog.table_extras(table.id).map_or(
             table.creation.dialect != trixdb_core::Dialect::Oracle,
             |extras| extras.allows_row_movement(table.creation.dialect),

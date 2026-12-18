@@ -148,6 +148,7 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::DeadlockDetected => "deadlock_detected",
         DbError::LockWaitTimeout => "lock_wait_timeout",
         DbError::Partition(_) => "partition",
+        DbError::PartitionMoveDisabled => "partition_move_disabled",
         DbError::Storage(_) => "storage",
         DbError::AuthenticationFailed => "authentication_failed",
         DbError::CreateSessionDenied(_) => "create_session_denied",

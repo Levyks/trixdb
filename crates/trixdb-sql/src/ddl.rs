@@ -116,7 +116,9 @@ pub(crate) fn lower(
                 parsed.partition_clause.as_ref(),
                 &parsed.create_hints,
             )?;
-            if parsed.partition_clause.is_some() {
+            if parsed.partition_clause.is_some()
+                && input.config.dialect() == trixdb_core::Dialect::Oracle
+            {
                 let movement = if parsed.create_hints.row_movement == Some(true) {
                     "ENABLED"
                 } else {
