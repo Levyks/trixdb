@@ -121,6 +121,16 @@ impl RelationHost for Host<'_, '_> {
             },
             instead_of: header.timing == trixdb_compiler_port::TriggerTiming::InsteadOf,
             for_each_row: header.for_each_row,
+            compound: header.compound.is_some(),
+            before_statement: header
+                .compound
+                .is_some_and(|sections| sections.before_statement),
+            before_row: header.compound.is_some_and(|sections| sections.before_each_row),
+            after_row: header.compound.is_some_and(|sections| sections.after_each_row),
+            after_statement: header
+                .compound
+                .is_some_and(|sections| sections.after_statement),
+            fire_once: true,
             events: header
                 .events
                 .iter()

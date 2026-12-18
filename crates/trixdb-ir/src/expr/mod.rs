@@ -18,7 +18,7 @@ pub use coerce::*;
 pub use eval::*;
 pub use fold::{fold_constants, normalize_literal, typed_bind};
 pub use functions::scalar_data_type;
-pub use json::JsonFunc;
+pub use json::{CONSTRUCTOR_MARK, JsonFunc};
 pub use nullability::{NullabilityInput, NullabilityRule, Produces};
 pub use oracle::{
     IntervalField, Language, MathFunc, OracleFunc, Territory, check_datetime_model,

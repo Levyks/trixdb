@@ -79,7 +79,8 @@ fn classify(error: &DbError) -> (u32, String) {
             ObjectKind::Procedure
             | ObjectKind::Function
             | ObjectKind::Package
-            | ObjectKind::PackageBody => 4043,
+            | ObjectKind::PackageBody
+            | ObjectKind::Type => 4043,
         }),
         DbError::ReferencedKeyInUse { target, .. } => plain(match target {
             ReferencedTarget::Table => 2449,
@@ -209,6 +210,7 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::AggregateInOrderBy(_) => 934,
             Rule::RenameTargetExists(_) => 955,
             Rule::ViewNotInsertable(_) | Rule::ViewNotUpdatable { .. } => 1732,
+            Rule::ConstraintNotDeferrable => 2447,
         }),
         DbError::SavepointMissing(_) => plain(1086),
         DbError::SessionPoisoned => plain(600),
@@ -451,6 +453,7 @@ fn function_code(fault: &FunctionFault) -> u32 {
         FunctionFault::JsonNonScalar(_) => 40456,
         FunctionFault::JsonMultipleValues(_) => 40470,
         FunctionFault::JsonWrapperRequired => 40480,
+        FunctionFault::JsonDefaultNotConstant => 40455,
     }
 }
 

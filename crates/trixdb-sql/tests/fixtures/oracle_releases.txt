@@ -227,3 +227,4 @@ select listagg(id) from r_t ==> 02000 | ok
 select listagg(id,',') over () from r_t ==> 02000 | ok
 select concat('a') from dual ==> 00909 | 00909
 select ceil(1.5,1) from dual ==> 00909 | 00909
+select json_value('{}', '$.a' default (1 + 2) on empty) from dual ==> 00907 | 40455

@@ -219,7 +219,19 @@ pub fn parse_oracle_ddl_statement(sql: &str) -> Result<Option<OracleDdlCommand>,
             let name = parser
                 .parse_object_name(false)
                 .map_err(|e| DbError::Syntax(e.to_string()))?;
-            ensure_eof(&mut parser)?;
+            if kind == trixdb_catalog::catalog::ProgramUnitKind::Type {
+                let next = parser.next_token();
+                if tok_is_word(Some(&next), "FORCE") {
+                    ensure_eof(&mut parser)?;
+                } else if !matches!(next.token, Token::EOF | Token::SemiColon) {
+                    return Err(DbError::Syntax(format!(
+                        "unexpected token `{}`",
+                        next.token
+                    )));
+                }
+            } else {
+                ensure_eof(&mut parser)?;
+            }
             return Ok(Some(OracleDdlCommand::DropProgramUnit { kind, name }));
         }
         return Ok(None);
@@ -310,8 +322,155 @@ fn program_unit_kind(
         Some((Kind::PackageBody, idx + 2))
     } else if word(idx, "PACKAGE") {
         Some((Kind::PackageSpec, idx + 1))
+    } else if word(idx, "TYPE") && !word(idx + 1, "BODY") {
+        Some((Kind::Type, idx + 1))
     } else {
         None
+    }
+}
+
+/// What a `CREATE TYPE` declaration defines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OracleTypeKind {
+    Object,
+    Collection,
+}
+
+/// The catalog-visible shape of a user-defined type declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OracleTypeHeader {
+    pub kind: OracleTypeKind,
+    /// Declaring attributes (members that are not method specifications).
+    pub attributes: usize,
+}
+
+/// Read the kind of user-defined type in a stored `CREATE TYPE` statement.
+/// Only the basic object type and collection forms are implemented.
+pub fn parse_oracle_type_header(sql: &str) -> Result<OracleTypeHeader, DbError> {
+    let tokens = tokenize_non_ws(sql)?;
+    let bad = || DbError::Syntax("expected CREATE [OR REPLACE] TYPE name AS ...".into());
+    let mut idx = 0usize;
+    if !tok_is_word(tokens.get(idx), "CREATE") {
+        return Err(bad());
+    }
+    idx += 1;
+    if tok_is_word(tokens.get(idx), "OR") && tok_is_word(tokens.get(idx + 1), "REPLACE") {
+        idx += 2;
+    }
+    if tok_is_word(tokens.get(idx), "EDITIONABLE")
+        || tok_is_word(tokens.get(idx), "NONEDITIONABLE")
+    {
+        idx += 1;
+    }
+    if !tok_is_word(tokens.get(idx), "TYPE") {
+        return Err(bad());
+    }
+    idx += 1;
+    if !matches!(tokens.get(idx).map(|t| &t.token), Some(Token::Word(_))) {
+        return Err(bad());
+    }
+    idx += 1;
+    while matches!(
+        tokens.get(idx).map(|t| &t.token),
+        Some(Token::Period)
+    ) {
+        idx += 1;
+        if !matches!(tokens.get(idx).map(|t| &t.token), Some(Token::Word(_))) {
+            return Err(bad());
+        }
+        idx += 1;
+    }
+    while idx < tokens.len() {
+        if tok_is_word(tokens.get(idx), "AS") || tok_is_word(tokens.get(idx), "IS") {
+            idx += 1;
+            break;
+        }
+        idx += 1;
+    }
+    let word_at = |at: usize| {
+        match tokens.get(at).map(|t| &t.token) {
+            Some(Token::Word(w)) if w.quote_style.is_none() => {
+                Some(w.value.to_ascii_uppercase())
+            }
+            _ => None,
+        }
+    };
+    let form = word_at(idx).ok_or_else(bad)?;
+    match form.as_str() {
+        "OBJECT" => {
+            idx += 1;
+            let mut attributes = 0usize;
+            if matches!(
+                tokens.get(idx).map(|t| &t.token),
+                Some(Token::LParen)
+            ) {
+                let mut depth = 0usize;
+                let mut at_item_start = true;
+                let mut method_item = false;
+                let mut item_word: Option<String> = None;
+                for token in &tokens[idx..] {
+                    match &token.token {
+                        Token::LParen => {
+                            depth += 1;
+                            if depth == 1 {
+                                at_item_start = true;
+                                method_item = false;
+                                item_word = None;
+                            }
+                        }
+                        Token::RParen => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                            if depth == 0 {
+                                if !at_item_start && !method_item {
+                                    attributes += 1;
+                                }
+                                break;
+                            }
+                        }
+                        Token::Comma if depth == 1 => {
+                            if !at_item_start && !method_item {
+                                attributes += 1;
+                            }
+                            at_item_start = true;
+                            method_item = false;
+                            item_word = None;
+                        }
+                        Token::Word(word) if depth == 1 && at_item_start => {
+                            let upper = word.value.to_ascii_uppercase();
+                            if matches!(
+                                upper.as_str(),
+                                "MEMBER" | "STATIC" | "CONSTRUCTOR" | "ORDER" | "MAP"
+                            ) {
+                                method_item = true;
+                            }
+                            item_word = Some(upper);
+                            at_item_start = false;
+                        }
+                        Token::Whitespace(_) => {}
+                        _ if depth == 1 && at_item_start => {
+                            at_item_start = false;
+                        }
+                        _ => {
+                            let _ = &item_word;
+                        }
+                    }
+                }
+            }
+            Ok(OracleTypeHeader {
+                kind: OracleTypeKind::Object,
+                attributes,
+            })
+        }
+        "TABLE" | "VARRAY" | "VARYING" => Ok(OracleTypeHeader {
+            kind: OracleTypeKind::Collection,
+            attributes: 0,
+        }),
+        other => Err(DbError::Unsupported(format!(
+            "CREATE TYPE AS {other} is not supported"
+        ))),
     }
 }
 
@@ -1141,6 +1300,8 @@ fn collect_constraint_state_hints(
         default_enabled: bool,
         enabled: Option<bool>,
         validated: Option<bool>,
+        deferrable: Option<bool>,
+        deferred: bool,
         saw_state: bool,
     }
 
@@ -1219,6 +1380,8 @@ fn collect_constraint_state_hints(
                         default_enabled,
                         enabled: None,
                         validated: None,
+                        deferrable: None,
+                        deferred: false,
                         saw_state: false,
                     });
                 }
@@ -1259,6 +1422,40 @@ fn collect_constraint_state_hints(
                         i += 1;
                         continue;
                     }
+                    "DEFERRABLE" => {
+                        if let Some(anchor) = anchors.last_mut() {
+                            anchor.deferrable = Some(true);
+                            anchor.saw_state = true;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    "NOT"
+                        if next.is_some_and(|n| !n.quoted && n.upper == "DEFERRABLE") =>
+                    {
+                        if let Some(anchor) = anchors.last_mut() {
+                            anchor.deferrable = Some(false);
+                            anchor.saw_state = true;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    "INITIALLY" if next.is_some_and(|n| !n.quoted && n.upper == "DEFERRED") => {
+                        if let Some(anchor) = anchors.last_mut() {
+                            anchor.deferred = true;
+                            anchor.saw_state = true;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    "INITIALLY" if next.is_some_and(|n| !n.quoted && n.upper == "IMMEDIATE") => {
+                        if let Some(anchor) = anchors.last_mut() {
+                            anchor.deferred = false;
+                            anchor.saw_state = true;
+                        }
+                        i += 2;
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -1276,6 +1473,16 @@ fn collect_constraint_state_hints(
                 }
                 continue;
             }
+            if anchor.deferrable == Some(false) && anchor.deferred {
+                return Err(DbError::Rule(
+                    trixdb_core::Rule::ConstraintNotDeferrable,
+                ));
+            }
+            if anchor.deferred {
+                return Err(DbError::Unsupported(
+                    "INITIALLY DEFERRED constraints are not supported".into(),
+                ));
+            }
             let enabled = anchor.enabled.unwrap_or(anchor.default_enabled);
             let validated = if !enabled {
                 false
@@ -1289,7 +1496,7 @@ fn collect_constraint_state_hints(
                 state: ConstraintState {
                     enabled,
                     validated,
-                    deferrable: false,
+                    deferrable: anchor.deferrable.unwrap_or(false),
                     deferred: false,
                     rely: false,
                 },
@@ -1377,6 +1584,33 @@ pub fn preprocess_oracle_ddl(sql: &str) -> Result<Option<PreprocessedOracleDdl>,
                 current_col = None;
             } else {
                 current_col = Some(w.upper.clone());
+            }
+        }
+        if depth == 1 && !w.quoted {
+            let blank = |bytes: &mut [u8], start: usize, end: usize| {
+                for byte in bytes.iter_mut().take(end).skip(start) {
+                    *byte = b' ';
+                }
+            };
+            if w.upper == "DEFERRABLE" {
+                blank(&mut bytes, w.start, w.end);
+                changed = true;
+                i += 1;
+                continue;
+            }
+            if w.upper == "NOT" && kw(i + 1, "DEFERRABLE") {
+                blank(&mut bytes, w.start, words[i + 1].end);
+                changed = true;
+                i += 2;
+                continue;
+            }
+            if w.upper == "INITIALLY"
+                && (kw(i + 1, "DEFERRED") || kw(i + 1, "IMMEDIATE"))
+            {
+                blank(&mut bytes, w.start, words[i + 1].end);
+                changed = true;
+                i += 2;
+                continue;
             }
         }
         if depth == 1 && !w.quoted && w.upper == "DEFAULT" && kw(i + 1, "ON") && kw(i + 2, "NULL") {
