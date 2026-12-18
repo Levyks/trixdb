@@ -41,6 +41,10 @@ impl DdlRules for Rules<'_> {
         self.hints
             .is_some_and(|h| h.identity_on_null_columns.iter().any(|c| c == column))
     }
+
+    fn supports_deferrable(&self) -> bool {
+        true
+    }
 }
 
 pub fn column(

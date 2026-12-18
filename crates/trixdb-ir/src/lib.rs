@@ -16,6 +16,7 @@ pub mod mysql;
 pub mod scope;
 pub mod spec;
 pub mod spill;
+pub mod table_function;
 pub mod value;
 pub mod zone;
 pub use scope::{FulltextIndexScope, Scope, ScopeColumn};

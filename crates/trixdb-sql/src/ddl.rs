@@ -1515,6 +1515,10 @@ impl Lowering<'_> {
             ProgramUnitKind::Event => Err(DbError::Unsupported(
                 "scheduled events are defined in the MySQL dialect".into(),
             )),
+            ProgramUnitKind::Type => {
+                trixdb_dialect_oracle::ddl::parse_oracle_type_header(source)?;
+                Ok((RightsPolicy::Definer, false))
+            }
             ProgramUnitKind::Trigger => {
                 let header = plsql::parse_trigger(source)?;
                 let (schema, table) = header
