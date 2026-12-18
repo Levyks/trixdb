@@ -13,13 +13,14 @@ use trixdb_catalog::{
 };
 use trixdb_compiler_port::dml::{DmlSourceQuery, SourceQuery};
 use trixdb_compiler_port::schema::{
-    CreateTable, IdentityColumn, IndexKey, NewIndex, ObjectTarget, Partitioning, TableColumn,
-    TableConstraint, TableSource,
+    CreateTable, FixedPartitionDefinitions, IdentityColumn, IndexKey, NewIndex, ObjectTarget,
+    PartitionKeyInput, PartitionRangeBound, Partitioning, TableColumn, TableConstraint, TableSource,
 };
 use trixdb_compiler_port::{DefinitionExpr, DefinitionRole};
 use trixdb_core::{
-    ColumnMeta, ConstraintState, DataType, DbError, Dialect, PartitionMeta, PartitionSpec, Row,
-    Rule, UniqueNulls, Value,
+    ColumnMeta, ConstraintState, DataType, DbError, Dialect, PartitionBoundValue, PartitionBounds,
+    PartitionKeyComponent, PartitionKeyFunction, PartitionMeta, PartitionMethod, PartitionNullOrder,
+    PartitionSpec, Row, Rule, TextKind, UniqueNulls, Value,
 };
 use trixdb_executor::publish_visible_row;
 use trixdb_ir::expr::{BoundExpr, collect_expr_columns};
@@ -492,11 +493,25 @@ fn define_table(
             "partitioned temporary tables are not supported".into(),
         ));
     }
-    let partition = create
+    let declared_primary_key = primary.as_ref().map(|(_, key, _)| key.clone());
+    let mysql = env.mysql();
+    let partition_plan = create
         .partitioning
         .as_ref()
-        .map(|clause| partition_spec(&mut columns, clause))
+        .map(|clause| {
+            plan_partitions(
+                &mut columns,
+                clause,
+                declared_primary_key.as_deref(),
+                creation.dialect,
+                mysql.as_deref(),
+            )
+        })
         .transpose()?;
+    let (partition, partition_plans) = match partition_plan {
+        Some((spec, plans)) => (Some(spec), Some(plans)),
+        None => (None, None),
+    };
 
     let table_id = allocate_table_id(env.storage)?;
     for (slot, column) in declared.iter().enumerate() {
@@ -543,6 +558,7 @@ fn define_table(
         definition_version: 0,
         dependencies: Vec::new(),
     };
+    validate_mysql_partition_key_coverage(&table)?;
     for sql in declared
         .iter()
         .filter_map(|column| column.generated.as_ref())
@@ -589,8 +605,8 @@ fn define_table(
             persist_column_comment(txn, &table.schema, &table.name, column, comment)?;
         }
     }
-    let partitions = match &create.partitioning {
-        Some(clause) => create_partitions(txn, env.storage, table_id, clause)?,
+    let partitions = match partition_plans {
+        Some(plans) => create_partitions(txn, env.storage, table_id, plans, creation.dialect)?,
         None => Vec::new(),
     };
     Ok((table, extras, partitions))
@@ -780,77 +796,684 @@ pub(super) fn validate_spatial_index(
     Ok(())
 }
 
-fn partition_spec(
-    columns: &mut [ColumnDef],
-    clause: &Partitioning,
-) -> Result<PartitionSpec, DbError> {
-    let slot = columns
-        .iter()
-        .position(|column| column.name == clause.column)
-        .ok_or_else(|| DbError::ColumnNotFound(format!("partition column {}", clause.column)))?;
-    let column = &mut columns[slot];
-    if !column.data_type.is_temporal() || matches!(column.data_type, DataType::TimestampTz { .. }) {
-        return Err(DbError::TypeMismatch(
-            "partition column must have TIMESTAMP/DATE type".into(),
-        ));
-    }
-    column.nullable = false;
-    Ok(PartitionSpec::Interval {
-        column_idx: slot,
-        interval_unit: clause.interval_unit,
-        interval_count: clause.interval_count,
-        retention: clause.retention,
-        transition_bound: clause.initial.last().map(|partition| partition.high_bound),
-    })
+#[derive(Debug, Clone)]
+struct PartitionPlan {
+    /// `None` is filled from the allocated id/ordinal by the creation dialect.
+    name: Option<String>,
+    ordinal: u32,
+    bounds: PartitionBounds,
 }
 
-/// Register the explicit range partitions below the interval transition point.
-/// Their physical files become part of the table in the same catalog commit:
-/// the storage transaction adopts them only when the whole statement commits.
+struct ResolvedPartitionKeyPart {
+    component: PartitionKeyComponent,
+    column: ColumnDef,
+}
+
+/// Types with a deterministic stored comparison/equality representation that
+/// the fixed router can evaluate honestly. Large/loosely typed payloads and
+/// vendor types whose values do not compare in SQL remain unsupported rather
+/// than being routed by accidental representation order.
+fn partition_column_supported(column: &ColumnDef, interval: bool) -> bool {
+    if interval {
+        // Preserve the existing Oracle interval input contract exactly:
+        // zone-less DATE/TIMESTAMP columns are accepted, TIMESTAMP WITH TIME
+        // ZONE is not. WITH LOCAL TIME ZONE follows the legacy behavior here.
+        return column.data_type.is_temporal()
+            && !matches!(column.data_type, DataType::TimestampTz { .. });
+    }
+    match &column.data_type {
+        DataType::Decimal { .. }
+        | DataType::Int64
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::BinaryDecimal { .. }
+        | DataType::Date
+        | DataType::DateOnly
+        | DataType::Timestamp { .. } => true,
+        DataType::Varchar { max_len } => {
+            matches!(max_len, Some(len) if *len != DataType::CLOB_LENGTH)
+        }
+        DataType::Collated { max_len, collation } => {
+            // Weighted collations do not compare like the bare stored text
+            // values available to the partition router.
+            matches!(max_len, Some(len) if *len != DataType::CLOB_LENGTH)
+                && collation.key_is_text()
+        }
+        DataType::Bool | DataType::Unsigned { .. } | DataType::Year => true,
+        DataType::Text(text) => {
+            matches!(
+                text.kind,
+                TextKind::Varchar2 | TextKind::Char | TextKind::Nvarchar2 | TextKind::Nchar
+            ) && matches!(text.max_len, Some(len) if len != DataType::CLOB_LENGTH)
+        }
+        _ => false,
+    }
+}
+
+/// Resolve key column names to slots and validate the shape the method can
+/// evaluate. An empty KEY() list is special: it means the declared primary key
+/// in the lowering input, never the hidden rowid fallback the engine adds for
+/// tables without one.
+fn resolve_partition_key(
+    columns: &[ColumnDef],
+    method: PartitionMethod,
+    key: &[PartitionKeyInput],
+    primary_key: Option<&[usize]>,
+) -> Result<Vec<ResolvedPartitionKeyPart>, DbError> {
+    let mut primary_inputs = Vec::new();
+    if key.is_empty() {
+        if !method.is_key() {
+            return Err(DbError::Syntax(format!(
+                "{} partitioning requires at least one key column",
+                method.name()
+            )));
+        }
+        let Some(primary) = primary_key.filter(|primary| !primary.is_empty()) else {
+            return Err(DbError::Unsupported(
+                "KEY partitioning without columns requires a declared primary key".into(),
+            ));
+        };
+        primary_inputs = primary
+            .iter()
+            .map(|slot| {
+                columns
+                    .get(*slot)
+                    .filter(|column| !column.hidden)
+                    .map(|column| PartitionKeyInput {
+                        column: column.name.clone(),
+                        function: None,
+                    })
+                    .ok_or_else(|| {
+                        DbError::Internal(
+                            "declared primary key column is outside the table columns".into(),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+    }
+    let key = if key.is_empty() { &primary_inputs } else { key };
+
+    let expression_method = !method.is_columns() && !method.is_key();
+    if expression_method && key.len() != 1 {
+        return Err(DbError::Partition(format!(
+            "{} partitioning supports exactly one key expression",
+            method.name()
+        )));
+    }
+    if !expression_method && key.is_empty() {
+        return Err(DbError::Partition(format!(
+            "{} partitioning requires at least one key column",
+            method.name()
+        )));
+    }
+
+    let mut seen = HashSet::new();
+    let mut resolved = Vec::with_capacity(key.len());
+    for input in key {
+        let slot = columns
+            .iter()
+            .position(|column| !column.hidden && column.name == input.column)
+            .ok_or_else(|| {
+                DbError::ColumnNotFound(format!("partition column {}", input.column))
+            })?;
+        if !seen.insert(slot) {
+            return Err(DbError::Partition(format!(
+                "duplicate partitioning column {}",
+                input.column
+            )));
+        }
+        let column = &columns[slot];
+        let function = input.function.unwrap_or(PartitionKeyFunction::None);
+        if function.is_temporal() {
+            if !expression_method {
+                return Err(DbError::Unsupported(format!(
+                    "partition key functions are not supported for {}",
+                    method.name()
+                )));
+            }
+            if !column.data_type.is_temporal() {
+                return Err(DbError::TypeMismatch(format!(
+                    "partition function on column {} requires a DATE/TIMESTAMP column",
+                    column.name
+                )));
+            }
+        }
+        if !partition_column_supported(column, false) {
+            return Err(DbError::TypeMismatch(format!(
+                "column {} cannot be a partitioning key",
+                column.name
+            )));
+        }
+        resolved.push(ResolvedPartitionKeyPart {
+            component: PartitionKeyComponent {
+                column_idx: slot,
+                function,
+            },
+            column: column.clone(),
+        });
+    }
+    Ok(resolved)
+}
+
+/// The type a partition literal is coerced to. Direct columns use their own
+/// assignment domain; temporal extraction functions produce integers, so
+/// their bounds do as well.
+fn partition_literal_column(part: &ResolvedPartitionKeyPart) -> Result<ColumnDef, DbError> {
+    if part.component.function.is_temporal() {
+        ColumnDef::visible("partition key function", DataType::Int64, true)
+    } else {
+        Ok(part.column.clone())
+    }
+}
+
+fn coerce_partition_literal(
+    value: Value,
+    part: &ResolvedPartitionKeyPart,
+    mysql: Option<&trixdb_ir::mysql::Env>,
+) -> Result<Value, DbError> {
+    let target = partition_literal_column(part)?;
+    coerce_column(value, &target, mysql)
+}
+
+fn compare_range_bound_tuples(
+    left: &[PartitionBoundValue],
+    right: &[PartitionBoundValue],
+) -> Result<std::cmp::Ordering, DbError> {
+    for (left, right) in left.iter().zip(right) {
+        let ordering = match (left, right) {
+            (PartitionBoundValue::MaxValue, PartitionBoundValue::MaxValue) => {
+                std::cmp::Ordering::Equal
+            }
+            (PartitionBoundValue::MaxValue, PartitionBoundValue::Value(_)) => {
+                std::cmp::Ordering::Greater
+            }
+            (PartitionBoundValue::Value(_), PartitionBoundValue::MaxValue) => {
+                std::cmp::Ordering::Less
+            }
+            (PartitionBoundValue::Value(left), PartitionBoundValue::Value(right)) => {
+                left.cmp_sql(right).ok_or_else(|| {
+                    DbError::TypeMismatch("partition bounds are not comparable".into())
+                })?
+            }
+        };
+        if ordering != std::cmp::Ordering::Equal {
+            return Ok(ordering);
+        }
+    }
+    Ok(std::cmp::Ordering::Equal)
+}
+
+fn plan_range_partitions(
+    partitions: &[trixdb_compiler_port::schema::RangePartition],
+    key: &[ResolvedPartitionKeyPart],
+    mysql: Option<&trixdb_ir::mysql::Env>,
+) -> Result<Vec<PartitionPlan>, DbError> {
+    if partitions.is_empty() {
+        return Err(DbError::Syntax("partition list cannot be empty".into()));
+    }
+    let mut names = HashSet::new();
+    let mut plans = Vec::with_capacity(partitions.len());
+    let mut previous: Option<Vec<PartitionBoundValue>> = None;
+    for (ordinal, partition) in partitions.iter().enumerate() {
+        if !names.insert(partition.name.as_str()) {
+            return Err(DbError::Partition(format!(
+                "duplicate partition name {}",
+                partition.name
+            )));
+        }
+        if partition.upper.len() != key.len() {
+            return Err(DbError::Partition(format!(
+                "range partition {} has {} bound values for {} key columns",
+                partition.name,
+                partition.upper.len(),
+                key.len()
+            )));
+        }
+        if ordinal + 1 != partitions.len()
+            && partition
+                .upper
+                .iter()
+                .any(|bound| matches!(bound, PartitionRangeBound::MaxValue))
+        {
+            return Err(DbError::Partition(
+                "MAXVALUE is allowed only in the final range partition".into(),
+            ));
+        }
+        let mut upper = Vec::with_capacity(partition.upper.len());
+        for (bound, part) in partition.upper.iter().zip(key) {
+            let bound = match bound {
+                PartitionRangeBound::MaxValue => PartitionBoundValue::MaxValue,
+                PartitionRangeBound::Value(value) => {
+                    if value.is_null() {
+                        return Err(DbError::Partition(
+                            "partition bound cannot be NULL".into(),
+                        ));
+                    }
+                    let value = coerce_partition_literal(value.clone(), part, mysql)?;
+                    if value.is_null() {
+                        return Err(DbError::Partition(
+                            "partition bound cannot be NULL".into(),
+                        ));
+                    }
+                    PartitionBoundValue::Value(value)
+                }
+            };
+            upper.push(bound);
+        }
+        if let Some(previous) = &previous
+            && compare_range_bound_tuples(&upper, previous)? != std::cmp::Ordering::Greater
+        {
+            return Err(DbError::Partition(
+                "partition bound must be higher than that of the last partition".into(),
+            ));
+        }
+        previous = Some(upper.clone());
+        plans.push(PartitionPlan {
+            name: Some(partition.name.clone()),
+            ordinal: u32::try_from(ordinal)
+                .map_err(|_| DbError::Internal("partition ordinal overflow".into()))?,
+            bounds: PartitionBounds::RangeUpper(upper),
+        });
+    }
+    Ok(plans)
+}
+
+/// SQL equality for one list tuple. NULL equals NULL for partition membership;
+/// numeric representations that compare equal are duplicates even when their
+/// stored `Value` variants differ.
+fn partition_tuple_equal(left: &[Value], right: &[Value]) -> Result<bool, DbError> {
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+    for (left, right) in left.iter().zip(right) {
+        if left.is_null() || right.is_null() {
+            if left.is_null() != right.is_null() {
+                return Ok(false);
+            }
+            continue;
+        }
+        match left.cmp_sql(right) {
+            Some(std::cmp::Ordering::Equal) => {}
+            Some(_) => return Ok(false),
+            None => {
+                return Err(DbError::TypeMismatch(
+                    "list partition values are not comparable".into(),
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn plan_list_partitions(
+    partitions: &[trixdb_compiler_port::schema::ListPartition],
+    key: &[ResolvedPartitionKeyPart],
+    mysql: Option<&trixdb_ir::mysql::Env>,
+) -> Result<Vec<PartitionPlan>, DbError> {
+    if partitions.is_empty() {
+        return Err(DbError::Syntax("partition list cannot be empty".into()));
+    }
+    if partitions.iter().filter(|partition| partition.default).count() > 1 {
+        return Err(DbError::Partition(
+            "only one DEFAULT partition can be specified".into(),
+        ));
+    }
+    let mut names = HashSet::new();
+    let mut all_values: Vec<Vec<Value>> = Vec::new();
+    let mut plans = Vec::with_capacity(partitions.len());
+    let mut saw_default = false;
+    for (ordinal, partition) in partitions.iter().enumerate() {
+        if !names.insert(partition.name.as_str()) {
+            return Err(DbError::Partition(format!(
+                "duplicate partition name {}",
+                partition.name
+            )));
+        }
+        if saw_default || (partition.default && ordinal + 1 != partitions.len()) {
+            return Err(DbError::Partition(
+                "DEFAULT partition must be last partition specified".into(),
+            ));
+        }
+        if partition.default && !partition.values.is_empty() {
+            return Err(DbError::Partition(
+                "DEFAULT partition cannot list explicit values".into(),
+            ));
+        }
+        if !partition.default && partition.values.is_empty() {
+            return Err(DbError::Syntax(
+                "partition list values cannot be empty".into(),
+            ));
+        }
+        let mut values = Vec::with_capacity(partition.values.len());
+        for tuple in &partition.values {
+            if tuple.len() != key.len() {
+                return Err(DbError::Partition(format!(
+                    "list partition {} has a tuple of {} values for {} key columns",
+                    partition.name,
+                    tuple.len(),
+                    key.len()
+                )));
+            }
+            let tuple = tuple
+                .iter()
+                .zip(key)
+                .map(|(value, part)| coerce_partition_literal(value.clone(), part, mysql))
+                .collect::<Result<Vec<_>, DbError>>()?;
+            for known in values.iter().chain(all_values.iter()) {
+                if partition_tuple_equal(&tuple, known)? {
+                    return Err(DbError::Partition(format!(
+                        "list value {} specified twice in partition {}",
+                        display_partition_value(&tuple[0]),
+                        partition.name
+                    )));
+                }
+            }
+            values.push(tuple);
+        }
+        all_values.extend(values.iter().cloned());
+        if partition.default {
+            saw_default = true;
+        }
+        plans.push(PartitionPlan {
+            name: Some(partition.name.clone()),
+            ordinal: u32::try_from(ordinal)
+                .map_err(|_| DbError::Internal("partition ordinal overflow".into()))?,
+            bounds: PartitionBounds::List {
+                values,
+                default: partition.default,
+            },
+        });
+    }
+    Ok(plans)
+}
+
+fn display_partition_value(value: &Value) -> String {
+    match value {
+        Value::Varchar(text) => format!("'{text}'"),
+        Value::Int64(v) => v.to_string(),
+        Value::Decimal(v) => v.normalize().to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn plan_hash_partitions(
+    hash: &trixdb_compiler_port::schema::HashPartitioning,
+) -> Result<(u32, Vec<PartitionPlan>), DbError> {
+    let invalid_count = || {
+        DbError::Partition(
+            "invalid number of partitions specified in PARTITIONS clause".into(),
+        )
+    };
+    let named_count = hash
+        .partition_names
+        .as_ref()
+        .map(|names| u32::try_from(names.len()).map_err(|_| invalid_count()))
+        .transpose()?;
+    let count = match (hash.partition_count, named_count) {
+        (Some(count), Some(named)) if count != named => {
+            return Err(DbError::Partition(
+                "PARTITIONS count does not match the number of partition definitions".into(),
+            ));
+        }
+        (Some(count), _) => count,
+        (None, Some(named)) => named,
+        (None, None) => {
+            return Err(DbError::Syntax(
+                "hash partitioning requires a partition count or partition names".into(),
+            ));
+        }
+    };
+    if count == 0 {
+        return Err(invalid_count());
+    }
+    if let Some(names) = &hash.partition_names {
+        let mut seen = HashSet::new();
+        for name in names {
+            if !seen.insert(name.as_str()) {
+                return Err(DbError::Partition(format!(
+                    "duplicate partition name {name}"
+                )));
+            }
+        }
+    }
+    let plans = (0..count)
+        .map(|index| PartitionPlan {
+            name: hash
+                .partition_names
+                .as_ref()
+                .map(|names| names[index as usize].clone()),
+            ordinal: index,
+            bounds: PartitionBounds::Hash { index },
+        })
+        .collect();
+    Ok((count, plans))
+}
+
+fn plan_fixed_definitions(
+    method: PartitionMethod,
+    key: &[ResolvedPartitionKeyPart],
+    partitions: &FixedPartitionDefinitions,
+    mysql: Option<&trixdb_ir::mysql::Env>,
+) -> Result<(u32, Vec<PartitionPlan>), DbError> {
+    match (method, partitions) {
+        (
+            PartitionMethod::Range | PartitionMethod::RangeColumns,
+            FixedPartitionDefinitions::Range(partitions),
+        ) => Ok((0, plan_range_partitions(partitions, key, mysql)?)),
+        (
+            PartitionMethod::List | PartitionMethod::ListColumns,
+            FixedPartitionDefinitions::List(partitions),
+        ) => Ok((0, plan_list_partitions(partitions, key, mysql)?)),
+        (
+            PartitionMethod::Hash
+            | PartitionMethod::LinearHash
+            | PartitionMethod::Key
+            | PartitionMethod::LinearKey,
+            FixedPartitionDefinitions::Hash(hash),
+        ) => plan_hash_partitions(hash),
+        _ => Err(DbError::Partition(
+            "partition definitions do not match the partitioning method".into(),
+        )),
+    }
+}
+
+/// Resolve and validate a compile-time partitioning clause, returning the
+/// persisted scheme and the physical partitions to allocate. No partition id
+/// is allocated here: storage creation stays in the table's catalog commit.
+fn plan_partitions(
+    columns: &mut [ColumnDef],
+    clause: &Partitioning,
+    primary_key: Option<&[usize]>,
+    dialect: Dialect,
+    mysql: Option<&trixdb_ir::mysql::Env>,
+) -> Result<(PartitionSpec, Vec<PartitionPlan>), DbError> {
+    match clause {
+        Partitioning::Interval {
+            column,
+            interval_unit,
+            interval_count,
+            retention,
+            initial,
+        } => {
+            if *interval_count == 0 {
+                return Err(DbError::Partition(
+                    "interval count must be greater than zero".into(),
+                ));
+            }
+            let slot = columns
+                .iter()
+                .position(|known| known.name == *column)
+                .ok_or_else(|| DbError::ColumnNotFound(format!("partition column {column}")))?;
+            if !partition_column_supported(&columns[slot], true) {
+                return Err(DbError::TypeMismatch(
+                    "partition column must have TIMESTAMP/DATE type".into(),
+                ));
+            }
+            columns[slot].nullable = false;
+
+            let mut names = HashSet::new();
+            let mut plans = Vec::with_capacity(initial.len());
+            let mut previous = i64::MIN;
+            let mut low_bound = i64::MIN;
+            for initial_partition in initial {
+                if !names.insert(initial_partition.name.as_str()) {
+                    return Err(DbError::Partition(format!(
+                        "duplicate partition name {}",
+                        initial_partition.name
+                    )));
+                }
+                if initial_partition.high_bound <= previous {
+                    return Err(DbError::Partition(
+                        "initial partition bounds must be strictly increasing".into(),
+                    ));
+                }
+                plans.push(PartitionPlan {
+                    name: Some(initial_partition.name.clone()),
+                    // Timestamp partitions order by their bounds, not a fixed
+                    // declaration ordinal; zero is also the legacy catalog form.
+                    ordinal: 0,
+                    bounds: PartitionBounds::Timestamp {
+                        low_bound,
+                        high_bound: initial_partition.high_bound,
+                    },
+                });
+                low_bound = initial_partition.high_bound;
+                previous = initial_partition.high_bound;
+            }
+            if previous == i64::MAX {
+                return Err(DbError::Partition(
+                    "interval transition bound cannot be MAXVALUE".into(),
+                ));
+            }
+            Ok((
+                PartitionSpec::Interval {
+                    column_idx: slot,
+                    interval_unit: *interval_unit,
+                    interval_count: *interval_count,
+                    retention: *retention,
+                    transition_bound: initial.last().map(|partition| partition.high_bound),
+                },
+                plans,
+            ))
+        }
+        Partitioning::Fixed {
+            method,
+            key,
+            partitions,
+        } => {
+            let key_parts = resolve_partition_key(columns, *method, key, primary_key)?;
+            let (partition_count, plans) =
+                plan_fixed_definitions(*method, &key_parts, partitions, mysql)?;
+            Ok((
+                PartitionSpec::Fixed {
+                    method: *method,
+                    key: key_parts
+                        .into_iter()
+                        .map(|part| part.component)
+                        .collect(),
+                    partition_count,
+                    null_order: match dialect {
+                        Dialect::Oracle => PartitionNullOrder::High,
+                        Dialect::MySql => PartitionNullOrder::Low,
+                    },
+                },
+                plans,
+            ))
+        }
+    }
+}
+
+/// MySQL's partitioning unique-key rule belongs to tables created by MySQL.
+/// It is deliberately not applied to Oracle-created tables shared in the same
+/// database, whose unique keys may be narrower than the partitioning key.
+pub(super) fn validate_mysql_partition_key_columns(
+    table: &TableDef,
+    slots: &[usize],
+    label: &str,
+) -> Result<(), DbError> {
+    if table.creation.dialect != Dialect::MySql {
+        return Ok(());
+    }
+    let Some(spec) = &table.partition else {
+        return Ok(());
+    };
+    if !matches!(spec, PartitionSpec::Fixed { .. }) {
+        return Ok(());
+    }
+    let required = spec.key_columns();
+    let present: HashSet<usize> = slots.iter().copied().collect();
+    if let Some(missing) = required.iter().find(|slot| !present.contains(*slot)) {
+        return Err(DbError::Partition(format!(
+            "unique key {label} does not include partitioning column {}",
+            table.columns[*missing].name
+        )));
+    }
+    Ok(())
+}
+
+fn validate_mysql_partition_key_coverage(table: &TableDef) -> Result<(), DbError> {
+    // `primary_key` may denote the hidden-rowid fallback rather than a user
+    // unique key. Validate only visible user-declared slots; the fallback is
+    // not a constraint users can shape to satisfy MySQL's rule.
+    let declared_primary: Vec<usize> = table
+        .primary_key
+        .iter()
+        .copied()
+        .filter(|slot| !table.columns[*slot].hidden)
+        .collect();
+    if !declared_primary.is_empty() {
+        validate_mysql_partition_key_columns(table, &declared_primary, "primary key")?;
+    }
+    for index in table.indexes.iter().filter(|index| index.unique) {
+        let slots: Vec<usize> = index
+            .columns
+            .iter()
+            .map(|column| column.column_idx)
+            .collect();
+        validate_mysql_partition_key_columns(table, &slots, &index.name)?;
+    }
+    Ok(())
+}
+
+/// Allocate physical partitions and persist their catalog rows in the table's
+/// own transaction, exactly as explicit interval anchors already did. A named
+/// fixed partition keeps its declared name; absent hash names are generated
+/// only after the id exists so Oracle's `SYS_P<id>` spelling is stable.
 fn create_partitions(
     txn: &mut Transaction,
     storage: &Storage,
     table: u32,
-    clause: &Partitioning,
+    plans: Vec<PartitionPlan>,
+    dialect: Dialect,
 ) -> Result<Vec<PartitionMeta>, DbError> {
-    let mut names = HashSet::new();
-    let mut previous = i64::MIN;
-    for initial in &clause.initial {
-        if !names.insert(&initial.name) {
-            return Err(DbError::Partition(format!(
-                "duplicate partition name {}",
-                initial.name
-            )));
-        }
-        if initial.high_bound <= previous {
-            return Err(DbError::Partition(
-                "initial partition bounds must be strictly increasing".into(),
-            ));
-        }
-        previous = initial.high_bound;
-    }
-    if previous == i64::MAX {
-        return Err(DbError::Partition(
-            "interval transition bound cannot be MAXVALUE".into(),
-        ));
-    }
-    let mut low_bound = i64::MIN;
-    clause
-        .initial
-        .iter()
-        .map(|initial| {
-            let partition = new_partition(
-                txn,
-                storage,
-                table,
-                initial.name.clone(),
-                low_bound,
-                initial.high_bound,
-            )?;
-            low_bound = initial.high_bound;
-            Ok(partition)
-        })
+    plans
+        .into_iter()
+        .map(|plan| create_partition(txn, storage, table, plan, dialect))
         .collect()
+}
+
+fn create_partition(
+    txn: &mut Transaction,
+    storage: &Storage,
+    table: u32,
+    plan: PartitionPlan,
+    dialect: Dialect,
+) -> Result<PartitionMeta, DbError> {
+    let id = allocate_counter_range(storage, "PARTITION_ID", 1, 1)?;
+    storage.ensure_partition(id)?;
+    let name = plan.name.unwrap_or_else(|| match dialect {
+        Dialect::Oracle => format!("SYS_P{id}"),
+        Dialect::MySql => format!("p{}", plan.ordinal),
+    });
+    let partition = PartitionMeta {
+        id,
+        name,
+        ordinal: plan.ordinal,
+        bounds: plan.bounds,
+    };
+    persist_partition(txn, table, &partition)?;
+    write_partition_bucket_guard(txn, table, &partition);
+    Ok(partition)
 }
 
 fn new_partition(
@@ -861,12 +1484,22 @@ fn new_partition(
     low_bound: i64,
     high_bound: i64,
 ) -> Result<PartitionMeta, DbError> {
-    let id = allocate_counter_range(storage, "PARTITION_ID", 1, 1)?;
-    storage.ensure_partition(id)?;
-    let partition = PartitionMeta::timestamp(id, name, 0, low_bound, high_bound);
-    persist_partition(txn, table, &partition)?;
-    write_partition_bucket_guard(txn, table, &partition);
-    Ok(partition)
+    create_partition(
+        txn,
+        storage,
+        table,
+        PartitionPlan {
+            name: Some(name),
+            ordinal: 0,
+            bounds: PartitionBounds::Timestamp {
+                low_bound,
+                high_bound,
+            },
+        },
+        // The name is always explicit here; the dialect is only consulted for
+        // generated hash names.
+        Dialect::Oracle,
+    )
 }
 
 /// Store the rows a `CREATE TABLE ... AS` query returned.
@@ -1353,4 +1986,774 @@ pub(super) fn define_foreign_key(
         on_update: *on_update,
         state: *state,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trixdb_compiler_port::schema::{
+        HashPartitioning, InitialPartition, ListPartition, RangePartition,
+    };
+    use trixdb_core::IntervalUnit;
+
+    fn column(name: &str, data_type: DataType) -> ColumnDef {
+        ColumnDef::visible(name, data_type, true).unwrap()
+    }
+
+    fn key(column: &str) -> PartitionKeyInput {
+        PartitionKeyInput {
+            column: column.into(),
+            function: None,
+        }
+    }
+
+    fn hash_definitions(count: u32) -> FixedPartitionDefinitions {
+        FixedPartitionDefinitions::Hash(HashPartitioning {
+            partition_names: None,
+            partition_count: Some(count),
+        })
+    }
+
+    fn plan(
+        columns: &mut [ColumnDef],
+        clause: &Partitioning,
+        primary_key: Option<&[usize]>,
+        dialect: Dialect,
+    ) -> Result<(PartitionSpec, Vec<PartitionPlan>), DbError> {
+        plan_partitions(columns, clause, primary_key, dialect, None)
+    }
+
+    fn assert_plan_error_contains(
+        result: Result<(PartitionSpec, Vec<PartitionPlan>), DbError>,
+        expected: &str,
+    ) {
+        let error = result.expect_err("partition planning should fail");
+        assert!(
+            error.to_string().contains(expected),
+            "expected `{expected}` in `{error}`"
+        );
+    }
+
+    fn persist_roundtrip(
+        table: u32,
+        plans: Vec<PartitionPlan>,
+        dialect: Dialect,
+    ) -> Vec<PartitionMeta> {
+        let storage = Storage::in_memory().unwrap();
+        let mut txn = storage.begin().unwrap();
+        let created = create_partitions(&mut txn, &storage, table, plans, dialect).unwrap();
+        txn.commit().unwrap();
+        let txn = storage.begin().unwrap();
+        let stored = trixdb_catalog::scan_partitions(&txn, table).unwrap();
+        assert_eq!(stored, created);
+        created
+    }
+
+    #[test]
+    fn fixed_range_planning_coerces_bounds_and_persists_metadata() {
+        let mut columns = vec![column(
+            "N",
+            DataType::Decimal {
+                precision: Some(10),
+                scale: Some(0),
+            },
+        )];
+        let clause = Partitioning::Fixed {
+            method: PartitionMethod::Range,
+            key: vec![key("N")],
+            partitions: FixedPartitionDefinitions::Range(vec![
+                RangePartition {
+                    name: "P10".into(),
+                    upper: vec![PartitionRangeBound::Value(Value::Decimal(
+                        trixdb_core::Number::new(96, 1),
+                    ))],
+                },
+                RangePartition {
+                    name: "PMAX".into(),
+                    upper: vec![PartitionRangeBound::MaxValue],
+                },
+            ]),
+        };
+        let (spec, plans) = plan(&mut columns, &clause, None, Dialect::Oracle).unwrap();
+        let PartitionSpec::Fixed {
+            method,
+            key,
+            partition_count,
+            null_order,
+        } = spec
+        else {
+            panic!("expected fixed partitioning")
+        };
+        assert_eq!(method, PartitionMethod::Range);
+        assert_eq!(key.len(), 1);
+        assert_eq!(key[0].column_idx, 0);
+        assert_eq!(partition_count, 0);
+        assert_eq!(null_order, PartitionNullOrder::High);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].ordinal, 0);
+        assert_eq!(plans[1].ordinal, 1);
+        let PartitionBounds::RangeUpper(first) = &plans[0].bounds else {
+            panic!("expected a range upper bound")
+        };
+        assert!(
+            matches!(&first[0], PartitionBoundValue::Value(Value::Int64(10))),
+            "range literal did not use the decimal column rounding/coercion path: {first:?}"
+        );
+
+        let stored = persist_roundtrip(71, plans, Dialect::Oracle);
+        assert_eq!(stored[0].name, "P10");
+        assert_eq!(stored[1].name, "PMAX");
+        assert!(matches!(
+            stored[1].bounds,
+            PartitionBounds::RangeUpper(ref bounds)
+                if matches!(bounds[0], PartitionBoundValue::MaxValue)
+        ));
+    }
+
+    #[test]
+    fn fixed_list_columns_planning_preserves_tuples_nulls_and_default() {
+        let mut columns = vec![
+            column("A", DataType::Int64),
+            column(
+                "B",
+                DataType::Varchar {
+                    max_len: Some(20),
+                },
+            ),
+        ];
+        let clause = Partitioning::Fixed {
+            method: PartitionMethod::ListColumns,
+            key: vec![key("A"), key("B")],
+            partitions: FixedPartitionDefinitions::List(vec![
+                ListPartition {
+                    name: "P1".into(),
+                    values: vec![
+                        vec![Value::Int64(1), Value::Varchar("x".into())],
+                        vec![Value::Int64(2), Value::Null],
+                    ],
+                    default: false,
+                },
+                ListPartition {
+                    name: "PD".into(),
+                    values: Vec::new(),
+                    default: true,
+                },
+            ]),
+        };
+        let (spec, plans) = plan(&mut columns, &clause, None, Dialect::MySql).unwrap();
+        let PartitionSpec::Fixed {
+            method,
+            key,
+            null_order,
+            ..
+        } = spec
+        else {
+            panic!("expected fixed partitioning")
+        };
+        assert_eq!(method, PartitionMethod::ListColumns);
+        assert_eq!(
+            key.iter().map(|part| part.column_idx).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(null_order, PartitionNullOrder::Low);
+        let PartitionBounds::List { values, default } = &plans[0].bounds else {
+            panic!("expected list bounds")
+        };
+        assert!(!default);
+        assert_eq!(values[0][1], Value::Varchar("x".into()));
+        assert_eq!(values[1][1], Value::Null);
+        let PartitionBounds::List { values, default } = &plans[1].bounds else {
+            panic!("expected default list bounds")
+        };
+        assert!(default);
+        assert!(values.is_empty());
+
+        let stored = persist_roundtrip(72, plans, Dialect::MySql);
+        assert_eq!(stored[0].ordinal, 0);
+        assert_eq!(stored[1].ordinal, 1);
+    }
+
+    #[test]
+    fn hash_partition_creation_generates_names_by_creation_dialect() {
+        for (dialect, oracle_generated) in [(Dialect::Oracle, true), (Dialect::MySql, false)] {
+            let mut columns = vec![column("ID", DataType::Int64)];
+            let clause = Partitioning::Fixed {
+                method: PartitionMethod::Hash,
+                key: vec![key("ID")],
+                partitions: hash_definitions(3),
+            };
+            let (spec, plans) = plan(&mut columns, &clause, None, dialect).unwrap();
+            let PartitionSpec::Fixed {
+                partition_count, ..
+            } = spec
+            else {
+                panic!("expected fixed partitioning")
+            };
+            assert_eq!(partition_count, 3);
+            let stored = persist_roundtrip(
+                if oracle_generated { 73 } else { 74 },
+                plans,
+                dialect,
+            );
+            assert_eq!(stored.len(), 3);
+            for (ordinal, partition) in stored.iter().enumerate() {
+                assert_eq!(partition.ordinal, ordinal as u32);
+                assert_eq!(partition.hash_index(), Some(ordinal as u32));
+                if oracle_generated {
+                    assert_eq!(partition.name, format!("SYS_P{}", partition.id));
+                } else {
+                    assert_eq!(partition.name, format!("p{ordinal}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_without_columns_resolves_declared_primary_key_or_fails_explicitly() {
+        let clause = Partitioning::Fixed {
+            method: PartitionMethod::Key,
+            key: Vec::new(),
+            partitions: hash_definitions(2),
+        };
+        let mut columns = vec![column("ID", DataType::Int64), column("TENANT", DataType::Int64)];
+        let (spec, _) = plan(&mut columns, &clause, Some(&[1, 0]), Dialect::MySql).unwrap();
+        let PartitionSpec::Fixed { key, .. } = spec else {
+            panic!("expected fixed partitioning")
+        };
+        assert_eq!(
+            key.iter().map(|part| part.column_idx).collect::<Vec<_>>(),
+            [1, 0]
+        );
+
+        let mut columns = vec![column("ID", DataType::Int64)];
+        assert_plan_error_contains(
+            plan(&mut columns, &clause, None, Dialect::MySql),
+            "requires a declared primary key",
+        );
+    }
+
+    #[test]
+    fn temporal_key_function_bounds_coerce_to_integer() {
+        let mut columns = vec![column("TS", DataType::Timestamp { precision: 6 })];
+        let clause = Partitioning::Fixed {
+            method: PartitionMethod::Range,
+            key: vec![PartitionKeyInput {
+                column: "TS".into(),
+                function: Some(PartitionKeyFunction::Year),
+            }],
+            partitions: FixedPartitionDefinitions::Range(vec![RangePartition {
+                name: "P2024".into(),
+                upper: vec![PartitionRangeBound::Value(Value::Decimal(
+                    trixdb_core::Number::from(2024),
+                ))],
+            }]),
+        };
+        let (spec, plans) = plan(&mut columns, &clause, None, Dialect::MySql).unwrap();
+        let PartitionSpec::Fixed { key, .. } = spec else {
+            panic!("expected fixed partitioning")
+        };
+        assert_eq!(key[0].function, PartitionKeyFunction::Year);
+        let PartitionBounds::RangeUpper(bound) = &plans[0].bounds else {
+            panic!("expected range bounds")
+        };
+        assert_eq!(
+            bound[0],
+            PartitionBoundValue::Value(Value::Int64(2024)),
+            "temporal key-function bounds must be integers"
+        );
+    }
+
+    #[test]
+    fn fixed_partition_key_validation_is_explicit() {
+        let valid_hash = || Partitioning::Fixed {
+            method: PartitionMethod::Hash,
+            key: vec![key("ID")],
+            partitions: hash_definitions(1),
+        };
+
+        let mut columns = vec![column("ID", DataType::Int64)];
+        let mut unknown = valid_hash();
+        let Partitioning::Fixed { key: inputs, .. } = &mut unknown else {
+            unreachable!()
+        };
+        inputs[0].column = "MISSING".into();
+        assert!(matches!(
+            plan(&mut columns, &unknown, None, Dialect::MySql),
+            Err(DbError::ColumnNotFound(_))
+        ));
+
+        let duplicate_columns = Partitioning::Fixed {
+            method: PartitionMethod::Key,
+            key: vec![key("ID"), key("ID")],
+            partitions: hash_definitions(1),
+        };
+        assert_plan_error_contains(
+            plan(&mut columns, &duplicate_columns, None, Dialect::MySql),
+            "duplicate partitioning column",
+        );
+
+        let wrong_function_column = Partitioning::Fixed {
+            method: PartitionMethod::Range,
+            key: vec![PartitionKeyInput {
+                column: "ID".into(),
+                function: Some(PartitionKeyFunction::Year),
+            }],
+            partitions: FixedPartitionDefinitions::Range(vec![RangePartition {
+                name: "P".into(),
+                upper: vec![PartitionRangeBound::Value(Value::Int64(1))],
+            }]),
+        };
+        assert_plan_error_contains(
+            plan(&mut columns, &wrong_function_column, None, Dialect::MySql),
+            "requires a DATE/TIMESTAMP column",
+        );
+
+        for unsupported in [
+            DataType::Json,
+            DataType::Bytes,
+            DataType::Varchar { max_len: None },
+            DataType::Collated {
+                max_len: None,
+                collation: trixdb_core::CollationId::UTF8MB4_0900_BIN,
+            },
+            DataType::Collated {
+                max_len: Some(10),
+                collation: trixdb_core::CollationId::UTF8MB4_0900_AI_CI,
+            },
+            DataType::Text(trixdb_core::TextType::new(
+                TextKind::Varchar2,
+                None,
+                false,
+            )),
+        ] {
+            let mut unsupported_columns = vec![column("DOC", unsupported)];
+            let unsupported_key = Partitioning::Fixed {
+                method: PartitionMethod::Hash,
+                key: vec![key("DOC")],
+                partitions: hash_definitions(1),
+            };
+            assert_plan_error_contains(
+                plan(&mut unsupported_columns, &unsupported_key, None, Dialect::MySql),
+                "cannot be a partitioning key",
+            );
+        }
+
+        let mut binary_text_columns = vec![column(
+            "DOC",
+            DataType::Collated {
+                max_len: Some(10),
+                collation: trixdb_core::CollationId::UTF8MB4_0900_BIN,
+            },
+        )];
+        let binary_text_key = Partitioning::Fixed {
+            method: PartitionMethod::Hash,
+            key: vec![key("DOC")],
+            partitions: hash_definitions(1),
+        };
+        assert!(
+            plan(&mut binary_text_columns, &binary_text_key, None, Dialect::MySql).is_ok(),
+            "binary-collated bounded text has the same ordering as its stored value"
+        );
+
+        let mismatched_definitions = Partitioning::Fixed {
+            method: PartitionMethod::Range,
+            key: vec![key("ID")],
+            partitions: hash_definitions(1),
+        };
+        assert_plan_error_contains(
+            plan(&mut columns, &mismatched_definitions, None, Dialect::MySql),
+            "do not match the partitioning method",
+        );
+    }
+
+    #[test]
+    fn range_partition_validation_rejects_malformed_bounds() {
+        let clause_with = |partitions: Vec<RangePartition>| Partitioning::Fixed {
+            method: PartitionMethod::Range,
+            key: vec![key("ID")],
+            partitions: FixedPartitionDefinitions::Range(partitions),
+        };
+        let mut columns = vec![column("ID", DataType::Int64)];
+
+        assert_plan_error_contains(
+            plan(
+                &mut columns,
+                &clause_with(vec![RangePartition {
+                    name: "P".into(),
+                    upper: vec![PartitionRangeBound::Value(Value::Null)],
+                }]),
+                None,
+                Dialect::Oracle,
+            ),
+            "cannot be NULL",
+        );
+        assert_plan_error_contains(
+            plan(
+                &mut columns,
+                &clause_with(vec![
+                    RangePartition {
+                        name: "P1".into(),
+                        upper: vec![PartitionRangeBound::Value(Value::Int64(10))],
+                    },
+                    RangePartition {
+                        name: "P2".into(),
+                        upper: vec![PartitionRangeBound::Value(Value::Int64(10))],
+                    },
+                ]),
+                None,
+                Dialect::Oracle,
+            ),
+            "must be higher",
+        );
+        assert_plan_error_contains(
+            plan(
+                &mut columns,
+                &clause_with(vec![
+                    RangePartition {
+                        name: "P1".into(),
+                        upper: vec![PartitionRangeBound::MaxValue],
+                    },
+                    RangePartition {
+                        name: "P2".into(),
+                        upper: vec![PartitionRangeBound::Value(Value::Int64(10))],
+                    },
+                ]),
+                None,
+                Dialect::Oracle,
+            ),
+            "MAXVALUE",
+        );
+        assert_plan_error_contains(
+            plan(
+                &mut columns,
+                &clause_with(vec![RangePartition {
+                    name: "P".into(),
+                    upper: vec![
+                        PartitionRangeBound::Value(Value::Int64(1)),
+                        PartitionRangeBound::Value(Value::Int64(2)),
+                    ],
+                }]),
+                None,
+                Dialect::Oracle,
+            ),
+            "bound values",
+        );
+    }
+
+    #[test]
+    fn list_and_hash_validation_reject_duplicate_and_malformed_definitions() {
+        let mut columns = vec![column("ID", DataType::Int64)];
+        let list_clause = |partitions: Vec<ListPartition>| Partitioning::Fixed {
+            method: PartitionMethod::List,
+            key: vec![key("ID")],
+            partitions: FixedPartitionDefinitions::List(partitions),
+        };
+        assert_plan_error_contains(
+            plan(
+                &mut columns,
+                &list_clause(vec![
+                    ListPartition {
+                        name: "P1".into(),
+                        values: vec![vec![Value::Int64(1)]],
+                        default: false,
+                    },
+                    ListPartition {
+                        name: "P2".into(),
+                        values: vec![vec![Value::Int64(1)]],
+                        default: false,
+                    },
+                ]),
+                None,
+                Dialect::Oracle,
+            ),
+            "specified twice",
+        );
+        assert_plan_error_contains(
+            plan(
+                &mut columns,
+                &list_clause(vec![ListPartition {
+                    name: "P".into(),
+                    values: Vec::new(),
+                    default: false,
+                }]),
+                None,
+                Dialect::Oracle,
+            ),
+            "cannot be empty",
+        );
+        assert_plan_error_contains(
+            plan(
+                &mut columns,
+                &list_clause(vec![
+                    ListPartition {
+                        name: "P".into(),
+                        values: vec![vec![Value::Int64(1)]],
+                        default: false,
+                    },
+                    ListPartition {
+                        name: "P".into(),
+                        values: vec![vec![Value::Int64(2)]],
+                        default: false,
+                    },
+                ]),
+                None,
+                Dialect::Oracle,
+            ),
+            "duplicate partition name",
+        );
+        assert_plan_error_contains(
+            plan(
+                &mut columns,
+                &list_clause(vec![
+                    ListPartition {
+                        name: "PD".into(),
+                        values: Vec::new(),
+                        default: true,
+                    },
+                    ListPartition {
+                        name: "P1".into(),
+                        values: vec![vec![Value::Int64(1)]],
+                        default: false,
+                    },
+                ]),
+                None,
+                Dialect::Oracle,
+            ),
+            "must be last",
+        );
+        assert_plan_error_contains(
+            plan(
+                &mut columns,
+                &list_clause(vec![
+                    ListPartition {
+                        name: "PD1".into(),
+                        values: Vec::new(),
+                        default: true,
+                    },
+                    ListPartition {
+                        name: "PD2".into(),
+                        values: Vec::new(),
+                        default: true,
+                    },
+                ]),
+                None,
+                Dialect::Oracle,
+            ),
+            "only one DEFAULT",
+        );
+        assert_plan_error_contains(
+            plan(
+                &mut columns,
+                &list_clause(vec![ListPartition {
+                    name: "P".into(),
+                    values: vec![vec![Value::Int64(1), Value::Int64(2)]],
+                    default: false,
+                }]),
+                None,
+                Dialect::Oracle,
+            ),
+            "tuple of 2 values",
+        );
+
+        let duplicate_hash_names = Partitioning::Fixed {
+            method: PartitionMethod::Hash,
+            key: vec![key("ID")],
+            partitions: FixedPartitionDefinitions::Hash(HashPartitioning {
+                partition_names: Some(vec!["P".into(), "P".into()]),
+                partition_count: None,
+            }),
+        };
+        assert_plan_error_contains(
+            plan(&mut columns, &duplicate_hash_names, None, Dialect::MySql),
+            "duplicate partition name",
+        );
+        let mismatched_hash_count = Partitioning::Fixed {
+            method: PartitionMethod::Hash,
+            key: vec![key("ID")],
+            partitions: FixedPartitionDefinitions::Hash(HashPartitioning {
+                partition_names: Some(vec!["P0".into(), "P1".into()]),
+                partition_count: Some(3),
+            }),
+        };
+        assert_plan_error_contains(
+            plan(&mut columns, &mismatched_hash_count, None, Dialect::MySql),
+            "does not match",
+        );
+    }
+
+    #[test]
+    fn interval_planning_preserves_timestamp_anchors_and_transition_bound() {
+        let mut columns = vec![column("TS", DataType::Timestamp { precision: 6 })];
+        let clause = Partitioning::Interval {
+            column: "TS".into(),
+            interval_unit: IntervalUnit::Month,
+            interval_count: 1,
+            retention: Some((IntervalUnit::Month, 6)),
+            initial: vec![
+                InitialPartition {
+                    name: "P0".into(),
+                    high_bound: 1_000,
+                },
+                InitialPartition {
+                    name: "P1".into(),
+                    high_bound: 2_000,
+                },
+            ],
+        };
+        let (spec, plans) = plan(&mut columns, &clause, None, Dialect::Oracle).unwrap();
+        assert!(!columns[0].nullable);
+        let PartitionSpec::Interval {
+            column_idx,
+            interval_unit,
+            interval_count,
+            retention,
+            transition_bound,
+        } = spec
+        else {
+            panic!("expected interval partitioning")
+        };
+        assert_eq!(column_idx, 0);
+        assert_eq!(interval_unit, IntervalUnit::Month);
+        assert_eq!(interval_count, 1);
+        assert_eq!(retention, Some((IntervalUnit::Month, 6)));
+        assert_eq!(transition_bound, Some(2_000));
+        assert_eq!(
+            plans[0].bounds,
+            PartitionBounds::Timestamp {
+                low_bound: i64::MIN,
+                high_bound: 1_000,
+            }
+        );
+        assert_eq!(
+            plans[1].bounds,
+            PartitionBounds::Timestamp {
+                low_bound: 1_000,
+                high_bound: 2_000,
+            }
+        );
+        assert_eq!(plans[0].ordinal, 0);
+    }
+
+    #[test]
+    fn ctas_partition_lookup_uses_fixed_runtime_routing() {
+        let spec = PartitionSpec::Fixed {
+            method: PartitionMethod::Range,
+            key: vec![PartitionKeyComponent {
+                column_idx: 0,
+                function: PartitionKeyFunction::None,
+            }],
+            partition_count: 0,
+            null_order: PartitionNullOrder::Low,
+        };
+        let mut partitions = vec![
+            PartitionMeta {
+                id: 11,
+                name: "P10".into(),
+                ordinal: 0,
+                bounds: PartitionBounds::RangeUpper(vec![PartitionBoundValue::Value(
+                    Value::Int64(10),
+                )]),
+            },
+            PartitionMeta {
+                id: 12,
+                name: "PMAX".into(),
+                ordinal: 1,
+                bounds: PartitionBounds::RangeUpper(vec![PartitionBoundValue::MaxValue]),
+            },
+        ];
+        let storage = Storage::in_memory().unwrap();
+        let mut txn = storage.begin().unwrap();
+        assert_eq!(
+            partition_of(&mut txn, &storage, 99, &spec, &mut partitions, &[Value::Int64(9)])
+                .unwrap(),
+            11
+        );
+        assert_eq!(
+            partition_of(&mut txn, &storage, 99, &spec, &mut partitions, &[Value::Int64(10)])
+                .unwrap(),
+            12
+        );
+        assert_eq!(
+            partition_of(&mut txn, &storage, 99, &spec, &mut partitions, &[Value::Null]).unwrap(),
+            11
+        );
+
+        let mut bounded_only = vec![partitions[0].clone()];
+        let error = partition_of(
+            &mut txn,
+            &storage,
+            99,
+            &spec,
+            &mut bounded_only,
+            &[Value::Int64(10)],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Table has no partition for value"));
+    }
+
+    fn unique_key_table(dialect: Dialect, unique_columns: Vec<usize>) -> TableDef {
+        let columns = vec![column("ID", DataType::Int64), column("EMAIL", DataType::Int64)];
+        TableDef {
+            id: 1,
+            schema: "S".into(),
+            spelling: "T".into(),
+            name: "T".into(),
+            primary_key: vec![0],
+            indexes: vec![IndexDef {
+                id: 1,
+                name: "UQ".into(),
+                columns: unique_columns
+                    .into_iter()
+                    .map(|column_idx| IndexColumnDef {
+                        column_idx,
+                        desc: false,
+                        prefix: None,
+                    })
+                    .collect(),
+                unique: true,
+                kind: IndexKind::Secondary,
+                nulls: UniqueNulls::ExemptAnyNull,
+                spelling: String::new(),
+                constraint: Some(ConstraintProvenance::Unique),
+                state: ConstraintState::ENABLED_VALIDATED,
+                attributes: Default::default(),
+                key_index: None,
+            }],
+            partition: Some(PartitionSpec::Fixed {
+                method: PartitionMethod::Hash,
+                key: vec![PartitionKeyComponent {
+                    column_idx: 0,
+                    function: PartitionKeyFunction::None,
+                }],
+                partition_count: 2,
+                null_order: PartitionNullOrder::Low,
+            }),
+            creation: CreationContext::new(dialect, "S", true),
+            columns,
+            checks: Vec::new(),
+            foreign_keys: Vec::new(),
+            definition_version: 0,
+            dependencies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mysql_unique_key_partition_coverage_is_dialect_scoped() {
+        let narrow = unique_key_table(Dialect::MySql, vec![1]);
+        let error = validate_mysql_partition_key_coverage(&narrow).unwrap_err();
+        assert!(error.to_string().contains("does not include partitioning column"));
+
+        let covering = unique_key_table(Dialect::MySql, vec![0, 1]);
+        validate_mysql_partition_key_coverage(&covering).unwrap();
+
+        let mut uncovered_primary = covering.clone();
+        uncovered_primary.primary_key = vec![1];
+        let error = validate_mysql_partition_key_coverage(&uncovered_primary).unwrap_err();
+        assert!(error.to_string().contains("primary key"));
+
+        // Oracle-created partitioned tables deliberately do not inherit
+        // MySQL's every-unique-key restriction.
+        let oracle_narrow = unique_key_table(Dialect::Oracle, vec![1]);
+        validate_mysql_partition_key_coverage(&oracle_narrow).unwrap();
+    }
 }

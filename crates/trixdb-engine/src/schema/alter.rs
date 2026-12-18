@@ -31,7 +31,7 @@ use super::table::{
     backing_foreign_key_index, column_def, constraint_name, create_identity, define_check,
     define_foreign_key, has_constraint,
     key_columns, reject_zoned_key, type_family, validate_fulltext_columns,
-    validate_spatial_index,
+    validate_mysql_partition_key_columns, validate_spatial_index,
 };
 use super::{RawRow, SchemaEnv, is_rowid, rowid_slot, stored_rows, visible_column};
 use crate::constraints::{referencing, validate_foreign_key_rows};
@@ -574,6 +574,7 @@ impl Alteration<'_> {
                 let key = self.key_slots(columns)?;
                 reject_zoned_key(&self.table.columns, key.iter().copied())?;
                 let name = self.key_name(name, |table| format!("SYS_C{}_PK", table.id))?;
+                validate_mysql_partition_key_columns(&self.table, &key, &name)?;
                 if !state.enabled {
                     let index = index(
                         &self.table,
@@ -619,6 +620,7 @@ impl Alteration<'_> {
                 let name = self.key_name(name, |table| {
                     format!("SYS_C{}_U{}", table.id, table.indexes.len())
                 })?;
+                validate_mysql_partition_key_columns(&self.table, &key, &name)?;
                 let index = index(
                     &self.table,
                     name,

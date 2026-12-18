@@ -584,6 +584,7 @@ impl Lowering<'_> {
             || create.snapshot
             || create.clone.is_some()
             || create.partition_of.is_some()
+            || create.partition_by.is_some()
             || (create.query.is_some() && create.like.is_some())
         {
             return Err(DbError::Unsupported("unsupported CREATE TABLE form".into()));
@@ -621,7 +622,7 @@ impl Lowering<'_> {
                 .into_iter()
                 .map(|spec| self.constraint(spec))
                 .collect::<Result<_, _>>()?,
-            partitioning: partitioning.map(|clause| Partitioning {
+            partitioning: partitioning.map(|clause| Partitioning::Interval {
                 column: clause.column.clone(),
                 interval_unit: clause.interval_unit,
                 interval_count: clause.interval_count,
