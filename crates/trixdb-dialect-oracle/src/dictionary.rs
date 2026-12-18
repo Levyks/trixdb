@@ -63,7 +63,9 @@ enum VirtualTable {
     UserTabCols,
     AllTabCols,
     DbaTabCols,
+    UserTypes,
     AllTypes,
+    DbaTypes,
     AllTriggerCols,
     UserTabPrivs,
     AllTabPrivs,
@@ -114,6 +116,7 @@ impl VirtualTable {
             | Self::UserConstraints
             | Self::UserConsColumns
             | Self::UserTabCols
+            | Self::UserTypes
             | Self::UserTabPrivs
             | Self::UserTabComments
             | Self::UserColComments
@@ -133,6 +136,7 @@ impl VirtualTable {
             | Self::DbaConstraints
             | Self::DbaConsColumns
             | Self::DbaTabCols
+            | Self::DbaTypes
             | Self::DbaTabPrivs
             | Self::DbaTabComments
             | Self::DbaColComments
@@ -191,7 +195,9 @@ fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "USER_TAB_COLS" => Some(VirtualTable::UserTabCols),
         "ALL_TAB_COLS" => Some(VirtualTable::AllTabCols),
         "DBA_TAB_COLS" => Some(VirtualTable::DbaTabCols),
+        "USER_TYPES" => Some(VirtualTable::UserTypes),
         "ALL_TYPES" => Some(VirtualTable::AllTypes),
+        "DBA_TYPES" => Some(VirtualTable::DbaTypes),
         "ALL_TRIGGER_COLS" => Some(VirtualTable::AllTriggerCols),
         "USER_TAB_PRIVS" => Some(VirtualTable::UserTabPrivs),
         "ALL_TAB_PRIVS" => Some(VirtualTable::AllTabPrivs),
@@ -457,7 +463,9 @@ fn oracle_view_name(table: VirtualTable) -> &'static str {
         VirtualTable::UserTabCols => "USER_TAB_COLS",
         VirtualTable::AllTabCols => "ALL_TAB_COLS",
         VirtualTable::DbaTabCols => "DBA_TAB_COLS",
+        VirtualTable::UserTypes => "USER_TYPES",
         VirtualTable::AllTypes => "ALL_TYPES",
+        VirtualTable::DbaTypes => "DBA_TYPES",
         VirtualTable::AllTriggerCols => "ALL_TRIGGER_COLS",
         VirtualTable::UserTabPrivs => "USER_TAB_PRIVS",
         VirtualTable::AllTabPrivs => "ALL_TAB_PRIVS",
@@ -526,7 +534,9 @@ fn reference_not_null(view: &str) -> &'static [&'static str] {
         "USER_TAB_COLS" => &["TABLE_NAME", "COLUMN_NAME", "DATA_LENGTH", "INTERNAL_COLUMN_ID"],
         "ALL_TAB_COLS" => &["OWNER", "TABLE_NAME", "COLUMN_NAME", "DATA_LENGTH", "INTERNAL_COLUMN_ID"],
         "DBA_TAB_COLS" => &["OWNER", "TABLE_NAME", "COLUMN_NAME", "DATA_LENGTH", "INTERNAL_COLUMN_ID"],
-        "ALL_TYPES" => &[],
+        "USER_TYPES" => &["TYPE_NAME", "TYPE_OID", "TYPEID"],
+        "ALL_TYPES" => &["OWNER", "TYPE_NAME", "TYPE_OID", "TYPEID"],
+        "DBA_TYPES" => &["OWNER", "TYPE_NAME", "TYPE_OID", "TYPEID"],
         "ALL_TRIGGER_COLS" => &[],
         "USER_TAB_PRIVS" => &[],
         "ALL_TAB_PRIVS" => &[],
@@ -765,15 +775,30 @@ fn virtual_schema_raw(table: VirtualTable) -> Vec<ColumnMeta> {
             ]);
             cols
         }
-        // ALL_TYPES: user-defined types do not exist in this engine, so the
-        // relation is honestly EMPTY — every row the driver might decode
-        // through it falls back to the generic jdbc type. Columns match the
-        // names the driver subquery reads.
-        VirtualTable::AllTypes => vec![
-            meta("OWNER", varchar()),
-            meta_nn("TYPE_NAME", varchar()),
-            meta("TYPECODE", varchar()),
-        ],
+        VirtualTable::UserTypes | VirtualTable::AllTypes | VirtualTable::DbaTypes => {
+            let mut cols = Vec::new();
+            if all {
+                cols.push(meta_nn("OWNER", varchar()));
+            }
+            cols.extend([
+                meta_nn("TYPE_NAME", varchar()),
+                meta_nn("TYPE_OID", DataType::Raw { max_len: 16 }),
+                meta("TYPECODE", varchar()),
+                meta("ATTRIBUTES", int()),
+                meta("METHODS", int()),
+                meta("PREDEFINED", varchar()),
+                meta("INCOMPLETE", varchar()),
+                meta("FINAL", varchar()),
+                meta("INSTANTIABLE", varchar()),
+                meta("PERSISTABLE", varchar()),
+                meta("SUPERTYPE_OWNER", varchar()),
+                meta("SUPERTYPE_NAME", varchar()),
+                meta("LOCAL_ATTRIBUTES", int()),
+                meta("LOCAL_METHODS", int()),
+                meta_nn("TYPEID", DataType::Raw { max_len: 16 }),
+            ]);
+            cols
+        }
         // ALL_TRIGGER_COLS: trigger infrastructure does not exist, so the
         // relation is honestly empty — but its reference column layout must
         // resolve because the driver's getVersionColumns join binds against
@@ -1638,7 +1663,47 @@ impl OracleCursor {
                     ]));
                 }
             }
-            VirtualTable::AllTypes | VirtualTable::AllTriggerCols | VirtualTable::AllArguments => {}
+            VirtualTable::AllTriggerCols | VirtualTable::AllArguments => {}
+            VirtualTable::UserTypes | VirtualTable::AllTypes | VirtualTable::DbaTypes => {
+                let all = table.includes_owner();
+                for unit in visible_program_units(catalog, scope, user)
+                    .iter()
+                    .filter(|unit| unit.kind == ProgramUnitKind::Type)
+                {
+                    let header = crate::ddl::parse_oracle_type_header(&unit.source)
+                        .ok();
+                    let (typecode, attributes) = match header {
+                        Some(crate::ddl::OracleTypeHeader {
+                            kind: crate::ddl::OracleTypeKind::Object,
+                            attributes,
+                        }) => ("OBJECT", attributes as i64),
+                        Some(_) => ("COLLECTION", 0),
+                        None => ("OBJECT", 0),
+                    };
+                    let mut values = Vec::new();
+                    if all {
+                        values.push(Value::Varchar(unit.schema.clone()));
+                    }
+                    values.extend([
+                        Value::Varchar(unit.name.clone()),
+                        Value::Null,
+                        Value::Varchar(typecode.into()),
+                        Value::Int64(attributes),
+                        Value::Int64(0),
+                        Value::Varchar("NO".into()),
+                        Value::Varchar("NO".into()),
+                        Value::Varchar("YES".into()),
+                        Value::Varchar("YES".into()),
+                        Value::Varchar("YES".into()),
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                    ]);
+                    static_rows.push(Row::new(values));
+                }
+            }
             VirtualTable::AllProcedures => {
                 for (index, unit) in visible_program_units(catalog, scope, user)
                     .iter()
@@ -1683,6 +1748,11 @@ impl OracleCursor {
                     } else {
                         " STATEMENT"
                     };
+                    let trigger_type = if header.compound {
+                        "COMPOUND".to_string()
+                    } else {
+                        format!("{timing}{level}")
+                    };
                     let events = header.events.join(" OR ");
                     let referencing = format!(
                         "REFERENCING NEW AS {} OLD AS {}",
@@ -1694,11 +1764,11 @@ impl OracleCursor {
                     }
                     values.extend([
                         Value::Varchar(unit.name.clone()),
-                        Value::Varchar(format!("{timing}{level}")),
+                        Value::Varchar(trigger_type),
                         Value::Varchar(events.clone()),
                         Value::Varchar(table_owner),
                         Value::Varchar(if on_view { "VIEW" } else { "TABLE" }.into()),
-                        Value::Varchar(table_name),
+                        Value::Varchar(table_name.clone()),
                         Value::Null,
                         Value::Varchar(referencing),
                         header.when.clone().map_or(Value::Null, Value::Varchar),
@@ -1707,18 +1777,20 @@ impl OracleCursor {
                         } else {
                             "ENABLED".into()
                         }),
-                        Value::Varchar(format!("{} {timing} {events}", unit.name)),
+                        Value::Varchar(if header.compound {
+                            format!("{} FOR {} ON {} ", unit.name, events, table_name)
+                        } else {
+                            format!("{} {timing} {events}", unit.name)
+                        }),
                         Value::Varchar("PL/SQL     ".into()),
                         Value::Varchar(header.body.clone()),
-                        // Oracle reports `NO` here and for every per-part
-                        // flag of a simple (non-compound) trigger.
                         Value::Varchar("NO".into()),
+                        Value::Varchar(if header.before_statement { "YES" } else { "NO" }.into()),
+                        Value::Varchar(if header.before_row { "YES" } else { "NO" }.into()),
+                        Value::Varchar(if header.after_row { "YES" } else { "NO" }.into()),
+                        Value::Varchar(if header.after_statement { "YES" } else { "NO" }.into()),
                         Value::Varchar("NO".into()),
-                        Value::Varchar("NO".into()),
-                        Value::Varchar("NO".into()),
-                        Value::Varchar("NO".into()),
-                        Value::Varchar("NO".into()),
-                        Value::Varchar("YES".into()),
+                        Value::Varchar(if header.fire_once { "YES" } else { "NO" }.into()),
                         Value::Varchar("NO".into()),
                     ]);
                     static_rows.push(Row::new(values));
@@ -2010,7 +2082,9 @@ impl OracleCursor {
             | VirtualTable::UserTabPrivs
             | VirtualTable::AllTabPrivs
             | VirtualTable::DbaTabPrivs
+            | VirtualTable::UserTypes
             | VirtualTable::AllTypes
+            | VirtualTable::DbaTypes
             | VirtualTable::AllTriggerCols
             | VirtualTable::AllProcedures
             | VirtualTable::AllArguments

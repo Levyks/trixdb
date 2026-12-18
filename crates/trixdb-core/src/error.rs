@@ -1102,6 +1102,7 @@ pub enum ObjectKind {
     Package,
     PackageBody,
     Event,
+    Type,
 }
 
 impl ObjectKind {
@@ -1129,6 +1130,7 @@ impl ObjectKind {
             Self::Package => "package",
             Self::PackageBody => "package body",
             Self::Event => "event",
+            Self::Type => "type",
         }
     }
 }

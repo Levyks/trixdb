@@ -625,4 +625,274 @@ fn staged_zero_divide_reraise_dbms_lob_stats_and_compile_errors() {
     assert_eq!(trixdb_sql::oracle::code(&err), 6550);
 }
 
+#[test]
+fn compound_trigger_runs_timing_sections_with_one_frame() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    for sql in [
+        "CREATE TABLE ct_cmp_t (id NUMBER)",
+        "CREATE TABLE ct_cmp_log (tag VARCHAR2(30), n NUMBER)",
+        "CREATE OR REPLACE TRIGGER ct_cmp_tr FOR INSERT ON ct_cmp_t COMPOUND TRIGGER \
+         n NUMBER := 0; \
+         BEFORE STATEMENT IS BEGIN n := n + 1; INSERT INTO ct_cmp_log VALUES ('bs', n); END BEFORE STATEMENT; \
+         AFTER EACH ROW IS BEGIN n := n + 1; INSERT INTO ct_cmp_log VALUES ('ar' || :NEW.id, n); END AFTER EACH ROW; \
+         AFTER STATEMENT IS BEGIN INSERT INTO ct_cmp_log VALUES ('as', n); END AFTER STATEMENT; \
+         END;",
+    ] {
+        session
+            .execute(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    session
+        .execute(
+            "INSERT INTO ct_cmp_t SELECT 1 FROM DUAL UNION ALL SELECT 2 FROM DUAL",
+            &[],
+        )
+        .unwrap();
+    let Outcome::Rows(cursor) = session
+        .execute("SELECT tag, n FROM ct_cmp_log ORDER BY tag", &[])
+        .unwrap()
+        .outcome
+    else {
+        panic!("expected rows");
+    };
+    let rows: Vec<Vec<Value>> = cursor.into_rows().unwrap().into_iter().map(|r| r.values).collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Varchar("ar1".into()), Value::Int64(2)],
+            vec![Value::Varchar("ar2".into()), Value::Int64(3)],
+            vec![Value::Varchar("as".into()), Value::Int64(3)],
+            vec![Value::Varchar("bs".into()), Value::Int64(1)],
+        ]
+    );
+    // A second statement starts a fresh compound-trigger frame.
+    session
+        .execute("INSERT INTO ct_cmp_t VALUES (3)", &[])
+        .unwrap();
+    assert_eq!(
+        query_single_scalar(
+            &mut session,
+            "SELECT MAX(n) FROM ct_cmp_log WHERE tag = 'bs'"
+        ),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        query_single_scalar(
+            &mut session,
+            "SELECT n FROM ct_cmp_log WHERE tag = 'ar3'"
+        ),
+        Value::Int64(2)
+    );
+    assert_eq!(
+        query_single_scalar(
+            &mut session,
+            "SELECT trigger_type FROM user_triggers WHERE trigger_name = 'CT_CMP_TR'"
+        ),
+        Value::Varchar("COMPOUND".into())
+    );
+}
+
+#[test]
+fn statement_trigger_may_read_its_own_table() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    for sql in [
+        "CREATE TABLE sr_t (id NUMBER)",
+        "CREATE TABLE sr_log (n NUMBER)",
+        "INSERT INTO sr_t VALUES (1)",
+        "CREATE OR REPLACE TRIGGER sr_tr BEFORE INSERT ON sr_t BEGIN \
+         INSERT INTO sr_log SELECT COUNT(*) FROM sr_t; END;",
+    ] {
+        session
+            .execute(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    session
+        .execute("INSERT INTO sr_t VALUES (2)", &[])
+        .unwrap();
+    assert_eq!(
+        query_single_scalar(&mut session, "SELECT n FROM sr_log"),
+        Value::Int64(1)
+    );
+}
+
+#[test]
+fn package_variables_hold_session_state_and_reset() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    for sql in [
+        "CREATE OR REPLACE PACKAGE pk_state AS g NUMBER := 7; \
+         FUNCTION get_value RETURN NUMBER; PROCEDURE set_value(v NUMBER); END;",
+        "CREATE OR REPLACE PACKAGE BODY pk_state AS \
+         FUNCTION get_value RETURN NUMBER IS BEGIN RETURN g; END; \
+         PROCEDURE set_value(v NUMBER) IS BEGIN g := v; END; \
+         END;",
+    ] {
+        session
+            .execute(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(
+        query_single_scalar(&mut session, "SELECT pk_state.get_value() FROM DUAL"),
+        Value::Int64(7)
+    );
+    session
+        .execute("BEGIN pk_state.set_value(42); END;", &[])
+        .unwrap();
+    assert_eq!(
+        query_single_scalar(&mut session, "SELECT pk_state.get_value() FROM DUAL"),
+        Value::Int64(42)
+    );
+    session.reset().unwrap();
+    assert_eq!(
+        query_single_scalar(&mut session, "SELECT pk_state.get_value() FROM DUAL"),
+        Value::Int64(7)
+    );
+}
+
+#[test]
+fn plsql_collections_forall_and_bulk_collect() {
+    let mut session = fixture();
+    session
+        .execute("CREATE TABLE ct_forall (v NUMBER)", &[])
+        .unwrap();
+    run_staged(
+        &mut session,
+        "DECLARE TYPE numtab IS TABLE OF NUMBER; l numtab := numtab(1, 2, 3); BEGIN \
+         FORALL i IN 1..l.COUNT INSERT INTO ct_forall VALUES (l(i)); END;",
+        &[],
+    )
+    .unwrap();
+    let Outcome::Rows(cursor) = session
+        .execute("SELECT v FROM ct_forall ORDER BY v", &[])
+        .unwrap()
+        .outcome
+    else {
+        panic!("rows");
+    };
+    let rows: Vec<Value> = cursor
+        .into_rows()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.values[0].clone())
+        .collect();
+    assert_eq!(rows, vec![Value::Int64(1), Value::Int64(2), Value::Int64(3)]);
+
+    session
+        .execute("CREATE TABLE ct_bulk_t (v NUMBER)", &[])
+        .unwrap();
+    session
+        .execute("CREATE TABLE ct_bulk_out (n NUMBER, first NUMBER, last NUMBER)", &[])
+        .unwrap();
+    for v in [10, 20, 30] {
+        session
+            .execute(&format!("INSERT INTO ct_bulk_t VALUES ({v})"), &[])
+            .unwrap();
+    }
+    run_staged(
+        &mut session,
+        "DECLARE TYPE numtab IS TABLE OF NUMBER; l numtab; n NUMBER; f NUMBER; z NUMBER; BEGIN \
+         SELECT v BULK COLLECT INTO l FROM ct_bulk_t ORDER BY v; \
+         n := l.COUNT; f := l(1); z := l(l.COUNT); \
+         INSERT INTO ct_bulk_out VALUES (n, f, z); END;",
+        &[],
+    )
+    .unwrap();
+    let Outcome::Rows(cursor) = session
+        .execute("SELECT n, first, last FROM ct_bulk_out", &[])
+        .unwrap()
+        .outcome
+    else {
+        panic!("rows");
+    };
+    let rows: Vec<Vec<Value>> = cursor.into_rows().unwrap().into_iter().map(|r| r.values).collect();
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int64(3), Value::Int64(10), Value::Int64(30)]]
+    );
+
+    // Oracle rejects a collection attribute directly inside SQL; the
+    // statement is a PL/SQL compilation error.
+    let err = match run_staged(
+        &mut session,
+        "DECLARE TYPE numtab IS TABLE OF NUMBER; l numtab; BEGIN \
+         SELECT v BULK COLLECT INTO l FROM ct_bulk_t; \
+         INSERT INTO ct_bulk_out VALUES (l.COUNT, 0, 0); END;",
+        &[],
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("collection attribute inside SQL must fail"),
+    };
+    assert_eq!(trixdb_sql::oracle::code(&err), 6550, "{err}");
+
+    let (out, _) = run_staged(
+        &mut session,
+        "DECLARE TYPE numtab IS TABLE OF NUMBER; l numtab := numtab(1, 2, 3); \
+         s NUMBER := 0; BEGIN \
+         l.EXTEND; l(4) := 4; l.DELETE(3); \
+         s := l(1) + l(2) + l(4); \
+         :1 := s; :2 := l.COUNT; END;",
+        &[Value::Null, Value::Null],
+    )
+    .unwrap();
+    assert!(matches!(&out[0].value, VarValue::Scalar(Value::Int64(7))));
+    assert!(matches!(&out[1].value, VarValue::Scalar(Value::Int64(3))));
+}
+
+#[test]
+fn user_defined_type_catalog_rows_follow_create_and_drop() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute("CREATE OR REPLACE TYPE probe_obj AS OBJECT (x NUMBER)", &[])
+        .unwrap();
+    session
+        .execute("CREATE OR REPLACE TYPE probe_tab AS TABLE OF NUMBER", &[])
+        .unwrap();
+    assert_eq!(
+        query_single_scalar(
+            &mut session,
+            "SELECT COUNT(*) FROM user_types WHERE type_name = 'PROBE_OBJ'"
+        ),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        query_single_scalar(
+            &mut session,
+            "SELECT typecode FROM user_types WHERE type_name = 'PROBE_TAB'"
+        ),
+        Value::Varchar("COLLECTION".into())
+    );
+    assert_eq!(
+        query_single_scalar(
+            &mut session,
+            "SELECT attributes FROM user_types WHERE type_name = 'PROBE_OBJ'"
+        ),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        query_single_scalar(
+            &mut session,
+            "SELECT COUNT(*) FROM all_types WHERE owner = USER AND type_name IN ('PROBE_OBJ', 'PROBE_TAB')"
+        ),
+        Value::Int64(2)
+    );
+    assert_eq!(
+        query_single_scalar(
+            &mut session,
+            "SELECT object_type FROM user_objects WHERE object_name = 'PROBE_OBJ'"
+        ),
+        Value::Varchar("TYPE".into())
+    );
+    session.execute("DROP TYPE probe_obj", &[]).unwrap();
+    assert_eq!(
+        query_single_scalar(
+            &mut session,
+            "SELECT COUNT(*) FROM user_types WHERE type_name = 'PROBE_OBJ'"
+        ),
+        Value::Int64(0)
+    );
+}
+
 use trixdb_sql::EngineExt as _;
