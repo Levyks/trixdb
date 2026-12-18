@@ -506,7 +506,18 @@ impl PartitionSpec {
             | PartitionMethod::LinearHash
             | PartitionMethod::Key
             | PartitionMethod::LinearKey => {
-                let index = Self::hash_index(&key, *partition_count, method.is_linear())?;
+                // MySQL treats a NULL hash/key partitioning expression as
+                // zero. Oracle hashes NULL like any other key value; the
+                // scheme's creation-dialect NULL ordering is the durable
+                // distinction available here.
+                let index = if *null_order == PartitionNullOrder::Low
+                    && key.len() == 1
+                    && key[0].is_null()
+                {
+                    0
+                } else {
+                    Self::hash_index(&key, *partition_count, method.is_linear())?
+                };
                 Ok(partitions.iter().find(|partition| {
                     matches!(&partition.bounds, PartitionBounds::Hash { index: stored } if *stored == index)
                 }))
@@ -909,6 +920,26 @@ mod tests {
                 .unwrap()
                 .hash_index(),
             Some(index)
+        );
+    }
+
+    #[test]
+    fn mysql_hash_null_routes_like_zero() {
+        let spec = fixed(PartitionMethod::Hash, vec![0], 4);
+        let partitions: Vec<_> = (0..4)
+            .map(|slot| PartitionMeta {
+                id: slot + 1,
+                name: format!("p{slot}"),
+                ordinal: slot as u32,
+                bounds: PartitionBounds::Hash { index: slot as u32 },
+            })
+            .collect();
+        assert_eq!(
+            spec.route_fixed_partition(&[Value::Null], &partitions)
+                .unwrap()
+                .unwrap()
+                .id,
+            1
         );
     }
 
