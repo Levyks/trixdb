@@ -225,13 +225,21 @@ fn set_transaction_accepts_only_the_supported_model() {
                 Err(trixdb_core::DbError::Unsupported(_))
             ));
         }
-        let err = session
-            .execute("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", &[])
-            .unwrap_err();
-        assert!(
-            matches!(err, trixdb_core::DbError::Unsupported(_)),
-            "isolation clause must fail: {err}"
-        );
+        // MySQL READ UNCOMMITTED runs with READ COMMITTED guarantees; Oracle
+        // has no such level.
+        let uncommitted = session.execute("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", &[]);
+        if engine_dialect == trixdb_core::Dialect::MySql {
+            uncommitted.unwrap();
+        } else {
+            let err = uncommitted.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    trixdb_core::DbError::Unsupported(_) | trixdb_core::DbError::Syntax(_)
+                ),
+                "Oracle READ UNCOMMITTED must fail: {err}"
+            );
+        }
         session.execute("SET TRANSACTION READ ONLY", &[]).unwrap();
         session.commit().unwrap();
         // State unchanged: the session still executes normally.
@@ -278,3 +286,44 @@ fn oracle_implicit_transactions_keep_existing_semantics() {
 }
 
 use trixdb_sql::EngineExt as _;
+
+/// MySQL READ UNCOMMITTED is accepted and reported, and runs with READ
+/// COMMITTED guarantees: no dirty read, but a later statement sees a commit.
+#[test]
+fn mysql_read_uncommitted_reads_only_committed_rows() {
+    let engine = Engine::in_memory().unwrap();
+    let mut owner = engine.session(SessionConfig::mysql());
+    owner
+        .execute("CREATE TABLE ru_t (id INTEGER PRIMARY KEY)", &[])
+        .unwrap();
+    owner.commit().unwrap();
+
+    let mut reader = engine.session(SessionConfig::mysql());
+    reader
+        .execute(
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&mut reader, "SELECT @@transaction_isolation"),
+        vec![vec![Value::Varchar("READ-UNCOMMITTED".into())]]
+    );
+    reader.execute("START TRANSACTION", &[]).unwrap();
+
+    let mut writer = engine.session(SessionConfig::mysql());
+    writer.execute("START TRANSACTION", &[]).unwrap();
+    writer.execute("INSERT INTO ru_t VALUES (1)", &[]).unwrap();
+    assert_eq!(
+        rows(&mut reader, "SELECT COUNT(*) FROM ru_t"),
+        vec![vec![Value::Int64(0)]],
+        "an uncommitted insert must stay invisible"
+    );
+    writer.commit().unwrap();
+    assert_eq!(
+        rows(&mut reader, "SELECT COUNT(*) FROM ru_t"),
+        vec![vec![Value::Int64(1)]],
+        "each statement sees the latest commit"
+    );
+    reader.commit().unwrap();
+}

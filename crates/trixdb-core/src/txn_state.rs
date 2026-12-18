@@ -19,11 +19,15 @@ pub enum IsolationLevel {
     /// with the transaction's own writes over it. Writes and locking reads see
     /// the rows committed now.
     RepeatableRead,
-    /// MySQL `READ UNCOMMITTED`: plain reads see the latest row, including
-    /// other transactions' uncommitted writes.
+    /// MySQL `READ UNCOMMITTED`, run with `READ COMMITTED` guarantees: plain
+    /// reads never see another transaction's uncommitted writes. The SQL
+    /// standard defines levels by the anomalies they exclude, so a stronger
+    /// level is a conforming substitute, and `@@transaction_isolation` still
+    /// reports the level the session chose.
     ReadUncommitted,
-    /// MySQL `SERIALIZABLE`: plain reads keep the transaction view and lock
-    /// the rows they read as shared locks.
+    /// MySQL `SERIALIZABLE`, which would also lock the rows plain reads see.
+    /// Sessions cannot select it yet: running it without those shared locks
+    /// would admit write skew that MySQL prevents.
     Serializable,
 }
 
@@ -37,11 +41,6 @@ impl IsolationLevel {
     /// Whether plain reads keep one view for the whole transaction.
     pub fn keeps_transaction_view(self) -> bool {
         matches!(self, Self::RepeatableRead | Self::Serializable)
-    }
-
-    /// Whether plain reads see uncommitted writes of other transactions.
-    pub fn sees_uncommitted(self) -> bool {
-        matches!(self, Self::ReadUncommitted)
     }
 }
 

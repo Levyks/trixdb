@@ -326,3 +326,35 @@ fn before_insert_can_fill_mandatory_null_and_failure_rolls_back() {
         vec![vec![Value::Int64(1)]]
     );
 }
+
+/// The value a function returns is assigned to its declared return type. In
+/// MySQL's default strict mode a value that does not fit is error 1406 when
+/// the row is fetched; without strict mode it is truncated with a warning.
+#[test]
+fn function_return_value_is_assigned_to_the_declared_type() {
+    let mut session = session();
+    run(
+        &mut session,
+        "CREATE FUNCTION sf_x() RETURNS VARCHAR(2) DETERMINISTIC RETURN 'abc'",
+    );
+    let fetched = session.execute("SELECT sf_x()", &[]).and_then(|execution| {
+        let Outcome::Rows(mut cursor) = execution.outcome else {
+            panic!("expected rows");
+        };
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.next_row()? {
+            rows.push(row.values);
+        }
+        Ok(rows)
+    });
+    let error = fetched.expect_err("an over-long return value must fail in strict mode");
+    let (code, state, text) = mysql_error(&error);
+    assert_eq!((code, state.as_deref()), (1406, Some("22001")), "{text}");
+    assert!(text.contains("sf_x()"), "{text}");
+
+    run(&mut session, "SET SESSION sql_mode = ''");
+    assert_eq!(
+        rows(&mut session, "SELECT sf_x()"),
+        vec![vec![Value::Varchar("ab".into())]]
+    );
+}

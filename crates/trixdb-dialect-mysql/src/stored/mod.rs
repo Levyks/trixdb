@@ -296,7 +296,11 @@ pub fn definition(text: &str, modes: SqlModes) -> Result<Option<Definition>, DbE
             (Header::Event(event), body)
         }
         kind => (
-            routine_header(&mut cursor, kind == ProgramUnitKind::Function, modes)?,
+            routine_header(
+                &mut cursor,
+                (kind == ProgramUnitKind::Function).then(|| name.last().map_or("", String::as_str)),
+                modes,
+            )?,
             true,
         ),
     };
@@ -327,9 +331,11 @@ pub fn definition(text: &str, modes: SqlModes) -> Result<Option<Definition>, DbE
     }))
 }
 
+/// `function` names a function, whose returned value is assigned to a slot
+/// MySQL labels `name()` in its diagnostics.
 fn routine_header(
     cursor: &mut Cursor<'_>,
-    function: bool,
+    function: Option<&str>,
     modes: SqlModes,
 ) -> Result<Header, DbError> {
     cursor.expect(&Token::LParen)?;
@@ -337,11 +343,11 @@ fn routine_header(
     cursor.skip_until(|_| false);
     let parameters = cursor.text[from..cursor.offset()].trim().to_string();
     cursor.expect(&Token::RParen)?;
-    let returns = if function {
+    let returns = if let Some(function) = function {
         cursor.expect_word("RETURNS")?;
         let compiler = NoStatements(modes);
         let mut types = BodyParser::new(cursor.clone(), &compiler, Kind::Function);
-        let local = types.declared_type("")?;
+        let local = types.declared_type(&format!("{function}()"))?;
         cursor.at = types.cursor.at;
         Some(Box::new(local))
     } else {

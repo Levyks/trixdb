@@ -470,13 +470,15 @@ public final class TrixConnection implements Connection {
             return;
         }
         String sqlLevel = switch (level) {
+            case TRANSACTION_READ_UNCOMMITTED -> "READ UNCOMMITTED";
             case TRANSACTION_READ_COMMITTED -> "READ COMMITTED";
             case TRANSACTION_REPEATABLE_READ -> "REPEATABLE READ";
             case TRANSACTION_SERIALIZABLE -> "SERIALIZABLE";
             default -> throw new SQLException("Unsupported transaction isolation level: " + level, "0A000");
         };
-        if (dialect == SqlDialect.ORACLE && level == TRANSACTION_REPEATABLE_READ) {
-            throw new SQLException("Oracle profile does not support REPEATABLE READ isolation", "0A000");
+        if (dialect == SqlDialect.ORACLE
+                && (level == TRANSACTION_REPEATABLE_READ || level == TRANSACTION_READ_UNCOMMITTED)) {
+            throw new SQLException("Oracle profile does not support this isolation level: " + level, "0A000");
         }
         try {
             String sql = dialect == SqlDialect.ORACLE

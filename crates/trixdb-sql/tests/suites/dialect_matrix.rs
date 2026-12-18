@@ -153,14 +153,18 @@ fn dialect_scoped_constructs_fail_with_unsupported_errors() {
     // ROWNUM does not exist in MySQL at all: it is an unknown identifier,
     // never an Oracle pseudocolumn.
     assert!(mysql.execute("SELECT ROWNUM", &[]).is_err());
-    // Oracle-only constructs fail in MySQL with explicit errors.
-    for sql in ["CREATE SEQUENCE sq_mysql", "SELECT NVL(1, 2)"] {
-        let err = mysql.execute(sql, &[]).unwrap_err();
-        assert!(
-            matches!(err, trixdb_core::DbError::Unsupported(_)),
-            "{sql} must be Unsupported in mysql, got {err:?}"
-        );
-    }
+    // Oracle-only constructs fail in MySQL with explicit errors. MySQL has
+    // no sequence grammar, so CREATE SEQUENCE is its syntax error 1064.
+    let err = mysql.execute("CREATE SEQUENCE sq_mysql", &[]).unwrap_err();
+    assert!(
+        matches!(err, trixdb_core::DbError::Mysql { code: 1064, .. }),
+        "CREATE SEQUENCE must be MySQL syntax error 1064, got {err:?}"
+    );
+    let err = mysql.execute("SELECT NVL(1, 2)", &[]).unwrap_err();
+    assert!(
+        matches!(err, trixdb_core::DbError::Unsupported(_)),
+        "NVL must be Unsupported in mysql, got {err:?}"
+    );
     // MySQL-only constructs fail in Oracle symmetrically.
     for sql in ["SELECT IFNULL(1, 2) FROM dual", "START TRANSACTION"] {
         let err = oracle.execute(sql, &[]).unwrap_err();

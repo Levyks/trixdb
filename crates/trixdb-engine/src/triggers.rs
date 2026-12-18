@@ -520,7 +520,13 @@ impl ProceduralHost for TriggerHost<'_, '_> {
         value: Value,
         column: &trixdb_catalog::ColumnDef,
     ) -> Result<Value, DbError> {
-        coerce_column(value, column, self.env.slots.env.as_deref())
+        // A stored value is an assignment: strict modes make a value that
+        // does not fit an error, as in every other routine host.
+        let env = self.env.slots.env.as_deref();
+        if let Some(env) = env {
+            env.set_strict_write(env.modes.strict());
+        }
+        coerce_column(value, column, env)
     }
 
     fn user_variable(&mut self, name: &str) -> Value {
