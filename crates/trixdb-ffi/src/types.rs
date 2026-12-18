@@ -101,14 +101,19 @@ pub enum SqlTypeTag {
 impl SqlTypeTag {
     pub fn from_data_type(dt: &DataType) -> Self {
         match dt {
-            DataType::Decimal { .. } => Self::Decimal,
+            DataType::Decimal { .. } | DataType::BinaryDecimal { .. } => Self::Decimal,
             DataType::Int64 | DataType::Year => Self::Int64,
             DataType::Float64 | DataType::Float32 => Self::Float64,
-            DataType::Varchar { .. } | DataType::Collated { .. } | DataType::Set { .. } => {
-                Self::Varchar
-            }
+            DataType::Varchar { .. }
+            | DataType::Collated { .. }
+            | DataType::Set { .. }
+            | DataType::Text(_)
+            | DataType::RowId { .. } => Self::Varchar,
             DataType::Timestamp { .. } => Self::Timestamp,
-            DataType::Bytes | DataType::Geometry { .. } => Self::Bytes,
+            DataType::Bytes
+            | DataType::Geometry { .. }
+            | DataType::Raw { .. }
+            | DataType::LongRaw => Self::Bytes,
             DataType::Bool => Self::Bool,
             DataType::Date => Self::Date,
             DataType::DateOnly => Self::DateOnly,

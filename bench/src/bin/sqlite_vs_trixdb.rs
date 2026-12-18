@@ -296,6 +296,12 @@ impl Db {
                     "ALTER SESSION SET ISOLATION_LEVEL = READ COMMITTED"
                 }
                 IsolationLevel::Snapshot => "ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE",
+                // The comparison runs Oracle sessions; these levels exist only in MySQL.
+                IsolationLevel::RepeatableRead
+                | IsolationLevel::ReadUncommitted
+                | IsolationLevel::Serializable => {
+                    bail!("the comparison runs Oracle sessions, which have no {level:?} isolation")
+                }
             };
             session.execute(sql, &[]).map_err(trix_err)?;
             if session.isolation_level() != level {

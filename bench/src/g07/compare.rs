@@ -339,9 +339,17 @@ pub struct Pair {
     pub candidate: Report,
 }
 
-fn pair_files(
-    dir: &Path,
-) -> Result<BTreeMap<u32, (Option<PathBuf>, Option<PathBuf>)>, CompareError> {
+/// A histogram to compare: label, accessor and unit.
+type HistogramColumn = (
+    &'static str,
+    fn(&Sample) -> Option<&Histogram>,
+    &'static str,
+);
+
+/// Run files by seed: the baseline and candidate halves of each pair.
+type PairedFiles = BTreeMap<u32, (Option<PathBuf>, Option<PathBuf>)>;
+
+fn pair_files(dir: &Path) -> Result<PairedFiles, CompareError> {
     let entries = std::fs::read_dir(dir).map_err(|_| CompareError::Missing(dir.into()))?;
     let mut map: BTreeMap<u32, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
     for entry in entries.flatten() {
@@ -505,7 +513,7 @@ pub fn bootstrap_median_ci(ratios: &[f64], rounds: usize, seed: u64) -> (f64, f6
     let mut scratch = vec![0.0; n];
     for _ in 0..rounds {
         for slot in scratch.iter_mut() {
-            *slot = ratios[(rng.next() % n as u64) as usize];
+            *slot = ratios[(rng.next_u64() % n as u64) as usize];
         }
         medians.push(median(&mut scratch));
     }
@@ -671,7 +679,7 @@ fn context_metric(name: &str, base: Vec<f64>, cand: Vec<f64>, note: String) -> M
 /// as zero.
 fn request_metrics(b: &[&Sample], c: &[&Sample], allowed: bool, seed: u64) -> Vec<MetricResult> {
     let mut out = Vec::new();
-    let histograms: [(&str, fn(&Sample) -> Option<&Histogram>, &str); 2] = [
+    let histograms: [HistogramColumn; 2] = [
         (
             "ttfr",
             |s| s.ttfr.as_ref(),
@@ -728,7 +736,7 @@ fn request_metrics(b: &[&Sample], c: &[&Sample], allowed: bool, seed: u64) -> Ve
                     Some(why),
                     seed,
                 ));
-            } else if base.iter().any(|v| *v == 0.0) {
+            } else if base.contains(&0.0) {
                 out.push(context_metric(
                     &name,
                     base,

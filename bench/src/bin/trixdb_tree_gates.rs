@@ -19,7 +19,7 @@ fn key(index: u64) -> Arc<[u8]> {
     index.to_be_bytes().into()
 }
 
-fn percentile(sorted: &mut Vec<u128>, p: f64) -> u128 {
+fn percentile(sorted: &mut [u128], p: f64) -> u128 {
     sorted.sort_unstable();
     sorted[((sorted.len() - 1) as f64 * p) as usize]
 }
@@ -61,8 +61,11 @@ fn measure_tree(rows: u64) {
 
 /// Stock series: the pre-M1 design — `Arc<BTreeMap>` shared with snapshots,
 /// `Arc::make_mut` cloning the whole map on first write.
+/// The stock persistent map: shared byte keys to shared byte values.
+type StockMap = Arc<BTreeMap<Arc<[u8]>, Arc<[u8]>>>;
+
 fn measure_stock(rows: u64) {
-    let mut map: Arc<BTreeMap<Arc<[u8]>, Arc<[u8]>>> = Arc::new(BTreeMap::new());
+    let mut map: StockMap = Arc::new(BTreeMap::new());
     for index in 0..rows {
         Arc::make_mut(&mut map).insert(key(index), key(index));
     }

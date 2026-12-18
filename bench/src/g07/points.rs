@@ -16,6 +16,9 @@ use crate::report::*;
 use crate::rig::*;
 use crate::runner::*;
 
+/// A deferred check run against the session after a point completes.
+type Verify = Box<dyn FnOnce(&mut Session) -> Result<()>>;
+
 pub const ALL_LAYERS: [Layer; 7] = Layer::ALL;
 pub const SQL_LAYERS: [Layer; 4] = [
     Layer::RowStore,
@@ -269,7 +272,8 @@ pub fn numeric_point(ctx: &mut Ctx, name: &str) -> Result<()> {
         file: ctx.env.file,
     });
     let extra = params(&[("axis_numeric", name.to_string())]);
-    for layer in [Layer::Wire] {
+    {
+        let layer = Layer::Wire;
         ctx.skip(Some(layer), &plan.name, "wire sink converts only integer and text columns; decimal/time/float columns need an oracle-rs value decoder in the sink", Some("typed oracle-rs row decoder in bench"));
     }
     let samples = with_ops(ctx, 40, |ctx| {
@@ -830,7 +834,7 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
     let mut expected = 0u64;
     let mut notes = Vec::new();
     let mut tolerate = false;
-    let mut verify: Box<dyn FnOnce(&mut Session) -> Result<()>> = Box::new(|_| Ok(()));
+    let mut verify: Verify = Box::new(|_| Ok(()));
     let mk =
         |isolation: IsolationLevel| -> Result<Session> { open_session(&engine, isolation, false) };
 
@@ -1344,7 +1348,7 @@ fn slow_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
         &["isolation", "autocommit"],
     );
     c.prepared = "reader (autocommit on): unprepared text each call; writer (autocommit off): prepared statement, explicit commit".into();
-    let measured_ops = ctx.env.ops.min(30).max(2);
+    let measured_ops = ctx.env.ops.clamp(2, 30);
     let mut sample = with_ops(ctx, 30, |ctx| {
         let expected = plan.one_sink.unwrap().wrapping_mul(ctx.env.ops as u64);
         measure(

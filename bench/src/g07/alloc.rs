@@ -79,10 +79,9 @@ fn pop_free() -> Option<usize> {
 /// joined (their slot numbers are unreachable then) and after `end_scope` has read the counters.
 pub fn retire_worker_slots() {
     let used = NEXT_SLOT.load(Relaxed).min(MAX_SLOTS);
-    for index in 0..used {
-        let slot = &SLOTS[index];
+    for (index, slot) in SLOTS.iter().enumerate().take(used) {
         let role = slot.role.load(Relaxed);
-        if role >= 1 + 0x1_0000 && role < 1 + 0x3_0000 {
+        if (1 + 0x1_0000..1 + 0x3_0000).contains(&role) {
             slot.role.store(0, Relaxed);
             slot.allocs.store(0, Relaxed);
             slot.bytes.store(0, Relaxed);

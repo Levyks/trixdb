@@ -72,6 +72,10 @@ fn skip(axis: &'static str, value: &str, reason: &str, hook: Option<&'static str
     }
 }
 
+#[allow(
+    clippy::vec_init_then_push,
+    reason = "the grid reads as a commented list of pushes"
+)]
 pub fn grid() -> Vec<Point> {
     let mut g = Vec::new();
 

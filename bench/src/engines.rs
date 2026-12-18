@@ -211,6 +211,7 @@ impl TrixdbEngine {
             trixdb::Outcome::Command => validate_affected(0),
             trixdb::Outcome::Rows(_) => Err(anyhow!("expected affected count, got rows")),
             trixdb::Outcome::Plsql(_) => Err(anyhow!("expected affected count, got plsql")),
+            trixdb::Outcome::Call(_) => Err(anyhow!("expected affected count, got a call result")),
         }
     }
 }

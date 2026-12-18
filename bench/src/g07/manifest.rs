@@ -80,10 +80,10 @@ fn background_info() -> BTreeMap<String, String> {
                 .count();
             info.insert("process_count".into(), count.to_string());
         }
-        if let Ok(load) = std::fs::read_to_string("/proc/loadavg") {
-            if let Some(first) = load.split_whitespace().next() {
-                info.insert("loadavg_1m".into(), first.to_string());
-            }
+        if let Ok(load) = std::fs::read_to_string("/proc/loadavg")
+            && let Some(first) = load.split_whitespace().next()
+        {
+            info.insert("loadavg_1m".into(), first.to_string());
         }
     }
     match std::env::var("TRIXDB_TIMING_WINDOW") {

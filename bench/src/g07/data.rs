@@ -22,12 +22,12 @@ pub fn hash64(seed: u64, a: u64) -> u64 {
 
 pub struct Rng(pub u64);
 impl Rng {
-    pub fn next(&mut self) -> u64 {
+    pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         hash64(self.0, 7)
     }
     pub fn range(&mut self, lo: u64, hi_inclusive: u64) -> u64 {
-        lo + self.next() % (hi_inclusive - lo + 1)
+        lo + self.next_u64() % (hi_inclusive - lo + 1)
     }
 }
 

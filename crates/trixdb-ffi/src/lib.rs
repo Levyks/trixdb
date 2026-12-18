@@ -3,6 +3,10 @@
 //! This crate depends exclusively on the public `trixdb` crate (no internal
 //! engine, SQL, storage, catalog, or wire-listener imports).
 
+// `TrixError` is BoltFFI's `#[error]` record: bindings marshal it by value
+// across the language boundary, so it cannot be boxed.
+#![allow(clippy::result_large_err)]
+
 pub mod error;
 pub mod types;
 
@@ -1085,7 +1089,7 @@ impl TrixSession {
             autocommit: session.autocommit(),
             in_transaction: session.in_transaction(),
             txn_state: TxnStateKind::from(session.transaction_state()),
-            warning_count: cfg.warning_count,
+            warning_count: u32::try_from(cfg.diagnostics.total()).unwrap_or(u32::MAX),
             last_insert_id: cfg.last_insert_id,
             row_count: cfg.row_count,
         })

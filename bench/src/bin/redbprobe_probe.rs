@@ -60,7 +60,7 @@ async fn main() {
         for _ in 0..3 {
             let r = s.execute(join_sql, &[]).unwrap();
             if let trixdb_sql::Outcome::Rows(rows) = r.outcome {
-                std::hint::black_box(rows.into_rows());
+                std::hint::black_box(rows.into_rows().unwrap());
             }
         }
         let start = Instant::now();
@@ -68,7 +68,7 @@ async fn main() {
         for _ in 0..n {
             let r = s.execute(join_sql, &[]).unwrap();
             if let trixdb_sql::Outcome::Rows(rows) = r.outcome {
-                std::hint::black_box(rows.into_rows());
+                std::hint::black_box(rows.into_rows().unwrap());
             }
         }
         println!(
@@ -100,7 +100,7 @@ async fn main() {
         for _ in 0..3 {
             let r = s.execute(scan_sql, &[]).unwrap();
             if let trixdb_sql::Outcome::Rows(rows) = r.outcome {
-                std::hint::black_box(rows.into_rows());
+                std::hint::black_box(rows.into_rows().unwrap());
             }
         }
         let start = Instant::now();
@@ -108,7 +108,7 @@ async fn main() {
         for _ in 0..n {
             let r = s.execute(scan_sql, &[]).unwrap();
             if let trixdb_sql::Outcome::Rows(rows) = r.outcome {
-                std::hint::black_box(rows.into_rows());
+                std::hint::black_box(rows.into_rows().unwrap());
             }
         }
         println!(

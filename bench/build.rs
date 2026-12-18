@@ -192,14 +192,14 @@ fn main() {
     let mut redb = Vec::new();
     let mut lines = lock_text.lines();
     while let Some(l) = lines.next() {
-        if l.trim() == "name = \"redb\"" {
-            if let Some(v) = lines.next().and_then(|v| {
+        if l.trim() == "name = \"redb\""
+            && let Some(v) = lines.next().and_then(|v| {
                 v.trim()
                     .strip_prefix("version = ")
                     .map(|v| v.trim_matches('"').to_string())
-            }) {
-                redb.push(v);
-            }
+            })
+        {
+            redb.push(v);
         }
     }
     emit(

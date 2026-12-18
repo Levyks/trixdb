@@ -5,8 +5,6 @@
 //! and `g07_compare` (paired runs, comparison, report validation).
 
 pub mod alloc;
-#[cfg(test)]
-mod cli_tests;
 pub mod compare;
 pub mod data;
 pub mod fixture;

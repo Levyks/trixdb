@@ -1,37 +1,12 @@
 //! End-to-end checks of the `g07_compare` binary's exit codes. They run the
-//! already built binary (see `binary`).
+//! binary Cargo builds for this test.
 
-use crate::compare::testing::write_pairs;
+use g07::compare::testing::write_pairs;
 use std::process::Command;
 
-/// The binary under test. `cargo test` would build every bin of this package,
-/// and several legacy probes do not compile (pre-existing), so the test uses
-/// the already built `g07_compare` (build it with `build --release --bin g07_compare`,
-/// or point G07_COMPARE_BIN at it).
+/// The binary under test, built by Cargo for this integration test.
 fn binary() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("G07_COMPARE_BIN") {
-        return p.into();
-    }
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    let exe = if cfg!(windows) {
-        "g07_compare.exe"
-    } else {
-        "g07_compare"
-    };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(profile)
-        .join(exe);
-    assert!(
-        path.exists(),
-        "build {} first: cargo build --bin g07_compare",
-        path.display()
-    );
-    path
+    env!("CARGO_BIN_EXE_g07_compare").into()
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {

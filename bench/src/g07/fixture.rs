@@ -46,6 +46,9 @@ pub fn iso_label(i: IsolationLevel) -> &'static str {
     match i {
         IsolationLevel::ReadCommitted => "read_committed",
         IsolationLevel::Snapshot => "snapshot",
+        IsolationLevel::RepeatableRead => "repeatable_read",
+        IsolationLevel::ReadUncommitted => "read_uncommitted",
+        IsolationLevel::Serializable => "serializable",
     }
 }
 
@@ -68,6 +71,12 @@ pub fn configure(session: &mut Session, isolation: IsolationLevel, autocommit: b
     let sql = match isolation {
         IsolationLevel::ReadCommitted => "ALTER SESSION SET ISOLATION_LEVEL = READ COMMITTED",
         IsolationLevel::Snapshot => "ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE",
+        // G07 sessions are Oracle sessions; these levels exist only in MySQL.
+        IsolationLevel::RepeatableRead
+        | IsolationLevel::ReadUncommitted
+        | IsolationLevel::Serializable => {
+            bail!("G07 runs Oracle sessions, which have no {isolation:?} isolation")
+        }
     };
     session.execute(sql, &[])?;
     ensure!(

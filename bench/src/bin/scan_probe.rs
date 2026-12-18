@@ -5,6 +5,7 @@
 //!   3. SELECT SUM(amount) — one decoded column + aggregate
 //!   4. SELECT amount, label — full row materialization
 //!   5. memory-backend COUNT(*) for the redb/memory split
+//!
 //! Ratios between layers pin where the ~420ns/row goes.
 
 use std::time::Instant;
