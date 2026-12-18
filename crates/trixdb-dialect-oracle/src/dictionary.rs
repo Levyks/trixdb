@@ -19,7 +19,7 @@ use trixdb_catalog::{
 use trixdb_core::datetime::timestamp_to_string;
 use trixdb_core::{
     ColumnMeta, ConstraintState, DataType, DbError, PartitionBoundValue, PartitionBounds,
-    PartitionMeta, Row, TextKind, Value,
+    PartitionMeta, PartitionSpec, Row, TextKind, Value,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1156,7 +1156,49 @@ fn visible_synonyms(
 // Shared row constructors (zero duplication between lazy & fallback paths)
 // ---------------------------------------------------------------------------
 
-fn partition_value_text(value: &Value) -> String {
+fn partition_key_types(table: &TableDef) -> Vec<&DataType> {
+    let Some(spec) = &table.partition else {
+        return Vec::new();
+    };
+    match spec {
+        PartitionSpec::Interval { column_idx, .. } => table
+            .columns
+            .get(*column_idx)
+            .map(|column| vec![&column.data_type])
+            .unwrap_or_default(),
+        PartitionSpec::Fixed { key, .. } => key
+            .iter()
+            .filter_map(|component| table.columns.get(component.column_idx))
+            .map(|column| &column.data_type)
+            .collect(),
+    }
+}
+
+/// Oracle renders positive high-value years through the signed `SYYYY`
+/// format, leaving one leading blank for the absent plus sign.
+fn signed_timestamp_text(micros: i64) -> String {
+    let text = timestamp_to_string(micros);
+    if text.starts_with('-') {
+        text
+    } else {
+        format!(" {text}")
+    }
+}
+
+fn temporal_partition_text(micros: i64, data_type: Option<&DataType>) -> String {
+    match data_type {
+        Some(DataType::Date | DataType::DateOnly) => format!(
+            "TO_DATE('{}', 'SYYYY-MM-DD HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN')",
+            signed_timestamp_text(micros)
+        ),
+        Some(
+            DataType::Timestamp { .. } | DataType::TimestampTz { .. } | DataType::TimestampLtz { .. },
+        ) => format!("TIMESTAMP'{}'", signed_timestamp_text(micros)),
+        _ => timestamp_to_string(micros),
+    }
+}
+
+fn partition_value_text(value: &Value, data_type: Option<&DataType>) -> String {
     match value {
         Value::Null => "NULL".into(),
         Value::Bool(value) => {
@@ -1166,8 +1208,8 @@ fn partition_value_text(value: &Value) -> String {
         Value::Decimal(value) => value.to_string(),
         Value::Float64(value) => value.to_string(),
         Value::Varchar(value) => format!("'{}'", value.replace('\'', "''")),
-        Value::Timestamp(value) => timestamp_to_string(*value),
-        Value::TimestampTz { utc_micros, .. } => timestamp_to_string(*utc_micros),
+        Value::Timestamp(value) => temporal_partition_text(*value, data_type),
+        Value::TimestampTz { utc_micros, .. } => temporal_partition_text(*utc_micros, data_type),
         Value::Bytes(value) => value.iter().map(|byte| format!("{byte:02X}")).collect(),
         Value::Time(value) => value.to_string(),
         Value::IntervalYm(value) => value.to_string(),
@@ -1177,18 +1219,23 @@ fn partition_value_text(value: &Value) -> String {
 }
 
 /// Oracle's dictionary `HIGH_VALUE` rendering for one physical partition.
-/// Timestamp bounds keep the established interval rendering; static bounds
-/// use the compact comma-separated text Oracle exposes for range/list rows.
-fn partition_high_value(partition: &PartitionMeta) -> Value {
+/// Bounds are rendered in the type of their partitioning key component:
+/// Oracle exposes DATE through its canonical `TO_DATE` call, TIMESTAMP as a
+/// timestamp literal, strings quoted, list `DEFAULT` uppercase, and hash
+/// partitions as a genuine NULL high value.
+fn partition_high_value(table: &TableDef, partition: &PartitionMeta) -> Value {
+    let key_types = partition_key_types(table);
+    let type_at = |index: usize| key_types.get(index).copied();
     match &partition.bounds {
-        PartitionBounds::Timestamp { high_bound, .. } => {
-            Value::Varchar(timestamp_to_string(*high_bound))
-        }
+        PartitionBounds::Timestamp { high_bound, .. } => Value::Varchar(
+            temporal_partition_text(*high_bound, key_types.first().copied()),
+        ),
         PartitionBounds::RangeUpper(values) => Value::Varchar(
             values
                 .iter()
-                .map(|value| match value {
-                    PartitionBoundValue::Value(value) => partition_value_text(value),
+                .enumerate()
+                .map(|(index, value)| match value {
+                    PartitionBoundValue::Value(value) => partition_value_text(value, type_at(index)),
                     PartitionBoundValue::MaxValue => "MAXVALUE".into(),
                 })
                 .collect::<Vec<_>>()
@@ -1196,20 +1243,21 @@ fn partition_high_value(partition: &PartitionMeta) -> Value {
         ),
         PartitionBounds::List { values, default } => {
             if *default {
-                Value::Varchar("default".into())
+                Value::Varchar("DEFAULT".into())
             } else {
                 Value::Varchar(
                     values
                         .iter()
                         .map(|tuple| {
                             if tuple.len() == 1 {
-                                partition_value_text(&tuple[0])
+                                partition_value_text(&tuple[0], type_at(0))
                             } else {
                                 format!(
-                                    "({})",
+                                    "( {} )",
                                     tuple
                                         .iter()
-                                        .map(partition_value_text)
+                                        .enumerate()
+                                        .map(|(index, value)| partition_value_text(value, type_at(index)))
                                         .collect::<Vec<_>>()
                                         .join(", ")
                                 )
@@ -1513,7 +1561,7 @@ struct OracleCursor {
     tables: Vec<Arc<TableDef>>,
     views: Vec<Arc<ViewDef>>,
     sequences: Vec<Arc<SequenceDef>>,
-    partitions: Vec<(String, String, Vec<PartitionMeta>)>,
+    partitions: Vec<(Arc<TableDef>, Vec<PartitionMeta>)>,
     /// Views of this scan with a reference that no longer resolves.
     invalid_views: HashSet<u32>,
     static_rows: std::vec::IntoIter<Row>,
@@ -1985,7 +2033,7 @@ impl OracleCursor {
                         continue;
                     }
                     let parts = host.partitions(table_def.id)?;
-                    partitions.push((table_def.schema.clone(), table_def.name.clone(), parts));
+                    partitions.push((table_def, parts));
                 }
             }
         }
@@ -2253,7 +2301,7 @@ impl OracleCursor {
             VirtualTable::UserTabPartitions
             | VirtualTable::AllTabPartitions
             | VirtualTable::DbaTabPartitions => loop {
-                let (owner, table_name, parts) = self.partitions.get(self.idx)?;
+                let (table, parts) = self.partitions.get(self.idx)?;
                 let Some(part) = parts.get(self.sub_idx) else {
                     self.idx += 1;
                     self.sub_idx = 0;
@@ -2263,13 +2311,13 @@ impl OracleCursor {
                 self.sub_idx += 1;
                 let mut values = Vec::with_capacity(if all { 5 } else { 4 });
                 if all {
-                    values.push(Value::Varchar(owner.clone()));
+                    values.push(Value::Varchar(table.schema.clone()));
                 }
                 values.extend([
-                    Value::Varchar(table_name.clone()),
+                    Value::Varchar(table.name.clone()),
                     Value::Varchar(part.name.clone()),
                     Value::Int64(pos),
-                    partition_high_value(part),
+                    partition_high_value(table, part),
                 ]);
                 return Some(Row::new(values));
             },

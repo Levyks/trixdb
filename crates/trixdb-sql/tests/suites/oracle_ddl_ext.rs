@@ -530,16 +530,688 @@ fn invisible_columns_hide_from_wildcard_columnless_insert_and_natural_join() {
     );
 }
 
+fn oracle_explain(session: &mut trixdb_sql::Session, sql: &str) -> String {
+    let result = rows(session, &format!("EXPLAIN {sql}"));
+    match &result[0][0] {
+        Value::Varchar(text) => text.clone(),
+        other => panic!("explain output was {other:?}"),
+    }
+}
+
+fn assert_partition_choice(plan: &str, partition: &str, total: usize) {
+    let needle = format!("selected_partitions=1 total_partitions={total} partitions={partition}");
+    assert!(
+        plan.contains(&needle),
+        "expected {needle} in partition plan:\n{plan}"
+    );
+}
+
+fn varchar_column(result: Vec<Vec<Value>>) -> Vec<String> {
+    result
+        .into_iter()
+        .map(|row| match &row[0] {
+            Value::Varchar(text) => text.clone(),
+            other => panic!("expected varchar row, got {other:?}"),
+        })
+        .collect()
+}
+
+fn assert_error_contains(session: &mut trixdb_sql::Session, sql: &str, needle: &str) {
+    let err = session
+        .execute(sql, &[])
+        .expect_err("partition definition must fail");
+    let text = err.to_string();
+    assert!(
+        text.contains(needle),
+        "expected error containing `{needle}`, got `{text}` for {sql}"
+    );
+}
+
 #[test]
-fn unsupported_static_range_partition_syntax_fails_instead_of_being_ignored() {
+fn oracle_static_range_routes_multi_column_keys_nulls_and_updated_rows() {
     let engine = Engine::in_memory().unwrap();
-    let mut oracle = engine.session(SessionConfig::oracle());
-    let result = oracle.execute(
-        "CREATE TABLE fp_oracle_range (id NUMBER) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10))",
-        &[],
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE fp_range (a NUMBER, b NUMBER, payload VARCHAR2(20)) \
+         PARTITION BY RANGE (a, b) (\
+           PARTITION p1 VALUES LESS THAN (1, 10), \
+           PARTITION p2 VALUES LESS THAN (2, 0), \
+           PARTITION pm VALUES LESS THAN (MAXVALUE, MAXVALUE)) \
+         ENABLE ROW MOVEMENT",
+    );
+    for sql in [
+        "INSERT INTO fp_range VALUES (0, 999, 'r01')",
+        "INSERT INTO fp_range VALUES (1, 9, 'r02')",
+        "INSERT INTO fp_range VALUES (1, 10, 'r03')",
+        "INSERT INTO fp_range VALUES (1, 999, 'r04')",
+        "INSERT INTO fp_range VALUES (2, 0, 'r05')",
+        "INSERT INTO fp_range VALUES (NULL, 0, 'r06')",
+    ] {
+        run(&mut session, sql);
+    }
+
+    assert_eq!(
+        varchar_column(rows(
+            &mut session,
+            "SELECT payload FROM fp_range ORDER BY payload",
+        )),
+        vec!["r01", "r02", "r03", "r04", "r05", "r06"]
+    );
+
+    // Tuple ordering is lexicographic: (1, 10) is outside P1 even though its
+    // first component is equal to P1's first bound component, and the first
+    // component decides (1, 999) before the second is examined.
+    let cases = [
+        ("SELECT payload FROM fp_range WHERE a = 0 AND b = 999", "P1"),
+        ("SELECT payload FROM fp_range WHERE a = 1 AND b = 9", "P1"),
+        ("SELECT payload FROM fp_range WHERE a = 1 AND b = 10", "P2"),
+        ("SELECT payload FROM fp_range WHERE a = 1 AND b = 999", "P2"),
+        ("SELECT payload FROM fp_range WHERE a = 2 AND b = 0", "PM"),
+    ];
+    for (sql, partition) in cases {
+        let plan = oracle_explain(&mut session, sql);
+        assert_partition_choice(&plan, partition, 3);
+    }
+
+    // Updating both key components physically moves the row. The query below
+    // prunes to PM only, so seeing both rows proves the moved row no longer
+    // remains in P1.
+    run(
+        &mut session,
+        "UPDATE fp_range SET a = 2, b = 0 WHERE payload = 'r02'",
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT COUNT(*) FROM fp_range WHERE a = 2 AND b = 0",
+        ),
+        vec![vec![Value::Int64(2)]]
+    );
+    let plan = oracle_explain(
+        &mut session,
+        "SELECT payload FROM fp_range WHERE a = 2 AND b = 0",
+    );
+    assert_partition_choice(&plan, "PM", 3);
+
+    // MAXVALUE is lexicographic in Oracle multi-component bounds: it is
+    // unbounded only in its own component, so a finite first component can
+    // still be followed by higher partitions.
+    run(
+        &mut session,
+        "CREATE TABLE fp_range_mixed_max (a NUMBER, b NUMBER, payload VARCHAR2(20)) \
+         PARTITION BY RANGE (a, b) (\
+           PARTITION p1 VALUES LESS THAN (1, MAXVALUE), \
+           PARTITION p2 VALUES LESS THAN (2, 0), \
+           PARTITION pm VALUES LESS THAN (MAXVALUE, MAXVALUE))",
+    );
+    run(&mut session, "INSERT INTO fp_range_mixed_max VALUES (1, 999, 'max component')");
+    run(&mut session, "INSERT INTO fp_range_mixed_max VALUES (2, 0, 'boundary')");
+    let plan = oracle_explain(
+        &mut session,
+        "SELECT payload FROM fp_range_mixed_max WHERE a = 1 AND b = 999",
+    );
+    assert_partition_choice(&plan, "P1", 3);
+    let plan = oracle_explain(
+        &mut session,
+        "SELECT payload FROM fp_range_mixed_max WHERE a = 2 AND b = 0",
+    );
+    assert_partition_choice(&plan, "PM", 3);
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT partition_name, high_value FROM user_tab_partitions \
+             WHERE table_name = 'FP_RANGE_MIXED_MAX' ORDER BY partition_position",
+        ),
+        vec![
+            vec![
+                Value::Varchar("P1".into()),
+                Value::Varchar("1, MAXVALUE".into()),
+            ],
+            vec![
+                Value::Varchar("P2".into()),
+                Value::Varchar("2, 0".into()),
+            ],
+            vec![
+                Value::Varchar("PM".into()),
+                Value::Varchar("MAXVALUE, MAXVALUE".into()),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn oracle_static_range_quoted_identifiers_preserve_case() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE fp_quoted_range (\"a\" NUMBER, payload VARCHAR2(20)) \
+         PARTITION BY RANGE (\"a\") (\
+           PARTITION \"pLow\" VALUES LESS THAN (10), \
+           PARTITION \"pMax\" VALUES LESS THAN (MAXVALUE))",
+    );
+    run(&mut session, "INSERT INTO fp_quoted_range VALUES (1, 'low')");
+    let plan = oracle_explain(
+        &mut session,
+        "SELECT payload FROM fp_quoted_range WHERE \"a\" = 1",
+    );
+    assert_partition_choice(&plan, "pLow", 2);
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT partition_name, high_value FROM user_tab_partitions \
+             WHERE table_name = 'FP_QUOTED_RANGE' ORDER BY partition_position",
+        ),
+        vec![
+            vec![
+                Value::Varchar("pLow".into()),
+                Value::Varchar("10".into()),
+            ],
+            vec![
+                Value::Varchar("pMax".into()),
+                Value::Varchar("MAXVALUE".into()),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn oracle_static_range_missing_values_error_is_partition_ora_14400() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE fp_range_finite (v NUMBER, payload VARCHAR2(20)) \
+         PARTITION BY RANGE (v) (PARTITION p_low VALUES LESS THAN (10))",
+    );
+    run(&mut session, "INSERT INTO fp_range_finite VALUES (9, 'in')");
+
+    for value in ["10", "NULL"] {
+        let err = session
+            .execute(
+                &format!("INSERT INTO fp_range_finite VALUES ({value}, 'out')"),
+                &[],
+            )
+            .expect_err("value outside the finite RANGE scheme must fail");
+        assert!(
+            matches!(err, DbError::Partition(_)),
+            "missing-partition route must be DbError::Partition, got {err:?}"
+        );
+        assert_eq!(trixdb_dialect_oracle::code(&err), 14400);
+    }
+    let err = session
+        .execute(
+            "UPDATE fp_range_finite SET v = 10 WHERE payload = 'in'",
+            &[],
+        )
+        .expect_err("updating a key outside every partition must fail");
+    assert!(matches!(err, DbError::Partition(_)), "got {err:?}");
+    assert_eq!(trixdb_dialect_oracle::code(&err), 14400);
+
+    // Oracle sorts NULL above every finite RANGE bound. The failed NULL insert
+    // above is therefore direct evidence for high NULL ordering: low ordering
+    // would have routed it into P_LOW.
+}
+
+#[test]
+fn oracle_static_range_temporal_and_string_literals_are_typed() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE fp_range_date (d DATE, payload VARCHAR2(20)) \
+         PARTITION BY RANGE (d) (\
+           PARTITION p_before VALUES LESS THAN (DATE '2024-02-01'), \
+           PARTITION pmax VALUES LESS THAN (MAXVALUE))",
+    );
+    run(
+        &mut session,
+        "INSERT INTO fp_range_date VALUES (DATE '2024-01-15', 'before')",
+    );
+    run(
+        &mut session,
+        "INSERT INTO fp_range_date VALUES (DATE '2024-02-01', 'boundary')",
+    );
+    let plan = oracle_explain(
+        &mut session,
+        "SELECT payload FROM fp_range_date WHERE d = DATE '2024-01-15'",
+    );
+    assert_partition_choice(&plan, "P_BEFORE", 2);
+
+    run(
+        &mut session,
+        "CREATE TABLE fp_range_ts (ts TIMESTAMP, payload VARCHAR2(20)) \
+         PARTITION BY RANGE (ts) (\
+           PARTITION p_before VALUES LESS THAN (TIMESTAMP '2024-02-01 00:00:00'), \
+           PARTITION pmax VALUES LESS THAN (MAXVALUE))",
+    );
+    run(
+        &mut session,
+        "INSERT INTO fp_range_ts VALUES (TIMESTAMP '2024-01-15 00:00:00', 'before')",
+    );
+    let plan = oracle_explain(
+        &mut session,
+        "SELECT payload FROM fp_range_ts WHERE ts = TIMESTAMP '2024-01-15 00:00:00'",
+    );
+    assert_partition_choice(&plan, "P_BEFORE", 2);
+
+    run(
+        &mut session,
+        "CREATE TABLE fp_range_text (s VARCHAR2(10), payload VARCHAR2(20)) \
+         PARTITION BY RANGE (s) (\
+           PARTITION pl VALUES LESS THAN ('M'), \
+           PARTITION pm VALUES LESS THAN (MAXVALUE))",
+    );
+    run(&mut session, "INSERT INTO fp_range_text VALUES ('A', 'low')");
+    run(&mut session, "INSERT INTO fp_range_text VALUES ('Z', 'high')");
+    let plan = oracle_explain(
+        &mut session,
+        "SELECT payload FROM fp_range_text WHERE s = 'A'",
+    );
+    assert_partition_choice(&plan, "PL", 2);
+
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT table_name, partition_name, partition_position, high_value \
+             FROM user_tab_partitions \
+             WHERE table_name IN ('FP_RANGE_DATE', 'FP_RANGE_TS', 'FP_RANGE_TEXT') \
+             ORDER BY table_name, partition_position",
+        ),
+        vec![
+            vec![
+                Value::Varchar("FP_RANGE_DATE".into()),
+                Value::Varchar("P_BEFORE".into()),
+                Value::Int64(1),
+                Value::Varchar(
+                    "TO_DATE(' 2024-02-01 00:00:00', 'SYYYY-MM-DD HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN')".into(),
+                ),
+            ],
+            vec![
+                Value::Varchar("FP_RANGE_DATE".into()),
+                Value::Varchar("PMAX".into()),
+                Value::Int64(2),
+                Value::Varchar("MAXVALUE".into()),
+            ],
+            vec![
+                Value::Varchar("FP_RANGE_TEXT".into()),
+                Value::Varchar("PL".into()),
+                Value::Int64(1),
+                Value::Varchar("'M'".into()),
+            ],
+            vec![
+                Value::Varchar("FP_RANGE_TEXT".into()),
+                Value::Varchar("PM".into()),
+                Value::Int64(2),
+                Value::Varchar("MAXVALUE".into()),
+            ],
+            vec![
+                Value::Varchar("FP_RANGE_TS".into()),
+                Value::Varchar("P_BEFORE".into()),
+                Value::Int64(1),
+                Value::Varchar("TIMESTAMP' 2024-02-01 00:00:00'".into()),
+            ],
+            vec![
+                Value::Varchar("FP_RANGE_TS".into()),
+                Value::Varchar("PMAX".into()),
+                Value::Int64(2),
+                Value::Varchar("MAXVALUE".into()),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn oracle_static_list_routes_explicit_null_default_and_validates_definitions() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE fp_list (state VARCHAR2(2), payload VARCHAR2(20)) \
+         PARTITION BY LIST (state) (\
+           PARTITION pe VALUES ('NY', 'CT'), \
+           PARTITION pn VALUES (NULL), \
+           PARTITION pd VALUES (DEFAULT))",
+    );
+    run(&mut session, "INSERT INTO fp_list VALUES ('NY', 'explicit')");
+    run(&mut session, "INSERT INTO fp_list VALUES (NULL, 'null')");
+    run(&mut session, "INSERT INTO fp_list VALUES ('CA', 'default')");
+    assert_eq!(
+        varchar_column(rows(
+            &mut session,
+            "SELECT payload FROM fp_list ORDER BY payload",
+        )),
+        vec!["default", "explicit", "null"]
+    );
+    let plan = oracle_explain(
+        &mut session,
+        "SELECT payload FROM fp_list WHERE state = 'NY'",
+    );
+    assert_partition_choice(&plan, "PE", 3);
+
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT partition_name, partition_position, high_value \
+             FROM user_tab_partitions WHERE table_name = 'FP_LIST' \
+             ORDER BY partition_position",
+        ),
+        vec![
+            vec![
+                Value::Varchar("PE".into()),
+                Value::Int64(1),
+                Value::Varchar("'NY', 'CT'".into()),
+            ],
+            vec![
+                Value::Varchar("PN".into()),
+                Value::Int64(2),
+                Value::Varchar("NULL".into()),
+            ],
+            vec![
+                Value::Varchar("PD".into()),
+                Value::Int64(3),
+                Value::Varchar("DEFAULT".into()),
+            ],
+        ]
+    );
+
+    run(
+        &mut session,
+        "CREATE TABLE fp_list_multi (a NUMBER, b VARCHAR2(5), payload VARCHAR2(20)) \
+         PARTITION BY LIST (a, b) (\
+           PARTITION pxy VALUES ((1, 'X'), (NULL, 'Y')), \
+           PARTITION pd VALUES (DEFAULT))",
+    );
+    run(&mut session, "INSERT INTO fp_list_multi VALUES (1, 'X', 'tuple')");
+    run(&mut session, "INSERT INTO fp_list_multi VALUES (NULL, 'Y', 'nulltuple')");
+    run(&mut session, "INSERT INTO fp_list_multi VALUES (2, 'Z', 'default')");
+    let plan = oracle_explain(
+        &mut session,
+        "SELECT payload FROM fp_list_multi WHERE a = 1 AND b = 'X'",
+    );
+    assert_partition_choice(&plan, "PXY", 2);
+    assert_eq!(
+        rows(&mut session, "SELECT COUNT(*) FROM fp_list_multi"),
+        vec![vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT partition_name, high_value FROM user_tab_partitions \
+             WHERE table_name = 'FP_LIST_MULTI' ORDER BY partition_position",
+        ),
+        vec![
+            vec![
+                Value::Varchar("PXY".into()),
+                Value::Varchar("( 1, 'X' ), ( NULL, 'Y' )".into()),
+            ],
+            vec![
+                Value::Varchar("PD".into()),
+                Value::Varchar("DEFAULT".into()),
+            ],
+        ]
+    );
+
+    run(
+        &mut session,
+        "CREATE TABLE fp_list_closed (state VARCHAR2(2)) PARTITION BY LIST (state) \
+         (PARTITION pe VALUES ('NY'))",
+    );
+    let err = session
+        .execute("INSERT INTO fp_list_closed VALUES ('CA')", &[])
+        .expect_err("a closed LIST scheme must reject an unlisted value");
+    assert!(matches!(err, DbError::Partition(_)), "got {err:?}");
+    assert_eq!(trixdb_dialect_oracle::code(&err), 14400);
+
+    assert_error_contains(
+        &mut session,
+        "CREATE TABLE fp_list_dup (state VARCHAR2(2)) PARTITION BY LIST (state) \
+         (PARTITION p1 VALUES ('NY'), PARTITION p2 VALUES ('NY'))",
+        "specified twice",
+    );
+    assert_error_contains(
+        &mut session,
+        "CREATE TABLE fp_list_default_mid (state VARCHAR2(2)) PARTITION BY LIST (state) \
+         (PARTITION pd VALUES (DEFAULT), PARTITION p2 VALUES ('NY'))",
+        "DEFAULT partition must be last",
+    );
+    assert_error_contains(
+        &mut session,
+        "CREATE TABLE fp_list_two_defaults (state VARCHAR2(2)) PARTITION BY LIST (state) \
+         (PARTITION p1 VALUES (DEFAULT), PARTITION p2 VALUES (DEFAULT))",
+        "only one DEFAULT partition",
+    );
+}
+
+#[test]
+fn oracle_static_hash_count_and_named_partitions_route_and_render_metadata() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE fp_hash_count (tenant NUMBER, id NUMBER, payload VARCHAR2(20)) \
+         PARTITION BY HASH (tenant, id) PARTITIONS 4",
+    );
+    for id in 0..20 {
+        run(
+            &mut session,
+            &format!("INSERT INTO fp_hash_count VALUES ({id}, {id}, 'h{id}')"),
+        );
+    }
+    assert_eq!(
+        rows(&mut session, "SELECT COUNT(*) FROM fp_hash_count"),
+        vec![vec![Value::Int64(20)]]
+    );
+    let plan = oracle_explain(
+        &mut session,
+        "SELECT payload FROM fp_hash_count WHERE tenant = 7 AND id = 7",
     );
     assert!(
-        result.is_err(),
-        "static Oracle RANGE input must fail honestly while extraction is unsupported"
+        plan.contains("selected_partitions=1 total_partitions=4"),
+        "complete hash equality key must select one partition:\n{plan}"
     );
+    assert!(
+        plan.contains("partitions=SYS_P"),
+        "generated hash partition name must appear in plan:\n{plan}"
+    );
+
+    let generated = rows(
+        &mut session,
+        "SELECT partition_name, partition_position, high_value \
+         FROM user_tab_partitions WHERE table_name = 'FP_HASH_COUNT' \
+         ORDER BY partition_position",
+    );
+    assert_eq!(generated.len(), 4);
+    for (index, row) in generated.iter().enumerate() {
+        let Value::Varchar(name) = &row[0] else {
+            panic!("generated partition name was {:?}", row[0])
+        };
+        assert!(name.starts_with("SYS_P"), "unexpected generated name {name}");
+        assert_eq!(row[1], Value::Int64(index as i64 + 1));
+        assert_eq!(row[2], Value::Null);
+    }
+
+    run(
+        &mut session,
+        "CREATE TABLE fp_hash_named (id NUMBER, payload VARCHAR2(20)) \
+         PARTITION BY HASH (id) (PARTITION ha, PARTITION hb)",
+    );
+    run(&mut session, "INSERT INTO fp_hash_named VALUES (1, 'one')");
+    run(&mut session, "INSERT INTO fp_hash_named VALUES (2, 'two')");
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT partition_name, partition_position, high_value \
+             FROM user_tab_partitions WHERE table_name = 'FP_HASH_NAMED' \
+             ORDER BY partition_position",
+        ),
+        vec![
+            vec![
+                Value::Varchar("HA".into()),
+                Value::Int64(1),
+                Value::Null,
+            ],
+            vec![
+                Value::Varchar("HB".into()),
+                Value::Int64(2),
+                Value::Null,
+            ],
+        ]
+    );
+
+    assert_error_contains(
+        &mut session,
+        "CREATE TABLE fp_hash_zero (id NUMBER) PARTITION BY HASH (id) PARTITIONS 0",
+        "positive integer",
+    );
+    assert_error_contains(
+        &mut session,
+        "CREATE TABLE fp_hash_missing (id NUMBER) PARTITION BY HASH (id)",
+        "requires PARTITIONS",
+    );
+}
+
+#[test]
+fn oracle_static_partitioning_survives_reopen_and_interval_behavior_regresses_neither() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fixed-partitions");
+    {
+        let engine = Engine::open(&path).unwrap();
+        let mut session = engine.session(SessionConfig::oracle());
+        run(
+            &mut session,
+            "CREATE TABLE fp_durable (v NUMBER, payload VARCHAR2(20)) \
+             PARTITION BY RANGE (v) (\
+               PARTITION pl VALUES LESS THAN (10), \
+               PARTITION ph VALUES LESS THAN (MAXVALUE))",
+        );
+        run(&mut session, "INSERT INTO fp_durable VALUES (1, 'low')");
+        run(&mut session, "INSERT INTO fp_durable VALUES (20, 'high')");
+        session.commit().unwrap();
+    }
+
+    {
+        let engine = Engine::open(&path).unwrap();
+        let mut session = engine.session(SessionConfig::oracle());
+        assert_eq!(
+            varchar_column(rows(
+                &mut session,
+                "SELECT payload FROM fp_durable ORDER BY payload",
+            )),
+            vec!["high", "low"]
+        );
+        let plan = oracle_explain(
+            &mut session,
+            "SELECT payload FROM fp_durable WHERE v = 1",
+        );
+        assert_partition_choice(&plan, "PL", 2);
+        assert_eq!(
+            rows(
+                &mut session,
+                "SELECT partition_name, partition_position, high_value \
+                 FROM user_tab_partitions WHERE table_name = 'FP_DURABLE' \
+                 ORDER BY partition_position",
+            ),
+            vec![
+                vec![
+                    Value::Varchar("PL".into()),
+                    Value::Int64(1),
+                    Value::Varchar("10".into()),
+                ],
+                vec![
+                    Value::Varchar("PH".into()),
+                    Value::Int64(2),
+                    Value::Varchar("MAXVALUE".into()),
+                ],
+            ]
+        );
+        run(&mut session, "INSERT INTO fp_durable VALUES (30, 'after reopen')");
+        assert_eq!(
+            rows(&mut session, "SELECT COUNT(*) FROM fp_durable"),
+            vec![vec![Value::Int64(3)]]
+        );
+    }
+
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE fp_interval_events (ts TIMESTAMP, payload VARCHAR2(20)) \
+         PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) \
+         (PARTITION p0 VALUES LESS THAN (TIMESTAMP '2024-02-01 00:00:00'))",
+    );
+    run(
+        &mut session,
+        "INSERT INTO fp_interval_events VALUES (TIMESTAMP '2024-01-15 00:00:00', 'initial')",
+    );
+    run(
+        &mut session,
+        "INSERT INTO fp_interval_events VALUES (TIMESTAMP '2024-05-15 00:00:00', 'interval')",
+    );
+    assert_eq!(
+        varchar_column(rows(
+            &mut session,
+            "SELECT payload FROM fp_interval_events ORDER BY payload",
+        )),
+        vec!["initial", "interval"]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT COUNT(*) FROM user_tab_partitions WHERE table_name = 'FP_INTERVAL_EVENTS'",
+        ),
+        vec![vec![Value::Int64(2)]]
+    );
+}
+
+#[test]
+fn oracle_invalid_or_unsupported_static_partition_definitions_fail_explicitly() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    let cases = [
+        (
+            "CREATE TABLE bad_ref (id NUMBER) PARTITION BY REFERENCE (fk)",
+            "unsupported Oracle partitioning method REFERENCE",
+        ),
+        (
+            "CREATE TABLE bad_trailing (id NUMBER) PARTITION BY RANGE (id) \
+             (PARTITION p VALUES LESS THAN (10)) trailing",
+            "unexpected trailing text",
+        ),
+        (
+            "CREATE TABLE bad_width (a NUMBER, b NUMBER) PARTITION BY RANGE (a, b) \
+             (PARTITION p VALUES LESS THAN (1), PARTITION pm VALUES LESS THAN (MAXVALUE, MAXVALUE))",
+            "bound values for 2 key columns",
+        ),
+        (
+            "CREATE TABLE bad_order (id NUMBER) PARTITION BY RANGE (id) \
+             (PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (10))",
+            "higher than that of the last partition",
+        ),
+        (
+            "CREATE TABLE bad_null_bound (id NUMBER) PARTITION BY RANGE (id) \
+             (PARTITION p1 VALUES LESS THAN (NULL))",
+            "partition bound cannot be NULL",
+        ),
+        (
+            "CREATE TABLE bad_max_mid (id NUMBER) PARTITION BY RANGE (id) \
+             (PARTITION pm VALUES LESS THAN (MAXVALUE), PARTITION p2 VALUES LESS THAN (20))",
+            "MAXVALUE is allowed only in the final range partition",
+        ),
+        (
+            "CREATE TABLE bad_max_prefix (a NUMBER, b NUMBER) PARTITION BY RANGE (a, b) \
+             (PARTITION pm VALUES LESS THAN (MAXVALUE, 0), \
+              PARTITION p2 VALUES LESS THAN (MAXVALUE, MAXVALUE))",
+            "higher than that of the last partition",
+        ),
+        (
+            "CREATE TABLE bad_disable_movement (id NUMBER) PARTITION BY RANGE (id) \
+             (PARTITION p VALUES LESS THAN (10)) DISABLE ROW MOVEMENT",
+            "DISABLE ROW MOVEMENT",
+        ),
+    ];
+    for (sql, needle) in cases {
+        assert_error_contains(&mut session, sql, needle);
+    }
 }

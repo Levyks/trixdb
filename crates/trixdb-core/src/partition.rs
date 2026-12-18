@@ -164,10 +164,10 @@ pub enum PartitionSpec {
         /// point instead of the epoch/calendar grid.
         transition_bound: Option<i64>,
     },
-    /// Explicit fixed scheme. `key` holds one component for expression
+    /// Explicit fixed scheme. `key` holds one component for MySQL expression
     /// schemes (`RANGE`, `LIST`, `HASH`) and one or more resolved columns for
-    /// tuple or internal-hash schemes (`RANGE COLUMNS`, `LIST COLUMNS`,
-    /// `KEY`).
+    /// tuple schemes (`RANGE COLUMNS`, `LIST COLUMNS`, Oracle's column-tuple
+    /// use of plain `RANGE`/`LIST`/`HASH`, and `KEY`).
     Fixed {
         method: PartitionMethod,
         key: Vec<PartitionKeyComponent>,
@@ -600,7 +600,21 @@ pub fn key_in_list(key: &[Value], values: &[Vec<Value>]) -> Result<bool, DbError
         }
         let mut equal = true;
         for (bound, value) in tuple.iter().zip(key) {
-            if compare_partition_values(bound, value)? != Ordering::Equal {
+            // SQL comparison is three-valued and reports no ordering for a
+            // NULL/non-NULL pair. Partition membership is two-valued: that
+            // pair is simply not the same listed value, while NULL matches an
+            // explicit NULL entry.
+            let ordering = if bound.is_null() || value.is_null() {
+                if bound.is_null() && value.is_null() {
+                    Ordering::Equal
+                } else {
+                    equal = false;
+                    break;
+                }
+            } else {
+                compare_partition_values(bound, value)?
+            };
+            if ordering != Ordering::Equal {
                 equal = false;
                 break;
             }
@@ -866,6 +880,38 @@ mod tests {
         );
         assert_eq!(
             spec.route_fixed_partition(&[Value::Int64(2), Value::Null], &partitions)
+                .unwrap()
+                .unwrap()
+                .id,
+            2
+        );
+    }
+
+    #[test]
+    fn list_null_key_misses_non_null_entries_and_reaches_null_partition() {
+        let spec = fixed(PartitionMethod::List, vec![0], 0);
+        let partitions = vec![
+            PartitionMeta {
+                id: 1,
+                name: "explicit".into(),
+                ordinal: 0,
+                bounds: PartitionBounds::List {
+                    values: vec![vec![Value::Varchar("NY".into())]],
+                    default: false,
+                },
+            },
+            PartitionMeta {
+                id: 2,
+                name: "nulls".into(),
+                ordinal: 1,
+                bounds: PartitionBounds::List {
+                    values: vec![vec![Value::Null]],
+                    default: false,
+                },
+            },
+        ];
+        assert_eq!(
+            spec.route_fixed_partition(&[Value::Null], &partitions)
                 .unwrap()
                 .unwrap()
                 .id,
