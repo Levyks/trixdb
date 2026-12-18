@@ -724,3 +724,54 @@ fn oracle_deferrable_constraint_metadata_and_state() {
         .unwrap_err();
     assert_eq!(trixdb_sql::oracle::code(&error), 2447, "{error}");
 }
+
+#[test]
+fn oracle_alter_deferrable_constraint_metadata() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE TABLE alt_def (id NUMBER, code NUMBER)");
+    run(
+        &mut session,
+        "ALTER TABLE alt_def ADD CONSTRAINT ad_u1 UNIQUE (code) DEFERRABLE",
+    );
+    // sqlparser cannot represent ENABLE, so the neutralizer blanks it; the
+    // DEFERRABLE characteristic it leaves behind must still reach the
+    // catalog rather than being blanked with it.
+    run(
+        &mut session,
+        "ALTER TABLE alt_def ADD CONSTRAINT ad_u2 UNIQUE (id) DEFERRABLE ENABLE",
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT constraint_name, deferrable FROM user_constraints WHERE table_name = 'ALT_DEF' ORDER BY constraint_name",
+        ),
+        vec![
+            vec![
+                Value::Varchar("AD_U1".into()),
+                Value::Varchar("DEFERRABLE".into())
+            ],
+            vec![
+                Value::Varchar("AD_U2".into()),
+                Value::Varchar("DEFERRABLE".into())
+            ],
+        ]
+    );
+    let error = session
+        .execute(
+            "ALTER TABLE alt_def ADD CONSTRAINT ad_u3 UNIQUE (id) INITIALLY DEFERRED ENABLE",
+            &[],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, DbError::Unsupported(ref text) if text.contains("INITIALLY DEFERRED")),
+        "{error}"
+    );
+    let error = session
+        .execute(
+            "ALTER TABLE alt_def ADD CONSTRAINT ad_u4 UNIQUE (id) NOT DEFERRABLE INITIALLY DEFERRED",
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(trixdb_sql::oracle::code(&error), 2447, "{error}");
+}

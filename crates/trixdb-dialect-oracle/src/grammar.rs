@@ -360,19 +360,13 @@ fn lex_ddl_words(sql: &str) -> Vec<DdlWord> {
     out
 }
 
-/// Oracle constraint-state keywords that spell exactly this engine's only
-/// behavior — constraints are always enforced and always validated — so they
-/// can be blanked without semantic change.
-const CONSTRAINT_STATE_NOOP: &[&str] = &[
-    "ENABLE",
-    "VALIDATE",
-    "DISABLE",
-    "NOVALIDATE",
-    "DEFERRABLE",
-    "INITIALLY",
-    "DEFERRED",
-    "IMMEDIATE",
-];
+/// Oracle constraint-state keywords that sqlparser 0.62 has no representation
+/// for, so they are blanked and their meaning is carried or refused elsewhere.
+/// `DEFERRABLE`/`INITIALLY` are absent: sqlparser parses those constraint
+/// characteristics natively, and blanking them would silently catalog an
+/// ALTER-added deferrable constraint as not deferrable or accept an
+/// INITIALLY DEFERRED one the lowering is supposed to refuse.
+const CONSTRAINT_STATE_NOOP: &[&str] = &["ENABLE", "VALIDATE", "DISABLE", "NOVALIDATE"];
 
 /// Constraint modes sqlparser cannot represent and this engine does not
 /// implement; they fail honestly rather than being silently accepted.
@@ -474,18 +468,7 @@ fn neutralize_constraint_states(sql: &str) -> Result<Option<String>, DbError> {
             if w.quoted || disabled_not_null.contains(&w.start) {
                 continue;
             }
-            if w.upper == "NOT"
-                && item
-                    .iter()
-                    .position(|other| other.start == w.start)
-                    .and_then(|at| item.get(at + 1))
-                    .is_some_and(|next| next.upper == "DEFERRABLE")
-            {
-                for byte in bytes.iter_mut().take(w.end).skip(w.start) {
-                    *byte = b' ';
-                }
-                blanked = true;
-            } else if CONSTRAINT_STATE_NOOP.contains(&w.upper.as_str()) {
+            if CONSTRAINT_STATE_NOOP.contains(&w.upper.as_str()) {
                 for byte in bytes.iter_mut().take(w.end).skip(w.start) {
                     *byte = b' ';
                 }
