@@ -270,31 +270,11 @@ impl PartitionSpec {
         }
     }
 
-    /// The automatic interval parameters, for the only scheme that creates
-    /// physical buckets lazily.
-    pub fn interval_parts(
-        &self,
-    ) -> Option<(
-        usize,
-        IntervalUnit,
-        u32,
-        Option<(IntervalUnit, u32)>,
-        Option<i64>,
-    )> {
+    /// The timestamp column of an automatic interval scheme, the only scheme
+    /// that creates physical buckets lazily.
+    pub fn interval_column(&self) -> Option<usize> {
         match self {
-            Self::Interval {
-                column_idx,
-                interval_unit,
-                interval_count,
-                retention,
-                transition_bound,
-            } => Some((
-                *column_idx,
-                *interval_unit,
-                *interval_count,
-                *retention,
-                *transition_bound,
-            )),
+            Self::Interval { column_idx, .. } => Some(*column_idx),
             Self::Fixed { .. } => None,
         }
     }
@@ -475,7 +455,7 @@ impl PartitionSpec {
                             "range partition has a non-range boundary".into(),
                         ));
                     };
-                    if key_less_than(&key, bounds, *null_order)? {
+                    if key_less_than(key, bounds, *null_order)? {
                         return Ok(Some(partition));
                     }
                 }
@@ -493,7 +473,7 @@ impl PartitionSpec {
                             "list partition has a non-list boundary".into(),
                         ));
                     };
-                    if key_in_list(&key, values)? {
+                    if key_in_list(key, values)? {
                         return Ok(Some(partition));
                     }
                     if *is_default {
@@ -516,7 +496,7 @@ impl PartitionSpec {
                 {
                     0
                 } else {
-                    Self::hash_index(&key, *partition_count, method.is_linear())?
+                    Self::hash_index(key, *partition_count, method.is_linear())?
                 };
                 Ok(partitions.iter().find(|partition| {
                     matches!(&partition.bounds, PartitionBounds::Hash { index: stored } if *stored == index)
@@ -992,14 +972,14 @@ mod tests {
 
     #[test]
     fn scan_order_uses_timestamp_bounds_before_id() {
-        let mut parts = vec![
+        let mut parts = [
             PartitionMeta::timestamp(9, "b", 0, 20, 30),
             PartitionMeta::timestamp(1, "a", 0, 0, 10),
         ];
         parts.sort_by(PartitionMeta::cmp_scan_order);
         assert_eq!(parts.iter().map(|part| part.id).collect::<Vec<_>>(), [1, 9]);
 
-        let mut fixed = vec![
+        let mut fixed = [
             PartitionMeta {
                 id: 2,
                 name: "p2".into(),

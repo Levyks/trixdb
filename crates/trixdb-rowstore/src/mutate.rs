@@ -41,7 +41,7 @@ pub fn find_or_create_partition(
     let Some(spec) = &table.partition else {
         return Ok(PartitionMeta::unpartitioned());
     };
-    let interval_ts = if let Some((column_idx, ..)) = spec.interval_parts() {
+    let interval_ts = if let Some(column_idx) = spec.interval_column() {
         let value = row
             .get(column_idx)
             .ok_or_else(|| DbError::Internal("partition column index outside row".into()))?;

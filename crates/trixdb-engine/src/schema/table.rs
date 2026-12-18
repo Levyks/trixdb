@@ -1720,7 +1720,7 @@ fn partition_of(
     partitions: &mut Vec<PartitionMeta>,
     row: &[Value],
 ) -> Result<u64, DbError> {
-    if let Some((column_idx, ..)) = spec.interval_parts()
+    if let Some(column_idx) = spec.interval_column()
         && !matches!(row.get(column_idx), Some(Value::Timestamp(_)))
     {
         return Err(DbError::Partition(
