@@ -33,10 +33,15 @@ pub fn parse_statements<L>(
     layout_of: impl Fn(&str) -> Result<L, DbError>,
 ) -> Result<OracleParse<L>, DbError> {
     let (base_sql, partition_clause, for_update_wait) = if plain {
-        (json_clause::fold(&preprocess_hidden_rowid(sql)), None, None)
+        (
+            json_clause::fold_constructor_keys(&json_clause::fold(&preprocess_hidden_rowid(sql))),
+            None,
+            None,
+        )
     } else {
         let sql = normalize_explain_plan_for(sql);
         let sql = json_clause::fold(&preprocess_hidden_rowid(&sql));
+        let sql = json_clause::fold_constructor_keys(&sql);
         let sql = blank_cascade_constraints(&sql)?.unwrap_or(sql);
         let (base_sql, partition_clause) = extract_partition_clause(&sql)?;
         let (base_sql, for_update_wait) = extract_for_update_wait(&base_sql)?;
@@ -358,11 +363,20 @@ fn lex_ddl_words(sql: &str) -> Vec<DdlWord> {
 /// Oracle constraint-state keywords that spell exactly this engine's only
 /// behavior — constraints are always enforced and always validated — so they
 /// can be blanked without semantic change.
-const CONSTRAINT_STATE_NOOP: &[&str] = &["ENABLE", "VALIDATE", "DISABLE", "NOVALIDATE"];
+const CONSTRAINT_STATE_NOOP: &[&str] = &[
+    "ENABLE",
+    "VALIDATE",
+    "DISABLE",
+    "NOVALIDATE",
+    "DEFERRABLE",
+    "INITIALLY",
+    "DEFERRED",
+    "IMMEDIATE",
+];
 
 /// Constraint modes sqlparser cannot represent and this engine does not
 /// implement; they fail honestly rather than being silently accepted.
-const CONSTRAINT_STATE_UNSUPPORTED: &[&str] = &["DEFERRABLE", "NORELY", "RELY"];
+const CONSTRAINT_STATE_UNSUPPORTED: &[&str] = &["NORELY", "RELY"];
 
 /// Does this comma-separated DDL item contain a constraint the state suffix
 /// can attach to?
@@ -460,7 +474,18 @@ fn neutralize_constraint_states(sql: &str) -> Result<Option<String>, DbError> {
             if w.quoted || disabled_not_null.contains(&w.start) {
                 continue;
             }
-            if CONSTRAINT_STATE_NOOP.contains(&w.upper.as_str()) {
+            if w.upper == "NOT"
+                && item
+                    .iter()
+                    .position(|other| other.start == w.start)
+                    .and_then(|at| item.get(at + 1))
+                    .is_some_and(|next| next.upper == "DEFERRABLE")
+            {
+                for byte in bytes.iter_mut().take(w.end).skip(w.start) {
+                    *byte = b' ';
+                }
+                blanked = true;
+            } else if CONSTRAINT_STATE_NOOP.contains(&w.upper.as_str()) {
                 for byte in bytes.iter_mut().take(w.end).skip(w.start) {
                     *byte = b' ';
                 }

@@ -39,9 +39,11 @@ impl ConstraintState {
         self.enabled && self.validated && !self.deferrable
     }
 
-    /// New rows are checked when they are written, not later.
+    /// New rows are checked when they are written, not later. A deferrable
+    /// constraint whose transaction state is immediate still checks then; the
+    /// engine accepts no deferred state it cannot enforce.
     pub fn checked_per_row(self) -> bool {
-        self.enabled && !self.deferrable
+        self.enabled && !self.deferred
     }
 }
 

@@ -5,10 +5,10 @@
 //! that text into a [`Spec`]. The clause text is kept verbatim so a column
 //! heading can show what the client wrote ([`unfold_heading`]).
 
-use sqlparser::ast::{DataType, Expr};
+use sqlparser::ast::{DataType, Expr, UnaryOperator};
 use sqlparser::dialect::OracleDialect;
 use sqlparser::parser::Parser;
-use trixdb_core::DbError;
+use trixdb_core::{DbError, FunctionFault};
 use trixdb_ir::json_spec::{Act, MARK, Spec, Wrapper};
 
 const FUNCTIONS: [&str; 3] = ["JSON_VALUE", "JSON_QUERY", "JSON_EXISTS"];
@@ -153,6 +153,97 @@ pub fn fold(sql: &str) -> String {
     }
     out.push_str(&sql[copied..]);
     out
+}
+
+/// Oracle's JSON_OBJECT accepts an optional `KEY` keyword before each key
+/// expression. sqlparser 0.62 parses `'a' VALUE 1` as a named argument but
+/// not `KEY 'a' VALUE 1`; blank the keyword in place so byte positions stay
+/// unchanged for diagnostics.
+pub fn fold_constructor_keys(sql: &str) -> String {
+    if !sql.to_ascii_uppercase().contains("JSON_OBJECT") {
+        return sql.to_string();
+    }
+    let masked = mask(sql);
+    let upper: Vec<u8> = masked.iter().map(u8::to_ascii_uppercase).collect();
+    let mut bytes = sql.as_bytes().to_vec();
+    let mut changed = false;
+    let mut at = 0usize;
+    while at < upper.len() {
+        if !upper[at..].starts_with(b"JSON_OBJECT")
+            || (at > 0 && (is_ident_byte(upper[at - 1]) || upper[at - 1] == b'.'))
+            || upper
+                .get(at + 11)
+                .is_some_and(|b| is_ident_byte(*b))
+        {
+            at += 1;
+            continue;
+        }
+        let Some(open) = (at + 11..upper.len()).find(|&i| !upper[i].is_ascii_whitespace()) else {
+            break;
+        };
+        if upper[open] != b'(' {
+            at += 11;
+            continue;
+        }
+        let Some(close) = matching_paren(&upper, open) else {
+            break;
+        };
+        let mut depth = 0i32;
+        let mut at_argument_start = true;
+        let mut i = open + 1;
+        while i < close {
+            let b = upper[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if depth == 0
+                && at_argument_start
+                && upper.get(i..i + 3) == Some(b"KEY")
+                && upper
+                    .get(i + 3)
+                    .is_none_or(|b| !is_ident_byte(*b))
+            {
+                for byte in bytes.iter_mut().take(i + 3).skip(i) {
+                    *byte = b' ';
+                }
+                changed = true;
+                i += 3;
+                at_argument_start = false;
+                continue;
+            }
+            at_argument_start = depth == 0 && b == b',';
+            match b {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        at = close + 1;
+    }
+    if changed {
+        String::from_utf8(bytes).unwrap_or_else(|_| sql.to_string())
+    } else {
+        sql.to_string()
+    }
+}
+
+fn matching_paren(upper: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, b) in upper.iter().enumerate().skip(open) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Put the clauses back in a heading built from a folded call.
@@ -390,6 +481,26 @@ fn parse_fragment(text: &str) -> Result<Expr, DbError> {
         .map_err(|error| DbError::Syntax(error.to_string()))
 }
 
+/// Oracle accepts a constant `DEFAULT` value: a literal other than SQL NULL,
+/// or a number with a leading minus sign. Parentheses, arithmetic, binds and
+/// function calls are rejected with ORA-40455.
+fn constant_default(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(value) => !matches!(
+            value.value,
+            sqlparser::ast::Value::Null | sqlparser::ast::Value::Placeholder(_)
+        ),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => matches!(
+            expr.as_ref(),
+            Expr::Value(value) if matches!(value.value, sqlparser::ast::Value::Number(..))
+        ),
+        _ => false,
+    }
+}
+
 fn lower_clauses(clauses: &str) -> Result<LoweredClauses, DbError> {
     let spec = parse(clauses)?;
     let defaults = [&spec.default_empty, &spec.default_error]
@@ -397,6 +508,9 @@ fn lower_clauses(clauses: &str) -> Result<LoweredClauses, DbError> {
         .flatten()
         .map(|text| parse_fragment(text))
         .collect::<Result<Vec<_>, _>>()?;
+    if defaults.iter().any(|expr| !constant_default(expr)) {
+        return Err(DbError::Function(FunctionFault::JsonDefaultNotConstant));
+    }
     let returning = match &spec.returning {
         Some(type_text) => match parse_fragment(&format!("CAST(NULL AS {type_text})"))? {
             Expr::Cast { data_type, .. } => Some(data_type),

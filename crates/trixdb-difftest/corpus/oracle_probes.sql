@@ -276,8 +276,7 @@ SELECT x FROM JSON_TABLE('{"a":1}', '$' COLUMNS (x NUMBER PATH '$.a')) jt
 
 -- case: json_value_default_expression
 SELECT JSON_VALUE('{}', '$.a' DEFAULT (1 + 2) ON EMPTY) FROM DUAL
--- expect:
-3
+-- error: ORA-40455
 -- end
 
 -- case: nls_numeric_characters_affects_to_char
@@ -291,7 +290,7 @@ SELECT TO_CHAR(1234.5) FROM DUAL
 -- setup: CREATE TABLE defer_t (id NUMBER CONSTRAINT defer_pk PRIMARY KEY DEFERRABLE INITIALLY DEFERRED)
 SELECT deferrable, deferred FROM user_constraints WHERE constraint_name = 'DEFER_PK'
 -- expect:
-DEFERRED | DEFERRED
+DEFERRABLE | DEFERRED
 -- end
 
 -- case: invisible_column_omitted_from_wildcard

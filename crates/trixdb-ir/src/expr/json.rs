@@ -6,7 +6,7 @@
 use serde_json::Value as Json;
 use trixdb_core::{DbError, FunctionFault, Row, Value};
 
-use super::{ExprKind, ExprList, ExprRef};
+use super::{ExprKind, ExprList, ExprRef, ScalarFunc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonFunc {
@@ -15,10 +15,143 @@ pub enum JsonFunc {
     /// (doc, path): one object or array as compact text, NULL otherwise.
     Query,
     Exists,
+    /// (spec, key, value, ...): an Oracle `JSON_OBJECT` constructor.
+    Object,
+    /// (spec, item, ...): an Oracle `JSON_ARRAY` constructor.
+    Array,
     /// (doc, path, ...): the matches as JSON text.
     Extract,
     Unquote,
     Valid,
+}
+
+/// Marks the first argument of a lowered JSON constructor call, which carries
+/// the `ABSENT ON NULL` / `NULL ON NULL` choice.
+pub const CONSTRUCTOR_MARK: &str = "TRIX$JSONCTOR:";
+
+fn is_json_constructor(expr: ExprRef<'_>) -> bool {
+    match expr.node() {
+        ExprKind::Scalar {
+            func: ScalarFunc::Json(JsonFunc::Object | JsonFunc::Array | JsonFunc::Query),
+            ..
+        } => true,
+        ExprKind::Cast { expr, .. } => is_json_constructor(expr),
+        _ => false,
+    }
+}
+
+fn quoted_json_string(text: &str) -> Result<String, DbError> {
+    serde_json::to_string(text).map_err(|_| DbError::Function(FunctionFault::JsonSyntax))
+}
+
+/// SQL/JSON generation writes dates and timestamps in ISO form, unlike the
+/// SQL display form, which separates the date and time with a space.
+fn iso_timestamp(micros: i64) -> Result<String, DbError> {
+    chrono::DateTime::from_timestamp_micros(micros)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string())
+        .ok_or_else(|| DbError::TypeMismatch(format!("timestamp `{micros}us` out of range")))
+}
+
+fn json_value_text(value: &Value, raw_json: bool) -> Result<String, DbError> {
+    if raw_json
+        && let Value::Varchar(text) = value
+    {
+        return Ok(text.clone());
+    }
+    Ok(match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Int64(number) => number.to_string(),
+        Value::Decimal(number) => {
+            let text = number.to_string();
+            serde_json::from_str::<Json>(&text)
+                .ok()
+                .filter(Json::is_number)
+                .ok_or_else(|| DbError::Function(FunctionFault::JsonSyntax))?;
+            text
+        }
+        Value::Float64(number) => {
+            if !number.is_finite() {
+                return Err(DbError::Function(FunctionFault::JsonSyntax));
+            }
+            let text = serde_json::Number::from_f64(*number)
+                .ok_or_else(|| DbError::Function(FunctionFault::JsonSyntax))?
+                .to_string();
+            text
+        }
+        Value::Varchar(text) => quoted_json_string(text)?,
+        Value::Timestamp(micros) => quoted_json_string(&iso_timestamp(*micros)?)?,
+        Value::TimestampTz {
+            utc_micros,
+            offset_minutes,
+        } => {
+            let local = trixdb_core::datetime::local_micros(*utc_micros, *offset_minutes);
+            let mut text = iso_timestamp(local)?;
+            let sign = if *offset_minutes < 0 { '-' } else { '+' };
+            let minutes = offset_minutes.unsigned_abs();
+            text.push_str(&format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60));
+            quoted_json_string(&text)?
+        }
+        _ => {
+            return Err(DbError::TypeMismatch(
+                "SQL value type cannot be input to a JSON generation function".into(),
+            ));
+        }
+    })
+}
+
+fn eval_constructor(
+    func: JsonFunc,
+    args: ExprList<'_>,
+    row: &Row,
+    ctx: &crate::EvalCtx<'_>,
+) -> Result<Value, DbError> {
+    let Some(ExprKind::Literal(Value::Varchar(spec))) = args.get(0).map(ExprRef::node) else {
+        return Err(DbError::Internal(
+            "JSON constructor is missing its options marker".into(),
+        ));
+    };
+    let absent_on_null = spec
+        .strip_prefix(CONSTRUCTOR_MARK)
+        .is_some_and(|options| options == "ABSENT");
+    let mut parts = Vec::new();
+    if func == JsonFunc::Object {
+        let mut at = 1usize;
+        while at + 1 < args.len() {
+            let key_expr = args.get(at).expect("checked");
+            let value_expr = args.get(at + 1).expect("checked");
+            let key = match key_expr.eval_ctx(row, ctx)? {
+                Value::Varchar(text) => text,
+                Value::Null => String::new(),
+                other => crate::value::value_to_display_string(&other),
+            };
+            let value = value_expr.eval_ctx(row, ctx)?;
+            if absent_on_null && value.is_null() {
+                at += 2;
+                continue;
+            }
+            let rendered = json_value_text(&value, is_json_constructor(value_expr))?;
+            let key = serde_json::to_string(&key)
+                .map_err(|_| DbError::Function(FunctionFault::JsonSyntax))?;
+            parts.push(format!("{key}:{rendered}"));
+            at += 2;
+        }
+        if at != args.len() {
+            return Err(DbError::TypeMismatch(
+                "JSON_OBJECT requires key/value pairs".into(),
+            ));
+        }
+        Ok(Value::Varchar(format!("{{{}}}", parts.join(","))))
+    } else {
+        for arg in args.range(1..).iter() {
+            let value = arg.eval_ctx(row, ctx)?;
+            if absent_on_null && value.is_null() {
+                continue;
+            }
+            parts.push(json_value_text(&value, is_json_constructor(arg))?);
+        }
+        Ok(Value::Varchar(format!("[{}]", parts.join(","))))
+    }
 }
 
 enum Step {
@@ -317,6 +450,21 @@ fn select<'a>(doc: &'a Json, steps: &[Step]) -> Vec<&'a Json> {
     current
 }
 
+/// A parsed JSON path, compiled once for a row source that uses it many times.
+pub(crate) struct JsonPath {
+    steps: Vec<Step>,
+}
+
+pub(crate) fn compile_path(path: &str) -> Result<JsonPath, DbError> {
+    Ok(JsonPath {
+        steps: parse_path(path)?,
+    })
+}
+
+pub(crate) fn select_path<'a>(doc: &'a Json, path: &JsonPath) -> Vec<&'a Json> {
+    select(doc, &path.steps)
+}
+
 /// Parse and re-render a document in compact form, keeping member order and
 /// number digits.
 pub(crate) fn canonical(text: &str) -> Result<String, DbError> {
@@ -491,6 +639,9 @@ pub(super) fn eval(
     row: &Row,
     ctx: &crate::EvalCtx<'_>,
 ) -> Result<Value, DbError> {
+    if matches!(func, JsonFunc::Object | JsonFunc::Array) {
+        return eval_constructor(func, args, row, ctx);
+    }
     if matches!(func, JsonFunc::Value | JsonFunc::Query | JsonFunc::Exists)
         && args.len() > 2
         && let Some(value) = eval_spec(func, args, row, ctx)?
@@ -565,6 +716,8 @@ pub(super) fn eval(
                 text(out)
             }
         }
-        JsonFunc::Unquote | JsonFunc::Valid => unreachable!("handled above"),
+        JsonFunc::Object | JsonFunc::Array | JsonFunc::Unquote | JsonFunc::Valid => {
+            unreachable!("handled above")
+        }
     })
 }

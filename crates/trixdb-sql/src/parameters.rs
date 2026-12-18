@@ -108,7 +108,7 @@ fn infer<'a>(
                     .columns
                     .iter()
                     .enumerate()
-                    .filter(|(_, column)| !column.hidden)
+                    .filter(|(_, column)| !column.hidden && !column.invisible)
                     .map(|(index, _)| Some(index))
                     .collect()
             } else {

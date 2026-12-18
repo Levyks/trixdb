@@ -583,6 +583,30 @@ pub(crate) fn analyze_query_column_usage(
     }
     let _ = visit_expressions(query, |expr| {
         match expr {
+            // Oracle expands `JSON_OBJECT(*)` in the frontend, after this
+            // syntactic usage pass. Its wildcard reads the row just as a
+            // projection wildcard does; COUNT(*) is not a column read.
+            Expr::Function(function)
+                if function
+                    .name
+                    .0
+                    .last()
+                    .and_then(|part| part.as_ident())
+                    .is_some_and(|ident| ident.value.eq_ignore_ascii_case("JSON_OBJECT"))
+                    && matches!(
+                        &function.args,
+                        sqlparser::ast::FunctionArguments::List(list)
+                            if list.args.iter().any(|arg| matches!(
+                                arg,
+                                sqlparser::ast::FunctionArg::Unnamed(
+                                    sqlparser::ast::FunctionArgExpr::Wildcard
+                                        | sqlparser::ast::FunctionArgExpr::QualifiedWildcard(_)
+                                )
+                            ))
+                    ) =>
+            {
+                usage.all_columns = true;
+            }
             // ROWID lowers to the key columns, which this pass cannot see.
             Expr::Identifier(ident)
                 if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID") =>
