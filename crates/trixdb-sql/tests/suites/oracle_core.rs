@@ -62,7 +62,11 @@ fn oracle_expression_descriptors_keep_char_fixed_length_rules() {
     let multibyte = query(&mut s, "SELECT 'ok \u{1f680} done' FROM DUAL");
     assert_eq!(
         multibyte[0].1,
-        DataType::Text(trixdb_core::TextType::new(trixdb_core::TextKind::Char, Some(12), true)),
+        DataType::Text(trixdb_core::TextType::new(
+            trixdb_core::TextKind::Char,
+            Some(12),
+            true
+        )),
         "a literal is sized in AL32UTF8 bytes"
     );
     let session_text = query(
@@ -70,7 +74,9 @@ fn oracle_expression_descriptors_keep_char_fixed_length_rules() {
         "SELECT USER, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), SESSIONTIMEZONE, DBTIMEZONE, CONCAT('x', NULL) FROM DUAL",
     );
     assert!(
-        session_text.iter().all(|(_, dt, _)| class(dt) == "VARCHAR2"),
+        session_text
+            .iter()
+            .all(|(_, dt, _)| class(dt) == "VARCHAR2"),
         "{session_text:?}"
     );
     assert_eq!(cols[13].2[0], Value::Varchar("abc".into()));
@@ -162,4 +168,20 @@ fn oracle_dictionary_columns_report_reference_not_null_metadata() {
         !cursor.schema()[1].nullable,
         "USER_TAB_COLUMNS.DATA_LENGTH is NOT NULL"
     );
+}
+
+/// Oracle 11g keeps CASE and COALESCE over CHAR literals fixed, where Oracle
+/// 23 describes them as VARCHAR2; NVL2 and USER are VARCHAR2 on both.
+#[test]
+fn oracle_11g_keeps_case_and_coalesce_of_char_fixed() {
+    let engine = Engine::in_memory().unwrap();
+    let mut config = SessionConfig::oracle();
+    config.release = trixdb_core::Release::Oracle11;
+    let mut s = engine.session(config);
+    let cols = query(
+        &mut s,
+        "SELECT CASE WHEN 1=1 THEN 'Y' ELSE 'N' END, COALESCE(NULL, 'X'), NVL2('x', 'yes', 'no'), USER FROM DUAL",
+    );
+    let classes: Vec<&str> = cols.iter().map(|(_, dt, _)| class(dt)).collect();
+    assert_eq!(classes, vec!["CHAR", "CHAR", "VARCHAR2", "VARCHAR2"]);
 }

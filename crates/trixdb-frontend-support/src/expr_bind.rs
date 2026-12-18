@@ -66,10 +66,10 @@ pub trait FrontendOps: Send + Sync {
     fn complete(&self, _host: &dyn LowerHost, expr: BoundExpr) -> Result<BoundExpr, DbError> {
         Ok(expr)
     }
-    /// The type a projected expression is described as. Dialect result rules
-    /// (Oracle fixed-length CHAR expressions) refine the shared expression
-    /// type without changing evaluation domains.
-    fn result_type(&self, expr: &BoundExpr) -> DataType {
+    /// The type a projected expression is described as under `release`.
+    /// Dialect result rules (Oracle fixed-length CHAR expressions) refine the
+    /// shared expression type without changing evaluation domains.
+    fn result_type(&self, expr: &BoundExpr, _release: trixdb_core::Release) -> DataType {
         expr.data_type()
     }
     /// A bound value read as the frontend describes variables: Oracle binds

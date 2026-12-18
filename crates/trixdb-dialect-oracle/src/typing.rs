@@ -4,7 +4,7 @@
 
 use sqlparser::ast::Expr;
 use trixdb_compiler_port::BindConfig;
-use trixdb_core::{DataType, DbError, Row, TextKind, TextType, Value};
+use trixdb_core::{DataType, DbError, Release, Row, TextKind, TextType, Value};
 use trixdb_frontend_support::lower::{LowerHost, SessionValue, string_literal};
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, OracleFunc, ScalarFunc};
 use trixdb_ir::{BinaryOp, Scope};
@@ -134,7 +134,7 @@ fn combine_text(types: &[DataType], concat: bool) -> Option<DataType> {
     seen.then(|| char_text(kind.unwrap_or(TextKind::Char), len))
 }
 
-fn result_type_ref(expr: ExprRef<'_>) -> DataType {
+fn result_type_ref(expr: ExprRef<'_>, release: Release) -> DataType {
     let default = expr.data_type();
     match expr.node() {
         // A literal is CHAR sized in bytes of the database character set
@@ -150,7 +150,10 @@ fn result_type_ref(expr: ExprRef<'_>) -> DataType {
             op: BinaryOp::StringConcat,
             right,
         } => {
-            let types = [result_type_ref(left), result_type_ref(right)];
+            let types = [
+                result_type_ref(left, release),
+                result_type_ref(right, release),
+            ];
             combine_text(&types, true).unwrap_or(default)
         }
         ExprKind::Scalar { func, args } => match func {
@@ -158,7 +161,7 @@ fn result_type_ref(expr: ExprRef<'_>) -> DataType {
                 let Some(first) = args.first() else {
                     return default;
                 };
-                let ty = result_type_ref(first);
+                let ty = result_type_ref(first, release);
                 if fixed_kind(&ty).is_some() {
                     ty
                 } else {
@@ -174,23 +177,55 @@ fn result_type_ref(expr: ExprRef<'_>) -> DataType {
                         if is_null_literal(arg) {
                             DataType::Varchar { max_len: None }
                         } else {
-                            result_type_ref(arg)
+                            result_type_ref(arg, release)
                         }
                     })
                     .collect();
                 combine_text(&types, true).unwrap_or(default)
             }
-            // CASE, COALESCE, NULLIF and the NVL family describe as VARCHAR2
-            // even over fixed CHAR alternatives (Oracle 23).
+            // Oracle 11g keeps COALESCE and NULLIF over fixed CHAR
+            // alternatives fixed; Oracle 23 describes them as VARCHAR2.
+            ScalarFunc::Coalesce | ScalarFunc::NullIf if release == Release::Oracle11 => {
+                let types: Vec<DataType> = args
+                    .iter()
+                    .filter(|arg| !is_null_literal(*arg))
+                    .map(|arg| result_type_ref(arg, release))
+                    .collect();
+                if types.is_empty() {
+                    default
+                } else {
+                    combine_text(&types, false).unwrap_or(default)
+                }
+            }
             _ => default,
         },
+        // CASE over fixed CHAR results stays CHAR on Oracle 11g and is
+        // VARCHAR2 on Oracle 23.
+        ExprKind::Case {
+            conditions,
+            else_result,
+            ..
+        } if release == Release::Oracle11 => {
+            let types: Vec<DataType> = conditions
+                .iter()
+                .map(|(_, result)| result)
+                .filter(|result| !is_null_literal(*result))
+                .chain(else_result.filter(|result| !is_null_literal(*result)))
+                .map(|result| result_type_ref(result, release))
+                .collect();
+            if types.is_empty() {
+                default
+            } else {
+                combine_text(&types, false).unwrap_or(default)
+            }
+        }
         ExprKind::Aggregate(spec) => {
             if matches!(
                 spec.func,
                 trixdb_ir::expr::AggregateFunc::Min | trixdb_ir::expr::AggregateFunc::Max
             ) && let Some(arg) = spec.arg.as_deref()
             {
-                return result_type_ref(arg.as_ref());
+                return result_type_ref(arg.as_ref(), release);
             }
             default
         }
@@ -202,8 +237,8 @@ fn result_type_ref(expr: ExprRef<'_>) -> DataType {
 /// literals are fixed-length `CHAR`, and the string functions that preserve
 /// their argument's fixed/character-set form keep it. Evaluation domains stay
 /// the shared expression type.
-pub fn result_type(expr: &BoundExpr) -> DataType {
-    result_type_ref(expr.as_ref())
+pub fn result_type(expr: &BoundExpr, release: Release) -> DataType {
+    result_type_ref(expr.as_ref(), release)
 }
 
 const DATE_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS";

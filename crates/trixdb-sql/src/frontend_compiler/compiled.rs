@@ -612,7 +612,10 @@ fn open_node(
             }
             for ((column, expr), open) in schema.iter_mut().zip(&exprs).zip(&open) {
                 if *open || column.data_type == (DataType::Varchar { max_len: None }) {
-                    column.data_type = ctx.config.frontend().result_type(expr);
+                    column.data_type = ctx
+                        .config
+                        .frontend()
+                        .result_type(expr, ctx.config.release());
                 }
             }
             child.wrap(|input| {

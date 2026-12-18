@@ -554,11 +554,18 @@ fn special_call<H: LowerHost + ?Sized>(
                 Kind::Text => to_text(host, otherwise),
                 _ => otherwise,
             };
-            BoundExpr::case(
+            let chosen = BoundExpr::case(
                 None,
                 vec![(BoundExpr::is_null(args.remove(0), true), present)],
                 Some(Box::new(otherwise)),
-            )
+            );
+            // NVL2 of character data returns VARCHAR2 on every release, even
+            // where a CASE over CHAR stays CHAR.
+            if wanted == Kind::Text {
+                BoundExpr::cast(chosen, DataType::Varchar { max_len: None })
+            } else {
+                chosen
+            }
         }
         _ => return Err(DbError::Internal(format!("{name} has no lowering"))),
     })
