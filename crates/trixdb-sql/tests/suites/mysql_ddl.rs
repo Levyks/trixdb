@@ -912,7 +912,7 @@ fn fixed_range_columns_route_tuples_and_updates_move_rows() {
         "{error}"
     );
 
-    let plan = explain_of(
+    let plan = explain_plan(
         &mut session,
         "EXPLAIN SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 10",
     );
@@ -934,7 +934,7 @@ fn fixed_range_columns_route_tuples_and_updates_move_rows() {
         rows_of(&mut session, "SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 5"),
         vec![vec![Value::Int64(5)]]
     );
-    let moved = explain_of(
+    let moved = explain_plan(
         &mut session,
         "EXPLAIN SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 5",
     );
