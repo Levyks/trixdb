@@ -390,11 +390,11 @@ fn bare_identifier(text: &str) -> String {
     }
 }
 
-fn key_is_declared_primary(table: &TableDef, key: &[PartitionKeyComponent]) -> bool {
-    !table.primary_key.is_empty()
-        && key.len() == table.primary_key.len()
-        && key.iter().zip(&table.primary_key).all(|(component, primary)| {
-            component.column_idx == *primary && component.function == PartitionKeyFunction::None
+fn implicit_partition_key(catalog: &CatalogState, table: &TableDef) -> bool {
+    catalog
+        .table_extras(table.id)
+        .is_some_and(|extras| {
+            extras.options.get("MYSQL_IMPLICIT_PARTITION_KEY").is_some_and(|value| value == "YES")
         })
 }
 
@@ -402,16 +402,12 @@ fn partition_expression(
     table: &TableDef,
     spec: &PartitionSpec,
     information_schema: bool,
+    implicit_key: bool,
 ) -> Option<String> {
     let PartitionSpec::Fixed { method, key, .. } = spec else {
         return None;
     };
-    // An empty KEY() list uses the primary key. The catalog stores the
-    // resolved columns rather than that spelling; when they are exactly the
-    // primary key, reproduce MySQL's empty-list metadata rendering. This is
-    // semantically exact for KEY() and merely canonicalizes the equivalent
-    // explicit KEY(primary-key-columns) spelling to the same form.
-    if method.is_key() && key_is_declared_primary(table, key) {
+    if method.is_key() && implicit_key {
         return None;
     }
     let column = |component: &PartitionKeyComponent| {
@@ -562,6 +558,7 @@ fn partition_description(
 
 fn partition_metadata_rows(
     tables: &[Arc<TableDef>],
+    catalog: &CatalogState,
     host: &dyn RelationHost,
 ) -> Result<Vec<Row>, DbError> {
     let mut rows = Vec::new();
@@ -579,7 +576,7 @@ fn partition_metadata_rows(
             rows.push(Row::new(row));
             continue;
         };
-        let expression = partition_expression(table, spec, true)
+        let expression = partition_expression(table, spec, true, implicit_partition_key(catalog, table))
             .map(v)
             .unwrap_or(Value::Null);
         for partition in host.partitions(table.id)? {
@@ -599,13 +596,12 @@ fn partition_metadata_rows(
 }
 
 /// Render the fixed partitioning clause in the form SHOW CREATE TABLE uses:
-/// after the table options, inside MySQL's 5.1 version guard. The catalog
-/// stores resolved key columns rather than the original KEY spelling, so a
-/// key exactly equal to the primary key canonically renders as `KEY()`.
+/// after the table options, inside MySQL's 5.1 version guard.
 fn partition_show_clause(
     table: &TableDef,
     spec: &PartitionSpec,
     partitions: &[PartitionMeta],
+    implicit_key: bool,
 ) -> Option<String> {
     let PartitionSpec::Fixed {
         method,
@@ -616,7 +612,7 @@ fn partition_show_clause(
     else {
         return None;
     };
-    let expression = partition_expression(table, spec, false);
+    let expression = partition_expression(table, spec, false, implicit_key);
     let method_text = match expression {
         Some(expression) if method.is_columns() => {
             format!("{}({expression})", method.name())
@@ -910,7 +906,7 @@ impl MysqlCursor {
         tables.retain(|t| request.admits("TABLE_SCHEMA", &shown(&t.schema)));
         views.retain(|v| request.admits("TABLE_SCHEMA", &shown(&v.schema)));
         if table == IsTable::Partitions {
-            static_rows = partition_metadata_rows(&tables, host)?;
+            static_rows = partition_metadata_rows(&tables, catalog, host)?;
         }
         let mut row_counts = std::collections::BTreeMap::new();
         if table == IsTable::Tables {
@@ -1939,7 +1935,12 @@ pub fn execute_show(
             ddl.push_str("\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci");
             if let Some(spec @ PartitionSpec::Fixed { .. }) = &table.partition {
                 let partitions = host.partitions(table.id)?;
-                if let Some(clause) = partition_show_clause(&table, spec, &partitions) {
+                if let Some(clause) = partition_show_clause(
+                    &table,
+                    spec,
+                    &partitions,
+                    implicit_partition_key(catalog, &table),
+                ) {
                     ddl.push_str(&clause);
                 }
             }
