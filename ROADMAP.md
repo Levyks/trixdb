@@ -8,6 +8,18 @@ Build one embedded OLTP engine for applications using MySQL 8.4 or Oracle 11g an
 
 Known gaps, each refused or failing explicitly rather than approximated: MySQL `SERIALIZABLE` (plain reads take no shared locks), `EXPLAIN`, `OPTIMIZE`/`CHECK`/`REPAIR TABLE`, `SHOW STATUS`/`TABLE STATUS`/`EVENTS`, `JSON_TABLE` and `LOAD DATA` character sets; Oracle `INITIALLY DEFERRED` constraints, `XMLTABLE`, `BULK COLLECT`/`FORALL` and `DBMS_METADATA.GET_DDL`; temporary and piecewise LOB writes, and LOB locators for OCI and ODP.NET; a few Oracle text descriptors still CHAR where Oracle says VARCHAR2 (bare string and DATE binds over TNS, UNPIVOT labels, a constant-folded TO_CHAR); the ojdbc fetch of a `LONG` partition boundary. Oracle HASH and MySQL KEY over non-integer columns use TrixDB's stable placement. Oracle 11g XE cannot run partitioning (ORA-00439), so 11g partition evidence is missing. MySQL's semijoin answer to a `LEFT JOIN` over `EXISTS` and the native UUID column type are recorded divergences.
 
+Next, in priority order, before the rest of Campaign 2:
+
+1. Large LOB writes from JDBC. Values above ojdbc's bind limit (about 32 KB), `setClob`, character and binary streams and `createClob` go through temporary LOBs and LOB writes, which are refused with ORA-22275 and untested. A JPA `@Lob` upload hits this. Capture ojdbc against Oracle 23 as for reads, implement temporary LOB create, write and trim in `tnswire`, and extend [LobProbe](crates/trixdb/tests/java_jdbc/LobProbe.java) to 100 KB and 1 MB, streams and in-place updates.
+2. LOBs for ODP.NET and OCI clients, which still see CLOB and BLOB as `VARCHAR2(4000)` and `RAW(2000)`; then in-place LOB updates and `DBMS_LOB` writes.
+3. MySQL tooling statements, about a day and 10 of the 18 MySQL failures: `OPTIMIZE`/`CHECK`/`REPAIR TABLE` as honest no-ops with MySQL's result set, `EXPLAIN tbl` as `DESCRIBE`, `EXPLAIN` text, JSON, ANALYZE and UPDATE in MySQL's shapes from the TrixDB plan, and the `SHOW STATUS`/`SHOW EVENTS` values. `SHOW TABLE STATUS` statistics stay approximate.
+4. Oracle descriptors still CHAR where Oracle says VARCHAR2, and 11g strictness (identity columns, window error codes).
+5. MySQL `JSON_TABLE` (unfinished work on branch `c2-mysql-json`) and the `LOAD DATA` character-set clause.
+6. MySQL `SERIALIZABLE`: accept it with REPEATABLE READ and documented weaker locking, or implement shared read locks.
+7. Niche: Oracle `INITIALLY DEFERRED`, `BULK COLLECT`/`FORALL`, `GET_DDL`, `XMLTABLE`, exact Oracle HASH placement, the ojdbc `LONG` partition boundary. Oracle 11g partitioning needs a full-edition reference.
+
+Earlier unfinished work and stashes are kept on `archive/*` branches.
+
 TrixDB has never been deployed. Change formats in place; nothing has to migrate.
 
 Portable database images, export/import and image build plugins are deferred beyond all four campaigns. Keep migration resources, SQL replay and in-process memory templates. No release gate depends on portable images.
