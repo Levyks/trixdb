@@ -850,6 +850,52 @@ fn partition_column_supported(column: &ColumnDef, interval: bool) -> bool {
     }
 }
 
+/// MySQL's type restriction is method-dependent: non-COLUMNS RANGE, LIST and
+/// HASH expressions must produce an integer; COLUMNS methods admit integer,
+/// date/datetime and bounded string columns; KEY accepts broader input because
+/// the server-side hash produces the integer. Temporal extraction functions
+/// already prove their integer result, and their input type is checked before
+/// this method-specific test.
+fn mysql_partition_column_supported(
+    column: &ColumnDef,
+    method: PartitionMethod,
+    function: PartitionKeyFunction,
+) -> bool {
+    if function.is_temporal() {
+        return true;
+    }
+    let integer = matches!(
+        &column.data_type,
+        DataType::Int64 | DataType::Unsigned { .. } | DataType::Bool | DataType::Year
+    );
+    if integer {
+        return true;
+    }
+    if method.is_key() {
+        return matches!(
+            &column.data_type,
+            DataType::Decimal { .. }
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Date
+                | DataType::DateOnly
+                | DataType::Timestamp { .. }
+                | DataType::Varchar { .. }
+                | DataType::Collated { .. }
+        );
+    }
+    if method.is_columns() {
+        return matches!(
+            &column.data_type,
+            DataType::Date | DataType::DateOnly | DataType::Timestamp { .. }
+        ) || matches!(
+            &column.data_type,
+            DataType::Varchar { .. } | DataType::Collated { .. }
+        );
+    }
+    false
+}
+
 /// Resolve key column names to slots and validate the shape the method can
 /// evaluate. An empty KEY() list is special: it means the declared primary key
 /// in the lowering input, never the hidden rowid fallback the engine adds for
@@ -859,6 +905,7 @@ fn resolve_partition_key(
     method: PartitionMethod,
     key: &[PartitionKeyInput],
     primary_key: Option<&[usize]>,
+    dialect: Dialect,
 ) -> Result<Vec<ResolvedPartitionKeyPart>, DbError> {
     let mut primary_inputs = Vec::new();
     if key.is_empty() {
@@ -938,7 +985,10 @@ fn resolve_partition_key(
                 )));
             }
         }
-        if !partition_column_supported(column, false) {
+        if !partition_column_supported(column, false)
+            || (dialect == Dialect::MySql
+                && !mysql_partition_column_supported(column, method, function))
+        {
             return Err(DbError::TypeMismatch(format!(
                 "column {} cannot be a partitioning key",
                 column.name
@@ -1361,7 +1411,8 @@ fn plan_partitions(
             key,
             partitions,
         } => {
-            let key_parts = resolve_partition_key(columns, *method, key, primary_key)?;
+            let key_parts =
+                resolve_partition_key(columns, *method, key, primary_key, dialect)?;
             let (partition_count, plans) =
                 plan_fixed_definitions(*method, &key_parts, partitions, mysql)?;
             Ok((
@@ -2346,13 +2397,26 @@ mod tests {
             },
         )];
         let binary_text_key = Partitioning::Fixed {
-            method: PartitionMethod::Hash,
+            method: PartitionMethod::RangeColumns,
             key: vec![key("DOC")],
-            partitions: hash_definitions(1),
+            partitions: FixedPartitionDefinitions::Range(vec![RangePartition {
+                name: "P".into(),
+                upper: vec![PartitionRangeBound::Value(Value::Varchar("z".into()))],
+            }]),
         };
         assert!(
             plan(&mut binary_text_columns, &binary_text_key, None, Dialect::MySql).is_ok(),
             "binary-collated bounded text has the same ordering as its stored value"
+        );
+
+        let text_hash_key = Partitioning::Fixed {
+            method: PartitionMethod::Hash,
+            key: vec![key("DOC")],
+            partitions: hash_definitions(1),
+        };
+        assert_plan_error_contains(
+            plan(&mut binary_text_columns, &text_hash_key, None, Dialect::MySql),
+            "cannot be a partitioning key",
         );
 
         let mismatched_definitions = Partitioning::Fixed {
