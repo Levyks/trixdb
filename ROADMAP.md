@@ -4,7 +4,9 @@ Build one embedded OLTP engine for applications using MySQL 8.4 or Oracle 11g an
 
 ## Current position
 
-**Campaign 1 is complete. Campaign 2 is next.** The engine owns execution and SQL is a compiler, as [ARCHITECTURE.md](ARCHITECTURE.md#where-the-work-runs) describes. Verified together on Windows: every Rust suite with no ignored test, strict lint, the dependency graph, the wasm memory build, the bridge and bench workspaces, the native library and the whole Maven reactor including the packaged Spring Boot application. Not covered: other platforms, live vendor comparisons and performance, which belong to the later campaigns.
+**Campaign 2 has reached its minimal usable product; Campaigns 3 and 4 remain.** An ordinary MySQL or Oracle application can run on TrixDB for common CRUD: durable persistence, transactions, views, stored programs and triggers, RANGE/LIST/HASH/KEY and interval partitioning in both dialects with MySQL's own HASH and KEY placement, and JDBC including CLOB, NCLOB and BLOB. Verified together on Windows on 2026-12-18: every Rust suite with no ignored test, strict lint and formatting in every workspace, the wasm memory build, the bench and FFI workspaces, the network suites with ojdbc 11, oracle-rs and the MySQL wire, the native library and the whole Maven reactor. Live comparisons on that tree: MySQL 8.4 1,079/1,097, Oracle 23 997/1,020 and Oracle 11g 943/1,020. Of those failures, 7 on Oracle 23 and 55 on 11g are corpus expectations the reference itself does not meet; the rest are the gaps below. On 11g they add error codes for window syntax it lacks.
+
+Known gaps, each refused or failing explicitly rather than approximated: MySQL `SERIALIZABLE` (plain reads take no shared locks), `EXPLAIN`, `OPTIMIZE`/`CHECK`/`REPAIR TABLE`, `SHOW STATUS`/`TABLE STATUS`/`EVENTS`, `JSON_TABLE` and `LOAD DATA` character sets; Oracle `INITIALLY DEFERRED` constraints, `XMLTABLE`, `BULK COLLECT`/`FORALL` and `DBMS_METADATA.GET_DDL`; temporary and piecewise LOB writes, and LOB locators for OCI and ODP.NET; a few Oracle text descriptors still CHAR where Oracle says VARCHAR2 (bare string and DATE binds over TNS, UNPIVOT labels, a constant-folded TO_CHAR); the ojdbc fetch of a `LONG` partition boundary. Oracle HASH and MySQL KEY over non-integer columns use TrixDB's stable placement. Oracle 11g XE cannot run partitioning (ORA-00439), so 11g partition evidence is missing. MySQL's semijoin answer to a `LEFT JOIN` over `EXISTS` and the native UUID column type are recorded divergences.
 
 TrixDB has never been deployed. Change formats in place; nothing has to migrate.
 
@@ -18,7 +20,7 @@ Complete. Execution ownership, prepared execution, receipts, locking, UUIDs, str
 
 Refresh both capability inventories against the integrated tree. Capture real vendor behavior before setting expectations. Group failures by semantic cause, implement whole families, then run differential suites in batches. Compare embedded text, prepared, JDBC and wire paths including cross-listener transactions and reopen. Record intentional extensions separately from strict vendor equality. Cover every in-scope family in the [compatibility requirements](#compatibility). Missing reference access leaves an evidence gap.
 
-Known gaps found by Campaign 1. An aggregate in `ORDER BY` that is not a select alias fails with an internal error (accept: `SELECT n, COUNT(*) FROM t GROUP BY n ORDER BY COUNT(*) DESC` in both dialects). MySQL has no trigger grammar. Oracle has no `ALTER TRIGGER ... ENABLE|DISABLE`, and `FETCH` takes a number or a parameter but no expression.
+Known gaps found by Campaign 1. An aggregate in `ORDER BY` that is not a select alias fails with an internal error (accept: `SELECT n, COUNT(*) FROM t GROUP BY n ORDER BY COUNT(*) DESC` in both dialects). Oracle has no `ALTER TRIGGER ... ENABLE|DISABLE`, and `FETCH` takes a number or a parameter but no expression.
 
 ## Campaign 3. Performance and storage
 
@@ -30,7 +32,7 @@ Freeze the candidate. Execute [qualification](QUALIFICATION.md) across platforms
 
 ## Wire dependency
 
-Use a clean sibling `../tnswire` at `166f3fdad39368161eda5b94521ee77e22ac4a3e`, including for embedded Cargo builds. CI uses this direct pin. Fix library defects in that repository and update the pin only after verification and authorized publication. Preserve unrelated sibling work. Use an isolated paired checkout where necessary.
+Use a clean sibling `../tnswire` on branch `trixdb-v2` at `6e1d006f2f61eab4342df97ba197e996672ff05f`, including for embedded Cargo builds. That commit adds ojdbc LOB locators and national-character binds on top of the published `166f3fdad39368161eda5b94521ee77e22ac4a3e`; it is verified but local and unpublished. CI still pins `166f3fd` and cannot build `v2` until the commit is published and `TNSWIRE_SHA` moves to it. Fix library defects in that repository and update the pin only after verification and authorized publication. Preserve unrelated sibling work. Use an isolated paired checkout where necessary.
 
 ## Correctness
 
