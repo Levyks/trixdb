@@ -17,6 +17,13 @@ fn rows_of(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
         .collect()
 }
 
+fn explain_of(session: &mut Session, sql: &str) -> String {
+    match &rows_of(session, sql)[0][0] {
+        Value::Varchar(plan) => plan.clone(),
+        other => panic!("explain output was {other:?}"),
+    }
+}
+
 #[test]
 fn derived_columns_collide_without_regard_to_case() {
     let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
@@ -558,19 +565,436 @@ fn mysql_ctas_copies_key_implied_not_null() {
 }
 
 #[test]
-fn unsupported_fixed_partition_syntax_fails_instead_of_being_ignored() {
-    let engine = Engine::in_memory().unwrap();
-    let mut mysql = engine.session(SessionConfig::mysql());
-    for sql in [
-        "CREATE TABLE fp_range (id INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10))",
-        "CREATE TABLE fp_list (id INT) PARTITION BY LIST COLUMNS (id) (PARTITION p0 VALUES IN (1))",
-        "CREATE TABLE fp_hash (id INT) PARTITION BY HASH(id) PARTITIONS 2",
-        "CREATE TABLE fp_key (id INT PRIMARY KEY) PARTITION BY KEY() PARTITIONS 2",
-    ] {
-        let result = mysql.execute(sql, &[]);
+fn fixed_range_columns_route_tuples_and_updates_move_rows() {
+    let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE fp_rc (a INT, b INT) \
+             PARTITION BY RANGE COLUMNS(a, b) (\
+               PARTITION p0 VALUES LESS THAN (10, 10), \
+               PARTITION p1 VALUES LESS THAN (10, 20)\
+             )",
+            &[],
+        )
+        .unwrap();
+    for values in ["(1, 1)", "(9, 999)", "(10, 9)", "(10, 10)"] {
+        session
+            .execute(&format!("INSERT INTO fp_rc VALUES {values}"), &[])
+            .unwrap();
+    }
+    // Tuple comparison is lexicographic: the first row above is in p0 despite
+    // its large second component, while (10,10) reaches p1. Equal to the last
+    // upper bound is outside the table because there is no MAXVALUE partition.
+    let error = session
+        .execute("INSERT INTO fp_rc VALUES (10, 20)", &[])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Table has no partition for value"),
+        "{error}"
+    );
+
+    let plan = explain_of(
+        &mut session,
+        "EXPLAIN SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 10",
+    );
+    assert!(
+        plan.contains("selected_partitions=1 total_partitions=2 partitions=p1"),
+        "{plan}"
+    );
+    assert_eq!(
+        rows_of(&mut session, "SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 10"),
+        vec![vec![Value::Int64(10)]]
+    );
+
+    // Updating a partition-key component physically moves the row: the later
+    // equality lookup prunes to p0, so a row left behind in p1 would vanish.
+    session
+        .execute("UPDATE fp_rc SET b = 5 WHERE fp_rc.a = 10 AND fp_rc.b = 10", &[])
+        .unwrap();
+    assert_eq!(
+        rows_of(&mut session, "SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 5"),
+        vec![vec![Value::Int64(5)]]
+    );
+    let moved = explain_of(
+        &mut session,
+        "EXPLAIN SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 5",
+    );
+    assert!(
+        moved.contains("selected_partitions=1 total_partitions=2 partitions=p0"),
+        "{moved}"
+    );
+    assert_eq!(
+        rows_of(&mut session, "SELECT COUNT(*) FROM fp_rc"),
+        vec![vec![Value::Int64(4)]]
+    );
+}
+
+#[test]
+fn fixed_list_columns_accept_null_and_reject_duplicate_or_missing_values() {
+    let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE fp_list (a INT, b INT) \
+             PARTITION BY LIST COLUMNS(a, b) (\
+               PARTITION p0 VALUES IN ((1, 1), (NULL, 2)), \
+               PARTITION p1 VALUES IN ((3, 3))\
+             )",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("INSERT INTO fp_list VALUES (NULL, 2)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO fp_list VALUES (3, 3)", &[])
+        .unwrap();
+    assert_eq!(
+        rows_of(&mut session, "SELECT COUNT(*) FROM fp_list WHERE b = 2"),
+        vec![vec![Value::Int64(1)]]
+    );
+    for values in ["(NULL, 3)", "(2, 2)"] {
+        let error = session
+            .execute(&format!("INSERT INTO fp_list VALUES {values}"), &[])
+            .unwrap_err();
         assert!(
-            result.is_err(),
-            "unsupported fixed partition DDL must not be silently ignored: {sql}"
+            error.to_string().contains("Table has no partition for value"),
+            "{values}: {error}"
+        );
+    }
+
+    for (name, sql) in [
+        (
+            "same partition",
+            "CREATE TABLE fp_list_dup1 (a INT) PARTITION BY LIST COLUMNS(a) \
+             (PARTITION p0 VALUES IN (1, 1))",
+        ),
+        (
+            "different partitions",
+            "CREATE TABLE fp_list_dup2 (a INT) PARTITION BY LIST COLUMNS(a) \
+             (PARTITION p0 VALUES IN (1), PARTITION p1 VALUES IN (1))",
+        ),
+    ] {
+        let error = session.execute(sql, &[]).unwrap_err();
+        assert!(
+            error.to_string().contains("specified twice"),
+            "{name}: {error}"
+        );
+    }
+}
+
+#[test]
+fn fixed_hash_and_key_route_rows_and_prune_equality_scans() {
+    let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
+    session
+        .execute("CREATE TABLE fp_hash (id INT, v INT) PARTITION BY HASH(id) PARTITIONS 4", &[])
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE fp_key (id INT NOT NULL PRIMARY KEY, v INT) \
+             PARTITION BY KEY() PARTITIONS 4",
+            &[],
+        )
+        .unwrap();
+    for id in 0..12 {
+        session
+            .execute(&format!("INSERT INTO fp_hash VALUES ({id}, {id})"), &[])
+            .unwrap();
+        session
+            .execute(&format!("INSERT INTO fp_key VALUES ({id}, {id})"), &[])
+            .unwrap();
+    }
+    for table in ["fp_hash", "fp_key"] {
+        assert_eq!(
+            rows_of(&mut session, &format!("SELECT v FROM {table} WHERE {table}.id = 7")),
+            vec![vec![Value::Int64(7)]]
+        );
+        let plan = explain_of(
+            &mut session,
+            &format!("EXPLAIN SELECT v FROM {table} WHERE {table}.id = 7"),
+        );
+        assert!(
+            plan.contains("selected_partitions=1 total_partitions=4"),
+            "{table}: {plan}"
+        );
+    }
+
+    session
+        .execute("CREATE TABLE fp_linear (id INT) PARTITION BY LINEAR HASH(id) PARTITIONS 2", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO fp_linear VALUES (1)", &[])
+        .unwrap();
+    assert_eq!(
+        rows_of(&mut session, "SELECT id FROM fp_linear WHERE id = 1"),
+        vec![vec![Value::Int64(1)]]
+    );
+}
+
+#[test]
+fn fixed_partition_metadata_and_show_create_are_rendered() {
+    let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
+    session
+        .execute("CREATE TABLE fp_plain (id INT)", &[])
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE fp_meta (d DATE, id INT) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 \
+             PARTITION BY RANGE COLUMNS(d, id) (\
+               PARTITION p0 VALUES LESS THAN ('2020-01-01', 10), \
+               PARTITION pmax VALUES LESS THAN (MAXVALUE, MAXVALUE)\
+             )",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE fp_kmeta (id INT NOT NULL PRIMARY KEY) \
+             PARTITION BY KEY() PARTITIONS 2",
+            &[],
+        )
+        .unwrap();
+
+    let plain = rows_of(
+        &mut session,
+        "SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, PARTITION_NAME, \
+         PARTITION_ORDINAL_POSITION, PARTITION_METHOD, PARTITION_EXPRESSION, PARTITION_DESCRIPTION \
+         FROM information_schema.PARTITIONS WHERE TABLE_NAME = 'fp_plain'",
+    );
+    assert_eq!(
+        plain,
+        vec![vec![
+            Value::Varchar("def".into()),
+            Value::Varchar("default".into()),
+            Value::Varchar("fp_plain".into()),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]]
+    );
+
+    let rows = rows_of(
+        &mut session,
+        "SELECT PARTITION_NAME, PARTITION_ORDINAL_POSITION, PARTITION_METHOD, \
+         PARTITION_EXPRESSION, PARTITION_DESCRIPTION \
+         FROM information_schema.PARTITIONS WHERE TABLE_NAME = 'fp_meta' \
+         ORDER BY PARTITION_ORDINAL_POSITION",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Value::Varchar("p0".into()),
+                Value::Int64(1),
+                Value::Varchar("RANGE COLUMNS".into()),
+                Value::Varchar("`d`,`id`".into()),
+                Value::Varchar("'2020-01-01',10".into()),
+            ],
+            vec![
+                Value::Varchar("pmax".into()),
+                Value::Int64(2),
+                Value::Varchar("RANGE COLUMNS".into()),
+                Value::Varchar("`d`,`id`".into()),
+                Value::Varchar("MAXVALUE,MAXVALUE".into()),
+            ],
+        ]
+    );
+
+    let key_rows = rows_of(
+        &mut session,
+        "SELECT PARTITION_METHOD, PARTITION_EXPRESSION, PARTITION_DESCRIPTION \
+         FROM information_schema.PARTITIONS WHERE TABLE_NAME = 'fp_kmeta' \
+         ORDER BY PARTITION_ORDINAL_POSITION",
+    );
+    assert_eq!(
+        key_rows,
+        vec![
+            vec![Value::Varchar("KEY".into()), Value::Null, Value::Null],
+            vec![Value::Varchar("KEY".into()), Value::Null, Value::Null],
+        ]
+    );
+
+    let shown = rows_of(&mut session, "SHOW CREATE TABLE fp_meta");
+    let Value::Varchar(ddl) = &shown[0][1] else {
+        panic!("SHOW CREATE TABLE returned {shown:?}");
+    };
+    let expected = "/*!50100 PARTITION BY RANGE COLUMNS(d,id)\n\
+        (PARTITION p0 VALUES LESS THAN ('2020-01-01',10) ENGINE = InnoDB,\n \
+        PARTITION pmax VALUES LESS THAN (MAXVALUE,MAXVALUE) ENGINE = InnoDB) */";
+    assert!(ddl.contains(expected), "{ddl}\nmissing {expected}");
+    assert!(
+        ddl.find("ENGINE=InnoDB").unwrap() < ddl.find("/*!50100 PARTITION BY").unwrap(),
+        "partition clause must follow table options: {ddl}"
+    );
+
+    let shown_key = rows_of(&mut session, "SHOW CREATE TABLE fp_kmeta");
+    let Value::Varchar(key_ddl) = &shown_key[0][1] else {
+        panic!("SHOW CREATE TABLE returned {shown_key:?}");
+    };
+    assert!(
+        key_ddl.contains("/*!50100 PARTITION BY KEY ()\nPARTITIONS 2 */"),
+        "{key_ddl}"
+    );
+}
+
+#[test]
+fn temporal_range_key_partitions_nulls_and_bounds() {
+    let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE fp_temporal (purchased DATE) \
+             PARTITION BY RANGE (YEAR(purchased)) (\
+               PARTITION p0 VALUES LESS THAN (1990), \
+               PARTITION p1 VALUES LESS THAN (2000)\
+             )",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("INSERT INTO fp_temporal VALUES ('1989-12-31')", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO fp_temporal VALUES ('1990-01-01')", &[])
+        .unwrap();
+    // YEAR(NULL) is NULL and MySQL ranges place NULL below every finite bound.
+    session
+        .execute("INSERT INTO fp_temporal VALUES (NULL)", &[])
+        .unwrap();
+    let error = session
+        .execute("INSERT INTO fp_temporal VALUES ('2000-01-01')", &[])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Table has no partition for value"),
+        "{error}"
+    );
+    assert_eq!(
+        rows_of(&mut session, "SELECT COUNT(*) FROM fp_temporal"),
+        vec![vec![Value::Int64(3)]]
+    );
+
+    let metadata = rows_of(
+        &mut session,
+        "SELECT DISTINCT PARTITION_EXPRESSION, PARTITION_DESCRIPTION \
+         FROM information_schema.PARTITIONS WHERE TABLE_NAME = 'fp_temporal' \
+         ORDER BY PARTITION_DESCRIPTION",
+    );
+    assert_eq!(
+        metadata,
+        vec![
+            vec![
+                Value::Varchar("year(`purchased`)".into()),
+                Value::Varchar("1990".into()),
+            ],
+            vec![
+                Value::Varchar("year(`purchased`)".into()),
+                Value::Varchar("2000".into()),
+            ],
+        ]
+    );
+    let shown = rows_of(&mut session, "SHOW CREATE TABLE fp_temporal");
+    let Value::Varchar(ddl) = &shown[0][1] else {
+        panic!("SHOW CREATE TABLE returned {shown:?}");
+    };
+    assert!(
+        ddl.to_ascii_lowercase()
+            .contains("partition by range (year(purchased))"),
+        "{ddl}"
+    );
+}
+
+#[test]
+fn fixed_partition_validation_errors_are_explicit() {
+    let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
+    for (sql, expected) in [
+        (
+            "CREATE TABLE fp_bad_max (id INT) PARTITION BY RANGE (id) \
+             (PARTITION p0 VALUES LESS THAN MAXVALUE, PARTITION p1 VALUES LESS THAN (20))",
+            "MAXVALUE is allowed only",
+        ),
+        (
+            "CREATE TABLE fp_bad_order (id INT) PARTITION BY RANGE (id) \
+             (PARTITION p0 VALUES LESS THAN (20), PARTITION p1 VALUES LESS THAN (10))",
+            "higher than that of the last partition",
+        ),
+        (
+            "CREATE TABLE fp_bad_count (id INT) PARTITION BY HASH(id) PARTITIONS 3 \
+             (PARTITION p0, PARTITION p1)",
+            "count does not match",
+        ),
+        (
+            "CREATE TABLE fp_bad_dup_column (id INT) PARTITION BY RANGE COLUMNS(id, id) \
+             (PARTITION p0 VALUES LESS THAN (1, 1))",
+            "duplicate partitioning column",
+        ),
+        (
+            "CREATE TABLE fp_bad_unique (id INT PRIMARY KEY, p INT) \
+             PARTITION BY HASH(p) PARTITIONS 2",
+            "does not include partitioning column",
+        ),
+        (
+            "CREATE TABLE fp_bad_key (id INT) PARTITION BY KEY() PARTITIONS 2",
+            "requires a declared primary key",
+        ),
+        (
+            "CREATE TABLE fp_bad_expr (id INT) PARTITION BY RANGE(id + 1) \
+             (PARTITION p0 VALUES LESS THAN (10))",
+            "partition key expressions",
+        ),
+        (
+            "CREATE TABLE fp_bad_sub (id INT) PARTITION BY HASH(id) SUBPARTITION BY HASH(id)",
+            "subpartitioning is not supported",
+        ),
+    ] {
+        let error = session.execute(sql, &[]).unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "{sql}\nexpected `{expected}`, got {error}"
+        );
+    }
+}
+
+#[test]
+fn fixed_partitions_survive_close_and_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("partitioned-db");
+    {
+        let engine = Engine::open(&dir).unwrap();
+        let mut session = engine.session(SessionConfig::mysql());
+        session
+            .execute(
+                "CREATE TABLE fp_persist (id INT) PARTITION BY RANGE (id) \
+                 (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (20))",
+                &[],
+            )
+            .unwrap();
+        session
+            .execute("INSERT INTO fp_persist VALUES (5), (15)", &[])
+            .unwrap();
+        session.commit().unwrap();
+    }
+    {
+        let engine = Engine::open(&dir).unwrap();
+        let mut session = engine.session(SessionConfig::mysql());
+        assert_eq!(
+            rows_of(&mut session, "SELECT id FROM fp_persist ORDER BY id"),
+            vec![vec![Value::Int64(5)], vec![Value::Int64(15)]]
+        );
+        assert_eq!(
+            rows_of(
+                &mut session,
+                "SELECT COUNT(*) FROM information_schema.PARTITIONS \
+                 WHERE TABLE_NAME = 'fp_persist' AND PARTITION_NAME IS NOT NULL",
+            ),
+            vec![vec![Value::Int64(2)]]
+        );
+        let shown = rows_of(&mut session, "SHOW CREATE TABLE fp_persist");
+        let Value::Varchar(ddl) = &shown[0][1] else {
+            panic!("SHOW CREATE TABLE returned {shown:?}");
+        };
+        assert!(
+            ddl.contains("/*!50100 PARTITION BY RANGE (id)"),
+            "{ddl}"
         );
     }
 }
