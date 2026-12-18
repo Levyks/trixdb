@@ -196,8 +196,8 @@ pub struct KeyOperand {
 pub struct AccessTemplate {
     pub path: AccessPath<usize>,
     pub operands: Vec<KeyOperand>,
-    /// Comparisons on the partitioning column.
-    partition: Vec<(CompareOp, usize)>,
+    /// Comparisons on direct partitioning key columns: `(column, op, operand)`.
+    partition: Vec<(usize, CompareOp, usize)>,
     /// Whether the path enforces the whole predicate when the guard holds.
     pub exact: bool,
     comparisons: Comparisons<usize>,
@@ -207,7 +207,7 @@ pub struct AccessTemplate {
 #[derive(Debug, Clone)]
 pub struct BoundAccess {
     pub path: AccessPath,
-    pub partition_bounds: Vec<(CompareOp, i64)>,
+    pub partition_bounds: Vec<(usize, CompareOp, Value)>,
     keys: Vec<Value>,
 }
 
@@ -245,13 +245,18 @@ impl AccessTemplate {
         } else {
             select_path(table, &comparisons)
         };
-        let partition = table
-            .partition
-            .as_ref()
-            .and_then(|partition| partition.interval_parts())
-            .map_or_else(Vec::new, |(column_idx, ..)| {
-                comparisons.ranges(column_idx).to_vec()
-            });
+        let partition = table.partition.as_ref().map_or_else(Vec::new, |partition| {
+            partition
+                .direct_key_columns()
+                .into_iter()
+                .flat_map(|column| {
+                    comparisons
+                        .ranges(column)
+                        .iter()
+                        .map(move |(op, operand)| (column, *op, *operand))
+                })
+                .collect()
+        });
         let exact = predicate
             .is_some_and(|predicate| enforced(predicate, table, force_base, &is_exact_operand));
         Self {
@@ -282,10 +287,7 @@ impl AccessTemplate {
         let partition_bounds = self
             .partition
             .iter()
-            .filter_map(|(op, operand)| match keys[*operand] {
-                Value::Timestamp(micros) => Some((*op, micros)),
-                _ => None,
-            })
+            .map(|(column, op, operand)| (*column, *op, keys[*operand].clone()))
             .collect();
         Ok(Some(BoundAccess {
             path: self.path.map(&mut |operand: &usize| keys[*operand].clone()),
@@ -417,20 +419,25 @@ fn index_range<V: Clone + PartialEq>(
     None
 }
 
-/// The comparisons on the partitioning timestamp, for partition pruning.
-pub fn partition_bounds(table: &TableDef, predicate: Option<&BoundExpr>) -> Vec<(CompareOp, i64)> {
+/// Typed literal comparisons on direct partitioning key columns, for
+/// partition pruning. Temporal extraction functions are evaluated by row
+/// routing, not inferred from raw-column predicates here.
+pub fn partition_bounds(
+    table: &TableDef,
+    predicate: Option<&BoundExpr>,
+) -> Vec<(usize, CompareOp, Value)> {
     let Some(partition) = &table.partition else {
         return Vec::new();
     };
-    let Some((column_idx, ..)) = partition.interval_parts() else {
-        return Vec::new();
-    };
-    literal_comparisons(predicate, table)
-        .ranges(column_idx)
-        .iter()
-        .filter_map(|(op, value)| match value {
-            Value::Timestamp(micros) => Some((*op, *micros)),
-            _ => None,
+    let comparisons = literal_comparisons(predicate, table);
+    partition
+        .direct_key_columns()
+        .into_iter()
+        .flat_map(|column| {
+            comparisons
+                .ranges(column)
+                .iter()
+                .map(move |(op, value)| (column, *op, value.clone()))
         })
         .collect()
 }

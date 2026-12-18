@@ -916,7 +916,7 @@ fn scan_partitions(
     ctx: &ReadContext<'_, '_>,
     frame: &Frame<'_>,
     table: &TableDef,
-    bounds: &[(trixdb_ir::CompareOp, i64)],
+    bounds: &[(usize, trixdb_ir::CompareOp, trixdb_core::Value)],
 ) -> Result<Vec<PartitionMeta>, DbError> {
     partitions_for_scan(
         ctx.txn,

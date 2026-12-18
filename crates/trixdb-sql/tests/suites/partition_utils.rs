@@ -1,10 +1,13 @@
 #[allow(unused_imports)]
-use trixdb_core::{IntervalUnit, PartitionMeta};
+use trixdb_core::{
+    IntervalUnit, PartitionBoundValue, PartitionBounds, PartitionKeyComponent,
+    PartitionKeyFunction, PartitionMeta, PartitionMethod, PartitionNullOrder, PartitionSpec, Value,
+};
 use trixdb_ir::CompareOp;
 use trixdb_rowstore::partition_runtime::{
     MICROS_PER_DAY, MICROS_PER_HOUR, TimestampComparison, add_interval, anchored_bucket_bounds,
-    bounds_from_comparisons, bucket_bounds, expired_partitions, partition_name, prune_partitions,
-    retention_cutoff, subtract_interval,
+    bounds_from_comparisons, bucket_bounds, expired_partitions, partition_name,
+    prune_fixed_partitions, prune_partitions, retention_cutoff, subtract_interval,
 };
 
 fn micros(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
@@ -283,4 +286,123 @@ fn retention_expiry_uses_cutoff_and_returns_oldest_first() {
         retention_cutoff(now, IntervalUnit::Month, 1).unwrap(),
         midnight(2026, 1, 10)
     );
+}
+
+fn fixed_spec(method: PartitionMethod, columns: &[usize], count: u32) -> PartitionSpec {
+    PartitionSpec::Fixed {
+        method,
+        key: columns
+            .iter()
+            .map(|column_idx| PartitionKeyComponent {
+                column_idx: *column_idx,
+                function: PartitionKeyFunction::None,
+            })
+            .collect(),
+        partition_count: count,
+        null_order: PartitionNullOrder::Low,
+    }
+}
+
+fn range_part(id: u64, ordinal: u32, high: i64) -> PartitionMeta {
+    PartitionMeta {
+        id,
+        name: format!("p{ordinal}"),
+        ordinal,
+        bounds: PartitionBounds::RangeUpper(vec![PartitionBoundValue::Value(Value::Int64(high))]),
+    }
+}
+
+#[test]
+fn fixed_range_pruning_uses_equality_and_overlap_bounds() {
+    let spec = fixed_spec(PartitionMethod::Range, &[0], 0);
+    let parts = vec![
+        range_part(1, 0, 10),
+        range_part(2, 1, 20),
+        PartitionMeta {
+            id: 3,
+            name: "pmax".into(),
+            ordinal: 2,
+            bounds: PartitionBounds::RangeUpper(vec![PartitionBoundValue::MaxValue]),
+        },
+    ];
+    let equality = [(0, CompareOp::Eq, Value::Int64(10))];
+    assert_eq!(
+        part_ids(&prune_fixed_partitions(&spec, &parts, &equality).unwrap()),
+        vec![2]
+    );
+
+    let overlap = [
+        (0, CompareOp::GtEq, Value::Int64(15)),
+        (0, CompareOp::Lt, Value::Int64(25)),
+    ];
+    assert_eq!(
+        part_ids(&prune_fixed_partitions(&spec, &parts, &overlap).unwrap()),
+        vec![2, 3]
+    );
+
+    let no_overlap = [
+        (0, CompareOp::GtEq, Value::Int64(-5)),
+        (0, CompareOp::Lt, Value::Int64(0)),
+    ];
+    assert_eq!(
+        part_ids(&prune_fixed_partitions(&spec, &parts, &no_overlap).unwrap()),
+        vec![1]
+    );
+}
+
+#[test]
+fn fixed_list_pruning_uses_complete_equality_key() {
+    let spec = fixed_spec(PartitionMethod::ListColumns, &[0, 1], 0);
+    let parts = vec![
+        PartitionMeta {
+            id: 4,
+            name: "listed".into(),
+            ordinal: 0,
+            bounds: PartitionBounds::List {
+                values: vec![vec![Value::Int64(1), Value::Varchar("a".into())]],
+                default: false,
+            },
+        },
+        PartitionMeta {
+            id: 5,
+            name: "fallback".into(),
+            ordinal: 1,
+            bounds: PartitionBounds::List {
+                values: Vec::new(),
+                default: true,
+            },
+        },
+    ];
+    let equality = [
+        (0, CompareOp::Eq, Value::Int64(9)),
+        (1, CompareOp::Eq, Value::Varchar("x".into())),
+    ];
+    assert_eq!(
+        part_ids(&prune_fixed_partitions(&spec, &parts, &equality).unwrap()),
+        vec![5]
+    );
+    let incomplete = [(0, CompareOp::Eq, Value::Int64(1))];
+    assert_eq!(
+        part_ids(&prune_fixed_partitions(&spec, &parts, &incomplete).unwrap()),
+        vec![4, 5]
+    );
+}
+
+#[test]
+fn fixed_hash_pruning_uses_complete_equality_key() {
+    let spec = fixed_spec(PartitionMethod::Hash, &[0], 3);
+    let key = [Value::Int64(8)];
+    let index = PartitionSpec::hash_index(&key, 3, false).unwrap();
+    let parts: Vec<_> = (0..3)
+        .map(|slot| PartitionMeta {
+            id: u64::from(slot) + 1,
+            name: format!("p{slot}"),
+            ordinal: slot,
+            bounds: PartitionBounds::Hash { index: slot },
+        })
+        .collect();
+    let equality = [(0, CompareOp::Eq, Value::Int64(8))];
+    let pruned = prune_fixed_partitions(&spec, &parts, &equality).unwrap();
+    assert_eq!(pruned.len(), 1);
+    assert_eq!(pruned[0].hash_index(), Some(index));
 }

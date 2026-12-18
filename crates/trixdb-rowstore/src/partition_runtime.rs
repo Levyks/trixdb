@@ -6,7 +6,11 @@
 //! follows [`chrono::Months`], including its end-of-month clamping behavior.
 
 use chrono::{DateTime, Datelike, Months, Utc};
-use trixdb_core::{DbError, IntervalUnit, PartitionMeta, PartitionSpec, Value};
+use trixdb_core::{
+    DbError, IntervalUnit, PartitionBoundValue, PartitionBounds, PartitionKeyFunction,
+    PartitionMeta, PartitionSpec, Value,
+};
+use trixdb_ir::CompareOp;
 
 /// Microseconds in one hour.
 pub const MICROS_PER_HOUR: i64 = 3_600_000_000;
@@ -476,9 +480,6 @@ impl RangeBounds {
     }
 }
 
-/// Comparison operators; `<>` never produces a contiguous timestamp range.
-use trixdb_ir::CompareOp;
-
 /// A constant comparison against the partition timestamp column. The
 /// operator is oriented as `partition_column OP micros`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -567,6 +568,227 @@ pub fn prune_partitions(parts: &[PartitionMeta], bounds: &RangeBounds) -> Vec<Pa
         })
         .cloned()
         .collect()
+}
+
+#[derive(Debug, Clone)]
+struct QueryBound {
+    value: Value,
+    inclusive: bool,
+}
+
+fn compare_values(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
+    left.cmp_sql(right)
+}
+
+fn stronger_lower(current: &mut Option<QueryBound>, candidate: QueryBound) -> bool {
+    let Some(existing) = current else {
+        *current = Some(candidate);
+        return true;
+    };
+    let Some(ordering) = compare_values(&candidate.value, &existing.value) else {
+        return false;
+    };
+    let replace = match ordering {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => existing.inclusive && !candidate.inclusive,
+        std::cmp::Ordering::Less => false,
+    };
+    if replace {
+        *existing = candidate;
+    }
+    true
+}
+
+fn stronger_upper(current: &mut Option<QueryBound>, candidate: QueryBound) -> bool {
+    let Some(existing) = current else {
+        *current = Some(candidate);
+        return true;
+    };
+    let Some(ordering) = compare_values(&candidate.value, &existing.value) else {
+        return false;
+    };
+    let replace = match ordering {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Equal => existing.inclusive && !candidate.inclusive,
+        std::cmp::Ordering::Greater => false,
+    };
+    if replace {
+        *existing = candidate;
+    }
+    true
+}
+
+fn first_bound_value(bound: Option<&PartitionBoundValue>) -> Option<Value> {
+    match bound {
+        Some(PartitionBoundValue::Value(value)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Whether a first-key-component partition interval can overlap the query's
+/// first-component lower/upper bounds. Tuple comparisons make the exact upper
+/// bound exclusive only for a single-component key; for tuple keys, equality
+/// of the first component can still belong to the partition through later
+/// components, so that edge is retained conservatively.
+fn first_component_overlaps(
+    partition_low: Option<&Value>,
+    partition_high: Option<&Value>,
+    tuple_len: usize,
+    lower: Option<&QueryBound>,
+    upper: Option<&QueryBound>,
+) -> bool {
+    if let (Some(query_upper), Some(partition_low)) = (upper, partition_low)
+        && let Some(ordering) = compare_values(&query_upper.value, partition_low)
+    {
+        if ordering == std::cmp::Ordering::Less
+            || (ordering == std::cmp::Ordering::Equal && !query_upper.inclusive)
+        {
+            return false;
+        }
+    }
+    if let (Some(query_lower), Some(partition_high)) = (lower, partition_high)
+        && let Some(ordering) = compare_values(&query_lower.value, partition_high)
+    {
+        if ordering == std::cmp::Ordering::Greater
+            || (ordering == std::cmp::Ordering::Equal
+                && (!query_lower.inclusive || tuple_len == 1))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn direct_fixed_key(spec: &PartitionSpec, comparisons: &[(usize, CompareOp, Value)]) -> Option<Vec<Value>> {
+    let PartitionSpec::Fixed { key, .. } = spec else {
+        return None;
+    };
+    let mut values = Vec::with_capacity(key.len());
+    for component in key {
+        if component.function != PartitionKeyFunction::None {
+            return None;
+        }
+        let (_, _, value) = comparisons.iter().find(|(column, op, _)| {
+            *column == component.column_idx && *op == CompareOp::Eq
+        })?;
+        values.push(value.clone());
+    }
+    Some(values)
+}
+
+/// Conservatively prune fixed partitions from typed literal comparisons on
+/// stored key columns. Correctness is the priority: a partition is dropped
+/// only when every row in it is outside the query range, or when a complete
+/// non-null equality key routes to exactly one partition. Predicates involving
+/// temporal key functions, incomplete tuples, NULLs, incomparable values or
+/// non-equality list/hash comparisons keep all candidate partitions.
+pub fn prune_fixed_partitions(
+    spec: &PartitionSpec,
+    parts: &[PartitionMeta],
+    comparisons: &[(usize, CompareOp, Value)],
+) -> Result<Vec<PartitionMeta>, DbError> {
+    let PartitionSpec::Fixed { method, key, .. } = spec else {
+        return Ok(parts.to_vec());
+    };
+    if let Some(key_values) = direct_fixed_key(spec, comparisons) {
+        return Ok(match spec.route_fixed_key(&key_values, parts)? {
+            Some(partition) => vec![partition.clone()],
+            None => Vec::new(),
+        });
+    }
+    if !method.is_range() {
+        return Ok(parts.to_vec());
+    }
+    let Some(first) = key.first() else {
+        return Ok(parts.to_vec());
+    };
+    if first.function != PartitionKeyFunction::None {
+        return Ok(parts.to_vec());
+    }
+    let mut lower = None;
+    let mut upper = None;
+    for (column, op, value) in comparisons {
+        if *column != first.column_idx {
+            continue;
+        }
+        let (lower_candidate, upper_candidate) = match op {
+            CompareOp::Eq => (
+                Some(QueryBound {
+                    value: value.clone(),
+                    inclusive: true,
+                }),
+                Some(QueryBound {
+                    value: value.clone(),
+                    inclusive: true,
+                }),
+            ),
+            CompareOp::Gt => (
+                Some(QueryBound {
+                    value: value.clone(),
+                    inclusive: false,
+                }),
+                None,
+            ),
+            CompareOp::GtEq => (
+                Some(QueryBound {
+                    value: value.clone(),
+                    inclusive: true,
+                }),
+                None,
+            ),
+            CompareOp::Lt => (
+                None,
+                Some(QueryBound {
+                    value: value.clone(),
+                    inclusive: false,
+                }),
+            ),
+            CompareOp::LtEq => (
+                None,
+                Some(QueryBound {
+                    value: value.clone(),
+                    inclusive: true,
+                }),
+            ),
+            CompareOp::NotEq => (None, None),
+        };
+        if let Some(candidate) = lower_candidate
+            && !stronger_lower(&mut lower, candidate)
+        {
+            return Ok(parts.to_vec());
+        }
+        if let Some(candidate) = upper_candidate
+            && !stronger_upper(&mut upper, candidate)
+        {
+            return Ok(parts.to_vec());
+        }
+    }
+    if lower.is_none() && upper.is_none() {
+        return Ok(parts.to_vec());
+    }
+    let mut ordered = parts.to_vec();
+    ordered.sort_by(PartitionMeta::cmp_scan_order);
+    let mut out = Vec::new();
+    let mut partition_low: Option<Value> = None;
+    for partition in ordered {
+        let PartitionBounds::RangeUpper(bound) = &partition.bounds else {
+            return Err(DbError::Internal(
+                "range partition has a non-range boundary".into(),
+            ));
+        };
+        let partition_high = first_bound_value(bound.first());
+        if first_component_overlaps(
+            partition_low.as_ref(),
+            partition_high.as_ref(),
+            bound.len(),
+            lower.as_ref(),
+            upper.as_ref(),
+        ) {
+            out.push(partition.clone());
+        }
+        partition_low = partition_high;
+    }
+    Ok(out)
 }
 
 /// Where one row belongs under a table partitioning scheme.

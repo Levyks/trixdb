@@ -345,6 +345,27 @@ impl PartitionSpec {
         }
     }
 
+    /// Key columns whose stored value is the key component directly, without
+    /// a temporal extraction function. Scan pruning may compare predicates
+    /// against these columns; extracted functions require expression-aware
+    /// reasoning and are deliberately absent here.
+    pub fn direct_key_columns(&self) -> Vec<usize> {
+        match self {
+            Self::Interval { column_idx, .. } => vec![*column_idx],
+            Self::Fixed { key, .. } => {
+                let mut out = Vec::new();
+                for component in key {
+                    if component.function == PartitionKeyFunction::None
+                        && !out.contains(&component.column_idx)
+                    {
+                        out.push(component.column_idx);
+                    }
+                }
+                out
+            }
+        }
+    }
+
     /// Evaluate the complete partitioning key of one row. For interval
     /// partitioning this is the single timestamp column value.
     pub fn key_values(&self, row: &[Value]) -> Result<Vec<Value>, DbError> {
@@ -412,6 +433,23 @@ impl PartitionSpec {
         row: &[Value],
         partitions: &'a [PartitionMeta],
     ) -> Result<Option<&'a PartitionMeta>, DbError> {
+        let Self::Fixed { .. } = self else {
+            return Err(DbError::Internal(
+                "interval partitions are routed by timestamp bucket".into(),
+            ));
+        };
+        let key = self.key_values(row)?;
+        self.route_fixed_key(&key, partitions)
+    }
+
+    /// Route one already evaluated key tuple among the physical partitions of
+    /// a fixed scheme. This is shared by row writes and scan pruning; it does
+    /// not apply column functions itself.
+    pub fn route_fixed_key<'a>(
+        &self,
+        key: &[Value],
+        partitions: &'a [PartitionMeta],
+    ) -> Result<Option<&'a PartitionMeta>, DbError> {
         let Self::Fixed {
             method,
             partition_count,
@@ -423,7 +461,6 @@ impl PartitionSpec {
                 "interval partitions are routed by timestamp bucket".into(),
             ));
         };
-        let key = self.key_values(row)?;
         let mut ordered: Vec<&PartitionMeta> = partitions.iter().collect();
         ordered.sort_by(|left, right| {
             left.ordinal

@@ -12,7 +12,7 @@ use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_rowstore::encode::{decode_scanned_row, decode_scanned_row_into};
 use trixdb_rowstore::keyutil::{index_key_pk_suffix, row_key_for_pk_suffix};
 use trixdb_rowstore::partition_runtime::{
-    TimestampComparison, bounds_from_comparisons, prune_partitions,
+    TimestampComparison, bounds_from_comparisons, prune_fixed_partitions, prune_partitions,
 };
 use trixdb_storage::key_codec;
 use trixdb_storage::{FrozenReadView, Transaction};
@@ -33,21 +33,36 @@ pub fn partitions_for_scan(
     txn: &Transaction,
     catalog: &trixdb_catalog::CatalogState,
     table: &TableDef,
-    bounds: &[(CompareOp, i64)],
+    bounds: &[(usize, CompareOp, Value)],
     instr: Option<&PlanInstrumentation>,
 ) -> Result<Vec<PartitionMeta>, DbError> {
-    if table.partition.is_none() {
+    let Some(spec) = &table.partition else {
         return Ok(vec![PartitionMeta::unpartitioned()]);
-    }
+    };
     let parts = scan_partitions_visible(txn, catalog, table.id)?;
     if instr.is_some_and(|instr| instr.controls.disable_pruning) {
         return Ok(parts);
     }
-    let comparisons: Vec<TimestampComparison> = bounds
-        .iter()
-        .map(|(op, micros)| TimestampComparison::new(*op, *micros))
-        .collect();
-    let pruned = prune_partitions(&parts, &bounds_from_comparisons(&comparisons));
+    let pruned = match spec {
+        trixdb_core::PartitionSpec::Interval { column_idx, .. } => {
+            let comparisons: Vec<TimestampComparison> = bounds
+                .iter()
+                .filter_map(|(column, op, value)| {
+                    if *column != *column_idx {
+                        return None;
+                    }
+                    let Value::Timestamp(micros) = value else {
+                        return None;
+                    };
+                    Some(TimestampComparison::new(*op, *micros))
+                })
+                .collect();
+            prune_partitions(&parts, &bounds_from_comparisons(&comparisons))
+        }
+        trixdb_core::PartitionSpec::Fixed { .. } => {
+            prune_fixed_partitions(spec, &parts, bounds)?
+        }
+    };
     if let Some(instr) = instr {
         let dropped = parts.len().saturating_sub(pruned.len()) as u64;
         instr

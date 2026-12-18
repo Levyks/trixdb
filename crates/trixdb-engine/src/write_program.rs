@@ -95,7 +95,7 @@ pub struct CompiledJoinTarget {
 /// predicate is still evaluated on each.
 pub struct CandidateAccess {
     pub path: AccessPath,
-    pub partition_bounds: Vec<(trixdb_ir::CompareOp, i64)>,
+    pub partition_bounds: Vec<(usize, trixdb_ir::CompareOp, trixdb_core::Value)>,
 }
 
 impl CompiledWrite {
