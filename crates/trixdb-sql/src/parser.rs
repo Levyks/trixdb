@@ -78,7 +78,7 @@ impl ParsedStatement {
     ) -> Self {
         Self {
             statement: parsed.statement,
-            partition_clause: None,
+            partition_clause: parsed.partition_clause,
             original_sql: source,
             bind_layout: parsed.bind_layout,
             account: None,

@@ -20,7 +20,11 @@ use trixdb_catalog::{
     RelationCursor, RelationHost, RelationRequest, TableDef, ViewDef, VirtualRelation,
 };
 use trixdb_core::collation::Pad;
-use trixdb_core::{CharsetId, CollationId, ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_core::{
+    CharsetId, CollationId, ColumnMeta, DataType, DbError, PartitionBoundValue, PartitionBounds,
+    PartitionKeyComponent, PartitionKeyFunction, PartitionMeta, PartitionMethod, PartitionSpec,
+    Row, Value,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IsTable {
@@ -31,6 +35,7 @@ enum IsTable {
     TableConstraints,
     KeyColumnUsage,
     Views,
+    Partitions,
     CharacterSets,
     Collations,
     SessionVariables,
@@ -48,6 +53,7 @@ fn relation_for_name(name: &str) -> Option<IsTable> {
         "TABLE_CONSTRAINTS" => Some(IsTable::TableConstraints),
         "KEY_COLUMN_USAGE" => Some(IsTable::KeyColumnUsage),
         "VIEWS" => Some(IsTable::Views),
+        "PARTITIONS" => Some(IsTable::Partitions),
         "CHARACTER_SETS" => Some(IsTable::CharacterSets),
         "COLLATIONS" => Some(IsTable::Collations),
         "SESSION_VARIABLES" => Some(IsTable::SessionVariables),
@@ -167,6 +173,16 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
             nullable("VIEW_DEFINITION", varchar()),
             nullable("CHECK_OPTION", varchar()),
             nullable("IS_UPDATABLE", varchar()),
+        ],
+        IsTable::Partitions => vec![
+            meta("TABLE_CATALOG", varchar()),
+            meta("TABLE_SCHEMA", varchar()),
+            meta("TABLE_NAME", varchar()),
+            nullable("PARTITION_NAME", varchar()),
+            nullable("PARTITION_ORDINAL_POSITION", int()),
+            nullable("PARTITION_METHOD", varchar()),
+            nullable("PARTITION_EXPRESSION", varchar()),
+            nullable("PARTITION_DESCRIPTION", varchar()),
         ],
         IsTable::CharacterSets => vec![
             meta("CHARACTER_SET_NAME", varchar()),
@@ -355,6 +371,304 @@ fn visible_views(catalog: &CatalogState, host: &dyn RelationHost) -> Vec<Arc<Vie
         .collect()
 }
 
+fn backtick(text: &str) -> String {
+    format!("`{}`", text.replace('`', "``"))
+}
+
+/// MySQL does not quote simple column or partition names inside the partition
+/// clause of SHOW CREATE TABLE, even though table-body names are backticked.
+fn bare_identifier(text: &str) -> String {
+    let simple = !text.is_empty()
+        && !text.as_bytes()[0].is_ascii_digit()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'));
+    if simple {
+        text.to_string()
+    } else {
+        backtick(text)
+    }
+}
+
+fn partition_expression(
+    table: &TableDef,
+    spec: &PartitionSpec,
+    information_schema: bool,
+) -> Option<String> {
+    let PartitionSpec::Fixed { method, key, .. } = spec else {
+        return None;
+    };
+    let column = |component: &PartitionKeyComponent| {
+        let spelling = table.columns[component.column_idx].display_spelling();
+        if information_schema {
+            backtick(spelling)
+        } else {
+            bare_identifier(spelling)
+        }
+    };
+    if method.is_columns() || method.is_key() {
+        return Some(key.iter().map(column).collect::<Vec<_>>().join(","));
+    }
+    let [component] = key.as_slice() else {
+        return Some(key.iter().map(column).collect::<Vec<_>>().join(","));
+    };
+    let column = column(component);
+    if component.function == PartitionKeyFunction::None {
+        return Some(column);
+    }
+    let function = component.function.mysql_name();
+    let function = if information_schema {
+        function.to_string()
+    } else {
+        function.to_ascii_uppercase()
+    };
+    Some(format!("{function}({column})"))
+}
+
+fn quoted_string(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+fn partition_value_text(
+    value: &Value,
+    column: Option<&trixdb_catalog::ColumnDef>,
+) -> String {
+    match value {
+        Value::Null => "NULL".into(),
+        Value::Bool(value) => {
+            if *value { "TRUE".into() } else { "FALSE".into() }
+        }
+        Value::Int64(value) => value.to_string(),
+        Value::Float64(value) => value.to_string(),
+        Value::Decimal(value) => value.normalize().to_string(),
+        Value::Varchar(text) => quoted_string(text),
+        Value::Timestamp(micros) => {
+            let date_only = matches!(
+                column.map(|column| &column.data_type),
+                Some(DataType::DateOnly)
+            );
+            let mut text = if date_only {
+                trixdb_core::datetime::date_to_string(*micros)
+            } else {
+                trixdb_core::datetime::timestamp_to_string(*micros)
+            };
+            if let Some(prefix) = text.strip_suffix(".000000") {
+                text = prefix.to_string();
+            }
+            quoted_string(&text)
+        }
+        Value::Bytes(bytes) => {
+            let mut hex = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                hex.push_str(&format!("{byte:02X}"));
+            }
+            format!("X'{hex}'")
+        }
+        Value::TimestampTz { .. }
+        | Value::Time(_)
+        | Value::IntervalYm(_)
+        | Value::IntervalDs(_)
+        | Value::Uuid(_) => format!("{value:?}"),
+    }
+}
+
+fn key_column<'a>(
+    table: &'a TableDef,
+    key: &[PartitionKeyComponent],
+    index: usize,
+) -> Option<&'a trixdb_catalog::ColumnDef> {
+    key.get(index)
+        .and_then(|component| table.columns.get(component.column_idx))
+}
+
+fn range_text(
+    table: &TableDef,
+    key: &[PartitionKeyComponent],
+    bounds: &[PartitionBoundValue],
+) -> String {
+    bounds
+        .iter()
+        .enumerate()
+        .map(|(index, bound)| match bound {
+            PartitionBoundValue::MaxValue => "MAXVALUE".into(),
+            PartitionBoundValue::Value(value) => {
+                partition_value_text(value, key_column(table, key, index))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn list_tuple_text(
+    table: &TableDef,
+    key: &[PartitionKeyComponent],
+    tuple: &[Value],
+) -> String {
+    let values = tuple
+        .iter()
+        .enumerate()
+        .map(|(index, value)| partition_value_text(value, key_column(table, key, index)))
+        .collect::<Vec<_>>()
+        .join(",");
+    if tuple.len() == 1 {
+        values
+    } else {
+        format!("({values})")
+    }
+}
+
+fn partition_description(
+    table: &TableDef,
+    spec: &PartitionSpec,
+    partition: &PartitionMeta,
+) -> Value {
+    let PartitionSpec::Fixed { method, key, .. } = spec else {
+        return Value::Null;
+    };
+    match (&method, &partition.bounds) {
+        (PartitionMethod::Range | PartitionMethod::RangeColumns, PartitionBounds::RangeUpper(bounds)) => {
+            v(range_text(table, key, bounds))
+        }
+        (PartitionMethod::List | PartitionMethod::ListColumns, PartitionBounds::List { values, default }) => {
+            if *default {
+                Value::Null
+            } else {
+                v(values
+                    .iter()
+                    .map(|tuple| list_tuple_text(table, key, tuple))
+                    .collect::<Vec<_>>()
+                    .join(","))
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+fn partition_metadata_rows(
+    tables: &[Arc<TableDef>],
+    host: &dyn RelationHost,
+) -> Result<Vec<Row>, DbError> {
+    let mut rows = Vec::new();
+    for table in tables {
+        let base = || {
+            vec![
+                v("def"),
+                v(shown(&table.schema)),
+                v(table.display_spelling()),
+            ]
+        };
+        let Some(spec @ PartitionSpec::Fixed { method, .. }) = &table.partition else {
+            let mut row = base();
+            row.extend(std::iter::repeat_n(Value::Null, 5));
+            rows.push(Row::new(row));
+            continue;
+        };
+        let expression = partition_expression(table, spec, true)
+            .map(v)
+            .unwrap_or(Value::Null);
+        for partition in host.partitions(table.id)? {
+            rows.push(Row::new(vec![
+                v("def"),
+                v(shown(&table.schema)),
+                v(table.display_spelling()),
+                v(partition.name.clone()),
+                Value::Int64(i64::from(partition.ordinal) + 1),
+                v(method.name()),
+                expression.clone(),
+                partition_description(table, spec, &partition),
+            ]));
+        }
+    }
+    Ok(rows)
+}
+
+/// Render the fixed partitioning clause in the form SHOW CREATE TABLE uses:
+/// after the table options, inside MySQL's 5.1 version guard. The catalog
+/// stores resolved key columns, so `KEY()` renders the key it actually uses
+/// rather than preserving whether the column list was originally implicit.
+fn partition_show_clause(
+    table: &TableDef,
+    spec: &PartitionSpec,
+    partitions: &[PartitionMeta],
+) -> Option<String> {
+    let PartitionSpec::Fixed {
+        method,
+        key,
+        partition_count,
+        ..
+    } = spec
+    else {
+        return None;
+    };
+    let expression = partition_expression(table, spec, false)?;
+    let mut text = if method.is_columns() {
+        format!("\n/*!50100 PARTITION BY {}({expression})", method.name())
+    } else {
+        format!("\n/*!50100 PARTITION BY {} ({expression})", method.name())
+    };
+    if method.is_hash() {
+        let generated_names = partitions.iter().all(|partition| {
+            partition.name == format!("p{}", partition.ordinal)
+        });
+        if generated_names {
+            if *partition_count > 1 {
+                text.push_str(&format!("\nPARTITIONS {partition_count}"));
+            }
+        } else {
+            let definitions = partitions
+                .iter()
+                .map(|partition| {
+                    format!(
+                        "PARTITION {} ENGINE = InnoDB",
+                        bare_identifier(&partition.name)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",\n ");
+            text.push_str(&format!("\n({definitions})"));
+        }
+    } else {
+        let definitions = partitions
+            .iter()
+            .map(|partition| {
+                let values = match (method, &partition.bounds) {
+                    (
+                        PartitionMethod::Range | PartitionMethod::RangeColumns,
+                        PartitionBounds::RangeUpper(bounds),
+                    ) => format!("VALUES LESS THAN ({})", range_text(table, key, bounds)),
+                    (
+                        PartitionMethod::List | PartitionMethod::ListColumns,
+                        PartitionBounds::List { values, default },
+                    ) => {
+                        if *default {
+                            // MySQL list partitioning has no DEFAULT list. This
+                            // spelling is unreachable for a MySQL-created table;
+                            // it is only a readable fallback for shared catalogs.
+                            "VALUES IN (NULL)".to_string()
+                        } else {
+                            let values = values
+                                .iter()
+                                .map(|tuple| list_tuple_text(table, key, tuple))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            format!("VALUES IN ({values})")
+                        }
+                    }
+                    _ => return String::new(),
+                };
+                format!(
+                    "PARTITION {} {values} ENGINE = InnoDB",
+                    bare_identifier(&partition.name)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",\n ");
+        text.push_str(&format!("\n({definitions})"));
+    }
+    text.push_str(" */");
+    Some(text)
+}
+
 fn visible_schemas(
     catalog: &CatalogState,
     host: &dyn RelationHost,
@@ -506,7 +820,10 @@ impl MysqlCursor {
                 tables = visible_tables(catalog, host);
                 views = visible_views(catalog, host);
             }
-            IsTable::Statistics | IsTable::TableConstraints | IsTable::KeyColumnUsage => {
+            IsTable::Statistics
+            | IsTable::TableConstraints
+            | IsTable::KeyColumnUsage
+            | IsTable::Partitions => {
                 tables = visible_tables(catalog, host);
             }
             IsTable::Views => {
@@ -572,6 +889,9 @@ impl MysqlCursor {
         // are built.
         tables.retain(|t| request.admits("TABLE_SCHEMA", &shown(&t.schema)));
         views.retain(|v| request.admits("TABLE_SCHEMA", &shown(&v.schema)));
+        if table == IsTable::Partitions {
+            static_rows = partition_metadata_rows(&tables, host)?;
+        }
         let mut row_counts = std::collections::BTreeMap::new();
         if table == IsTable::Tables {
             for table in &tables {
@@ -618,6 +938,7 @@ impl MysqlCursor {
     fn produce(&mut self, catalog: &CatalogState) -> Option<Row> {
         let row = match self.table {
             IsTable::Schemata
+            | IsTable::Partitions
             | IsTable::CharacterSets
             | IsTable::Collations
             | IsTable::SessionVariables
@@ -1596,6 +1917,12 @@ pub fn execute_show(
             }
             ddl.push_str(&lines.join(",\n"));
             ddl.push_str("\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci");
+            if let Some(spec @ PartitionSpec::Fixed { .. }) = &table.partition {
+                let partitions = host.partitions(table.id)?;
+                if let Some(clause) = partition_show_clause(&table, spec, &partitions) {
+                    ddl.push_str(&clause);
+                }
+            }
             Ok((
                 columns,
                 vec![Row::new(vec![v(table.display_spelling()), v(ddl)])],
