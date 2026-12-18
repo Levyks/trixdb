@@ -621,7 +621,7 @@ impl Lowering<'_> {
                 .into_iter()
                 .map(|spec| self.constraint(spec))
                 .collect::<Result<_, _>>()?,
-            partitioning: partitioning.map(|clause| Partitioning {
+            partitioning: partitioning.map(|clause| Partitioning::Interval {
                 column: clause.column.clone(),
                 interval_unit: clause.interval_unit,
                 interval_count: clause.interval_count,

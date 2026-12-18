@@ -12,7 +12,9 @@ use trixdb_catalog::{
     ColumnDef, DeleteRule, IdentityGeneration, IndexAttributes, IndexKind, Label, ProgramUnitKind,
     RightsPolicy, TempTableScope,
 };
-use trixdb_core::{ConstraintState, DataType, IntervalUnit};
+use trixdb_core::{
+    ConstraintState, DataType, IntervalUnit, PartitionKeyFunction, PartitionMethod, Value,
+};
 
 use crate::dml::SourceQuery;
 use crate::profile::{CreateSequence, RenameTable, TruncateTable};
@@ -108,13 +110,78 @@ pub struct InitialPartition {
     pub high_bound: i64,
 }
 
+/// One unresolved partitioning-key component. The column name is resolved to
+/// a slot by the engine; `function` is the temporal extraction applied before
+/// partitioning (`YEAR`, `MONTH`, `DAY` or `TO_DAYS`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Partitioning {
+pub struct PartitionKeyInput {
     pub column: String,
-    pub interval_unit: IntervalUnit,
-    pub interval_count: u32,
-    pub retention: Option<(IntervalUnit, u32)>,
-    pub initial: Vec<InitialPartition>,
+    pub function: Option<PartitionKeyFunction>,
+}
+
+/// One unresolved RANGE bound item: a typed literal or `MAXVALUE`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PartitionRangeBound {
+    Value(Value),
+    MaxValue,
+}
+
+/// One explicit RANGE or RANGE COLUMNS partition. `upper` is the exclusive
+/// upper tuple in key-component order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangePartition {
+    pub name: String,
+    pub upper: Vec<PartitionRangeBound>,
+}
+
+/// One explicit LIST or LIST COLUMNS partition. Every tuple in `values` is in
+/// key-component order; `default` is the catch-all partition and carries no
+/// tuples.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListPartition {
+    pub name: String,
+    pub values: Vec<Vec<Value>>,
+    pub default: bool,
+}
+
+/// HASH-like physical partitioning. Names may come from explicit partition
+/// definitions, a count may come from `PARTITIONS n`, or both may be present
+/// and must agree. With only a count the engine generates dialect-appropriate
+/// names while allocating the physical partitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashPartitioning {
+    pub partition_names: Option<Vec<String>>,
+    pub partition_count: Option<u32>,
+}
+
+/// Physical definitions of a fixed partitioning scheme. The engine checks
+/// that the family matches the declared [`PartitionMethod`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum FixedPartitionDefinitions {
+    Range(Vec<RangePartition>),
+    List(Vec<ListPartition>),
+    Hash(HashPartitioning),
+}
+
+/// The partitioning request of `CREATE TABLE`, before name resolution and
+/// literal coercion. Interval input keeps UTC-microsecond timestamp upper
+/// bounds because the Oracle frontend extracts date literals in that form;
+/// fixed input stays typed but unresolved so the engine can apply the target
+/// column coercion of the creating dialect.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Partitioning {
+    Interval {
+        column: String,
+        interval_unit: IntervalUnit,
+        interval_count: u32,
+        retention: Option<(IntervalUnit, u32)>,
+        initial: Vec<InitialPartition>,
+    },
+    Fixed {
+        method: PartitionMethod,
+        key: Vec<PartitionKeyInput>,
+        partitions: FixedPartitionDefinitions,
+    },
 }
 
 /// What a new table takes its definition and first rows from.
