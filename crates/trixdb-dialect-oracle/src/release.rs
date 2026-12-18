@@ -380,6 +380,9 @@ impl Scan {
                 if let Some(scope) = self.open.last_mut() {
                     scope.selecting = true;
                     scope.cases = 0;
+                    // Parentheses that open a scalar subquery hold a query,
+                    // not a grouped value: its WHERE may compare.
+                    scope.groups_value = false;
                 }
                 Ok(())
             }

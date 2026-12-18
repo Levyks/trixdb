@@ -72,3 +72,30 @@ fn the_current_release_answers_as_recorded() {
         wrong.join("\n")
     );
 }
+
+/// Scalar subqueries in a select list compare in their WHERE on 11g as on
+/// 23 (the corpus cases `correlated_scalar_projection` and
+/// `subquery_correlated_to_group` against both references); only a
+/// comparison grouped as a value is refused.
+#[test]
+fn eleven_accepts_scalar_subqueries_that_compare() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig {
+        release: Release::Oracle11,
+        ..SessionConfig::oracle()
+    });
+    for sql in [
+        "SELECT (SELECT 1 FROM DUAL WHERE 1 = 1) FROM DUAL",
+        "SELECT 2, (SELECT d.dummy FROM DUAL d WHERE d.dummy = 'X') FROM DUAL",
+        "SELECT (SELECT (SELECT 3 FROM DUAL WHERE 2 > 1) FROM DUAL) FROM DUAL",
+    ] {
+        let outcome = session.execute(sql, &[]).map(|done| done.outcome);
+        assert!(
+            matches!(outcome, Ok(Outcome::Rows(_))),
+            "{sql}: {:?}",
+            outcome.err()
+        );
+    }
+    let grouped = session.execute("SELECT (1 = 1) FROM DUAL", &[]);
+    assert!(grouped.is_err(), "a grouped comparison stays refused");
+}
