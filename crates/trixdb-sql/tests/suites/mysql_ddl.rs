@@ -881,3 +881,187 @@ fn mysql_unsupported_partition_syntax_still_fails_explicitly() {
         );
     }
 }
+
+
+#[test]
+fn fixed_range_columns_route_tuples_and_updates_move_rows() {
+    let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE fp_rc (a INT, b INT) \
+             PARTITION BY RANGE COLUMNS(a, b) (\
+               PARTITION p0 VALUES LESS THAN (10, 10), \
+               PARTITION p1 VALUES LESS THAN (10, 20)\
+             )",
+            &[],
+        )
+        .unwrap();
+    for values in ["(1, 1)", "(9, 999)", "(10, 9)", "(10, 10)"] {
+        session
+            .execute(&format!("INSERT INTO fp_rc VALUES {values}"), &[])
+            .unwrap();
+    }
+    // Tuple comparison is lexicographic: the first row above is in p0 despite
+    // its large second component, while (10,10) reaches p1. Equal to the last
+    // upper bound is outside the table because there is no MAXVALUE partition.
+    let error = session
+        .execute("INSERT INTO fp_rc VALUES (10, 20)", &[])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Table has no partition for value"),
+        "{error}"
+    );
+
+    let plan = explain_plan(
+        &mut session,
+        "EXPLAIN SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 10",
+    );
+    assert!(
+        plan.contains("selected_partitions=1 total_partitions=2 partitions=p1"),
+        "{plan}"
+    );
+    assert_eq!(
+        rows_of(&mut session, "SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 10"),
+        vec![vec![Value::Int64(10)]]
+    );
+
+    // Updating a partition-key component physically moves the row: the later
+    // equality lookup prunes to p0, so a row left behind in p1 would vanish.
+    session
+        .execute("UPDATE fp_rc SET b = 5 WHERE fp_rc.a = 10 AND fp_rc.b = 10", &[])
+        .unwrap();
+    assert_eq!(
+        rows_of(&mut session, "SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 5"),
+        vec![vec![Value::Int64(5)]]
+    );
+    let moved = explain_plan(
+        &mut session,
+        "EXPLAIN SELECT b FROM fp_rc WHERE fp_rc.a = 10 AND fp_rc.b = 5",
+    );
+    assert!(
+        moved.contains("selected_partitions=1 total_partitions=2 partitions=p0"),
+        "{moved}"
+    );
+    assert_eq!(
+        rows_of(&mut session, "SELECT COUNT(*) FROM fp_rc"),
+        vec![vec![Value::Int64(4)]]
+    );
+}
+
+
+#[test]
+fn temporal_range_key_partitions_nulls_and_bounds() {
+    let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE fp_temporal (purchased DATE) \
+             PARTITION BY RANGE (YEAR(purchased)) (\
+               PARTITION p0 VALUES LESS THAN (1990), \
+               PARTITION p1 VALUES LESS THAN (2000)\
+             )",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("INSERT INTO fp_temporal VALUES ('1989-12-31')", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO fp_temporal VALUES ('1990-01-01')", &[])
+        .unwrap();
+    // YEAR(NULL) is NULL and MySQL ranges place NULL below every finite bound.
+    session
+        .execute("INSERT INTO fp_temporal VALUES (NULL)", &[])
+        .unwrap();
+    let error = session
+        .execute("INSERT INTO fp_temporal VALUES ('2000-01-01')", &[])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Table has no partition for value"),
+        "{error}"
+    );
+    assert_eq!(
+        rows_of(&mut session, "SELECT COUNT(*) FROM fp_temporal"),
+        vec![vec![Value::Int64(3)]]
+    );
+
+    let metadata = rows_of(
+        &mut session,
+        "SELECT DISTINCT PARTITION_EXPRESSION, PARTITION_DESCRIPTION \
+         FROM information_schema.PARTITIONS WHERE TABLE_NAME = 'fp_temporal' \
+         ORDER BY PARTITION_DESCRIPTION",
+    );
+    assert_eq!(
+        metadata,
+        vec![
+            vec![
+                Value::Varchar("year(`purchased`)".into()),
+                Value::Varchar("1990".into()),
+            ],
+            vec![
+                Value::Varchar("year(`purchased`)".into()),
+                Value::Varchar("2000".into()),
+            ],
+        ]
+    );
+    let shown = rows_of(&mut session, "SHOW CREATE TABLE fp_temporal");
+    let Value::Varchar(ddl) = &shown[0][1] else {
+        panic!("SHOW CREATE TABLE returned {shown:?}");
+    };
+    assert!(
+        ddl.to_ascii_lowercase()
+            .contains("partition by range (year(purchased))"),
+        "{ddl}"
+    );
+}
+
+
+#[test]
+fn fixed_partition_validation_errors_are_explicit() {
+    let mut session = Engine::in_memory().unwrap().session(SessionConfig::mysql());
+    for (sql, expected) in [
+        (
+            "CREATE TABLE fp_bad_max (id INT) PARTITION BY RANGE (id) \
+             (PARTITION p0 VALUES LESS THAN MAXVALUE, PARTITION p1 VALUES LESS THAN (20))",
+            "MAXVALUE is allowed only",
+        ),
+        (
+            "CREATE TABLE fp_bad_order (id INT) PARTITION BY RANGE (id) \
+             (PARTITION p0 VALUES LESS THAN (20), PARTITION p1 VALUES LESS THAN (10))",
+            "higher than that of the last partition",
+        ),
+        (
+            "CREATE TABLE fp_bad_count (id INT) PARTITION BY HASH(id) PARTITIONS 3 \
+             (PARTITION p0, PARTITION p1)",
+            "count does not match",
+        ),
+        (
+            "CREATE TABLE fp_bad_dup_column (id INT) PARTITION BY RANGE COLUMNS(id, id) \
+             (PARTITION p0 VALUES LESS THAN (1, 1))",
+            "duplicate partitioning column",
+        ),
+        (
+            "CREATE TABLE fp_bad_unique (id INT PRIMARY KEY, p INT) \
+             PARTITION BY HASH(p) PARTITIONS 2",
+            "does not include partitioning column",
+        ),
+        (
+            "CREATE TABLE fp_bad_key (id INT) PARTITION BY KEY() PARTITIONS 2",
+            "requires a declared primary key",
+        ),
+        (
+            "CREATE TABLE fp_bad_expr (id INT) PARTITION BY RANGE(id + 1) \
+             (PARTITION p0 VALUES LESS THAN (10))",
+            "partition key expressions",
+        ),
+        (
+            "CREATE TABLE fp_bad_sub (id INT) PARTITION BY HASH(id) SUBPARTITION BY HASH(id)",
+            "subpartitioning is not supported",
+        ),
+    ] {
+        let error = session.execute(sql, &[]).unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "{sql}\nexpected `{expected}`, got {error}"
+        );
+    }
+}

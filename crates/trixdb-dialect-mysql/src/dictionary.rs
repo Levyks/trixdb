@@ -390,6 +390,14 @@ fn bare_identifier(text: &str) -> String {
     }
 }
 
+fn key_is_declared_primary(table: &TableDef, key: &[PartitionKeyComponent]) -> bool {
+    !table.primary_key.is_empty()
+        && key.len() == table.primary_key.len()
+        && key.iter().zip(&table.primary_key).all(|(component, primary)| {
+            component.column_idx == *primary && component.function == PartitionKeyFunction::None
+        })
+}
+
 fn partition_expression(
     table: &TableDef,
     spec: &PartitionSpec,
@@ -398,6 +406,14 @@ fn partition_expression(
     let PartitionSpec::Fixed { method, key, .. } = spec else {
         return None;
     };
+    // An empty KEY() list uses the primary key. The catalog stores the
+    // resolved columns rather than that spelling; when they are exactly the
+    // primary key, reproduce MySQL's empty-list metadata rendering. This is
+    // semantically exact for KEY() and merely canonicalizes the equivalent
+    // explicit KEY(primary-key-columns) spelling to the same form.
+    if method.is_key() && key_is_declared_primary(table, key) {
+        return None;
+    }
     let column = |component: &PartitionKeyComponent| {
         let spelling = table.columns[component.column_idx].display_spelling();
         if information_schema {
@@ -584,8 +600,8 @@ fn partition_metadata_rows(
 
 /// Render the fixed partitioning clause in the form SHOW CREATE TABLE uses:
 /// after the table options, inside MySQL's 5.1 version guard. The catalog
-/// stores resolved key columns, so `KEY()` renders the key it actually uses
-/// rather than preserving whether the column list was originally implicit.
+/// stores resolved key columns rather than the original KEY spelling, so a
+/// key exactly equal to the primary key canonically renders as `KEY()`.
 fn partition_show_clause(
     table: &TableDef,
     spec: &PartitionSpec,
@@ -600,12 +616,16 @@ fn partition_show_clause(
     else {
         return None;
     };
-    let expression = partition_expression(table, spec, false)?;
-    let mut text = if method.is_columns() {
-        format!("\n/*!50100 PARTITION BY {}({expression})", method.name())
-    } else {
-        format!("\n/*!50100 PARTITION BY {} ({expression})", method.name())
+    let expression = partition_expression(table, spec, false);
+    let method_text = match expression {
+        Some(expression) if method.is_columns() => {
+            format!("{}({expression})", method.name())
+        }
+        Some(expression) => format!("{} ({expression})", method.name()),
+        None if method.is_key() => format!("{} ()", method.name()),
+        None => return None,
     };
+    let mut text = format!("\n/*!50100 PARTITION BY {method_text}");
     if method.is_hash() {
         let generated_names = partitions.iter().all(|partition| {
             partition.name == format!("p{}", partition.ordinal)
