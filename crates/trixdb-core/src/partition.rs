@@ -600,6 +600,13 @@ pub fn key_in_list(key: &[Value], values: &[Vec<Value>]) -> Result<bool, DbError
         }
         let mut equal = true;
         for (bound, value) in tuple.iter().zip(key) {
+            if bound.is_null() || value.is_null() {
+                if bound.is_null() != value.is_null() {
+                    equal = false;
+                    break;
+                }
+                continue;
+            }
             if compare_partition_values(bound, value)? != Ordering::Equal {
                 equal = false;
                 break;
