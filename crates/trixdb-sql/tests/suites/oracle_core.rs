@@ -50,12 +50,22 @@ fn oracle_expression_descriptors_keep_char_fixed_length_rules() {
         "SELECT 'abc', UPPER('abc'), LOWER('abc'), REVERSE('abc'), CONCAT('a','b'), 'a'||'b', SUBSTR('abc',1,2), TRIM(' a '), NVL(NULL,'x'), COALESCE(NULL,'x'), CASE WHEN 1=1 THEN 'a' ELSE 'b' END, CAST('abc' AS VARCHAR2(5)), TO_CHAR(123), N'abc', q'[abc]' FROM DUAL",
     );
     let classes: Vec<&str> = cols.iter().map(|(_, dt, _)| class(dt)).collect();
+    // Literals, case mapping and concatenation of fixed text stay CHAR;
+    // COALESCE and CASE describe as VARCHAR2 on Oracle 23.
     assert_eq!(
         classes,
         vec![
             "CHAR", "CHAR", "CHAR", "CHAR", "CHAR", "CHAR", "VARCHAR2", "VARCHAR2", "VARCHAR2",
-            "CHAR", "CHAR", "VARCHAR2", "VARCHAR2", "NCHAR", "CHAR"
+            "VARCHAR2", "VARCHAR2", "VARCHAR2", "VARCHAR2", "NCHAR", "CHAR"
         ]
+    );
+    let session_text = query(
+        &mut s,
+        "SELECT USER, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), SESSIONTIMEZONE, DBTIMEZONE, CONCAT('x', NULL) FROM DUAL",
+    );
+    assert!(
+        session_text.iter().all(|(_, dt, _)| class(dt) == "VARCHAR2"),
+        "{session_text:?}"
     );
     assert_eq!(cols[13].2[0], Value::Varchar("abc".into()));
 }

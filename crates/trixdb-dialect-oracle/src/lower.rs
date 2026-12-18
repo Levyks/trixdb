@@ -51,10 +51,10 @@ pub fn identifier<H: LowerHost + ?Sized>(
         }
         // The stable catalog id of the session user.
         "UID" if !shadowed() => host.session_value(SessionValue::UserId),
-        "USER" if !shadowed() => host.session_value(SessionValue::UserName),
+        "USER" if !shadowed() => varchar2(host.session_value(SessionValue::UserName)),
         // The database stores UTC.
-        "DBTIMEZONE" => string_literal("+00:00"),
-        "SESSIONTIMEZONE" => host.session_value(SessionValue::TimeZone),
+        "DBTIMEZONE" => varchar2(string_literal("+00:00")),
+        "SESSIONTIMEZONE" => varchar2(host.session_value(SessionValue::TimeZone)),
         _ => return None,
     })
 }
@@ -208,7 +208,7 @@ fn call<H: LowerHost + ?Sized>(
         return Ok(None);
     }
     Ok(match name.as_str() {
-        "SYS_CONTEXT" => Some(sys_context(host, function, scope)?),
+        "SYS_CONTEXT" => Some(varchar2(sys_context(host, function, scope)?)),
         // Both carry a zone, unlike the other clock names.
         "SYSTIMESTAMP" => Some(host.session_value(SessionValue::UtcZonedClock)),
         "CURRENT_TIMESTAMP" => Some(host.session_value(SessionValue::SessionZonedClock)),
@@ -463,6 +463,18 @@ fn dbms_lob<H: LowerHost + ?Sized>(
         }
     };
     Ok(BoundExpr::scalar(func, args))
+}
+
+/// A text value the server computes, such as `USER` or `SYS_CONTEXT`, which
+/// Oracle describes as `VARCHAR2` where a string literal would be `CHAR`. The
+/// value may be a session slot that a cached plan later fills in as a
+/// literal, so the type is pinned either way.
+fn varchar2(expr: BoundExpr) -> BoundExpr {
+    if expr.data_type().is_text() {
+        BoundExpr::cast(expr, DataType::Varchar { max_len: None })
+    } else {
+        expr
+    }
 }
 
 /// `SYS_CONTEXT('USERENV', key)` for the keys the engine can answer.

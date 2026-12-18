@@ -162,50 +162,25 @@ fn result_type_ref(expr: ExprRef<'_>) -> DataType {
                     default
                 }
             }
+            // CONCAT of fixed text stays fixed; a NULL argument is VARCHAR2
+            // text and makes the result variable.
             ScalarFunc::Concat(_) => {
                 let types: Vec<DataType> = args
                     .iter()
-                    .filter(|arg| !is_null_literal(*arg))
-                    .map(result_type_ref)
+                    .map(|arg| {
+                        if is_null_literal(arg) {
+                            DataType::Varchar { max_len: None }
+                        } else {
+                            result_type_ref(arg)
+                        }
+                    })
                     .collect();
-                if types.is_empty() {
-                    default
-                } else {
-                    combine_text(&types, true).unwrap_or(default)
-                }
+                combine_text(&types, true).unwrap_or(default)
             }
-            ScalarFunc::Coalesce | ScalarFunc::NullIf => {
-                let types: Vec<DataType> = args
-                    .iter()
-                    .filter(|arg| !is_null_literal(*arg))
-                    .map(result_type_ref)
-                    .collect();
-                if types.is_empty() {
-                    default
-                } else {
-                    combine_text(&types, false).unwrap_or(default)
-                }
-            }
+            // CASE, COALESCE, NULLIF and the NVL family describe as VARCHAR2
+            // even over fixed CHAR alternatives (Oracle 23).
             _ => default,
         },
-        ExprKind::Case {
-            conditions,
-            else_result,
-            ..
-        } => {
-            let types: Vec<DataType> = conditions
-                .iter()
-                .map(|(_, result)| result)
-                .filter(|result| !is_null_literal(*result))
-                .chain(else_result.filter(|result| !is_null_literal(*result)))
-                .map(result_type_ref)
-                .collect();
-            if types.is_empty() {
-                default
-            } else {
-                combine_text(&types, false).unwrap_or(default)
-            }
-        }
         ExprKind::Aggregate(spec) => {
             if matches!(
                 spec.func,
