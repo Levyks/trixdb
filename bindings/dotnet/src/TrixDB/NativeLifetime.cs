@@ -37,12 +37,14 @@ internal sealed class NativeLifetime
     }
 }
 
-internal sealed class NativeLease(NativeLifetime lifetime, object owner) : IDisposable
+internal ref struct NativeLease(NativeLifetime lifetime, object owner)
 {
     private NativeLifetime? current = lifetime;
     public void Dispose()
     {
-        Interlocked.Exchange(ref current, null)?.Release();
+        var lease = current;
+        current = null;
+        lease?.Release();
         GC.KeepAlive(owner);
     }
 }

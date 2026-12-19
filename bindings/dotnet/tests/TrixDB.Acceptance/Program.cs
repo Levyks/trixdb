@@ -110,6 +110,22 @@ static void Run(TrixDbDialect dialect, string cs)
         try { reader.Read(); throw new Exception("fetch ignored cancellation"); }
         catch (TrixDbException e) { Check(e.NativeErrorCode == TrixDB.Native.ErrorCode.Cancelled, "fetch cancellation diagnostics"); }
     }
+    using (var query = connection.CreateCommand())
+    {
+        query.CommandText = dialect == TrixDbDialect.MySql
+            ? "SELECT id FROM cancel_rows WHERE id >= ? ORDER BY id"
+            : "SELECT id FROM cancel_rows WHERE id >= :id ORDER BY id";
+        query.Parameters.Add(new TrixDbParameter("id", 1));
+        query.Prepare();
+        using (var reader = query.ExecuteReader())
+        {
+            query.Cancel();
+            try { reader.Read(); throw new Exception("missing prepared cancellation"); }
+            catch (TrixDbException e) { Check(e.NativeErrorCode == TrixDB.Native.ErrorCode.Cancelled, "prepared cancellation"); }
+        }
+        using var next = query.ExecuteReader();
+        Check(next.Read() && next.GetInt32(0) == 1, "prepared cancellation recovery");
+    }
     Check(Convert.ToInt32(Scalar(connection, "SELECT COUNT(*) FROM cancel_rows")) == 600, "fetch cancellation recovery");
     foreach (string collection in new[] { "Tables", "Columns", "PrimaryKeys" })
     {

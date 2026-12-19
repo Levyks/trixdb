@@ -109,8 +109,23 @@ public sealed class TrixDbDataReader : DbDataReader
     public override bool GetBoolean(int ordinal) => GetValue(ordinal) is bool b ? b : throw new InvalidCastException();
     public override byte GetByte(int ordinal) => Convert.ToByte(Number(ordinal), CultureInfo.InvariantCulture);
     public override short GetInt16(int ordinal) => Convert.ToInt16(Number(ordinal), CultureInfo.InvariantCulture);
-    public override int GetInt32(int ordinal) => Convert.ToInt32(Number(ordinal), CultureInfo.InvariantCulture);
-    public override long GetInt64(int ordinal) => Convert.ToInt64(Number(ordinal), CultureInfo.InvariantCulture);
+    private bool TryInt64(int ordinal, out long value)
+    {
+        if (!current || closed) throw new InvalidOperationException("Reader is not on a row.");
+        // Other column types may require unsigned or decimal conversion in GetValue.
+        if (Column(ordinal).TypeTag == SqlTypeTag.Int64 &&
+            batch.Rows[index].Values[ordinal] is FfiValue.Int64 number)
+        {
+            value = number.Value;
+            return true;
+        }
+        value = default;
+        return false;
+    }
+    public override int GetInt32(int ordinal) => TryInt64(ordinal, out long value)
+        ? checked((int)value) : Convert.ToInt32(Number(ordinal), CultureInfo.InvariantCulture);
+    public override long GetInt64(int ordinal) => TryInt64(ordinal, out long value)
+        ? value : Convert.ToInt64(Number(ordinal), CultureInfo.InvariantCulture);
     public override float GetFloat(int ordinal) => Convert.ToSingle(Number(ordinal), CultureInfo.InvariantCulture);
     public override double GetDouble(int ordinal) => Convert.ToDouble(Number(ordinal), CultureInfo.InvariantCulture);
     public override decimal GetDecimal(int ordinal) => Number(ordinal) is double or float

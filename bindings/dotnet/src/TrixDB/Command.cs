@@ -16,6 +16,8 @@ public sealed class TrixDbCommand : DbCommand
     private readonly TrixDbParameterCollection parameters = new();
     private readonly object cancelGate = new();
     private TrixCancelToken? active;
+    private TrixCancelToken? spareToken;
+    private bool activeCancelled, disposed;
     private int timeout;
     private CommandType type = CommandType.Text;
     [AllowNull]
@@ -128,10 +130,13 @@ public sealed class TrixDbCommand : DbCommand
             this.command = command;
             this.cancellation = cancellation;
             cancellation.ThrowIfCancellationRequested();
-            Token = TrixNative.NewCancelToken();
             lock (command.cancelGate)
             {
-                if (command.active is not null) { Token.Dispose(); throw new InvalidOperationException("Command is already executing."); }
+                ObjectDisposedException.ThrowIf(command.disposed, command);
+                if (command.active is not null) throw new InvalidOperationException("Command is already executing.");
+                Token = command.spareToken ?? TrixNative.NewCancelToken();
+                command.spareToken = null;
+                command.activeCancelled = false;
                 command.active = Token;
             }
             registration = cancellation.Register(Cancel);
@@ -141,7 +146,8 @@ public sealed class TrixDbCommand : DbCommand
         }
         internal void Cancel()
         {
-            lock (command.cancelGate) if (ReferenceEquals(command.active, Token)) Token.Cancel();
+            lock (command.cancelGate) if (Volatile.Read(ref disposed) == 0 && ReferenceEquals(command.active, Token))
+            { command.activeCancelled = true; Token.Cancel(); }
         }
         internal Exception Map(TrixErrorException e)
         {
@@ -152,10 +158,17 @@ public sealed class TrixDbCommand : DbCommand
         public void Dispose()
         {
             if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-            lock (command.cancelGate) if (ReferenceEquals(command.active, Token)) command.active = null;
+            lock (command.cancelGate)
+            {
+                if (ReferenceEquals(command.active, Token))
+                {
+                    command.active = null;
+                    if (!command.activeCancelled && !command.disposed) command.spareToken = Token;
+                    else Token.Dispose();
+                }
+            }
             timer?.Dispose();
             registration.Dispose();
-            Token.Dispose();
         }
     }
     private (TrixExecution Execution, ExecutionScope Scope) Run(CancellationToken cancellationToken = default)
@@ -192,7 +205,7 @@ public sealed class TrixDbCommand : DbCommand
         GeneratedKeys = result.Keys.Rows.Select(r => r.Values.Select(Values.Decode).Cast<object?>().ToArray()).ToArray();
         return result.Counts;
     }
-    public override void Cancel() { lock (cancelGate) active?.Cancel(); }
+    public override void Cancel() { lock (cancelGate) { if (active is not null) { activeCancelled = true; active.Cancel(); } } }
     public override int ExecuteNonQuery() => ExecuteNonQueryCore(default);
     private int ExecuteNonQueryCore(CancellationToken cancellationToken)
     {
@@ -249,13 +262,13 @@ public sealed class TrixDbCommand : DbCommand
     }
     private Task<DbDataReader> ExecuteReaderCoreAsync(CancellationToken cancellationToken) =>
         ExecuteDbDataReaderAsync(CommandBehavior.SingleRow, cancellationToken);
-    protected override void Dispose(bool disposing) { if (disposing) ClearPrepared(); base.Dispose(disposing); }
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            lock (cancelGate) { disposed = true; spareToken?.Dispose(); spareToken = null; }
+            ClearPrepared();
+        }
+        base.Dispose(disposing);
+    }
 }
-
-
-
-
-
-
-
-
