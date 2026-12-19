@@ -231,3 +231,56 @@ fn declared_number_binds_keep_the_direct_path() {
     let (rows, _) = run(&mut s, "SELECT id FROM db_t WHERE n = :1", Value::Int64(2));
     assert_eq!(rows, vec![vec![Value::Int64(8)]]);
 }
+
+/// A NUMBER bind meeting a VARCHAR2 column compares as a number, as Oracle
+/// converts the column; text bound into a NUMBER column is stored as that
+/// number.
+#[test]
+fn number_and_text_binds_convert_like_oracle() {
+    let mut s = session();
+    s.execute(
+        "CREATE TABLE nv_t (id NUMBER PRIMARY KEY, code VARCHAR2(10), n NUMBER)",
+        &[],
+    )
+    .unwrap();
+    s.execute("INSERT INTO nv_t VALUES (7, '007', 1)", &[])
+        .unwrap();
+    let number = [BoundParam::value(Value::Int64(7)).with_data_type(DataType::number())];
+    let execution = s
+        .execute_statement_ref(
+            StatementRef::Sql("SELECT id FROM nv_t WHERE id = 7 AND code = :1"),
+            &number,
+        )
+        .unwrap();
+    let Outcome::Rows(cursor) = execution.outcome else {
+        panic!("rows expected");
+    };
+    let rows = cursor.into_rows().unwrap();
+    assert_eq!(rows.len(), 1, "'007' equals 7 as a number");
+    let text = [
+        BoundParam::value(Value::Int64(8)).with_data_type(DataType::number()),
+        BoundParam::value(Value::Varchar("42".into()))
+            .with_data_type(DataType::Varchar { max_len: None }),
+    ];
+    s.execute_statement_ref(
+        StatementRef::Sql("INSERT INTO nv_t (id, n) VALUES (:1, :2)"),
+        &text,
+    )
+    .unwrap();
+    let cols = query(&mut s, "SELECT n FROM nv_t WHERE id = 8");
+    assert_eq!(cols[0].2[0], Value::Int64(42));
+    // Text that is no number fails the conversion (ORA-01722), never a
+    // silent mismatch.
+    s.execute("UPDATE nv_t SET code = 'x' WHERE id = 7", &[])
+        .unwrap();
+    let failed = s
+        .execute_statement_ref(
+            StatementRef::Sql("SELECT id FROM nv_t WHERE code = :1"),
+            &number,
+        )
+        .and_then(|execution| match execution.outcome {
+            Outcome::Rows(cursor) => cursor.into_rows().map(|_| ()),
+            _ => Ok(()),
+        });
+    assert!(failed.is_err(), "{failed:?}");
+}

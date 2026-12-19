@@ -286,7 +286,13 @@ impl Description {
                         expected,
                         DataType::Enum { .. } | DataType::Json | DataType::Uuid
                     );
+                // A number and character data convert implicitly, as both
+                // vendors convert them: the compiled statement applies the
+                // conversion its dialect makes.
+                let converts = (given.is_numeric() && expected.is_text())
+                    || (given.is_text() && expected.is_numeric());
                 if !textual
+                    && !converts
                     && !Domain::from_data_type(expected)?
                         .accepts_null_from(&Domain::from_data_type(given)?)
                 {
