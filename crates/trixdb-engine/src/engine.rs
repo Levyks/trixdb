@@ -453,28 +453,13 @@ pub fn sweep_guard_debt(
     loop {
         let state = catalog.pin();
         let mut txn = storage.begin()?;
-        let scanned = txn.scan(0, &cursor, &scan_end)?;
-        if scanned.is_empty() {
-            txn.rollback();
-            break;
-        }
-        let mut last_key = cursor.clone();
-        let mut batch = 0usize;
+        let (guards, resume) = guard_batch(&txn, &cursor, &scan_end, batch_limit)?;
         let mut debt: Vec<Vec<u8>> = Vec::new();
-        for (key, value) in scanned {
-            last_key = key.clone();
-            if key.len() < 6 || !matches!(key[4], 0x03 | 0x04) {
-                batch += 1;
-                if batch >= batch_limit {
-                    break;
-                }
-                continue;
-            }
-            batch += 1;
+        for (key, value) in &guards {
             report.inspected += 1;
             report.bytes_inspected += key.len() + value.len();
             let table_id = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
-            let (owner_partition, _generation, pk_suffix) = keyutil::decode_guard_owner(&value)?;
+            let (owner_partition, _generation, pk_suffix) = keyutil::decode_guard_owner(value)?;
             let table = state.tables().find(|table| table.id == table_id).cloned();
             let is_debt = match table {
                 None => true,
@@ -495,11 +480,11 @@ pub fn sweep_guard_debt(
             if is_debt {
                 debt.push(key.clone());
             }
-            if batch >= batch_limit {
-                break;
-            }
         }
-        let exhausted = batch < batch_limit;
+        if guards.is_empty() && resume.is_none() {
+            txn.rollback();
+            break;
+        }
         for key in &debt {
             txn.delete(0, key.clone());
         }
@@ -522,13 +507,71 @@ pub fn sweep_guard_debt(
             }
             Err(error) => return Err(error),
         }
-        if exhausted {
-            break;
+        match resume {
+            Some(next) => cursor = next,
+            None => break,
         }
-        cursor = last_key;
-        cursor.push(0);
     }
     Ok(report)
+}
+
+/// Up to `limit` uniqueness guards of partition zero in `[start, end)`, and
+/// where the next batch starts when the limit cut this one short. Guards sit
+/// in their own key ranges after each table's rows and indexes; the walk seeks
+/// from one guard range to the next instead of reading the tables between.
+fn guard_batch(
+    txn: &trixdb_storage::Transaction,
+    start: &[u8],
+    end: &[u8],
+    limit: usize,
+) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>), DbError> {
+    let mut found = Vec::new();
+    let mut from = start.to_vec();
+    loop {
+        let mut next: Option<Vec<u8>> = None;
+        txn.scan_visit(0, &from, end, &mut |key, value| {
+            if key.len() >= 6 && keyutil::is_guard_kind(key[4]) {
+                found.push((key.to_vec(), value.to_vec()));
+                if found.len() < limit {
+                    return Ok(trixdb_storage::Visit::Continue);
+                }
+            }
+            next = Some(guard_seek(key));
+            Ok(trixdb_storage::Visit::Stop)
+        })?;
+        match next {
+            None => return Ok((found, None)),
+            Some(next) if found.len() >= limit => return Ok((found, Some(next))),
+            Some(next) if next.as_slice() >= end => return Ok((found, None)),
+            Some(next) => from = next,
+        }
+    }
+}
+
+/// The first key after `key` that can be a guard: the guard range of its
+/// table when `key` lies before it, the next table when after it.
+fn guard_seek(key: &[u8]) -> Vec<u8> {
+    let successor = || {
+        let mut next = key.to_vec();
+        next.push(0);
+        next
+    };
+    let Some((table, rest)) = key.split_first_chunk::<4>() else {
+        return successor();
+    };
+    match rest.first() {
+        Some(kind) if keyutil::is_guard_kind(*kind) => successor(),
+        Some(kind) if *kind < keyutil::FIRST_GUARD_KIND => {
+            let mut next = table.to_vec();
+            next.push(keyutil::FIRST_GUARD_KIND);
+            next
+        }
+        Some(_) => match u32::from_be_bytes(*table).checked_add(1) {
+            Some(table) => table.to_be_bytes().to_vec(),
+            None => vec![0xFF; 5],
+        },
+        None => successor(),
+    }
 }
 
 pub fn run_retention_pass(

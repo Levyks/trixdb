@@ -20,6 +20,14 @@ const KIND_PRIMARY_KEY_GUARD: u8 = 0x03;
 /// inserts that a stale snapshot scan would miss.
 const KIND_UNIQUE_INDEX_GUARD: u8 = 0x04;
 
+/// The lowest kind byte of a uniqueness guard key, after the table id.
+pub const FIRST_GUARD_KIND: u8 = KIND_PRIMARY_KEY_GUARD;
+
+/// Whether a partition-zero key with this kind byte is a uniqueness guard.
+pub fn is_guard_kind(kind: u8) -> bool {
+    matches!(kind, KIND_PRIMARY_KEY_GUARD | KIND_UNIQUE_INDEX_GUARD)
+}
+
 /// Deterministic partition-zero guard key for a user-defined primary key on a
 /// partitioned table. Row keys live in separate partition files, so equal keys
 /// in different partitions would not by themselves participate in the same OCC
