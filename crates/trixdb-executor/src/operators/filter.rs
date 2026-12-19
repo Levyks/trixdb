@@ -142,6 +142,16 @@ impl ProjectExec {
     }
 }
 
+/// Text or bytes large enough that a projection moves rather than copies it.
+fn is_large(value: &Value) -> bool {
+    const LARGE: usize = 64 * 1024;
+    match value {
+        Value::Varchar(text) => text.len() > LARGE,
+        Value::Bytes(bytes) => bytes.len() > LARGE,
+        _ => false,
+    }
+}
+
 impl Executor for ProjectExec {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
@@ -177,21 +187,22 @@ impl Executor for ProjectExec {
             }
             return Ok(true);
         }
-        if self.append_input_row {
-            // The previous row is dropped before this one is built and the
-            // input row is moved in: a large value is never held twice.
-            values.clear();
-            values.reserve(self.expressions.len());
-            for expression in &self.expressions {
-                values.push(expression.eval(self.scratch.as_row())?);
-            }
-            values.append(self.scratch.values_mut());
-            return Ok(true);
-        }
         // The output row is assigned in place: a column is copied into the
         // value already there, reusing its text, and the input keeps its own
-        // values for the next decode.
-        values.truncate(self.expressions.len());
+        // values for the next decode. A large value is moved instead, and the
+        // previous row's are dropped first, so one is never held twice.
+        let width = self.expressions.len();
+        let appended = if self.append_input_row {
+            self.scratch.values().len()
+        } else {
+            0
+        };
+        values.truncate(width + appended);
+        for value in values.iter_mut().skip(width) {
+            if is_large(value) {
+                *value = Value::Null;
+            }
+        }
         let input = self.scratch.as_row();
         for (at, expression) in self.expressions.iter().enumerate() {
             let column = match expression.node() {
@@ -203,6 +214,17 @@ impl Executor for ProjectExec {
                 (None, Some(source)) => values.push(source.clone()),
                 (Some(slot), None) => *slot = expression.eval(input)?,
                 (None, None) => values.push(expression.eval(input)?),
+            }
+        }
+        if self.append_input_row {
+            for (at, source) in self.scratch.values_mut().iter_mut().enumerate() {
+                let moved = is_large(source).then(|| std::mem::replace(source, Value::Null));
+                match (values.get_mut(width + at), moved) {
+                    (Some(slot), Some(value)) => *slot = value,
+                    (Some(slot), None) => slot.clone_from(source),
+                    (None, Some(value)) => values.push(value),
+                    (None, None) => values.push(source.clone()),
+                }
             }
         }
         Ok(true)
