@@ -15,11 +15,16 @@ parser.add_argument('--dialect', required=True, choices=['MySql', 'Oracle'])
 parser.add_argument('--timeout', type=int, default=300)
 parser.add_argument('--workers', type=int, default=1)
 parser.add_argument('--test-assembly', type=Path)
+parser.add_argument('--only', help='Run suites whose fully qualified name contains this text')
 parser.add_argument('--resume', action='store_true')
 args = parser.parse_args()
 project = Path(__file__).resolve().parent.parent / 'TrixDB.EntityFrameworkCore.SpecificationTests'
 data = json.loads(args.inventory.read_text(encoding='utf-8'))
 names = sorted({s['type'] for s in data['bindings'] if s['testMethods']})
+if args.only:
+    names = [name for name in names if args.only in name]
+if not names:
+    parser.error('No matching specification suites')
 out = args.output / args.dialect
 out.mkdir(parents=True, exist_ok=True)
 ns = {'t': 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010'}
@@ -66,6 +71,8 @@ def run(name):
             if outcome != 'Passed':
                 failures.append(dict(name=item.get('testName'), id=item.get('testId'),
                                      executionId=item.get('executionId'), outcome=outcome))
+    if status == 'completed' and not counts:
+        status = 'no-results'
     record = dict(suite=name, status=status, exitCode=code, seconds=round(time.monotonic()-start, 2),
                   counts=counts, nonPassing=failures)
     result.write_text(json.dumps(record, indent=2), encoding='utf-8')

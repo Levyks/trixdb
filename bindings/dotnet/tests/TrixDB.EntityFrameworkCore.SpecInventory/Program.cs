@@ -21,7 +21,7 @@ var assemblies = new[] { typeof(DbContext).Assembly, typeof(RelationalTestStore)
     typeof(SharedStoreFixtureBase<>).Assembly };
 var specAssemblies = assemblies.Where(a => a.GetName().Name!.EndsWith("Specification.Tests")).Distinct();
 var provider = typeof(TrixTestStore).Assembly;
-var wired = provider.GetExportedTypes().Where(t => t.IsClass && !t.IsAbstract && t.Name.EndsWith("Test") && t.GetMethods(BindingFlags.Public | BindingFlags.Instance).Any(IsTest))
+var wired = provider.GetExportedTypes().Where(t => t.IsClass && !t.IsAbstract && t.GetMethods(BindingFlags.Public | BindingFlags.Instance).Any(IsTest))
     .Select(t => (Type: t, Bases: Ancestors(t).ToHashSet())).Where(t => t.Bases.Any(b => specAssemblies.Contains(b.Assembly))).ToArray();
 var rows = new List<object>();
 var totalDeclared = 0;
