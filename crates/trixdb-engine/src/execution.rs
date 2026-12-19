@@ -883,10 +883,9 @@ impl Session {
             return None;
         }
         let txn = self.txn_manager.txn.as_ref()?;
-        let mut skip = vec![txn.txn_id()];
-        if let Some(owner) = self.core.table_lock_owner {
-            skip.push(owner);
-        }
+        let owners = [Some(txn.txn_id()), self.core.table_lock_owner];
+        let skip_buf = owners.map(|owner| owner.unwrap_or_default());
+        let skip = &skip_buf[..owners.iter().flatten().count()];
         let wait = LockWait::Wait(
             self.core
                 .language
@@ -918,7 +917,11 @@ impl Session {
     /// Refusal happens before anything else: no commit, namespace write,
     /// transaction, sequence value, lock or row id.
     pub(crate) fn admit(&self, effects: Effects) -> Result<Permit, DbError> {
-        let checked = self.effective_rights().check_restrictions(effects);
+        let checked = crate::rights::EffectiveRights::restrictions(
+            self.core.read_only,
+            self.txn_manager.read_only(),
+            effects,
+        );
         match checked {
             Ok(()) => {
                 self.observe(crate::admission::AdmissionEvent::Admitted);
@@ -935,16 +938,47 @@ impl Session {
     /// users, roles and grants current now.
     pub(crate) fn rights_on(&self, cut: &Arc<CatalogState>) -> Arc<RightsContext> {
         let live = self.engine.inner.catalog.pin();
+        // Inside a stored unit the rights are the frame's; at top level they
+        // follow from these inputs alone, so equal inputs reuse them.
+        let top_level = self.frames.is_empty();
+        let matches = |inputs: &crate::session::RightsInputs| {
+            inputs.cut == cut.generation()
+                && Arc::ptr_eq(&inputs.live, &live)
+                && inputs.identity == self.core.identity
+                && inputs.user == self.core.language.user
+                && inputs.read_only == self.core.read_only
+                && inputs.txn_read_only == self.txn_manager.read_only()
+        };
+        if top_level
+            && let Some((inputs, rights)) = self.rights.borrow().as_ref()
+            && matches(inputs)
+        {
+            return Arc::clone(rights);
+        }
+        let live_now = Arc::clone(&live);
         let security = if cut.generation() == live.generation() {
             live
         } else {
             Arc::new(cut.with_security_of(&live))
         };
-        Arc::new(RightsContext {
+        let inputs = crate::session::RightsInputs {
+            cut: cut.generation(),
+            live: live_now,
+            identity: self.core.identity,
+            user: self.core.language.user.clone(),
+            read_only: self.core.read_only,
+            txn_read_only: self.txn_manager.read_only(),
+        };
+        let rights = Arc::new(RightsContext {
             rights: self.effective_rights(),
             security,
             output: Arc::clone(&self.function_output),
-        })
+            permitted: Default::default(),
+        });
+        if top_level {
+            *self.rights.borrow_mut() = Some((inputs, Arc::clone(&rights)));
+        }
+        rights
     }
 
     /// Overlay this session's temporary tables on one base catalog cut.
@@ -1021,7 +1055,12 @@ impl Session {
             &authorized.rights,
             &self.core.instrumentation,
         );
-        if inherited.is_none() && authorized.rights.rights.is_restricted() {
+        // Rights and a program unchanged since they last passed need no check:
+        // a grant or revoke makes new rights.
+        let passed = known
+            .as_ref()
+            .is_some_and(|program| authorized.rights.passed(program));
+        if inherited.is_none() && authorized.rights.rights.is_restricted() && !passed {
             let resolved;
             let plan = match &known {
                 Some(program) => &program.access,
@@ -1036,6 +1075,7 @@ impl Session {
                 plan,
             )?;
         }
+        let checked = inherited.is_none() && authorized.rights.rights.is_restricted();
         let program = match known {
             Some(program) => program,
             None => {
@@ -1049,6 +1089,9 @@ impl Session {
                 program
             }
         };
+        if checked {
+            authorized.rights.pass(&program);
+        }
         Ok((authorized, program))
     }
 

@@ -232,12 +232,22 @@ impl EffectiveRights {
 
     /// Refuse a statement with `effects` the session's restrictions forbid.
     pub fn check_restrictions(&self, effects: Effects) -> Result<(), DbError> {
-        if self.read_only && effects.refused_by_read_only_session() {
+        Self::restrictions(self.read_only, self.txn_read_only, effects)
+    }
+
+    /// [`Self::check_restrictions`] for a session's restrictions, which every
+    /// rights value of the session carries.
+    pub(crate) fn restrictions(
+        read_only: bool,
+        txn_read_only: bool,
+        effects: Effects,
+    ) -> Result<(), DbError> {
+        if read_only && effects.refused_by_read_only_session() {
             return Err(DbError::InsufficientPrivileges(
                 "connection is read-only".into(),
             ));
         }
-        if self.txn_read_only && effects.refused_by_read_only_transaction() {
+        if txn_read_only && effects.refused_by_read_only_transaction() {
             return Err(DbError::ReadOnlyTransaction);
         }
         Ok(())
@@ -535,6 +545,10 @@ pub struct RightsContext {
     /// Where `DBMS_OUTPUT` of functions called from queries goes: the
     /// session's, shared by every context derived from its statements.
     pub output: Arc<FunctionOutput>,
+    /// The program these rights last passed, so a statement run again with
+    /// them is not checked again. Held weakly: a dropped program's address
+    /// is never mistaken for a new one while this is held.
+    pub(crate) permitted: std::sync::Mutex<std::sync::Weak<trixdb_compiler_port::Program>>,
 }
 
 impl std::fmt::Debug for RightsContext {
@@ -665,6 +679,16 @@ impl DefinitionNotes for FunctionOutput {
 }
 
 impl RightsContext {
+    /// Whether these rights already passed `program`'s checks.
+    pub(crate) fn passed(&self, program: &Arc<trixdb_compiler_port::Program>) -> bool {
+        let permitted = self.permitted.lock().unwrap_or_else(|e| e.into_inner());
+        std::ptr::eq(permitted.as_ptr(), Arc::as_ptr(program))
+    }
+
+    pub(crate) fn pass(&self, program: &Arc<trixdb_compiler_port::Program>) {
+        *self.permitted.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(program);
+    }
+
     /// The unrestricted embedded owner over `catalog`. Only for a context that
     /// truly is the embedded owner's (a test harness without sessions); a
     /// statement of a session passes its own rights, never this.
@@ -673,6 +697,7 @@ impl RightsContext {
             rights: EffectiveRights::caller(None, false, false),
             security: catalog,
             output: Arc::default(),
+            permitted: Default::default(),
         })
     }
 
@@ -681,6 +706,7 @@ impl RightsContext {
             rights,
             security: Arc::clone(&self.security),
             output: Arc::clone(&self.output),
+            permitted: Default::default(),
         })
     }
 

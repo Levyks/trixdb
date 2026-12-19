@@ -652,19 +652,31 @@ pub struct LazyScan {
     point_done: bool,
 }
 
-/// Stored rows end to end in one reused buffer.
+/// Stored rows end to end in one reused buffer. A row larger than the
+/// read-ahead is not copied: only its key is kept, and it is read again when
+/// handed out, so a large value is never held twice.
 #[derive(Default)]
 struct RawChunk {
     bytes: Vec<u8>,
-    /// Per row, its key's span (empty unless keys are kept) and its row's.
-    rows: std::collections::VecDeque<((usize, usize), (usize, usize))>,
+    /// Per row, its key's span, its stored bytes' span, and whether those
+    /// bytes were left in storage.
+    rows: std::collections::VecDeque<((usize, usize), (usize, usize), bool)>,
+}
+
+enum ChunkEntry<'a> {
+    Stored { key: &'a [u8], row: &'a [u8] },
+    Deferred { key: &'a [u8] },
 }
 
 impl RawChunk {
-    fn push(&mut self, key: Option<&[u8]>, row: &[u8]) {
+    fn start(&mut self) {
         if self.rows.is_empty() {
             self.bytes.clear();
         }
+    }
+
+    fn push(&mut self, key: Option<&[u8]>, row: &[u8]) {
+        self.start();
         let key_start = self.bytes.len();
         if let Some(key) = key {
             self.bytes.extend_from_slice(key);
@@ -672,7 +684,15 @@ impl RawChunk {
         let row_start = self.bytes.len();
         self.bytes.extend_from_slice(row);
         self.rows
-            .push_back(((key_start, row_start), (row_start, self.bytes.len())));
+            .push_back(((key_start, row_start), (row_start, self.bytes.len()), false));
+    }
+
+    fn push_deferred(&mut self, key: &[u8]) {
+        self.start();
+        let key_start = self.bytes.len();
+        self.bytes.extend_from_slice(key);
+        let end = self.bytes.len();
+        self.rows.push_back(((key_start, end), (end, end), true));
     }
 
     fn len(&self) -> usize {
@@ -684,11 +704,18 @@ impl RawChunk {
         self.bytes.clear();
     }
 
-    /// The next row's key and stored bytes; they stay readable until the
-    /// next push.
-    fn pop(&mut self) -> Option<(&[u8], &[u8])> {
-        let (key, row) = self.rows.pop_front()?;
-        Some((&self.bytes[key.0..key.1], &self.bytes[row.0..row.1]))
+    /// The next row; its spans stay readable until the next push.
+    fn pop(&mut self) -> Option<ChunkEntry<'_>> {
+        let (key, row, deferred) = self.rows.pop_front()?;
+        let key = &self.bytes[key.0..key.1];
+        Some(if deferred {
+            ChunkEntry::Deferred { key }
+        } else {
+            ChunkEntry::Stored {
+                key,
+                row: &self.bytes[row.0..row.1],
+            }
+        })
     }
 }
 
@@ -1336,15 +1363,13 @@ impl LazyScan {
                     values,
                 }));
             }
-            while let Some((key, bytes)) = self.row_chunk.pop() {
+            loop {
                 let mut values = Vec::new();
-                if decode_accepted(
-                    self.filter.as_mut(),
-                    bytes,
-                    self.needed_columns.as_deref(),
-                    self.instr.as_deref(),
-                    &mut values,
-                )? {
+                let mut key = Vec::new();
+                let Some(accepted) = self.next_chunk_row(&mut values, Some(&mut key))? else {
+                    break;
+                };
+                if accepted {
                     let partition = self
                         .current_partition
                         .as_ref()
@@ -1352,7 +1377,7 @@ impl LazyScan {
                         .id;
                     return Ok(Some(LocatedRow {
                         partition,
-                        key: key.to_vec(),
+                        key,
                         values,
                     }));
                 }
@@ -1385,14 +1410,8 @@ impl LazyScan {
                 out.extend(values);
                 return Ok(true);
             }
-            while let Some((_, bytes)) = self.row_chunk.pop() {
-                if decode_accepted(
-                    self.filter.as_mut(),
-                    bytes,
-                    self.needed_columns.as_deref(),
-                    self.instr.as_deref(),
-                    out,
-                )? {
+            while let Some(accepted) = self.next_chunk_row(out, None)? {
+                if accepted {
                     return Ok(true);
                 }
             }
@@ -1712,13 +1731,57 @@ impl LazyScan {
         Ok(())
     }
 
+    /// Filter and decode the chunk's next row into `out`, with its key into
+    /// `key` when given: `Some(accepted)`, or `None` once the chunk is empty.
+    fn next_chunk_row(
+        &mut self,
+        out: &mut Vec<Value>,
+        key: Option<&mut Vec<u8>>,
+    ) -> Result<Option<bool>, DbError> {
+        let filter = self.filter.as_mut();
+        let needed = self.needed_columns.as_deref();
+        let instr = self.instr.as_deref();
+        let Some(entry) = self.row_chunk.pop() else {
+            return Ok(None);
+        };
+        let row_key = match entry {
+            ChunkEntry::Stored { key, .. } | ChunkEntry::Deferred { key } => key,
+        };
+        if let Some(out_key) = key {
+            out_key.clear();
+            out_key.extend_from_slice(row_key);
+        }
+        let accepted = match entry {
+            ChunkEntry::Stored { row, .. } => decode_accepted(filter, row, needed, instr, out)?,
+            ChunkEntry::Deferred { key } => {
+                let partition = self
+                    .current_partition
+                    .as_ref()
+                    .expect("active partition")
+                    .id;
+                let mut accepted = false;
+                let mut filter = filter;
+                self.read.get_with(partition, key, &mut |bytes| {
+                    accepted = decode_accepted(filter.as_deref_mut(), bytes, needed, instr, out)?;
+                    Ok(())
+                })?;
+                accepted
+            }
+        };
+        Ok(Some(accepted))
+    }
+
     /// Keep one fetched base row slice in the chunk.
     fn buffer_row_slice(&mut self, key: &[u8], bytes: &[u8]) -> Result<(), DbError> {
-        self.row_chunk.push(self.keep_keys.then_some(key), bytes);
+        if bytes.len() > READ_AHEAD_BYTES {
+            self.row_chunk.push_deferred(key);
+        } else {
+            self.row_chunk.push(self.keep_keys.then_some(key), bytes);
+        }
         Ok(())
     }
 
-    /// Fill the chunk from the current row-range scan, decoding accepted rows
+    /// Fill the chunk from the current row-range scan, keeping the stored rows
     /// inside the visitor. A reverse scan resumes from an EXCLUSIVE upper
     /// bound — the smallest key visited — so no key is repeated or skipped
     /// (P3.1.3); a forward scan resumes just past the largest.
@@ -1752,7 +1815,11 @@ impl LazyScan {
         let mut read_ahead = 0usize;
         let chunk = &mut self.row_chunk;
         let mut visitor = |key: &[u8], bytes: &[u8]| {
-            chunk.push(keep_keys.then_some(key), bytes);
+            if bytes.len() > READ_AHEAD_BYTES {
+                chunk.push_deferred(key);
+            } else {
+                chunk.push(keep_keys.then_some(key), bytes);
+            }
             read_ahead = read_ahead.saturating_add(bytes.len());
             if chunk.len() >= limit || read_ahead >= READ_AHEAD_BYTES {
                 last.clear();

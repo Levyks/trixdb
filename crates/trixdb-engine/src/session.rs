@@ -37,6 +37,19 @@ use crate::rights::{EffectiveRights, FunctionOutput, NameScope, RightsSubject};
 use crate::statement_cache::{CacheStats, ParseLanguage, Resolved, StatementCache};
 use crate::transaction::{CommitSettlement, TransactionManager};
 
+/// What a top-level statement's rights are built from.
+/// The live catalog is compared by identity: a grant or revoke publishes a
+/// new one without necessarily changing the generation objects are cut at.
+#[derive(Debug, Clone)]
+pub(crate) struct RightsInputs {
+    pub(crate) cut: u64,
+    pub(crate) live: Arc<trixdb_catalog::CatalogState>,
+    pub(crate) identity: SessionIdentity,
+    pub(crate) user: String,
+    pub(crate) read_only: bool,
+    pub(crate) txn_read_only: bool,
+}
+
 /// The identity a session was opened for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionIdentity {
@@ -68,6 +81,9 @@ pub struct Session {
     /// against the key; building it allocates, comparing the fingerprint with
     /// the live settings does not.
     bind_key: RefCell<Option<(crate::result::ContextFingerprint, Arc<trixdb_ir::BindKey>)>>,
+    /// The rights of the last top-level statement and what they were built
+    /// from; the next statement reuses them while nothing of that changed.
+    pub(crate) rights: RefCell<Option<(RightsInputs, Arc<crate::rights::RightsContext>)>>,
     /// Handles compiled for SQL text run with typed binds (the network
     /// listeners' path), keyed by the text and the declared types, most
     /// recently used first. A handle the catalog or the session's settings
@@ -1293,6 +1309,7 @@ impl Session {
             txn_manager: TransactionManager::new(isolation, closed),
             statements: RefCell::default(),
             bind_key: RefCell::default(),
+            rights: RefCell::default(),
             typed_handles: RefCell::default(),
             frames: Vec::new(),
             sequences: SequenceCurrval::new(),

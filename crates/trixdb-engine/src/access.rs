@@ -232,13 +232,16 @@ impl<'a> Access<'a> {
     }
 
     pub fn may(&self, object: &ObjectRef, action: Action) -> bool {
-        let any = match object.class {
-            ObjectClass::Sequence => "SELECT ANY SEQUENCE".to_string(),
-            _ => format!("{} ANY TABLE", action.name()),
+        let any = match (object.class, action) {
+            (ObjectClass::Sequence, _) => "SELECT ANY SEQUENCE",
+            (_, Action::Select) => "SELECT ANY TABLE",
+            (_, Action::Insert) => "INSERT ANY TABLE",
+            (_, Action::Update) => "UPDATE ANY TABLE",
+            (_, Action::Delete) => "DELETE ANY TABLE",
         };
         object.owner == self.user
             || self.object_grant(object, action, false)
-            || self.has_system(&any)
+            || self.has_system(any)
     }
 
     pub fn may_grant(&self, object: &ObjectRef, action: Action) -> bool {
