@@ -2735,11 +2735,17 @@ fn merge_target_keys(
     {
         return None;
     }
-    fn with_source(expr: ExprRef<'_>, width: usize, source: &[Value]) -> Result<BoundExpr, DbError> {
+    fn with_source(
+        expr: ExprRef<'_>,
+        width: usize,
+        source: &[Value],
+    ) -> Result<BoundExpr, DbError> {
         if let ExprKind::Column { index, .. } = expr.node()
             && *index >= width
         {
-            return Ok(BoundExpr::literal(source.get(*index - width).cloned().unwrap_or(Value::Null)));
+            return Ok(BoundExpr::literal(
+                source.get(*index - width).cloned().unwrap_or(Value::Null),
+            ));
         }
         trixdb_ir::expr::map_bound_children(expr, |child| with_source(child, width, source))
     }
@@ -2762,12 +2768,12 @@ fn merge_target_keys(
             }
         };
         match op {
-            trixdb_ir::BinaryOp::And => BoundExpr::binary(
-                evaluated(left.to_expr()),
-                *op,
-                evaluated(right.to_expr()),
-            ),
-            op if op.comparison().is_some() => BoundExpr::binary(operand(left), *op, operand(right)),
+            trixdb_ir::BinaryOp::And => {
+                BoundExpr::binary(evaluated(left.to_expr()), *op, evaluated(right.to_expr()))
+            }
+            op if op.comparison().is_some() => {
+                BoundExpr::binary(operand(left), *op, operand(right))
+            }
             _ => expr,
         }
     }
@@ -2826,7 +2832,10 @@ pub fn merge_tracked(
     // Target rows as of statement start, and the source rows each one
     // matches through the ON condition.
     let partitions = partitions_for_scan(txn, env.catalog, &table, &[], None)?;
-    let source_values: Vec<&[Value]> = source_rows.iter().map(|row| row.values.as_slice()).collect();
+    let source_values: Vec<&[Value]> = source_rows
+        .iter()
+        .map(|row| row.values.as_slice())
+        .collect();
     let keyed = if captures.is_none() {
         merge_target_keys(&on_cond, &table, &source_values)
     } else {
@@ -2838,7 +2847,9 @@ pub fn merge_tracked(
             let mut found: Vec<trixdb_executor::LocatedRow> = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for path in paths {
-                for row in scan_table_rows(&frozen, &table, &partitions, path, None, None, &env.cancel)? {
+                for row in
+                    scan_table_rows(&frozen, &table, &partitions, path, None, None, &env.cancel)?
+                {
                     if seen.insert((row.partition, row.key.clone())) {
                         found.push(row);
                     }

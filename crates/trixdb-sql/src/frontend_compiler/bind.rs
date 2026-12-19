@@ -3722,8 +3722,14 @@ fn bind_table_with_joins<'t>(
             joined
         }
         (before, relation) => {
-            let Some(first) =
-                bind_table_factor(relation, ctx, binder, first_scan_selection, mode, column_usage)?
+            let Some(first) = bind_table_factor(
+                relation,
+                ctx,
+                binder,
+                first_scan_selection,
+                mode,
+                column_usage,
+            )?
             else {
                 return Ok(None);
             };

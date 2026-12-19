@@ -114,6 +114,11 @@ mod identifier_policy;
 mod independent;
 #[path = "suites/input_cells.rs"]
 mod input_cells;
+#[cfg(feature = "test-support")]
+#[path = "suites/key_lists.rs"]
+mod key_lists;
+#[path = "suites/keyed_merge_subquery.rs"]
+mod keyed_merge_subquery;
 #[path = "suites/leading_comments.rs"]
 mod leading_comments;
 #[path = "suites/lock_table.rs"]
@@ -144,6 +149,8 @@ mod oracle_builtins;
 mod oracle_core;
 #[path = "suites/oracle_ddl_ext.rs"]
 mod oracle_ddl_ext;
+#[path = "suites/oracle_direct_binds.rs"]
+mod oracle_direct_binds;
 #[path = "suites/oracle_functions.rs"]
 mod oracle_functions;
 #[path = "suites/oracle_releases.rs"]
@@ -152,6 +159,9 @@ mod oracle_releases;
 mod oracle_wiring;
 #[path = "suites/order_by_nulls.rs"]
 mod order_by_nulls;
+#[cfg(feature = "test-support")]
+#[path = "suites/outer_index_joins.rs"]
+mod outer_index_joins;
 #[path = "suites/owner_guards.rs"]
 mod owner_guards;
 #[path = "suites/p1_update.rs"]
@@ -172,16 +182,6 @@ mod p3_joins;
 mod p3_ordering;
 #[path = "suites/p3_scan.rs"]
 mod p3_scan;
-#[cfg(feature = "test-support")]
-#[path = "suites/key_lists.rs"]
-mod key_lists;
-#[cfg(feature = "test-support")]
-#[path = "suites/outer_index_joins.rs"]
-mod outer_index_joins;
-#[path = "suites/keyed_merge_subquery.rs"]
-mod keyed_merge_subquery;
-#[path = "suites/oracle_direct_binds.rs"]
-mod oracle_direct_binds;
 #[path = "suites/p3_typed_agg.rs"]
 mod p3_typed_agg;
 #[path = "suites/partition_utils.rs"]

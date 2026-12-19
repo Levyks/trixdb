@@ -761,7 +761,10 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         let Some(slot) = side.as_ref().typed_bind() else {
             return Ok(None);
         };
-        let ExprKind::BindSlot { data_type: kind, .. } = slot.node() else {
+        let ExprKind::BindSlot {
+            data_type: kind, ..
+        } = slot.node()
+        else {
             return Ok(None);
         };
         if constant(column).is_some() || is_open(column) || column.as_ref().typed_bind().is_some() {
@@ -772,7 +775,10 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             *side = BoundExpr::literal(Value::Null);
             return Ok(Some(of.class != Class::Json));
         }
-        let numeric = matches!(kind, DataType::Int64 | DataType::Decimal { .. } | DataType::Float64);
+        let numeric = matches!(
+            kind,
+            DataType::Int64 | DataType::Decimal { .. } | DataType::Float64
+        );
         let kept = !matches!(column.data_type(), DataType::Uuid)
             && match of.class {
                 Class::Int | Class::Decimal => numeric && !yields_truth(column.as_ref()),

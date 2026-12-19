@@ -118,7 +118,11 @@ impl SqlQuery {
     /// The plan for the types of this execution's values, compiled on first
     /// sight of those types.
     fn typed_plan(&self, ctx: &QueryContext<'_>) -> Result<Arc<TypedPlan>, DbError> {
-        let signature: Vec<_> = ctx.binds.iter().map(trixdb_ir::mysql::Ty::of_value).collect();
+        let signature: Vec<_> = ctx
+            .binds
+            .iter()
+            .map(trixdb_ir::mysql::Ty::of_value)
+            .collect();
         {
             let mut plans = self.typed.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(found) = plans.iter().position(|(types, _)| *types == signature) {
@@ -137,7 +141,8 @@ impl SqlQuery {
             layout: &layout,
             ..read
         };
-        let program = QueryProgram::compile_body(query_of(&self.parsed)?, &typed_read, &self.usage)?;
+        let program =
+            QueryProgram::compile_body(query_of(&self.parsed)?, &typed_read, &self.usage)?;
         let direct = program
             .as_ref()
             .and_then(QueryProgram::direct_select)

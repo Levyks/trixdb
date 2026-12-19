@@ -515,6 +515,8 @@ pub fn sweep_guard_debt(
     Ok(report)
 }
 
+type KvPair = (Vec<u8>, Vec<u8>);
+
 /// Up to `limit` uniqueness guards of partition zero in `[start, end)`, and
 /// where the next batch starts when the limit cut this one short. Guards sit
 /// in their own key ranges after each table's rows and indexes; the walk seeks
@@ -524,7 +526,7 @@ fn guard_batch(
     start: &[u8],
     end: &[u8],
     limit: usize,
-) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>), DbError> {
+) -> Result<(Vec<KvPair>, Option<Vec<u8>>), DbError> {
     let mut found = Vec::new();
     let mut from = start.to_vec();
     loop {

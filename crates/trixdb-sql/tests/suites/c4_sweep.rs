@@ -313,21 +313,40 @@ use trixdb_sql::EngineExt as _;
 fn sweep_reads_only_guard_ranges() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    exec(&mut session, "CREATE TABLE plain (id INTEGER PRIMARY KEY, v VARCHAR2(40))");
+    exec(
+        &mut session,
+        "CREATE TABLE plain (id INTEGER PRIMARY KEY, v VARCHAR2(40))",
+    );
     exec(&mut session, "CREATE INDEX plain_v ON plain (v)");
     exec(
         &mut session,
         "CREATE TABLE parted (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, email VARCHAR2(30) UNIQUE) PARTITION BY LIST (grp) (PARTITION p1 VALUES (1), PARTITION p2 VALUES (2))",
     );
-    exec(&mut session, "CREATE TABLE after_parted (id INTEGER PRIMARY KEY)");
+    exec(
+        &mut session,
+        "CREATE TABLE after_parted (id INTEGER PRIMARY KEY)",
+    );
     let plain = session.prepare("INSERT INTO plain VALUES (?, ?)").unwrap();
     let rows: Vec<Vec<Value>> = (0..5000)
-        .map(|id| vec![Value::Int64(id), Value::Varchar(format!("value number {id:08}"))])
+        .map(|id| {
+            vec![
+                Value::Int64(id),
+                Value::Varchar(format!("value number {id:08}")),
+            ]
+        })
         .collect();
     session.execute_many(&plain, &rows).unwrap();
-    let parted = session.prepare("INSERT INTO parted VALUES (?, ?, ?)").unwrap();
+    let parted = session
+        .prepare("INSERT INTO parted VALUES (?, ?, ?)")
+        .unwrap();
     let rows: Vec<Vec<Value>> = (0..1500)
-        .map(|id| vec![Value::Int64(id), Value::Int64(1 + id % 2), Value::Varchar(format!("e{id}"))])
+        .map(|id| {
+            vec![
+                Value::Int64(id),
+                Value::Int64(1 + id % 2),
+                Value::Varchar(format!("e{id}")),
+            ]
+        })
         .collect();
     session.execute_many(&parted, &rows).unwrap();
     exec(&mut session, "INSERT INTO after_parted VALUES (1)");

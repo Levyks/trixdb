@@ -587,7 +587,11 @@ impl<'a> ExprRef<'a> {
             return None;
         }
         let inner = args.at(0);
-        matches!(inner.node(), ExprKind::BindSlot { .. } | ExprKind::Literal(_)).then_some(inner)
+        matches!(
+            inner.node(),
+            ExprKind::BindSlot { .. } | ExprKind::Literal(_)
+        )
+        .then_some(inner)
     }
 
     fn child(self, offset: u32) -> ExprRef<'a> {

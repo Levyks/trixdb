@@ -238,7 +238,9 @@ impl CharsetId {
     /// character costs nothing per character.
     pub fn first_missing(self, text: &str) -> Option<usize> {
         let missing = |test: &dyn Fn(char) -> bool| {
-            text.char_indices().find(|(_, c)| !test(*c)).map(|(at, _)| at)
+            text.char_indices()
+                .find(|(_, c)| !test(*c))
+                .map(|(at, _)| at)
         };
         match self.single() {
             Some(single) => missing(&|c| single.from_unicode.contains_key(&c)),

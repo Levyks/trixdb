@@ -469,8 +469,18 @@ fn oracle_completes_unchanged(plan: &DirectPlan, binds: &[Value]) -> bool {
     }
     plan.predicate.iter().all(|comparison| {
         let (column, domain, other) = match (&comparison.left, &comparison.right) {
-            (Operand::Column { data_type, domain, .. }, other)
-            | (other, Operand::Column { data_type, domain, .. }) => (data_type, domain, other),
+            (
+                Operand::Column {
+                    data_type, domain, ..
+                },
+                other,
+            )
+            | (
+                other,
+                Operand::Column {
+                    data_type, domain, ..
+                },
+            ) => (data_type, domain, other),
             _ => return false,
         };
         match other {

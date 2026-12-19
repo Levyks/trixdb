@@ -24,14 +24,20 @@ fn fixture(config: SessionConfig, int_type: &str) -> (Engine, Session) {
     if mysql {
         session.execute("START TRANSACTION", &[]).unwrap();
     }
-    let insert = session.prepare("INSERT INTO items (id, v) VALUES (?, ?)").unwrap();
+    let insert = session
+        .prepare("INSERT INTO items (id, v) VALUES (?, ?)")
+        .unwrap();
     let rows: Vec<Vec<Value>> = (0..ROWS)
         .map(|id| vec![Value::Int64(id), Value::Int64(id * 2)])
         .collect();
     session.execute_many(&insert, &rows).unwrap();
-    let insert = session.prepare("INSERT INTO pairs (a, b, v) VALUES (?, ?, ?)").unwrap();
+    let insert = session
+        .prepare("INSERT INTO pairs (a, b, v) VALUES (?, ?, ?)")
+        .unwrap();
     let rows: Vec<Vec<Value>> = (0..50)
-        .flat_map(|a| (0..4).map(move |b| vec![Value::Int64(a), Value::Int64(b), Value::Int64(a * 10 + b)]))
+        .flat_map(|a| {
+            (0..4).map(move |b| vec![Value::Int64(a), Value::Int64(b), Value::Int64(a * 10 + b)])
+        })
         .collect();
     session.execute_many(&insert, &rows).unwrap();
     session.execute("COMMIT", &[]).unwrap();
@@ -39,14 +45,21 @@ fn fixture(config: SessionConfig, int_type: &str) -> (Engine, Session) {
 }
 
 fn dialects() -> Vec<(SessionConfig, &'static str)> {
-    vec![(SessionConfig::oracle(), "NUMBER"), (SessionConfig::mysql(), "INT")]
+    vec![
+        (SessionConfig::oracle(), "NUMBER"),
+        (SessionConfig::mysql(), "INT"),
+    ]
 }
 
 fn rows(result: Execution) -> Vec<Vec<Value>> {
     let Outcome::Rows(rows) = result.outcome else {
         panic!("expected rows")
     };
-    rows.into_rows().unwrap().into_iter().map(|row| row.values).collect()
+    rows.into_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.values)
+        .collect()
 }
 
 fn query(session: &mut Session, sql: &str, binds: &[Value]) -> Vec<Vec<Value>> {
@@ -75,8 +88,14 @@ fn literal_lists_match_or_spelling_and_read_points() {
         let (_engine, mut session) = fixture(config, int_type);
         for items in lists {
             for order in ["", " ORDER BY id", " ORDER BY id DESC"] {
-                let listed = format!("SELECT id, v FROM items WHERE id IN ({}){order}", items.join(", "));
-                let spelled = format!("SELECT id, v FROM items WHERE {}{order}", or_spelling(items));
+                let listed = format!(
+                    "SELECT id, v FROM items WHERE id IN ({}){order}",
+                    items.join(", ")
+                );
+                let spelled = format!(
+                    "SELECT id, v FROM items WHERE {}{order}",
+                    or_spelling(items)
+                );
                 let full_before = session.plan_stats().full_scans;
                 let mut got = query(&mut session, &listed, &[]);
                 let full_scans = session.plan_stats().full_scans - full_before;
@@ -86,7 +105,10 @@ fn literal_lists_match_or_spelling_and_read_points() {
                     expected.sort_by_key(|row| format!("{row:?}"));
                 }
                 assert_eq!(got, expected, "{listed}");
-                if items.iter().all(|item| item.parse::<i64>().is_ok() || *item == "NULL") {
+                if items
+                    .iter()
+                    .all(|item| item.parse::<i64>().is_ok() || *item == "NULL")
+                {
                     assert_eq!(full_scans, 0, "{listed} read every row");
                 }
             }
@@ -129,32 +151,55 @@ fn lists_combine_with_other_predicates_writes_and_locks() {
     for (config, int_type) in dialects() {
         let (_engine, mut session) = fixture(config, int_type);
         assert_eq!(
-            query(&mut session, "SELECT id FROM items WHERE id IN (1, 2, 3) AND v > 2 ORDER BY id", &[]),
+            query(
+                &mut session,
+                "SELECT id FROM items WHERE id IN (1, 2, 3) AND v > 2 ORDER BY id",
+                &[]
+            ),
             vec![vec![Value::Int64(2)], vec![Value::Int64(3)]]
         );
         // A list on part of a composite key is no point list; still correct.
-        let mut pairs = query(&mut session, "SELECT a, b FROM pairs WHERE a IN (3, 1) AND b = 2", &[]);
+        let mut pairs = query(
+            &mut session,
+            "SELECT a, b FROM pairs WHERE a IN (3, 1) AND b = 2",
+            &[],
+        );
         pairs.sort_by_key(|row| format!("{row:?}"));
         assert_eq!(
             pairs,
-            vec![vec![Value::Int64(1), Value::Int64(2)], vec![Value::Int64(3), Value::Int64(2)]]
+            vec![
+                vec![Value::Int64(1), Value::Int64(2)],
+                vec![Value::Int64(3), Value::Int64(2)]
+            ]
         );
-        let update = session.execute("UPDATE items SET v = 0 WHERE id IN (10, 11, 10, 5000)", &[]).unwrap();
+        let update = session
+            .execute("UPDATE items SET v = 0 WHERE id IN (10, 11, 10, 5000)", &[])
+            .unwrap();
         let Outcome::Mutation(result) = update.outcome else {
             panic!("expected a mutation")
         };
         assert_eq!(result.affected, 2);
         assert_eq!(
-            query(&mut session, "SELECT id FROM items WHERE id IN (11, 10) FOR UPDATE", &[]),
+            query(
+                &mut session,
+                "SELECT id FROM items WHERE id IN (11, 10) FOR UPDATE",
+                &[]
+            ),
             vec![vec![Value::Int64(10)], vec![Value::Int64(11)]]
         );
-        let delete = session.execute("DELETE FROM items WHERE id IN (12, 13)", &[]).unwrap();
+        let delete = session
+            .execute("DELETE FROM items WHERE id IN (12, 13)", &[])
+            .unwrap();
         let Outcome::Mutation(result) = delete.outcome else {
             panic!("expected a mutation")
         };
         assert_eq!(result.affected, 2);
         assert_eq!(
-            query(&mut session, "SELECT id, v FROM items WHERE id IN (10, 12, 14) ORDER BY id DESC", &[]),
+            query(
+                &mut session,
+                "SELECT id, v FROM items WHERE id IN (10, 12, 14) ORDER BY id DESC",
+                &[]
+            ),
             vec![
                 vec![Value::Int64(14), Value::Int64(28)],
                 vec![Value::Int64(10), Value::Int64(0)],
@@ -162,4 +207,3 @@ fn lists_combine_with_other_predicates_writes_and_locks() {
         );
     }
 }
-

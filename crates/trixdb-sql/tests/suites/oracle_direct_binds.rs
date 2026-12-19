@@ -17,7 +17,9 @@ fn session(engine: &Engine, generic_only: bool) -> Session {
 }
 
 fn rows(session: &mut Session, sql: &str, binds: &[Value]) -> Result<Vec<Vec<Value>>, String> {
-    let result = session.execute(sql, binds).map_err(|error| format!("{error}"))?;
+    let result = session
+        .execute(sql, binds)
+        .map_err(|error| format!("{error}"))?;
     let Outcome::Rows(cursor) = result.outcome else {
         panic!("expected rows")
     };

@@ -43,7 +43,9 @@ const ORDERS: i64 = 50_000;
 const LINES: i64 = 100_000;
 const DOCS: i64 = 100;
 const DOC_BYTES: usize = 100 * 1024;
-const REGIONS: [&str; 8] = ["north", "south", "east", "west", "central", "coast", "hills", "lakes"];
+const REGIONS: [&str; 8] = [
+    "north", "south", "east", "west", "central", "coast", "hills", "lakes",
+];
 const STATUSES: [&str; 5] = ["new", "paid", "packed", "shipped", "closed"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -82,13 +84,17 @@ struct Step {
     binds: Vec<Value>,
 }
 
+/// Builds one execution's statements from the dialect, the generator and the
+/// execution number.
+type StepFn = Box<dyn Fn(Dialect, &mut Rng, u64) -> Vec<Step>>;
+
 /// A pattern: what it exercises, and the statements of execution `i`.
 struct Pattern {
     name: &'static str,
     family: &'static str,
     description: &'static str,
     /// Steps of one execution. Writes end with a COMMIT step.
-    steps: Box<dyn Fn(Dialect, &mut Rng, u64) -> Vec<Step>>,
+    steps: StepFn,
 }
 
 fn step(sql: impl Into<String>, binds: Vec<Value>) -> Step {
@@ -129,38 +135,63 @@ fn patterns() -> Vec<Pattern> {
             })
         };
     }
-    pat!("pk_point", "point", "primary-key lookup of one row", |_, r, _| {
-        vec![step(
-            "SELECT id, name, region, balance FROM customers WHERE id = ?",
-            vec![int(1 + r.below(CUSTOMERS))],
-        )]
-    });
-    pat!("pk_miss", "point", "primary-key lookup of an absent key", |_, r, _| {
-        vec![step(
-            "SELECT id, name FROM customers WHERE id = ?",
-            vec![int(CUSTOMERS + 1 + r.below(CUSTOMERS))],
-        )]
-    });
-    pat!("in_list_10", "point", "IN list of 10 primary keys", |_, r, _| {
-        let binds: Vec<Value> = (0..10).map(|_| int(1 + r.below(CUSTOMERS))).collect();
-        vec![step(
-            "SELECT id, balance FROM customers WHERE id IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            binds,
-        )]
-    });
-    pat!("secondary_eq", "index", "secondary-index equality, ~5 rows", |_, r, _| {
-        vec![step(
-            "SELECT id, amount, status FROM orders WHERE customer_id = ?",
-            vec![int(1 + r.below(CUSTOMERS))],
-        )]
-    });
-    pat!("pk_range_100", "range", "primary-key range of 100 rows in key order", |_, r, _| {
-        let lo = 1 + r.below(ORDERS - 100);
-        vec![step(
-            "SELECT id, customer_id, amount FROM orders WHERE id BETWEEN ? AND ? ORDER BY id",
-            vec![int(lo), int(lo + 99)],
-        )]
-    });
+    pat!(
+        "pk_point",
+        "point",
+        "primary-key lookup of one row",
+        |_, r, _| {
+            vec![step(
+                "SELECT id, name, region, balance FROM customers WHERE id = ?",
+                vec![int(1 + r.below(CUSTOMERS))],
+            )]
+        }
+    );
+    pat!(
+        "pk_miss",
+        "point",
+        "primary-key lookup of an absent key",
+        |_, r, _| {
+            vec![step(
+                "SELECT id, name FROM customers WHERE id = ?",
+                vec![int(CUSTOMERS + 1 + r.below(CUSTOMERS))],
+            )]
+        }
+    );
+    pat!(
+        "in_list_10",
+        "point",
+        "IN list of 10 primary keys",
+        |_, r, _| {
+            let binds: Vec<Value> = (0..10).map(|_| int(1 + r.below(CUSTOMERS))).collect();
+            vec![step(
+                "SELECT id, balance FROM customers WHERE id IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                binds,
+            )]
+        }
+    );
+    pat!(
+        "secondary_eq",
+        "index",
+        "secondary-index equality, ~5 rows",
+        |_, r, _| {
+            vec![step(
+                "SELECT id, amount, status FROM orders WHERE customer_id = ?",
+                vec![int(1 + r.below(CUSTOMERS))],
+            )]
+        }
+    );
+    pat!(
+        "pk_range_100",
+        "range",
+        "primary-key range of 100 rows in key order",
+        |_, r, _| {
+            let lo = 1 + r.below(ORDERS - 100);
+            vec![step(
+                "SELECT id, customer_id, amount FROM orders WHERE id BETWEEN ? AND ? ORDER BY id",
+                vec![int(lo), int(lo + 99)],
+            )]
+        }
+    );
     pat!(
         "index_order_limit",
         "range",
@@ -175,21 +206,34 @@ fn patterns() -> Vec<Pattern> {
             )]
         }
     );
-    pat!("count_star", "scan", "COUNT(*) over 50k orders", |_, _, _| {
-        vec![step("SELECT COUNT(*) FROM orders", vec![])]
-    });
-    pat!("scan_filter", "scan", "unindexed filter over 50k orders, ~10% match, aggregated", |_, r, _| {
-        vec![step(
-            "SELECT COUNT(*), SUM(amount) FROM orders WHERE amount > ?",
-            vec![int(9_000 + r.below(100))],
-        )]
-    });
-    pat!("group_by_status", "aggregate", "GROUP BY over 50k orders into 5 groups", |_, _, _| {
-        vec![step(
-            "SELECT status, COUNT(*), SUM(amount), MAX(amount) FROM orders GROUP BY status ORDER BY status",
-            vec![],
-        )]
-    });
+    pat!(
+        "count_star",
+        "scan",
+        "COUNT(*) over 50k orders",
+        |_, _, _| { vec![step("SELECT COUNT(*) FROM orders", vec![])] }
+    );
+    pat!(
+        "scan_filter",
+        "scan",
+        "unindexed filter over 50k orders, ~10% match, aggregated",
+        |_, r, _| {
+            vec![step(
+                "SELECT COUNT(*), SUM(amount) FROM orders WHERE amount > ?",
+                vec![int(9_000 + r.below(100))],
+            )]
+        }
+    );
+    pat!(
+        "group_by_status",
+        "aggregate",
+        "GROUP BY over 50k orders into 5 groups",
+        |_, _, _| {
+            vec![step(
+                "SELECT status, COUNT(*), SUM(amount), MAX(amount) FROM orders GROUP BY status ORDER BY status",
+                vec![],
+            )]
+        }
+    );
     pat!(
         "join_group_region",
         "aggregate",
@@ -201,15 +245,28 @@ fn patterns() -> Vec<Pattern> {
             )]
         }
     );
-    pat!("distinct_region", "aggregate", "DISTINCT over 10k customers", |_, _, _| {
-        vec![step("SELECT DISTINCT region FROM customers ORDER BY region", vec![])]
-    });
-    pat!("join_pk_2", "join", "customer by key joined to its orders", |_, r, _| {
-        vec![step(
-            "SELECT c.name, o.id, o.amount FROM customers c JOIN orders o ON o.customer_id = c.id WHERE c.id = ?",
-            vec![int(1 + r.below(CUSTOMERS))],
-        )]
-    });
+    pat!(
+        "distinct_region",
+        "aggregate",
+        "DISTINCT over 10k customers",
+        |_, _, _| {
+            vec![step(
+                "SELECT DISTINCT region FROM customers ORDER BY region",
+                vec![],
+            )]
+        }
+    );
+    pat!(
+        "join_pk_2",
+        "join",
+        "customer by key joined to its orders",
+        |_, r, _| {
+            vec![step(
+                "SELECT c.name, o.id, o.amount FROM customers c JOIN orders o ON o.customer_id = c.id WHERE c.id = ?",
+                vec![int(1 + r.below(CUSTOMERS))],
+            )]
+        }
+    );
     pat!(
         "left_join_3",
         "join",
@@ -233,12 +290,20 @@ fn patterns() -> Vec<Pattern> {
             )]
         }
     );
-    pat!("top_n_sort", "sort", "ORDER BY amount DESC with a 10-row limit over 50k orders", |d, _, _| {
-        vec![step(
-            format!("SELECT id, amount FROM orders ORDER BY amount DESC, id {}", limit(d, 10)),
-            vec![],
-        )]
-    });
+    pat!(
+        "top_n_sort",
+        "sort",
+        "ORDER BY amount DESC with a 10-row limit over 50k orders",
+        |d, _, _| {
+            vec![step(
+                format!(
+                    "SELECT id, amount FROM orders ORDER BY amount DESC, id {}",
+                    limit(d, 10)
+                ),
+                vec![],
+            )]
+        }
+    );
     pat!(
         "window_row_number",
         "window",
@@ -258,7 +323,10 @@ fn patterns() -> Vec<Pattern> {
         |_, r, _| {
             vec![step(
                 "SELECT c.id FROM customers c WHERE c.region = ? AND EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.amount > ?)",
-                vec![text(REGIONS[r.below(REGIONS.len() as i64) as usize]), int(9_500)],
+                vec![
+                    text(REGIONS[r.below(REGIONS.len() as i64) as usize]),
+                    int(9_500),
+                ],
             )]
         }
     );
@@ -274,42 +342,75 @@ fn patterns() -> Vec<Pattern> {
             )]
         }
     );
-    pat!("lob_read_100k", "lob", "read one ~100 KB text document", |_, r, _| {
-        vec![step("SELECT body FROM docs WHERE id = ?", vec![int(1 + r.below(DOCS))])]
-    });
-    pat!("insert_commit", "write", "insert one event row and commit", |_, _, i| {
-        let id = 1_000_000 + i as i64;
-        vec![
-            step(
-                "INSERT INTO events (id, customer_id, kind, amount) VALUES (?, ?, ?, ?)",
-                vec![int(id), int(1 + id % CUSTOMERS), text("click"), int(id % 997)],
-            ),
-            commit(),
-        ]
-    });
-    pat!("insert_100_commit", "write", "insert 100 event rows in one transaction", |_, _, i| {
-        let base = 10_000_000 + i as i64 * 100;
-        let mut steps: Vec<Step> = (0..100)
-            .map(|k| {
-                let id = base + k;
+    pat!(
+        "lob_read_100k",
+        "lob",
+        "read one ~100 KB text document",
+        |_, r, _| {
+            vec![step(
+                "SELECT body FROM docs WHERE id = ?",
+                vec![int(1 + r.below(DOCS))],
+            )]
+        }
+    );
+    pat!(
+        "insert_commit",
+        "write",
+        "insert one event row and commit",
+        |_, _, i| {
+            let id = 1_000_000 + i as i64;
+            vec![
                 step(
                     "INSERT INTO events (id, customer_id, kind, amount) VALUES (?, ?, ?, ?)",
-                    vec![int(id), int(1 + id % CUSTOMERS), text("view"), int(id % 991)],
-                )
-            })
-            .collect();
-        steps.push(commit());
-        steps
-    });
-    pat!("update_pk_commit", "write", "update one customer balance by key and commit", |_, r, _| {
-        vec![
-            step(
-                "UPDATE customers SET balance = balance + 1 WHERE id = ?",
-                vec![int(1 + r.below(CUSTOMERS))],
-            ),
-            commit(),
-        ]
-    });
+                    vec![
+                        int(id),
+                        int(1 + id % CUSTOMERS),
+                        text("click"),
+                        int(id % 997),
+                    ],
+                ),
+                commit(),
+            ]
+        }
+    );
+    pat!(
+        "insert_100_commit",
+        "write",
+        "insert 100 event rows in one transaction",
+        |_, _, i| {
+            let base = 10_000_000 + i as i64 * 100;
+            let mut steps: Vec<Step> = (0..100)
+                .map(|k| {
+                    let id = base + k;
+                    step(
+                        "INSERT INTO events (id, customer_id, kind, amount) VALUES (?, ?, ?, ?)",
+                        vec![
+                            int(id),
+                            int(1 + id % CUSTOMERS),
+                            text("view"),
+                            int(id % 991),
+                        ],
+                    )
+                })
+                .collect();
+            steps.push(commit());
+            steps
+        }
+    );
+    pat!(
+        "update_pk_commit",
+        "write",
+        "update one customer balance by key and commit",
+        |_, r, _| {
+            vec![
+                step(
+                    "UPDATE customers SET balance = balance + 1 WHERE id = ?",
+                    vec![int(1 + r.below(CUSTOMERS))],
+                ),
+                commit(),
+            ]
+        }
+    );
     pat!(
         "update_index_range_commit",
         "write",
@@ -337,30 +438,49 @@ fn patterns() -> Vec<Pattern> {
                 step("DELETE FROM events WHERE id = ?", vec![int(id)]),
                 step(
                     "INSERT INTO events (id, customer_id, kind, amount) VALUES (?, ?, ?, ?)",
-                    vec![int(id), int(1 + id % CUSTOMERS), text("churn"), int(i as i64 % 89)],
+                    vec![
+                        int(id),
+                        int(1 + id % CUSTOMERS),
+                        text("churn"),
+                        int(i as i64 % 89),
+                    ],
                 ),
                 commit(),
             ]
         }
     );
-    pat!("upsert_commit", "write", "upsert one counter row (MERGE / ON DUPLICATE KEY) and commit", |d, r, _| {
-        let id = 1 + r.below(1_000);
-        let sql = match d {
-            Dialect::Oracle => "MERGE INTO counters t USING (SELECT ? AS id FROM DUAL) s ON (t.id = s.id) WHEN MATCHED THEN UPDATE SET t.hits = t.hits + 1 WHEN NOT MATCHED THEN INSERT (id, hits) VALUES (s.id, 1)",
-            Dialect::Mysql => "INSERT INTO counters (id, hits) VALUES (?, 1) ON DUPLICATE KEY UPDATE hits = hits + 1",
-        };
-        vec![step(sql, vec![int(id)]), commit()]
-    });
-    pat!("lob_write_100k", "write", "replace one ~100 KB document and commit", |_, r, i| {
-        let body = doc_body(i as i64 + 7);
-        vec![
-            step(
-                "UPDATE docs SET body = ? WHERE id = ?",
-                vec![text(body), int(1 + r.below(DOCS))],
-            ),
-            commit(),
-        ]
-    });
+    pat!(
+        "upsert_commit",
+        "write",
+        "upsert one counter row (MERGE / ON DUPLICATE KEY) and commit",
+        |d, r, _| {
+            let id = 1 + r.below(1_000);
+            let sql = match d {
+                Dialect::Oracle => {
+                    "MERGE INTO counters t USING (SELECT ? AS id FROM DUAL) s ON (t.id = s.id) WHEN MATCHED THEN UPDATE SET t.hits = t.hits + 1 WHEN NOT MATCHED THEN INSERT (id, hits) VALUES (s.id, 1)"
+                }
+                Dialect::Mysql => {
+                    "INSERT INTO counters (id, hits) VALUES (?, 1) ON DUPLICATE KEY UPDATE hits = hits + 1"
+                }
+            };
+            vec![step(sql, vec![int(id)]), commit()]
+        }
+    );
+    pat!(
+        "lob_write_100k",
+        "write",
+        "replace one ~100 KB document and commit",
+        |_, r, i| {
+            let body = doc_body(i as i64 + 7);
+            vec![
+                step(
+                    "UPDATE docs SET body = ? WHERE id = ?",
+                    vec![text(body), int(1 + r.below(DOCS))],
+                ),
+                commit(),
+            ]
+        }
+    );
     p
 }
 
@@ -371,17 +491,37 @@ fn doc_body(seed: i64) -> String {
 
 fn schema(dialect: Dialect) -> Vec<String> {
     let (int_ty, num_ty, text_ty, ts_ty, lob_ty) = match dialect {
-        Dialect::Oracle => ("NUMBER(19)", "NUMBER(12,2)", "VARCHAR2(60)", "TIMESTAMP", "CLOB"),
-        Dialect::Mysql => ("BIGINT", "DECIMAL(12,2)", "VARCHAR(60)", "DATETIME(6)", "LONGTEXT"),
+        Dialect::Oracle => (
+            "NUMBER(19)",
+            "NUMBER(12,2)",
+            "VARCHAR2(60)",
+            "TIMESTAMP",
+            "CLOB",
+        ),
+        Dialect::Mysql => (
+            "BIGINT",
+            "DECIMAL(12,2)",
+            "VARCHAR(60)",
+            "DATETIME(6)",
+            "LONGTEXT",
+        ),
     };
     vec![
-        format!("CREATE TABLE customers (id {int_ty} PRIMARY KEY, name {text_ty} NOT NULL, region {text_ty} NOT NULL, balance {num_ty} NOT NULL)"),
+        format!(
+            "CREATE TABLE customers (id {int_ty} PRIMARY KEY, name {text_ty} NOT NULL, region {text_ty} NOT NULL, balance {num_ty} NOT NULL)"
+        ),
         "CREATE INDEX customers_region ON customers (region)".to_string(),
-        format!("CREATE TABLE orders (id {int_ty} PRIMARY KEY, customer_id {int_ty} NOT NULL, status {text_ty} NOT NULL, amount {int_ty} NOT NULL, created {ts_ty} NOT NULL)"),
+        format!(
+            "CREATE TABLE orders (id {int_ty} PRIMARY KEY, customer_id {int_ty} NOT NULL, status {text_ty} NOT NULL, amount {int_ty} NOT NULL, created {ts_ty} NOT NULL)"
+        ),
         "CREATE INDEX orders_customer ON orders (customer_id)".to_string(),
         "CREATE INDEX orders_status_created ON orders (status, created)".to_string(),
-        format!("CREATE TABLE order_lines (order_id {int_ty} NOT NULL, line_no {int_ty} NOT NULL, sku {text_ty} NOT NULL, qty {int_ty} NOT NULL, PRIMARY KEY (order_id, line_no))"),
-        format!("CREATE TABLE events (id {int_ty} PRIMARY KEY, customer_id {int_ty} NOT NULL, kind {text_ty} NOT NULL, amount {int_ty} NOT NULL)"),
+        format!(
+            "CREATE TABLE order_lines (order_id {int_ty} NOT NULL, line_no {int_ty} NOT NULL, sku {text_ty} NOT NULL, qty {int_ty} NOT NULL, PRIMARY KEY (order_id, line_no))"
+        ),
+        format!(
+            "CREATE TABLE events (id {int_ty} PRIMARY KEY, customer_id {int_ty} NOT NULL, kind {text_ty} NOT NULL, amount {int_ty} NOT NULL)"
+        ),
         "CREATE INDEX events_customer ON events (customer_id)".to_string(),
         format!("CREATE TABLE counters (id {int_ty} PRIMARY KEY, hits {int_ty} NOT NULL)"),
         format!("CREATE TABLE docs (id {int_ty} PRIMARY KEY, body {lob_ty})"),
@@ -400,7 +540,11 @@ fn load(session: &mut Session, dialect: Dialect, seed: u64) -> Result<BTreeMap<S
     }
     session.execute("COMMIT", &[])?;
     let mut rng = Rng(seed);
-    let batch = |session: &mut Session, rows: i64, sql: &str, row: &mut dyn FnMut(i64) -> Vec<Value>| -> Result<()> {
+    let batch = |session: &mut Session,
+                 rows: i64,
+                 sql: &str,
+                 row: &mut dyn FnMut(i64) -> Vec<Value>|
+     -> Result<()> {
         let prepared = session.prepare(sql).with_context(|| sql.to_string())?;
         // MySQL autocommits each statement; load in explicit transactions.
         if dialect == Dialect::Mysql {
@@ -419,37 +563,68 @@ fn load(session: &mut Session, dialect: Dialect, seed: u64) -> Result<BTreeMap<S
         Ok(())
     };
     let mut r1 = Rng(rng.next());
-    batch(session, CUSTOMERS, "INSERT INTO customers (id, name, region, balance) VALUES (?, ?, ?, ?)", &mut |id| {
-        vec![
-            int(id),
-            text(format!("customer {id:06}")),
-            text(REGIONS[r1.below(REGIONS.len() as i64) as usize]),
-            int(r1.below(100_000)),
-        ]
-    })?;
+    batch(
+        session,
+        CUSTOMERS,
+        "INSERT INTO customers (id, name, region, balance) VALUES (?, ?, ?, ?)",
+        &mut |id| {
+            vec![
+                int(id),
+                text(format!("customer {id:06}")),
+                text(REGIONS[r1.below(REGIONS.len() as i64) as usize]),
+                int(r1.below(100_000)),
+            ]
+        },
+    )?;
     let mut r2 = Rng(rng.next());
-    batch(session, ORDERS, "INSERT INTO orders (id, customer_id, status, amount, created) VALUES (?, ?, ?, ?, ?)", &mut |id| {
-        vec![
-            int(id),
-            int(1 + r2.below(CUSTOMERS)),
-            text(STATUSES[r2.below(STATUSES.len() as i64) as usize]),
-            int(r2.below(10_000)),
-            timestamp(dialect, r2.below(365), r2.below(86_400)),
-        ]
-    })?;
+    batch(
+        session,
+        ORDERS,
+        "INSERT INTO orders (id, customer_id, status, amount, created) VALUES (?, ?, ?, ?, ?)",
+        &mut |id| {
+            vec![
+                int(id),
+                int(1 + r2.below(CUSTOMERS)),
+                text(STATUSES[r2.below(STATUSES.len() as i64) as usize]),
+                int(r2.below(10_000)),
+                timestamp(dialect, r2.below(365), r2.below(86_400)),
+            ]
+        },
+    )?;
     let mut r3 = Rng(rng.next());
-    batch(session, LINES, "INSERT INTO order_lines (order_id, line_no, sku, qty) VALUES (?, ?, ?, ?)", &mut |n| {
-        vec![
-            int(1 + (n - 1) / 2),
-            int(1 + (n - 1) % 2),
-            text(format!("sku-{:04}", r3.below(1_000))),
-            int(1 + r3.below(9)),
-        ]
-    })?;
-    batch(session, 1_000, "INSERT INTO counters (id, hits) VALUES (?, ?)", &mut |id| vec![int(id), int(0)])?;
-    batch(session, DOCS, "INSERT INTO docs (id, body) VALUES (?, ?)", &mut |id| vec![int(id), text(doc_body(id))])?;
+    batch(
+        session,
+        LINES,
+        "INSERT INTO order_lines (order_id, line_no, sku, qty) VALUES (?, ?, ?, ?)",
+        &mut |n| {
+            vec![
+                int(1 + (n - 1) / 2),
+                int(1 + (n - 1) % 2),
+                text(format!("sku-{:04}", r3.below(1_000))),
+                int(1 + r3.below(9)),
+            ]
+        },
+    )?;
+    batch(
+        session,
+        1_000,
+        "INSERT INTO counters (id, hits) VALUES (?, ?)",
+        &mut |id| vec![int(id), int(0)],
+    )?;
+    batch(
+        session,
+        DOCS,
+        "INSERT INTO docs (id, body) VALUES (?, ?)",
+        &mut |id| vec![int(id), text(doc_body(id))],
+    )?;
     let mut sizes = BTreeMap::new();
-    for (table, rows) in [("customers", CUSTOMERS), ("orders", ORDERS), ("order_lines", LINES), ("counters", 1_000), ("docs", DOCS)] {
+    for (table, rows) in [
+        ("customers", CUSTOMERS),
+        ("orders", ORDERS),
+        ("order_lines", LINES),
+        ("counters", 1_000),
+        ("docs", DOCS),
+    ] {
         sizes.insert(table.to_string(), rows);
     }
     Ok(sizes)
@@ -746,8 +921,9 @@ fn run_pattern(
 }
 
 fn fnv(s: &str) -> u64 {
-    s.bytes()
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
+    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 fn main() -> Result<()> {
@@ -763,7 +939,11 @@ fn main() -> Result<()> {
     let all = patterns();
     let selected: Vec<&Pattern> = all
         .iter()
-        .filter(|p| a.filter.as_ref().is_none_or(|f| p.name.contains(f.as_str())))
+        .filter(|p| {
+            a.filter
+                .as_ref()
+                .is_none_or(|f| p.name.contains(f.as_str()))
+        })
         .collect();
     for &dialect in &a.dialects {
         let engine = open(&a.backend, &dir, dialect)?;
@@ -774,9 +954,15 @@ fn main() -> Result<()> {
         let mut session = engine.session(config);
         let started = Instant::now();
         let sizes = load(&mut session, dialect, a.seed)?;
-        load_seconds.insert(format!("{dialect:?}").to_lowercase(), started.elapsed().as_secs_f64());
+        load_seconds.insert(
+            format!("{dialect:?}").to_lowercase(),
+            started.elapsed().as_secs_f64(),
+        );
         datasets.insert(format!("{dialect:?}").to_lowercase(), sizes);
-        eprintln!("[{dialect:?}] loaded in {:.1}s", started.elapsed().as_secs_f64());
+        eprintln!(
+            "[{dialect:?}] loaded in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
         // Profile allocation sites from here, so the dataset load is left out;
         // dhat writes dhat-heap.json in the working directory when this drops.
         #[cfg(feature = "dhat-heap")]
@@ -788,9 +974,12 @@ fn main() -> Result<()> {
                     .map(|s| Instant::now() + Duration::from_secs(s));
                 // Each mode writes its own key range, so inserts never collide.
                 let op_base = if mode == Mode::Text { 0 } else { 100_000_000 };
-                let sample = run_pattern(&mut session, dialect, mode, pattern, &a, deadline, op_base);
+                let sample =
+                    run_pattern(&mut session, dialect, mode, pattern, &a, deadline, op_base);
                 match (&sample.error, &sample.latency) {
-                    (Some(error), _) => eprintln!("[{dialect:?} {mode:?}] {:<26} ERROR {error}", pattern.name),
+                    (Some(error), _) => {
+                        eprintln!("[{dialect:?} {mode:?}] {:<26} ERROR {error}", pattern.name)
+                    }
                     (None, Some(h)) => eprintln!(
                         "[{dialect:?} {mode:?}] {:<26} p50 {:>9} ns  p99 {:>9} ns  allocs/op {:>9.0}",
                         pattern.name,
@@ -798,7 +987,10 @@ fn main() -> Result<()> {
                         h.p99_ns,
                         sample.allocs_per_op.unwrap_or(f64::NAN)
                     ),
-                    (None, None) => eprintln!("[{dialect:?} {mode:?}] {:<26} profiled {} ops", pattern.name, sample.iters),
+                    (None, None) => eprintln!(
+                        "[{dialect:?} {mode:?}] {:<26} profiled {} ops",
+                        pattern.name, sample.iters
+                    ),
                 }
                 samples.push(sample);
             }
@@ -815,7 +1007,11 @@ fn main() -> Result<()> {
         iters: a.iters,
         warmup: a.warmup,
         allocator: alloc::inner_name(),
-        profile: if cfg!(debug_assertions) { "debug" } else { "release" },
+        profile: if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
         source: manifest::source(),
         harness: manifest::harness(),
         tnswire: manifest::tnswire(),

@@ -782,8 +782,22 @@ mod tests {
     #[test]
     fn ascii_sort_keys_match_the_weighed_keys() {
         let texts = [
-            "", " ", "a", "A", "abc", "ABC", "a b", "a  ", "  a", "Z-z_9", "status", "SHIPPED ",
-            "x\ty", "\u{1}ctl", "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", "1234567890",
+            "",
+            " ",
+            "a",
+            "A",
+            "abc",
+            "ABC",
+            "a b",
+            "a  ",
+            "  a",
+            "Z-z_9",
+            "status",
+            "SHIPPED ",
+            "x\ty",
+            "\u{1}ctl",
+            "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~",
+            "1234567890",
         ];
         let mut tried = 0;
         for id in CollationId::all().filter(|id| id.is_supported()) {
@@ -791,7 +805,12 @@ mod tests {
             for text in texts {
                 if let Some(ascii) = rules.ascii_keyed(text) {
                     tried += 1;
-                    assert_eq!(rules.ascii_key(ascii, text), rules.weighed_key(text), "{} {text:?}", id.name());
+                    assert_eq!(
+                        rules.ascii_key(ascii, text),
+                        rules.weighed_key(text),
+                        "{} {text:?}",
+                        id.name()
+                    );
                 }
             }
         }
