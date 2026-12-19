@@ -7,6 +7,10 @@
 // across the language boundary, so it cannot be boxed.
 #![allow(clippy::result_large_err)]
 
+#[cfg(feature = "native-allocator")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod error;
 pub mod types;
 

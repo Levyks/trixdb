@@ -11,9 +11,17 @@ description = "BoltFFI native bridge over the public trixdb embedded facade"
 name = "trixdb_ffi"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# The native library owns its process's Rust allocations, so the packaged
+# build installs mimalloc (median 1.28x over the Windows heap on the query
+# patterns, review/evidence/campaign3). A Rust program that links the rlib keeps
+# its own allocator: this stays off unless the packaging script asks for it.
+native-allocator = ["dep:mimalloc"]
+
 [dependencies]
 boltffi = "=0.32.1"
 trixdb = { path = "../trixdb" }
+mimalloc = { version = "0.1", optional = true, default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

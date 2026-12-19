@@ -79,7 +79,7 @@ try {
     $previousErrorAction = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     $cargoArgs = @("rustc", "--manifest-path", (Join-Path $crateDir "Cargo.toml"),
-        "--lib", "--target", $target) + $profileArgs + @("--", "--print", "native-static-libs")
+        "--lib", "--target", $target, "--features", "native-allocator") + $profileArgs + @("--", "--print", "native-static-libs")
     $cargoOutput = & cargo @cargoArgs 2>&1
     $cargoExit = $LASTEXITCODE
     $ErrorActionPreference = $previousErrorAction
