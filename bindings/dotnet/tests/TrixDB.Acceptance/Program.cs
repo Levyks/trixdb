@@ -123,8 +123,12 @@ static void Run(TrixDbDialect dialect, string cs)
             try { reader.Read(); throw new Exception("missing prepared cancellation"); }
             catch (TrixDbException e) { Check(e.NativeErrorCode == TrixDB.Native.ErrorCode.Cancelled, "prepared cancellation"); }
         }
+        using var oldCancellation = new CancellationTokenSource();
+        using (var previous = query.ExecuteReaderAsync(oldCancellation.Token).GetAwaiter().GetResult())
+            Check(previous.Read(), "previous reader");
         using var next = query.ExecuteReader();
-        Check(next.Read() && next.GetInt32(0) == 1, "prepared cancellation recovery");
+        oldCancellation.Cancel();
+        Check(next.Read() && next.GetInt32(0) == 1, "prepared cancellation recovery and late cancellation");
     }
     Check(Convert.ToInt32(Scalar(connection, "SELECT COUNT(*) FROM cancel_rows")) == 600, "fetch cancellation recovery");
     foreach (string collection in new[] { "Tables", "Columns", "PrimaryKeys" })
