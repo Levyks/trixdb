@@ -2,6 +2,12 @@ using System.Data;
 using System.Diagnostics;
 using TrixDB;
 
+if (args.Length > 0 && args[0] is "range100" or "update_commit" or "batch100")
+{
+    WorkloadProfile.Run(args);
+    return;
+}
+
 // Diagnostic phase timings include instrumentation overhead. Use the paired
 // benchmark for end-to-end comparisons.
 using var connection = new TrixDbConnection("Data Source=profile;Mode=Memory;Dialect=MySql");
