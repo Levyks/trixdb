@@ -40,6 +40,8 @@ pub(crate) struct SqlQuery {
     /// undeclared slot is planned for the types of the supplied values, as
     /// MySQL itself re-prepares when a parameter's type changes.
     replan_with_binds: bool,
+    /// By slot: every occurrence of the bind is compared with a column.
+    compared_slots: Vec<bool>,
     /// Those plans, one per set of bind types, most recently used first.
     typed: Mutex<Vec<(Vec<trixdb_ir::mysql::Ty>, Arc<TypedPlan>)>>,
     mysql_routines: bool,
@@ -132,6 +134,11 @@ impl SqlQuery {
         let replan_with_binds = input.config.dialect() == trixdb_core::Dialect::MySql
             && input.layout.arity > 0
             && (0..input.layout.arity).any(|slot| input.layout.declared_type(slot).is_none());
+        let compared_slots = if replan_with_binds {
+            compared_slots(query, input.layout)
+        } else {
+            Vec::new()
+        };
         let mysql_routines = crate::routine::mentions_mysql_function(
             query,
             input.catalog,
@@ -148,6 +155,7 @@ impl SqlQuery {
             output,
             bound_columns,
             replan_with_binds,
+            compared_slots,
             typed: Mutex::new(Vec::new()),
             mysql_routines,
         })
@@ -164,7 +172,8 @@ impl SqlQuery {
         let signature: Vec<_> = ctx
             .binds
             .iter()
-            .map(trixdb_ir::mysql::Ty::of_value)
+            .enumerate()
+            .map(|(slot, value)| self.plan_type(slot, value))
             .collect();
         let read = ReadContext::of_query(ctx);
         let layout = BindLayout {
@@ -194,6 +203,19 @@ impl SqlQuery {
 }
 
 impl SqlQuery {
+    /// The type a plan is compiled and cached for: a bind only ever compared
+    /// with a column is planned by its type without its width, since the
+    /// comparison is chosen by the type alone and the value passes through
+    /// unchanged.
+    fn plan_type(&self, slot: usize, value: &Value) -> trixdb_ir::mysql::Ty {
+        let ty = trixdb_ir::mysql::Ty::of_value(value);
+        if self.compared_slots.get(slot).copied().unwrap_or(false) {
+            trixdb_ir::mysql::Ty { len: 0, ..ty }
+        } else {
+            ty
+        }
+    }
+
     /// The plan already compiled for the types of `binds`, made the most
     /// recently used.
     fn cached_typed_plan(&self, binds: &[Value]) -> Option<Arc<TypedPlan>> {
@@ -203,7 +225,8 @@ impl SqlQuery {
                 && types
                     .iter()
                     .zip(binds)
-                    .all(|(ty, value)| *ty == trixdb_ir::mysql::Ty::of_value(value))
+                    .enumerate()
+                    .all(|(slot, (ty, value))| *ty == self.plan_type(slot, value))
         })?;
         if found != 0 {
             let entry = plans.remove(found);
@@ -372,6 +395,73 @@ fn bound_columns(query: &Query, layout: &BindLayout) -> Vec<(usize, usize)> {
         }
     }
     found
+}
+
+/// By slot, whether every occurrence of the bind is an operand compared with a
+/// column: `col = ?`, `col IN (?, ...)` or `col BETWEEN ? AND ?`.
+fn compared_slots(query: &Query, layout: &BindLayout) -> Vec<bool> {
+    let slot = |expr: &Expr| {
+        let mut expr = expr;
+        while let Expr::Nested(inner) = expr {
+            expr = inner;
+        }
+        match expr {
+            Expr::Value(value) => match &value.value {
+                AstValue::Placeholder(text) => BindLayout::decode_internal(text)
+                    .and_then(|id| layout.occurrence(id))
+                    .map(|occurrence| occurrence.slot as usize),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let column = |expr: &Expr| matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+    let mut total = vec![0usize; layout.arity];
+    let mut compared = vec![0usize; layout.arity];
+    let _ = sqlparser::ast::visit_expressions(query, |expr| {
+        if let Some(at) = slot(expr).filter(|at| *at < total.len()) {
+            total[at] += 1;
+        }
+        let mut count = |operand: &Expr| {
+            if let Some(at) = slot(operand).filter(|at| *at < compared.len()) {
+                compared[at] += 1;
+            }
+        };
+        match expr {
+            Expr::BinaryOp {
+                left,
+                op:
+                    sqlparser::ast::BinaryOperator::Eq
+                    | sqlparser::ast::BinaryOperator::NotEq
+                    | sqlparser::ast::BinaryOperator::Lt
+                    | sqlparser::ast::BinaryOperator::LtEq
+                    | sqlparser::ast::BinaryOperator::Gt
+                    | sqlparser::ast::BinaryOperator::GtEq,
+                right,
+            } => {
+                if column(left) {
+                    count(right);
+                }
+                if column(right) {
+                    count(left);
+                }
+            }
+            Expr::InList { expr, list, .. } if column(expr) => list.iter().for_each(count),
+            Expr::Between {
+                expr, low, high, ..
+            } if column(expr) => {
+                count(low);
+                count(high);
+            }
+            _ => {}
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    total
+        .iter()
+        .zip(&compared)
+        .map(|(total, compared)| *total > 0 && total == compared)
+        .collect()
 }
 
 /// The columns of a view being defined by `query`. `path` names the view, so

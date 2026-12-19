@@ -200,3 +200,84 @@ fn mysql_kill_and_file_transfer_refusals() {
         1290
     );
 }
+
+/// One prepared statement whose binds are compared with columns reuses its
+/// plan across values of every width, and each execution still answers for
+/// its own values: short and long integers in an IN list, a text key of any
+/// length, and a projected bind, which keeps its own width.
+#[test]
+fn compared_binds_of_any_width_answer_for_their_values() {
+    let mut s = session();
+    run(
+        &mut s,
+        "CREATE TABLE wb (id BIGINT PRIMARY KEY, code VARCHAR(40), n INT)",
+    );
+    run(
+        &mut s,
+        "INSERT INTO wb VALUES (5, 'ab', 1), (12345, 'abcdefghij', 2), \
+         (9876543210123, 'x', 3), (7, 'abcdefghijabcdefghij', 4)",
+    );
+    let prepared = s
+        .prepare("SELECT id, ? FROM wb WHERE (id IN (?, ?) OR code = ?) AND n BETWEEN ? AND ? ORDER BY id")
+        .unwrap();
+    let run_with = |s: &mut Session, binds: Vec<Value>| -> Vec<Vec<Value>> {
+        match s.execute_prepared(&prepared, &binds).unwrap().outcome {
+            Outcome::Rows(cursor) => cursor
+                .into_rows()
+                .unwrap()
+                .into_iter()
+                .map(|row| row.values)
+                .collect(),
+            _ => panic!("rows expected"),
+        }
+    };
+    let text = |text: &str| Value::Varchar(text.into());
+    assert_eq!(
+        run_with(
+            &mut s,
+            vec![
+                text("p"),
+                Value::Int64(5),
+                Value::Int64(9876543210123),
+                text("zz"),
+                Value::Int64(0),
+                Value::Int64(9)
+            ]
+        ),
+        vec![
+            vec![Value::Int64(5), text("p")],
+            vec![Value::Int64(9876543210123), text("p")]
+        ]
+    );
+    assert_eq!(
+        run_with(
+            &mut s,
+            vec![
+                text("projected"),
+                Value::Int64(12345),
+                Value::Int64(1),
+                text("abcdefghijabcdefghij"),
+                Value::Int64(2),
+                Value::Int64(40)
+            ]
+        ),
+        vec![
+            vec![Value::Int64(7), text("projected")],
+            vec![Value::Int64(12345), text("projected")]
+        ]
+    );
+    assert_eq!(
+        run_with(
+            &mut s,
+            vec![
+                text("q"),
+                Value::Int64(-1),
+                Value::Int64(123456789012345),
+                text("ab"),
+                Value::Int64(1),
+                Value::Int64(1)
+            ]
+        ),
+        vec![vec![Value::Int64(5), text("q")]]
+    );
+}
