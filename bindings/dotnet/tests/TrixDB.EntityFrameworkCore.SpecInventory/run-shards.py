@@ -16,6 +16,7 @@ parser.add_argument('--timeout', type=int, default=300)
 parser.add_argument('--workers', type=int, default=1)
 parser.add_argument('--test-assembly', type=Path)
 parser.add_argument('--only', help='Run suites whose fully qualified name contains this text')
+parser.add_argument('--exclude', action='append', default=[], help='Exclude suite names containing this text')
 parser.add_argument('--resume', action='store_true')
 args = parser.parse_args()
 project = Path(__file__).resolve().parent.parent / 'TrixDB.EntityFrameworkCore.SpecificationTests'
@@ -23,6 +24,7 @@ data = json.loads(args.inventory.read_text(encoding='utf-8'))
 names = sorted({s['type'] for s in data['bindings'] if s['testMethods']})
 if args.only:
     names = [name for name in names if args.only in name]
+names = [name for name in names if not any(pattern in name for pattern in args.exclude)]
 if not names:
     parser.error('No matching specification suites')
 out = args.output / args.dialect
