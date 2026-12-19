@@ -39,7 +39,7 @@ dotnet-ef 10.0.4. The ADO package carries the native asset for the packaged RID.
 | Feature | Status |
 | --- | --- |
 | CRUD, tracking, generated single keys, concurrency | Tested in both dialects |
-| Includes, pagination, repeated and nullable binds | Tested in both dialects; paginated Oracle includes require the engine's derived-table alias fix |
+| Includes, pagination, repeated and nullable binds | Tested in both dialects with the quoted derived-table alias fix |
 | Migrations, scripts, rollback, concurrent migration exclusion | Tested with disposable databases; DDL commits independently |
 | CLI migration creation, application, script and scaffolding | Tested on Windows with disposable files |
 | Composite catalog keys, foreign keys, indexes | Tested in both dialects |
@@ -64,8 +64,11 @@ dotnet run --project tests/TrixDB.EntityFrameworkCore.Tests -- --metadata
 dotnet run --project tests/TrixDB.EntityFrameworkCore.Tests -- --offline
 dotnet run --project tests/TrixDB.EntityFrameworkCore.Tests -- --derived
 python -B tests/TrixDB.EntityFrameworkCore.Tooling/qualify.py
+python -B tests/TrixDB.EntityFrameworkCore.Tooling/qualify_package.py --native <native-library> --rid win-x64
 ```
 
 The tooling check uses dotnet-ef from PATH or the executable in
 `TRIXDB_DOTNET_EF`. It creates and removes its own temporary projects and
 databases. The derived-query check exercises paginated includes explicitly.
+
+The package check uses an isolated NuGet cache and maps TrixDB packages to its local feed.
