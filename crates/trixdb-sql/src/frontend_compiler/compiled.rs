@@ -893,6 +893,12 @@ fn lock_ranges_for_path(
         AccessPath::Point(keys) => Ok(vec![LockRangeSpec::Point {
             key: key_codec::row_key(table.id, keys),
         }]),
+        AccessPath::Points(keys) => Ok(keys
+            .iter()
+            .map(|key| LockRangeSpec::Point {
+                key: key_codec::row_key(table.id, std::slice::from_ref(key)),
+            })
+            .collect()),
         AccessPath::PrimaryRange {
             prefix: equality_prefix,
             lower,

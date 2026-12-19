@@ -84,6 +84,10 @@ pub(crate) enum KeyAccess {
     Point {
         key: Vec<u8>,
     },
+    /// Row keys in ascending order, each once.
+    Points {
+        keys: Vec<Vec<u8>>,
+    },
     RowRange {
         start: Vec<u8>,
         end: Vec<u8>,
@@ -143,6 +147,15 @@ pub(crate) fn encode_access(table: &TableDef, path: &AccessPath) -> Result<KeyAc
         AccessPath::Point(values) => KeyAccess::Point {
             key: key_codec::row_key(table.id, values),
         },
+        AccessPath::Points(values) => {
+            let mut keys: Vec<Vec<u8>> = values
+                .iter()
+                .map(|value| key_codec::row_key(table.id, std::slice::from_ref(value)))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            KeyAccess::Points { keys }
+        }
         AccessPath::Full => KeyAccess::RowRange {
             start: key_codec::row_prefix(table.id),
             end: key_codec::row_prefix_end(table.id),
@@ -245,17 +258,14 @@ pub fn scan_table_rows(
                 if let Some(instr) = instr {
                     instr.stats.count(&instr.stats.point_scans, 1);
                 }
-                let mut decoded: Option<Vec<Value>> = None;
-                let found = view.get_with(partition.id, key, &mut |bytes| {
-                    decoded = Some(decode_scanned_row(bytes, needed_columns, instr)?);
-                    Ok(())
-                })?;
-                if found && let Some(values) = decoded {
-                    out.push(LocatedRow {
-                        partition: partition.id,
-                        key: key.clone(),
-                        values,
-                    });
+                point_row(view, partition.id, key, read, &mut out)?;
+            }
+            KeyAccess::Points { keys } => {
+                if let Some(instr) = instr {
+                    instr.stats.count(&instr.stats.point_scans, 1);
+                }
+                for key in keys {
+                    point_row(view, partition.id, key, read, &mut out)?;
                 }
             }
             KeyAccess::RowRange { start, end } => {
@@ -280,6 +290,29 @@ pub fn scan_table_rows(
         }
     }
     Ok(out)
+}
+
+/// The row stored at `key`, if any.
+fn point_row(
+    view: &FrozenReadView,
+    partition: PartitionId,
+    key: &[u8],
+    read: ScanRead<'_>,
+    out: &mut Vec<LocatedRow>,
+) -> Result<(), DbError> {
+    let mut decoded: Option<Vec<Value>> = None;
+    let found = view.get_with(partition, key, &mut |bytes| {
+        decoded = Some(decode_scanned_row(bytes, read.needed_columns, read.instr)?);
+        Ok(())
+    })?;
+    if found && let Some(values) = decoded {
+        out.push(LocatedRow {
+            partition,
+            key: key.to_vec(),
+            values,
+        });
+    }
+    Ok(())
 }
 
 /// Decode/instrumentation context shared by scan loops.
@@ -1198,7 +1231,9 @@ impl LazyScan {
     ) -> Self {
         if let Some(instr) = instr.as_deref() {
             match &access {
-                KeyAccess::Point { .. } => instr.stats.count(&instr.stats.point_scans, 1),
+                KeyAccess::Point { .. } | KeyAccess::Points { .. } => {
+                    instr.stats.count(&instr.stats.point_scans, 1)
+                }
                 KeyAccess::RowRange { start, end } => {
                     let is_full = *start == key_codec::row_prefix(table.id)
                         && *end == key_codec::row_prefix_end(table.id);
@@ -1348,6 +1383,26 @@ impl LazyScan {
                 }
                 self.phase = ScanPhase::PartitionDone;
             }
+            KeyAccess::Points { keys } => {
+                let keys = if self.desc {
+                    keys.iter().rev().cloned().collect::<Vec<_>>()
+                } else {
+                    keys.clone()
+                };
+                let partition_id = self.current_partition.as_ref().expect("partition").id;
+                let read = std::sync::Arc::clone(&self.read);
+                for key in &keys {
+                    let mut buffered: Result<(), DbError> = Ok(());
+                    let found = read.get_with(partition_id, key, &mut |bytes| {
+                        buffered = self.buffer_row_slice(key, bytes);
+                        Ok(())
+                    })?;
+                    if found {
+                        buffered?;
+                    }
+                }
+                self.phase = ScanPhase::PartitionDone;
+            }
             KeyAccess::RowRange { start, end } => {
                 if self.desc {
                     // Reverse chunks resume downward from the range end.
@@ -1450,12 +1505,13 @@ impl LazyScan {
         // front so the per-partition visitors never borrow self.access while
         // self.txn is in use.
         enum AccessShape {
-            Point(Vec<u8>),
+            Point(Vec<Vec<u8>>),
             RowRange(Vec<u8>, Vec<u8>),
             IndexRange(Vec<u8>, Vec<u8>, Vec<(trixdb_core::DataType, bool)>),
         }
         let shape = match &self.access {
-            KeyAccess::Point { key } => AccessShape::Point(key.clone()),
+            KeyAccess::Point { key } => AccessShape::Point(vec![key.clone()]),
+            KeyAccess::Points { keys } => AccessShape::Point(keys.clone()),
             KeyAccess::RowRange { start, end } => AccessShape::RowRange(start.clone(), end.clone()),
             KeyAccess::IndexRange {
                 start,
@@ -1477,20 +1533,22 @@ impl LazyScan {
             self.partition_pos += 1;
             let partition_id = partition.id;
             match &shape {
-                AccessShape::Point(key) => {
-                    let mut accepted = false;
-                    self.read.get_with(partition_id, key, &mut |bytes| {
-                        accepted = decode_accepted(
-                            filter.as_mut(),
-                            bytes,
-                            needed.as_deref(),
-                            instr_ref,
-                            &mut row.values,
-                        )?;
-                        Ok(())
-                    })?;
-                    if accepted {
-                        sink(row)?;
+                AccessShape::Point(keys) => {
+                    for key in keys.iter() {
+                        let mut accepted = false;
+                        self.read.get_with(partition_id, key, &mut |bytes| {
+                            accepted = decode_accepted(
+                                filter.as_mut(),
+                                bytes,
+                                needed.as_deref(),
+                                instr_ref,
+                                &mut row.values,
+                            )?;
+                            Ok(())
+                        })?;
+                        if accepted {
+                            sink(row)?;
+                        }
                     }
                 }
                 AccessShape::RowRange(start, end) => {
@@ -1922,12 +1980,13 @@ impl LazyScan {
     /// entry count exactly the row count.
     fn count_rows_exact(&mut self) -> Result<u64, DbError> {
         enum AccessShape {
-            Point(Vec<u8>),
+            Point(Vec<Vec<u8>>),
             RowRange(Vec<u8>, Vec<u8>),
             IndexRange(Vec<u8>, Vec<u8>, Vec<(trixdb_core::DataType, bool)>),
         }
         let shape = match &self.access {
-            KeyAccess::Point { key } => AccessShape::Point(key.clone()),
+            KeyAccess::Point { key } => AccessShape::Point(vec![key.clone()]),
+            KeyAccess::Points { keys } => AccessShape::Point(keys.clone()),
             KeyAccess::RowRange { start, end } => AccessShape::RowRange(start.clone(), end.clone()),
             KeyAccess::IndexRange {
                 start,
@@ -1943,9 +2002,11 @@ impl LazyScan {
             self.partition_pos += 1;
             let partition_id = partition.id;
             match &shape {
-                AccessShape::Point(key) => {
-                    if self.read.get(partition_id, key)?.is_some() {
-                        total += 1;
+                AccessShape::Point(keys) => {
+                    for key in keys.iter() {
+                        if self.read.get(partition_id, key)?.is_some() {
+                            total += 1;
+                        }
                     }
                 }
                 AccessShape::RowRange(start, end) => {

@@ -20,6 +20,8 @@ use trixdb_ir::{BinaryOp, CompareOp};
 struct Comparisons<V> {
     equalities: Vec<(usize, V)>,
     ranges: Vec<(usize, Vec<(CompareOp, V)>)>,
+    /// `column IN (...)` conjuncts whose every item is a key operand.
+    lists: Vec<(usize, Vec<V>)>,
 }
 
 impl<V> Default for Comparisons<V> {
@@ -27,6 +29,7 @@ impl<V> Default for Comparisons<V> {
         Self {
             equalities: Vec::new(),
             ranges: Vec::new(),
+            lists: Vec::new(),
         }
     }
 }
@@ -50,6 +53,13 @@ impl<V: Clone> Comparisons<V> {
             .iter()
             .find(|(c, _)| *c == column)
             .map(|(_, value)| value)
+    }
+
+    fn list(&self, column: usize) -> Option<&[V]> {
+        self.lists
+            .iter()
+            .find(|(c, _)| *c == column)
+            .map(|(_, items)| items.as_slice())
     }
 
     fn ranges(&self, column: usize) -> &[(CompareOp, V)] {
@@ -80,8 +90,55 @@ fn literal_comparisons(predicate: Option<&BoundExpr>, table: &TableDef) -> Compa
                 out.record(column, key, op);
             }
         });
+        visit_lists(predicate.as_ref(), &mut |column, _, items| {
+            let mut keys = Vec::with_capacity(items.len());
+            for item in items {
+                let ExprKind::Literal(value) = item.node() else {
+                    return;
+                };
+                match literal_key(table, column, value) {
+                    Some(key) => keys.push(key),
+                    // NULL equals nothing; any other value that is no key
+                    // leaves the list to the filter.
+                    None if value.is_null() => {}
+                    None => return,
+                }
+            }
+            out.lists.push((column, keys));
+        });
     }
     out
+}
+
+/// Call `record` with `(column, column expression, items)` for every
+/// `column IN (items)` conjunct of `expr` whose items are all key operands.
+fn visit_lists<'a>(
+    expr: ExprRef<'a>,
+    record: &mut dyn FnMut(usize, ExprRef<'a>, Vec<ExprRef<'a>>),
+) {
+    match expr.node() {
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            visit_lists(left, record);
+            visit_lists(right, record);
+        }
+        ExprKind::InList {
+            expr: column,
+            list,
+            negated: false,
+        } => {
+            if let ExprKind::Column { index, .. } = column.node() {
+                let items: Vec<_> = (0..list.len()).map(|at| list.at(at)).collect();
+                if !items.is_empty() && items.iter().all(|item| is_key_operand(*item)) {
+                    record(*index, column, items);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether `expr` has one value per execution that lowering can know only as a
@@ -174,6 +231,7 @@ fn select_path<V: Clone + PartialEq>(
 ) -> AccessPath<V> {
     point_key(table, comparisons)
         .map(AccessPath::Point)
+        .or_else(|| point_list(table, comparisons))
         .or_else(|| primary_range(table, comparisons))
         .or_else(|| index_range(table, comparisons))
         .unwrap_or(AccessPath::Full)
@@ -239,6 +297,29 @@ impl AccessTemplate {
                     side: side.to_expr(),
                     operand: operand.to_expr(),
                 });
+            });
+            visit_lists(predicate.as_ref(), &mut |column, side, items| {
+                // A literal item that is no key now never becomes one; a NULL
+                // one never matches.
+                if items.iter().any(|item| {
+                    matches!(item.node(), ExprKind::Literal(value)
+                        if !value.is_null() && literal_key(table, column, value).is_none())
+                }) {
+                    return;
+                }
+                let mut slots = Vec::with_capacity(items.len());
+                for item in items {
+                    if matches!(item.node(), ExprKind::Literal(value) if value.is_null()) {
+                        continue;
+                    }
+                    slots.push(operands.len());
+                    operands.push(KeyOperand {
+                        column,
+                        side: side.to_expr(),
+                        operand: item.to_expr(),
+                    });
+                }
+                comparisons.lists.push((column, slots));
             });
         }
         let path = if force_base {
@@ -307,6 +388,19 @@ impl AccessTemplate {
     ) -> Option<OrderedAccess<usize>> {
         order_walk(table, &self.path, keys, &self.comparisons, limited)
     }
+}
+
+/// Lists longer than this read every row instead: past it, per-key lookups
+/// stop paying for themselves against one ordered walk.
+const MAX_POINT_LIST: usize = 1024;
+
+/// The keys of an `IN` list on a one-column primary key.
+fn point_list<V: Clone>(table: &TableDef, comparisons: &Comparisons<V>) -> Option<AccessPath<V>> {
+    let [column] = table.primary_key.as_slice() else {
+        return None;
+    };
+    let items = comparisons.list(*column)?;
+    (items.len() <= MAX_POINT_LIST).then(|| AccessPath::Points(items.to_vec()))
 }
 
 fn point_key<V: Clone>(table: &TableDef, comparisons: &Comparisons<V>) -> Option<Vec<V>> {
@@ -698,7 +792,9 @@ fn order_walk<V: Clone>(
     };
     match path {
         AccessPath::Point(_) => keep(false),
-        AccessPath::PrimaryRange { .. } => keep(primary_direction(table, keys)?),
+        AccessPath::PrimaryRange { .. } | AccessPath::Points(_) => {
+            keep(primary_direction(table, keys)?)
+        }
         AccessPath::Full => {
             if let Some(reverse) = primary_direction(table, keys) {
                 return keep(reverse);

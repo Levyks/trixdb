@@ -172,6 +172,8 @@ mod p3_joins;
 mod p3_ordering;
 #[path = "suites/p3_scan.rs"]
 mod p3_scan;
+#[path = "suites/key_lists.rs"]
+mod key_lists;
 #[path = "suites/p3_typed_agg.rs"]
 mod p3_typed_agg;
 #[path = "suites/partition_utils.rs"]

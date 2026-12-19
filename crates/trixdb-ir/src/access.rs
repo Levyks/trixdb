@@ -17,6 +17,9 @@ pub struct KeyBound<V = Value> {
 pub enum AccessPath<V = Value> {
     /// The whole primary key is pinned: one lookup per partition.
     Point(Vec<V>),
+    /// A one-column primary key pinned to any of these keys, as by an `IN`
+    /// list: one lookup per key and partition, in key order, each key once.
+    Points(Vec<V>),
     /// Leading primary-key columns pinned by `prefix`, the next one bounded.
     PrimaryRange {
         prefix: Vec<V>,
@@ -59,6 +62,7 @@ impl<V> AccessPath<V> {
         }
         match self {
             Self::Point(keys) => AccessPath::Point(keys.iter().map(&mut *key).collect()),
+            Self::Points(keys) => AccessPath::Points(keys.iter().map(&mut *key).collect()),
             Self::PrimaryRange {
                 prefix,
                 lower,

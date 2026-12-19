@@ -4151,6 +4151,15 @@ fn simple_local_scan_predicate(
                 && constant_ast_expr(low)
                 && constant_ast_expr(high)
         }
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } => {
+            ast_column_belongs_to_qualifier(expr, qualifier, dialect, unqualified_is_local)
+                && !list.is_empty()
+                && list.iter().all(constant_ast_expr)
+        }
         _ => false,
     }
 }
