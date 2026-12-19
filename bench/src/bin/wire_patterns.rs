@@ -148,6 +148,25 @@ impl Measure {
     }
 }
 
+/// Optional correctness pass for the same wire workload. Keep validation out
+/// of latency measurements and allocation profiles.
+fn tns_integer(row: &oracle_rs::Row, index: usize) -> Option<i64> {
+    row.get_i64(index).or_else(|| row.get_string(index)?.parse().ok())
+}
+
+fn verify_tns_rows(rows: &[oracle_rs::Row], checksum: &mut u64) -> Result<()> {
+    for row in rows {
+        let id = tns_integer(row, 0).with_context(|| format!("missing integer id: {row:?}"))?;
+        let name = row.get_string(1).context("missing name")?;
+        let value = tns_integer(row, 2).context("missing value")?;
+        if name != format!("item {id}") || value != id % 97 {
+            bail!("unexpected row for id {id}");
+        }
+        *checksum = checksum.wrapping_add((id as u64).wrapping_mul(97) ^ value as u64);
+    }
+    Ok(())
+}
+
 async fn tns(db: &Database, args: &Args) -> Result<Vec<u64>> {
     let handle = db
         .serve_tns("127.0.0.1:0")
@@ -178,6 +197,9 @@ async fn tns(db: &Database, args: &Args) -> Result<Vec<u64>> {
     conn.commit().await.map_err(|e| anyhow!("{e}"))?;
     use oracle_rs::Value as V;
     let mut next_id = ROWS;
+    let verify = std::env::var_os("WIRE_PATTERNS_VERIFY").is_some();
+    let mut checksum = 0u64;
+    let mut updates = std::collections::HashMap::<i64, i64>::new();
     let mut step = |i: usize| -> (String, Vec<V>, bool) {
         let key = (i as i64 * 7919) % ROWS;
         match args.pattern.as_str() {
@@ -229,10 +251,52 @@ async fn tns(db: &Database, args: &Args) -> Result<Vec<u64>> {
     let mut once = async |i: usize| -> Result<()> {
         let (sql, binds, write) = step(i);
         if write {
-            conn.execute(&sql, &binds)
+            let affected = conn
+                .execute(&sql, &binds)
                 .await
                 .map_err(|e| anyhow!("{sql}: {e}"))?;
+            let affected = affected.rows_affected;
+            if affected != 1 {
+                bail!("expected one affected row, got {affected}");
+            }
             conn.commit().await.map_err(|e| anyhow!("{e}"))?;
+            if verify {
+                let inserting = args.pattern == "insert_commit";
+                let id = if inserting {
+                    ROWS + 1 + i as i64
+                } else {
+                    (i as i64 * 7919) % ROWS
+                };
+                let expected = if inserting {
+                    1
+                } else {
+                    let count = updates.entry(id).or_default();
+                    *count += 1;
+                    id % 97 + *count
+                };
+                let result = conn
+                    .query(
+                        "SELECT id, name, v FROM items WHERE id = :1",
+                        &[V::Integer(id)],
+                    )
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
+                let row = result.rows.first().context("missing written row")?;
+                let actual = tns_integer(row, 2).context("missing written value")?;
+                let name = if inserting {
+                    "new item".to_string()
+                } else {
+                    format!("item {id}")
+                };
+                if result.rows.len() != 1
+                    || tns_integer(row, 0) != Some(id)
+                    || row.get_string(1) != Some(name.as_str())
+                    || actual != expected
+                {
+                    bail!("unexpected written row {id}");
+                }
+                checksum = checksum.wrapping_add((id as u64).wrapping_mul(97) ^ actual as u64);
+            }
         } else {
             let mut result = conn
                 .query(&sql, &binds)
@@ -241,6 +305,9 @@ async fn tns(db: &Database, args: &Args) -> Result<Vec<u64>> {
             // Every row is read, as an application reads a result. oracle-rs
             // does not surface the continuation flag of an execute, so a full
             // first batch is followed by fetches until an empty one.
+            if verify {
+                verify_tns_rows(&result.rows, &mut checksum)?;
+            }
             let mut rows = result.rows.len();
             let (cursor_id, columns) = (result.cursor_id, std::mem::take(&mut result.columns));
             let mut last = rows;
@@ -249,6 +316,9 @@ async fn tns(db: &Database, args: &Args) -> Result<Vec<u64>> {
                     .fetch_more(cursor_id, &columns, 100)
                     .await
                     .map_err(|e| anyhow!("{sql}: {e}"))?;
+                if verify {
+                    verify_tns_rows(&result.rows, &mut checksum)?;
+                }
                 last = result.rows.len();
                 rows += last;
             }
@@ -269,6 +339,9 @@ async fn tns(db: &Database, args: &Args) -> Result<Vec<u64>> {
         measure.latencies.push(started.elapsed().as_nanos() as u64);
     }
     let latencies = measure.finish(args.iters);
+    if verify {
+        println!("verified checksum {checksum:016x}");
+    }
     conn.close().await.ok();
     handle.stop().await;
     Ok(latencies)
@@ -355,14 +428,17 @@ async fn mysql(db: &Database, args: &Args) -> Result<Vec<u64>> {
 }
 
 fn report(args: &Args, mut latencies: Vec<u64>) {
+    let total_ns: u128 = latencies.iter().map(|&ns| u128::from(ns)).sum();
+    let rate = latencies.len() as f64 * 1e9 / total_ns as f64;
     latencies.sort_unstable();
     let at = |q: f64| latencies[((latencies.len() - 1) as f64 * q) as usize] as f64 / 1000.0;
     println!(
-        "[{} {}] p50 {:.1} us  p99 {:.1} us  ({} requests)",
+        "[{} {}] p50 {:.1} us  p99 {:.1} us  {:.1} req/s  ({} requests)",
         args.protocol,
         args.pattern,
         at(0.5),
         at(0.99),
+        rate,
         latencies.len()
     );
 }
