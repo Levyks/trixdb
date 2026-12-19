@@ -20,8 +20,8 @@ public sealed class TrixDbTypeMappingSource(
             type == typeof(int) ? new IntTypeMapping(oracle ? "NUMBER(10)" : "INT", DbType.Int32) :
             type == typeof(long) ? new LongTypeMapping(oracle ? "NUMBER(19)" : "BIGINT", DbType.Int64) :
             type == typeof(short) ? new ShortTypeMapping(oracle ? "NUMBER(5)" : "SMALLINT", DbType.Int16) :
-            type == typeof(bool) ? new BoolTypeMapping(oracle ? "NUMBER(1)" : "TINYINT(1)", DbType.Boolean) :
-            type == typeof(decimal) ? new DecimalTypeMapping(oracle ? "NUMBER" : "DECIMAL", DbType.Decimal, info.Precision ?? 18, info.Scale ?? 2) :
+            type == typeof(bool) ? (RelationalTypeMapping)new LongTypeMapping(oracle ? "NUMBER(1)" : "TINYINT(1)", DbType.Int64).WithComposedConverter(new Microsoft.EntityFrameworkCore.Storage.ValueConversion.BoolToZeroOneConverter<long>()) :
+            type == typeof(decimal) ? new DecimalTypeMapping($"{(oracle ? "NUMBER" : "DECIMAL")}({info.Precision ?? 18},{info.Scale ?? 2})", DbType.Decimal, info.Precision ?? 18, info.Scale ?? 2) :
             type == typeof(double) ? new DoubleTypeMapping(oracle ? "BINARY_DOUBLE" : "DOUBLE", DbType.Double) :
             type == typeof(float) ? new FloatTypeMapping(oracle ? "BINARY_FLOAT" : "FLOAT", DbType.Single) :
             type == typeof(DateTime) ? new DateTimeTypeMapping(oracle ? "TIMESTAMP" : "DATETIME(6)", DbType.DateTime) :
@@ -48,3 +48,6 @@ public sealed class TrixDbTypeMappingSource(
         return store != null && mapping != null ? mapping.WithStoreTypeAndSize(store, info.Size) : mapping;
     }
 }
+
+
+
