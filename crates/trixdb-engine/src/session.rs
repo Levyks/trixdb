@@ -37,13 +37,6 @@ use crate::rights::{EffectiveRights, FunctionOutput, NameScope, RightsSubject};
 use crate::statement_cache::{CacheStats, ParseLanguage, Resolved, StatementCache};
 use crate::transaction::{CommitSettlement, TransactionManager};
 
-/// A handle compiled for SQL text under the bind types it declared.
-pub(crate) type TypedHandle = (
-    String,
-    Vec<Option<trixdb_core::DataType>>,
-    crate::prepared::Prepared,
-);
-
 /// Top-level rights and what they were built from.
 pub(crate) type CachedRights = (RightsInputs, Arc<crate::rights::RightsContext>);
 
@@ -94,11 +87,6 @@ pub struct Session {
     /// The rights of the last top-level statement and what they were built
     /// from; the next statement reuses them while nothing of that changed.
     pub(crate) rights: RefCell<Option<CachedRights>>,
-    /// Handles compiled for SQL text run with typed binds (the network
-    /// listeners' path), keyed by the text and the declared types, most
-    /// recently used first. A handle the catalog or the session's settings
-    /// outdated fails validation before any effect and is compiled again.
-    pub(crate) typed_handles: RefCell<Vec<TypedHandle>>,
     /// The stored units running inside the current statement, innermost last.
     /// Empty outside stored code. The session's restrictions are not here:
     /// they are read from the session whenever rights are used.
@@ -1312,10 +1300,10 @@ impl Session {
             Arc::new(PlanInstrumentation::new()),
             config.read_only,
         );
-        core.language.named_locks = engine.inner.named_locks.session(
-            core.language.connection_id,
-            core.cancel_handle.clone(),
-        );
+        core.language.named_locks = engine
+            .inner
+            .named_locks
+            .session(core.language.connection_id, core.cancel_handle.clone());
         core.identity = identity;
         core.refresh_user_id(engine);
         Self {
@@ -1328,7 +1316,6 @@ impl Session {
             statements: RefCell::default(),
             bind_key: RefCell::default(),
             rights: RefCell::default(),
-            typed_handles: RefCell::default(),
             frames: Vec::new(),
             sequences: SequenceCurrval::new(),
             returning: None,

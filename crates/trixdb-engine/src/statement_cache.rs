@@ -12,11 +12,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use trixdb_compiler_port::{Program, Statement};
-use trixdb_core::{Language, Value};
+use trixdb_core::{DataType, Language, Value};
 use trixdb_ir::Validity;
 
 use crate::config::LanguageState;
 use crate::cursor::value_cost;
+use crate::prepared::Prepared;
 
 /// What, besides its text, decides how a statement parses and normalizes. A
 /// session runs stored units in their definition language, so one text can
@@ -54,6 +55,13 @@ struct Entry {
     bytes: usize,
 }
 
+struct TypedEntry {
+    prepared: Prepared,
+    declared: Vec<Option<DataType>>,
+    tick: u64,
+    bytes: usize,
+}
+
 /// What a text resolved to.
 pub(crate) struct Resolved {
     pub statement: Arc<Statement>,
@@ -75,6 +83,7 @@ pub struct CacheStats {
 #[derive(Default)]
 pub(crate) struct StatementCache {
     entries: HashMap<Arc<str>, Entry>,
+    typed: Vec<TypedEntry>,
     /// The text each held statement is stored under, by its address. An entry
     /// keeps its statement alive, so an address names one statement.
     texts: HashMap<usize, Arc<str>>,
@@ -89,15 +98,95 @@ impl StatementCache {
     pub(crate) const MAX_ENTRIES: usize = 128;
     pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
     const ENTRY_OVERHEAD: usize = 96;
+    const MAX_TYPED: usize = 64;
 
     pub(crate) fn stats(&self) -> CacheStats {
         CacheStats {
             hits: self.hits,
             misses: self.misses,
             invalidations: self.invalidations,
-            entries: self.entries.len(),
+            entries: self.entries.len() + self.typed.len(),
             bytes: self.bytes,
         }
+    }
+
+    /// Find a specialization without allocating a SQL key or a type vector.
+    pub(crate) fn typed(
+        &mut self,
+        sql: &str,
+        matches: impl Fn(&[Option<DataType>]) -> bool,
+    ) -> Option<Prepared> {
+        let found = self
+            .typed
+            .iter()
+            .position(|entry| entry.prepared.sql() == sql && matches(&entry.declared));
+        if let Some(index) = found {
+            self.tick += 1;
+            self.typed[index].tick = self.tick;
+            self.hits += 1;
+            return Some(self.typed[index].prepared.clone());
+        }
+        self.misses += 1;
+        None
+    }
+
+    pub(crate) fn forget_typed(
+        &mut self,
+        sql: &str,
+        matches: impl Fn(&[Option<DataType>]) -> bool,
+    ) {
+        self.typed.retain(|entry| {
+            let remove = entry.prepared.sql() == sql && matches(&entry.declared);
+            if remove {
+                self.bytes -= entry.bytes;
+            }
+            !remove
+        });
+    }
+
+    /// Specializations share the ordinary cache's byte and entry limits.
+    pub(crate) fn store_typed(&mut self, prepared: &Prepared, declared: Vec<Option<DataType>>) {
+        let types = declared.iter().fold(0usize, |bytes, ty| {
+            let nested = match ty {
+                Some(DataType::Enum { members } | DataType::Set { members }) => {
+                    members.iter().fold(
+                        members.len().saturating_mul(std::mem::size_of::<String>()),
+                        |size, member| size.saturating_add(member.len()),
+                    )
+                }
+                _ => 0,
+            };
+            bytes
+                .saturating_add(std::mem::size_of::<Option<DataType>>())
+                .saturating_add(nested)
+        });
+        let bytes = prepared
+            .retained_bytes()
+            .saturating_add(types)
+            .saturating_add(Self::ENTRY_OVERHEAD);
+        if bytes > Self::MAX_BYTES {
+            return;
+        }
+        self.forget_typed(prepared.sql(), |types| types == declared);
+        if self.typed.len() >= Self::MAX_TYPED {
+            let victim = self
+                .typed
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.tick)
+                .unwrap()
+                .0;
+            self.bytes -= self.typed.swap_remove(victim).bytes;
+        }
+        self.reserve(bytes);
+        self.tick += 1;
+        self.bytes += bytes;
+        self.typed.push(TypedEntry {
+            prepared: prepared.clone(),
+            declared,
+            tick: self.tick,
+            bytes,
+        });
     }
 
     /// The statement `text` parsed to earlier, through its alias if it has one.
@@ -289,16 +378,32 @@ impl StatementCache {
 
     /// Evict the least recently used entries until one of `bytes` fits.
     fn reserve(&mut self, bytes: usize) {
-        while self.entries.len() >= Self::MAX_ENTRIES || self.bytes + bytes > Self::MAX_BYTES {
-            let Some(victim) = self
+        while self.entries.len() + self.typed.len() >= Self::MAX_ENTRIES
+            || self.bytes.saturating_add(bytes) > Self::MAX_BYTES
+        {
+            let ordinary = self
                 .entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.tick)
-                .map(|(key, _)| Arc::clone(key))
-            else {
-                return;
-            };
-            self.remove(&victim);
+                .map(|(key, entry)| (Arc::clone(key), entry.tick));
+            let typed = self
+                .typed
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.tick)
+                .map(|(index, entry)| (index, entry.tick));
+            match (ordinary, typed) {
+                (Some((_, tick)), Some((index, typed_tick))) if typed_tick < tick => {
+                    self.bytes -= self.typed.swap_remove(index).bytes;
+                }
+                (Some((key, _)), _) => {
+                    self.remove(&key);
+                }
+                (None, Some((index, _))) => {
+                    self.bytes -= self.typed.swap_remove(index).bytes;
+                }
+                (None, None) => return,
+            }
         }
     }
 }

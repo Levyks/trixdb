@@ -757,7 +757,23 @@ impl Session {
         match statement {
             StatementRef::Prepared(stmt) => self.query_prepared_bound(stmt, params),
             StatementRef::Sql(sql) if has_bind_metadata(params) => {
-                let prepared = self.prepare_typed(sql, params)?;
+                let prepared = match self.typed_handle(sql, params) {
+                    Some(prepared) => match self.validate_handle(&prepared) {
+                        Ok(()) => prepared,
+                        Err(DbError::StaleStatement(_)) => {
+                            self.forget_typed_handle(sql, params);
+                            let prepared = self.prepare_typed(sql, params)?;
+                            self.keep_typed_handle(sql, declared_types(params), &prepared);
+                            prepared
+                        }
+                        Err(error) => return Err(error),
+                    },
+                    None => {
+                        let prepared = self.prepare_typed(sql, params)?;
+                        self.keep_typed_handle(sql, declared_types(params), &prepared);
+                        prepared
+                    }
+                };
                 self.query_prepared_bound(&prepared, params)
             }
             StatementRef::Sql(sql) => {
@@ -812,23 +828,15 @@ impl Session {
     }
 }
 
-/// Typed handles a session keeps for SQL text.
-const TYPED_HANDLES: usize = 64;
-
 impl Session {
     /// The handle compiled earlier for `sql` with these bind types.
     fn typed_handle(&self, sql: &str, params: &[BoundParam]) -> Option<Prepared> {
         if self.core.instrumentation.controls.disable_cache {
             return None;
         }
-        let mut handles = self.typed_handles.borrow_mut();
-        let found = handles
-            .iter()
-            .position(|(text, types, _)| text == sql && declares(params, types))?;
-        let entry = handles.remove(found);
-        let prepared = entry.2.clone();
-        handles.insert(0, entry);
-        Some(prepared)
+        self.statements
+            .borrow_mut()
+            .typed(sql, |types| declares(params, types))
     }
 
     /// Keep a handle for `sql`: queries and data changes only, whose text
@@ -840,15 +848,14 @@ impl Session {
         {
             return;
         }
-        let mut handles = self.typed_handles.borrow_mut();
-        handles.insert(0, (sql.to_string(), declared, prepared.clone()));
-        handles.truncate(TYPED_HANDLES);
+        debug_assert_eq!(sql, prepared.sql());
+        self.statements.borrow_mut().store_typed(prepared, declared);
     }
 
     fn forget_typed_handle(&self, sql: &str, params: &[BoundParam]) {
-        self.typed_handles
+        self.statements
             .borrow_mut()
-            .retain(|(text, types, _)| !(text == sql && declares(params, types)));
+            .forget_typed(sql, |types| declares(params, types));
     }
 }
 
