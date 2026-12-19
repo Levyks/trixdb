@@ -333,6 +333,10 @@ pub struct IndexedNestedLoopExec<E: VolcanoExpr> {
     left_exhausted: bool,
     chunk_rows: Vec<Row>,
     groups: VecDeque<(Vec<Value>, Vec<Value>, Vec<usize>)>,
+    /// Vectors of consumed groups and of the previous chunk's outer rows,
+    /// reused by the next chunk.
+    group_pool: Vec<(Vec<Value>, Vec<Value>, Vec<usize>)>,
+    row_pool: Vec<Vec<Value>>,
     active_scan: Option<Box<dyn RowProbe>>,
     active_positions: Vec<usize>,
     active_coerced: Vec<Value>,
@@ -380,6 +384,8 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             left_exhausted: false,
             chunk_rows: Vec::new(),
             groups: VecDeque::new(),
+            group_pool: Vec::new(),
+            row_pool: Vec::new(),
             active_scan: None,
             active_positions: Vec::new(),
             active_coerced: Vec::new(),
@@ -436,17 +442,23 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             // E5 release discipline: the previous chunk's retention returns
             // to the budget before the refill — chunk memory is transient,
             // not cumulative over the join's life.
-            for row in &self.chunk_rows {
-                self.limits.release_workspace(estimate_row_bytes(row));
+            for row in self.chunk_rows.drain(..) {
+                self.limits.release_workspace(estimate_row_bytes(&row));
+                self.row_pool.push(row.values);
             }
-            self.chunk_rows.clear();
-            self.groups.clear();
+            self.group_pool.extend(self.groups.drain(..));
             let mut bytes = 0usize;
+            let mut buf = RowBuf::with_capacity(0);
             while self.chunk_rows.len() < JOIN_CHUNK_ROWS && bytes < JOIN_CHUNK_BYTES {
-                let Some(row) = timed(Phase::OuterPull, || self.left.next_row())? else {
+                // Pulled into a previous row's values, whose text the
+                // producer reuses.
+                *buf.values_mut() = self.row_pool.pop().unwrap_or_default();
+                if !timed(Phase::OuterPull, || self.left.next_into(&mut buf))? {
+                    self.row_pool.push(std::mem::take(buf.values_mut()));
                     self.left_exhausted = true;
                     break;
-                };
+                }
+                let row = buf.take_row();
                 self.examined += 1;
                 self.limits.poll_cancel(self.examined)?;
                 self.limits
@@ -463,7 +475,6 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             // Coerced key forms per group, parallel to the insertion order
             // — grouping compares in domain space, never raw bytes.
             let grouping = trixdb_storage::profile::start();
-            let mut group_coerced: Vec<Vec<Value>> = Vec::new();
             let mut ordered: Vec<(Vec<Value>, Vec<Value>, Vec<usize>)> = Vec::new();
             // Single exact-integer key specialization (same shape as the
             // grouped aggregate): a typed map replaces per-row key vectors,
@@ -487,37 +498,55 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
                         Some(group_index) => ordered[*group_index].2.push(position),
                         None => {
                             int_map.insert(key, ordered.len());
-                            let key_values = vec![Value::Int64(key)];
-                            ordered.push((key_values.clone(), key_values, vec![position]));
+                            let (mut key_values, mut coerced, mut positions) =
+                                self.group_pool.pop().unwrap_or_default();
+                            key_values.clear();
+                            key_values.push(Value::Int64(key));
+                            coerced.clear();
+                            coerced.push(Value::Int64(key));
+                            positions.clear();
+                            positions.push(position);
+                            ordered.push((key_values, coerced, positions));
                         }
                     }
                 }
             } else {
                 let mut hash_table: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+                let (mut key_values, mut coerced, mut positions) =
+                    self.group_pool.pop().unwrap_or_default();
                 for (position, row) in self.chunk_rows.iter().enumerate() {
-                    let key_values: Vec<Value> = self
-                        .left_keys
-                        .iter()
-                        .map(|index| row.values[*index].clone())
-                        .collect();
+                    key_values.clear();
+                    key_values.extend(
+                        self.left_keys
+                            .iter()
+                            .map(|index| row.values[*index].clone()),
+                    );
                     if key_values.iter().any(|value| value.is_null()) {
                         continue;
                     }
-                    let coerced = coerce_key_row(&key_values, &self.key_domains)?;
+                    super::runtime::coerce_key_row_into(
+                        &key_values,
+                        &self.key_domains,
+                        &mut coerced,
+                    )?;
                     let hash = hash_key_row(&coerced, &self.key_domains);
                     let bucket = hash_table.entry(hash).or_default();
                     let existing = bucket.iter().copied().find(|group_index| {
-                        key_rows_equal(&coerced, &group_coerced[*group_index], &self.key_domains)
+                        key_rows_equal(&coerced, &ordered[*group_index].1, &self.key_domains)
                     });
                     match existing {
                         Some(group_index) => ordered[group_index].2.push(position),
                         None => {
                             bucket.push(ordered.len());
-                            group_coerced.push(coerced.clone());
-                            ordered.push((key_values, coerced, vec![position]));
+                            positions.clear();
+                            positions.push(position);
+                            ordered.push((key_values, coerced, positions));
+                            (key_values, coerced, positions) =
+                                self.group_pool.pop().unwrap_or_default();
                         }
                     }
                 }
+                self.group_pool.push((key_values, coerced, positions));
             }
             trixdb_storage::profile::record(Phase::Grouping, grouping);
             self.groups = ordered.into();
@@ -597,10 +626,11 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
                     }
                     continue;
                 };
-                self.active_positions = positions;
-                self.active_coerced = coerced;
+                let positions = std::mem::replace(&mut self.active_positions, positions);
+                let coerced = std::mem::replace(&mut self.active_coerced, coerced);
                 self.active_scan =
                     Some(timed(Phase::ProbeSetup, || self.access.open(&key_values))?);
+                self.group_pool.push((key_values, coerced, positions));
                 self.has_right = false;
                 self.active_pos_index = 0;
             }
@@ -669,10 +699,11 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
                         })?;
                     continue;
                 };
-                self.active_positions = positions;
-                self.active_coerced = coerced;
+                let positions = std::mem::replace(&mut self.active_positions, positions);
+                let coerced = std::mem::replace(&mut self.active_coerced, coerced);
                 self.active_scan =
                     Some(timed(Phase::ProbeSetup, || self.access.open(&key_values))?);
+                self.group_pool.push((key_values, coerced, positions));
             }
             let mut right_count: u64 = 0;
             let scan = self.active_scan.as_mut().expect("active scan");
