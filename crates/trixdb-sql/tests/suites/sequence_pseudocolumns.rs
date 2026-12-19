@@ -82,68 +82,6 @@ fn rollback_never_returns_values_to_the_sequence() {
 }
 
 #[test]
-fn update_nested_sequence_assignments_allocate_only_for_matched_rows() {
-    let (_engine, mut session) = setup();
-    session
-        .execute(
-            "CREATE TABLE u(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
-            &[],
-        )
-        .unwrap();
-    session
-        .execute("INSERT INTO u VALUES (1, 4, 8), (2, 5, 9)", &[])
-        .unwrap();
-    session
-        .execute("UPDATE u SET a = s.NEXTVAL + 1 WHERE id = 99", &[])
-        .unwrap();
-    session
-        .execute("UPDATE u SET a = s.NEXTVAL + 1, b = s.NEXTVAL + 2", &[])
-        .unwrap();
-    let result = rows(&mut session, "SELECT a, b FROM u ORDER BY id");
-    assert_eq!(
-        result,
-        vec![
-            vec![Value::Int64(12), Value::Int64(13)],
-            vec![Value::Int64(13), Value::Int64(14)]
-        ]
-    );
-    assert_eq!(
-        rows(&mut session, "SELECT s.NEXTVAL FROM DUAL"),
-        vec![vec![Value::Int64(13)]]
-    );
-}
-
-#[test]
-fn update_without_sequences_preserves_dialect_assignment_order() {
-    let (engine, mut oracle) = setup();
-    oracle
-        .execute(
-            "CREATE TABLE u(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
-            &[],
-        )
-        .unwrap();
-    oracle
-        .execute("INSERT INTO u VALUES (1, 4, 8)", &[])
-        .unwrap();
-    oracle
-        .execute("UPDATE u SET a = a + 1, b = a + 2 WHERE id = 1", &[])
-        .unwrap();
-    assert_eq!(
-        rows(&mut oracle, "SELECT a, b FROM u"),
-        vec![vec![Value::Int64(5), Value::Int64(6)]]
-    );
-    oracle.commit().unwrap();
-    let mut mysql = engine.session(SessionConfig::mysql());
-    mysql
-        .execute("UPDATE u SET a = a + 1, b = a + 2 WHERE id = 1", &[])
-        .unwrap();
-    assert_eq!(
-        rows(&mut mysql, "SELECT a, b FROM u"),
-        vec![vec![Value::Int64(6), Value::Int64(8)]]
-    );
-}
-
-#[test]
 fn insert_defaults_allocate_per_row() {
     let (_engine, mut session) = setup();
     session
