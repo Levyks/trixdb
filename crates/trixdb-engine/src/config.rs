@@ -69,6 +69,7 @@ impl CreationContextExt for CreationContext {
     fn caller_binding_config(&self, caller: &LanguageState) -> LanguageState {
         LanguageState {
             frame_text: FrameText::default(),
+            named_locks: Default::default(),
             user: caller.user.clone(),
             user_id: caller.user_id,
             date_format: caller.date_format.clone(),
@@ -176,6 +177,7 @@ impl FrameText {
 /// public [`SessionConfig`] and is reset wholesale from the opening config.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LanguageState {
+    pub(crate) named_locks: trixdb_ir::mysql::NamedLocks,
     pub(crate) frame_text: FrameText,
     pub dialect: Dialect,
     pub strict_vendor: bool,
@@ -427,13 +429,15 @@ impl LanguageState {
             Some(region) => Zone::Region(region.clone()),
             None => Zone::Offset(self.time_zone_minutes),
         };
-        Arc::new(Env::new(
+        let mut env = Env::new(
             Arc::clone(self.variables.settings()),
             zone,
             clock,
             Arc::clone(&self.diagnostics),
             Arc::clone(&self.user_variables),
-        ))
+        );
+        env.named_locks = self.named_locks.clone();
+        Arc::new(env)
     }
 
     /// Start a diagnostics area for a new statement.

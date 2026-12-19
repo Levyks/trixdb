@@ -969,6 +969,32 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
                 })
             }
         }
+        NamedLock(op) => {
+            let name = if op == super::NamedLockOp::ReleaseAll {
+                None
+            } else {
+                let name = args.text(0)?;
+                let Some(ref text) = name else {
+                    return Err(super::error(3057, "Incorrect user-level lock name 'NULL'. The name is empty, NULL, or can not be expressed in the current character-set."));
+                };
+                if text.is_empty() {
+                    return Err(super::error(3057, "Incorrect user-level lock name ''. The name is empty, NULL, or can not be expressed in the current character-set."));
+                }
+                if text.chars().count() > 64 {
+                    return Err(super::error(4163, format!("User-level lock name '{text}' should not exceed 64 characters.")));
+                }
+                name
+            };
+            let timeout = if op == super::NamedLockOp::Acquire {
+                args.double(1)?.unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let service = env.named_locks.0.as_ref().ok_or_else(|| {
+                DbError::Unsupported("named locks require a session".into())
+            })?;
+            service.execute(op, name.as_deref(), timeout, &env.cancel)?
+        }
         Sleep => {
             let Some(seconds) = args.double(0)?.filter(|seconds| *seconds >= 0.0) else {
                 return Err(super::wrong_arguments("sleep."));

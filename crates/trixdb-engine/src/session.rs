@@ -127,6 +127,9 @@ pub struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(locks) = &self.core.language.named_locks.0 {
+            locks.close();
+        }
         if let Some(owner) = self.core.table_lock_owner {
             self.engine.inner.storage.release_lock_owner(owner);
         }
@@ -1309,6 +1312,10 @@ impl Session {
             Arc::new(PlanInstrumentation::new()),
             config.read_only,
         );
+        core.language.named_locks = engine.inner.named_locks.session(
+            core.language.connection_id,
+            core.cancel_handle.clone(),
+        );
         core.identity = identity;
         core.refresh_user_id(engine);
         Self {
@@ -1347,6 +1354,9 @@ impl Session {
     pub fn set_connection(&mut self, id: u64, collation: Option<trixdb_core::CollationId>) {
         let language = &mut self.core.language;
         language.connection_id = id;
+        if let Some(locks) = &language.named_locks.0 {
+            locks.set_connection_id(id);
+        }
         if let Some(collation) = collation {
             // An unknown one leaves the server's default, as MySQL does.
             let _ = language.variables.set_names(
@@ -1530,8 +1540,16 @@ impl Session {
     /// Return a pooled session to its opening state, rolling back an active
     /// transaction. Any open cursor retains its own snapshot.
     pub fn reset(&mut self) -> Result<(), DbError> {
+        let locks = self.core.language.named_locks.clone();
         self.core
             .reset(&self.engine, &mut self.txn_manager, &self.config)?;
+        if let Some(locks) = locks.0 {
+            locks.close();
+        }
+        self.core.language.named_locks = self.engine.inner.named_locks.session(
+            self.core.language.connection_id,
+            self.core.cancel_handle.clone(),
+        );
         self.frames.clear();
         self.clear_statements();
         self.sequences = SequenceCurrval::new();

@@ -71,6 +71,30 @@ fn mysql_keywords_report_reserved_and_nonreserved_words() {
 }
 
 #[test]
+fn mysql_named_locks_belong_to_connections() {
+    let engine = Engine::in_memory().unwrap();
+    let mut a = engine.session(SessionConfig::mysql());
+    let mut b = engine.session(SessionConfig::mysql());
+    let scalar = |session: &mut trixdb_sql::Session, sql: &str| {
+        rows(session, sql).remove(0).remove(0)
+    };
+    assert_eq!(scalar(&mut a, "SELECT GET_LOCK('Flyway', 0)"), Value::Int64(1));
+    assert_eq!(scalar(&mut a, "SELECT GET_LOCK('flyway', 0)"), Value::Int64(1));
+    a.commit().unwrap();
+    assert_eq!(scalar(&mut b, "SELECT GET_LOCK('FLYWAY', 0)"), Value::Int64(0));
+    assert_eq!(scalar(&mut b, "SELECT RELEASE_LOCK('flyway')"), Value::Int64(0));
+    assert_eq!(scalar(&mut a, "SELECT RELEASE_LOCK('flyway')"), Value::Int64(1));
+    assert_eq!(scalar(&mut b, "SELECT IS_FREE_LOCK('flyway')"), Value::Int64(0));
+    a.reset().unwrap();
+    assert_eq!(scalar(&mut b, "SELECT IS_FREE_LOCK('flyway')"), Value::Int64(1));
+    assert_eq!(scalar(&mut b, "SELECT GET_LOCK('flyway', 0)"), Value::Int64(1));
+    drop(b);
+    assert_eq!(scalar(&mut a, "SELECT IS_FREE_LOCK('flyway')"), Value::Int64(1));
+    assert_eq!(scalar(&mut a, "SELECT RELEASE_LOCK('flyway')"), Value::Null);
+    assert!(a.execute("SELECT GET_LOCK('', 0)", &[]).is_err());
+}
+
+#[test]
 fn information_schema_reports_mysql_created_objects_with_declared_spelling() {
     let engine = Engine::in_memory().unwrap();
     let mut mysql = engine.session(SessionConfig::mysql());

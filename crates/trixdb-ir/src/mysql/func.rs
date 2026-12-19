@@ -61,6 +61,7 @@ impl Call {
                 | Func::UuidShort
                 | Func::RandomBytes
                 | Func::Sleep
+                | Func::NamedLock(_)
                 | Func::SysDate
                 | Func::Benchmark
                 | Func::Variable
@@ -328,6 +329,7 @@ pub enum Func {
 
     // Others
     Sleep,
+    NamedLock(super::NamedLockOp),
     Benchmark,
     AnyValue,
     /// Several values as one key; NULL when any of them is.
@@ -610,6 +612,11 @@ functions! {
     "SIGN" Func::Sign, 1, 1;
     "SIN" Func::Sin, 1, 1;
     "SLEEP" Func::Sleep, 1, 1;
+    "GET_LOCK" Func::NamedLock(super::NamedLockOp::Acquire), 2, 2;
+    "RELEASE_LOCK" Func::NamedLock(super::NamedLockOp::Release), 1, 1;
+    "IS_FREE_LOCK" Func::NamedLock(super::NamedLockOp::IsFree), 1, 1;
+    "IS_USED_LOCK" Func::NamedLock(super::NamedLockOp::IsUsed), 1, 1;
+    "RELEASE_ALL_LOCKS" Func::NamedLock(super::NamedLockOp::ReleaseAll), 0, 0;
     "SOUNDEX" Func::Soundex, 1, 1;
     "SPACE" Func::Space, 1, 1;
     "SQRT" Func::Sqrt, 1, 1;
@@ -926,7 +933,7 @@ pub fn result_type(
         | PasswordStrength | DateDiff | TimestampDiff(_) | Extract(_) | Month | Day | Hour
         | Minute | Second | Microsecond | Quarter | DayOfWeek | WeekDay | DayOfYear | Week
         | WeekOfYear | YearWeek | ToDays | TimeToSec | PeriodAdd | PeriodDiff | JsonDepth
-        | JsonLength | JsonStorageSize | JsonStorageFree | Sleep | Benchmark => {
+        | JsonLength | JsonStorageSize | JsonStorageFree | Sleep | Benchmark | NamedLock(_) => {
             Ty::int(match func {
                 TimestampDiff(_) | PeriodAdd | PeriodDiff | ToSeconds | Microsecond => 21,
                 JsonDepth | JsonLength | JsonStorageSize | JsonStorageFree | RegexpInstr => 21,

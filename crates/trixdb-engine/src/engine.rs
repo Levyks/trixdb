@@ -16,6 +16,7 @@ use trixdb_rowstore::partition_runtime::{expired_partitions, retention_cutoff};
 pub type EngineInnerToken = EngineInner;
 
 pub struct EngineInner {
+    pub(crate) named_locks: Arc<crate::named_locks::Registry>,
     pub engine_id: u64,
     pub storage: Storage,
     pub catalog: Arc<Catalog>,
@@ -225,6 +226,7 @@ impl Engine {
         compiler: Arc<dyn Compiler>,
     ) -> Self {
         let inner = Arc::new(EngineInner {
+            named_locks: Arc::default(),
             engine_id: crate::auth::next_engine_id(),
             storage,
             catalog: Arc::new(catalog),

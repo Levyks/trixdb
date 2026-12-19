@@ -189,6 +189,12 @@ impl Default for CancelHandle {
 }
 
 impl CancelHandle {
+    /// Whether the currently executing statement has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).active.as_ref()
+            .is_some_and(|signal| signal.flag.cancelled.load(Ordering::Relaxed))
+    }
+
     /// Cancel the in-flight statement, if any. Cancelling between statements
     /// is a no-op - a break never reaches into a future request.
     pub fn cancel(&self) {

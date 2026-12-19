@@ -24,6 +24,7 @@ pub mod dialect;
 pub mod dml;
 pub mod engine;
 pub mod events;
+mod named_locks;
 mod execution;
 mod login;
 pub mod password;

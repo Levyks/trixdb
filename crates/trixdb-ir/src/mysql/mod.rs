@@ -717,6 +717,47 @@ impl UserVariables {
     }
 }
 
+// Named locks belong to a connection, independently of its transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedLockOp {
+    Acquire,
+    Release,
+    IsFree,
+    IsUsed,
+    ReleaseAll,
+}
+
+pub trait NamedLockService: Send + Sync {
+    fn set_connection_id(&self, id: u64);
+    fn close(&self);
+    fn execute(
+        &self,
+        op: NamedLockOp,
+        name: Option<&str>,
+        timeout: f64,
+        cancel: &trixdb_core::cancel::Cancel,
+    ) -> Result<Value, DbError>;
+}
+
+/// Session service shared by statement environments and their cursors.
+#[derive(Clone, Default)]
+pub struct NamedLocks(pub Option<Arc<dyn NamedLockService>>);
+
+impl std::fmt::Debug for NamedLocks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NamedLocks")
+    }
+}
+
+impl PartialEq for NamedLocks {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
 /// What evaluation reads from the statement it belongs to.
 #[derive(Debug)]
 pub struct Env {
@@ -734,6 +775,7 @@ pub struct Env {
     row: AtomicU64,
     /// The session's user variables, which a statement may assign.
     pub variables: Arc<UserVariables>,
+    pub named_locks: NamedLocks,
     /// Generators of `RAND(seed)`, by the place of the call's node.
     seeded: Mutex<std::collections::HashMap<usize, eval::SeededRandom>>,
     /// Statement-snapshot access for FULLTEXT indexes.
@@ -787,6 +829,7 @@ impl Env {
             strict_write: AtomicBool::new(false),
             row: AtomicU64::new(1),
             variables,
+            named_locks: NamedLocks::default(),
             seeded: Mutex::default(),
             fulltext: OnceLock::new(),
         }
