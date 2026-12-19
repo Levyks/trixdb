@@ -484,11 +484,20 @@ impl TrixCursor {
             .as_mut()
             .ok_or_else(|| TrixError::handle_closed("cursor"))?;
         let limits = FetchLimits::new(non_zero_rows, max_bytes as usize);
+        let mut rows = Vec::new();
         let batch = cursor
-            .fetch_bounded(limits)
+            .fetch_bounded_with(limits, |values| {
+                rows.push(FfiRow {
+                    values: values
+                        .drain(..)
+                        .map(FfiValue::from)
+                        .collect(),
+                });
+                Ok(())
+            })
             .map_err(|e| TrixError::from_db_error(e, self.dialect, None, ErrorPhase::Fetch))?;
         Ok(RowBatch {
-            rows: batch.rows.into_iter().map(FfiRow::from).collect(),
+            rows,
             bytes: batch.bytes as u64,
             eof: batch.eof,
         })

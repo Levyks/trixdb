@@ -411,6 +411,14 @@ impl QueryCursor {
         limits: FetchLimits,
         mut visit: impl FnMut(&mut Vec<Value>) -> Result<(), DbError>,
     ) -> Result<FetchSummary, DbError> {
+        self.fetch_bounded_visit(limits, |values, _| visit(values))
+    }
+
+    fn fetch_bounded_visit(
+        &mut self,
+        limits: FetchLimits,
+        mut visit: impl FnMut(&mut Vec<Value>, &mut std::collections::HashMap<u64, Vec<u8>>) -> Result<(), DbError>,
+    ) -> Result<FetchSummary, DbError> {
         self.lobs.clear();
         limits.validate()?;
         if self.cursor_cancelled() {
@@ -452,7 +460,7 @@ impl QueryCursor {
                     bytes = bytes.saturating_add(row_bytes);
                     admitted += 1;
                     let mut row = rows.pop_front().expect("front row");
-                    visit(&mut row.values)?;
+                    visit(&mut row.values, &mut self.lobs)?;
                 }
                 if rows.is_empty() && self.pending_error.is_none() {
                     eof = true;
@@ -476,7 +484,7 @@ impl QueryCursor {
                     }
                     bytes = bytes.saturating_add(row_bytes);
                     admitted += 1;
-                    visit(&mut row.values)?;
+                    visit(&mut row.values, &mut self.lobs)?;
                 }
                 while admitted < max_rows {
                     match exec.next_into(buf) {
@@ -506,7 +514,7 @@ impl QueryCursor {
                             }
                             bytes = bytes.saturating_add(row_bytes);
                             admitted += 1;
-                            visit(buf.values_mut())?;
+                            visit(buf.values_mut(), &mut self.lobs)?;
                         }
                         Err(err) => {
                             // Never discard rows already admitted (G19.D):
@@ -801,6 +809,28 @@ mod tests {
     }
 
     #[test]
+    fn lob_fetch_preserves_partial_rows_and_late_errors() {
+        let mut cursor = scripted(vec![
+            Ok(int_row(1)),
+            Ok(Row::new(vec![Value::Varchar("large text".into())])),
+            Err(DbError::Cancelled),
+        ]);
+        let limits = FetchLimits::new(NonZeroUsize::new(10).unwrap(), 1024);
+        let batch = cursor.fetch_with_lobs(limits, 2).unwrap();
+        assert!(!batch.eof);
+        assert_eq!(batch.rows.len(), 2);
+        assert_eq!(batch.bytes, 8 + 17);
+        let [CursorCell::Lob { id, length, text }] = batch.rows[1].as_slice() else {
+            panic!("expected a text LOB");
+        };
+        assert_eq!((*length, *text), (10, true));
+        assert_eq!(cursor.read_lob(*id, 0, 100).unwrap(), b"large text");
+        assert!(matches!(cursor.fetch_with_lobs(limits, 2), Err(DbError::Cancelled)));
+        assert!(cursor.read_lob(*id, 0, 1).is_err());
+        cursor.close().unwrap();
+    }
+
+    #[test]
     fn hard_value_cap_defers_error_after_prior_rows() {
         let big = Row::new(vec![Value::Varchar("x".repeat(100))]);
         let mut cursor = scripted(vec![Ok(int_row(1)), Ok(big)]);
@@ -889,14 +919,13 @@ impl QueryCursor {
         use std::sync::atomic::{AtomicU64, Ordering};
         use trixdb_core::Value;
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let batch = self.fetch_bounded(limits)?;
-        let mut bytes = batch.bytes;
-        let rows = batch
-            .rows
-            .into_iter()
-            .map(|row| {
-                row.values
-                    .into_iter()
+        let mut rows = Vec::new();
+        let mut lob_bytes = 0usize;
+        let mut lob_count = 0usize;
+        let summary = self.fetch_bounded_visit(limits, |values, lobs| {
+            rows.push(
+                values
+                    .drain(..)
                     .map(|v| {
                         let (data, text) = match v {
                             Value::Varchar(s) if s.len() > inline => (s.into_bytes(), true),
@@ -905,17 +934,19 @@ impl QueryCursor {
                         };
                         let id = NEXT.fetch_add(1, Ordering::Relaxed);
                         let length = data.len() as u64;
-                        bytes = bytes.saturating_sub(data.len()).saturating_add(17);
-                        self.lobs.insert(id, data);
+                        lob_bytes = lob_bytes.saturating_add(data.len());
+                        lob_count = lob_count.saturating_add(1);
+                        lobs.insert(id, data);
                         CursorCell::Lob { id, length, text }
                     })
-                    .collect()
-            })
-            .collect();
+                    .collect(),
+            );
+            Ok(())
+        })?;
         Ok(ChunkedBatch {
             rows,
-            bytes,
-            eof: batch.eof,
+            bytes: summary.bytes.saturating_sub(lob_bytes).saturating_add(lob_count.saturating_mul(17)),
+            eof: summary.eof,
         })
     }
 
