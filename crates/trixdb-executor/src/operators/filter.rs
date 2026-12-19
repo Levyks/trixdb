@@ -177,13 +177,37 @@ impl Executor for ProjectExec {
             }
             return Ok(true);
         }
-        values.clear();
-        values.reserve(self.expressions.len());
-        for expression in &self.expressions {
-            values.push(expression.eval(self.scratch.as_row())?);
+        // The output row is assigned in place: a column is copied into the
+        // value already there, reusing its text, and the input keeps its own
+        // values for the next decode. An appended input row follows the
+        // expressions the same way.
+        let input = self.scratch.as_row();
+        let appended = if self.append_input_row {
+            input.values.len()
+        } else {
+            0
+        };
+        values.truncate(self.expressions.len() + appended);
+        for (at, expression) in self.expressions.iter().enumerate() {
+            let column = match expression.node() {
+                ExprKind::Column { index, .. } => input.values.get(*index),
+                _ => None,
+            };
+            match (values.get_mut(at), column) {
+                (Some(slot), Some(source)) => slot.clone_from(source),
+                (None, Some(source)) => values.push(source.clone()),
+                (Some(slot), None) => *slot = expression.eval(input)?,
+                (None, None) => values.push(expression.eval(input)?),
+            }
         }
         if self.append_input_row {
-            values.append(self.scratch.values_mut());
+            let width = self.expressions.len();
+            for (at, source) in input.values.iter().enumerate() {
+                match values.get_mut(width + at) {
+                    Some(slot) => slot.clone_from(source),
+                    None => values.push(source.clone()),
+                }
+            }
         }
         Ok(true)
     }
