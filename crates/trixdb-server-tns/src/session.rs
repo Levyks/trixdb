@@ -362,7 +362,8 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
                 // into one batch.
                 // Sized for the rows asked for: a full batch never regrows.
                 let width = described.encoders.len();
-                let mut out = RowBatch::with_capacity(max_rows, max_rows * width, max_rows * width * 8);
+                let mut out =
+                    RowBatch::with_capacity(max_rows, max_rows * width, max_rows * width * 8);
                 let mut conversion = None;
                 let result = cursor.fetch_bounded_with(limits, |values| {
                     let encoders = &described.encoders;

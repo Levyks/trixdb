@@ -400,6 +400,9 @@ pub struct SessionStatus {
 }
 
 /// What an execution produced.
+// The cursor is held inline: boxing it would allocate on every query, which
+// returns this by value once.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Outcome {
     Rows(QueryCursor),
