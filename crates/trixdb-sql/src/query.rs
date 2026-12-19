@@ -525,7 +525,7 @@ impl QueryPort for Explain {
             ExplainFormat::Json => self.json(statement, &report),
         };
         Ok(QueryOutput::Rows {
-            schema: self.output.to_vec(),
+            schema: self.output.as_slice().into(),
             rows: vec![Row::new(vec![Value::Varchar(text)])],
         })
     }
@@ -752,7 +752,10 @@ impl QueryPort for Show {
                 host,
             )
         })?;
-        Ok(QueryOutput::Rows { schema, rows })
+        Ok(QueryOutput::Rows {
+            schema: schema.into(),
+            rows,
+        })
     }
 
     fn retained_bytes(&self) -> usize {
@@ -788,7 +791,10 @@ impl QueryPort for MysqlShow {
         let (schema, rows) = crate::sysrel::with_host(&scan, |host| {
             trixdb_dialect_mysql::dictionary::execute_show_command(&self.command, ctx.catalog, host)
         })?;
-        Ok(QueryOutput::Rows { schema, rows })
+        Ok(QueryOutput::Rows {
+            schema: schema.into(),
+            rows,
+        })
     }
 
     fn retained_bytes(&self) -> usize {
@@ -838,7 +844,7 @@ impl QueryPort for ShowCreateUnit {
             ctx.config.time_zone_minutes(),
         )?;
         Ok(QueryOutput::Rows {
-            schema: self.columns.clone(),
+            schema: self.columns.as_slice().into(),
             rows: vec![row],
         })
     }

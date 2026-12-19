@@ -69,12 +69,12 @@ pub struct SnapshotRead<'a> {
 pub enum QueryOutput {
     /// Rows already read.
     Rows {
-        schema: Vec<ColumnMeta>,
+        schema: Arc<[ColumnMeta]>,
         rows: Vec<Row>,
     },
     /// Operators the cursor pulls.
     Stream {
-        schema: Vec<ColumnMeta>,
+        schema: Arc<[ColumnMeta]>,
         exec: Box<dyn Executor>,
     },
     /// Operators whose final projection may allocate sequence values.

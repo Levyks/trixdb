@@ -98,7 +98,8 @@ pub fn value_cost(value: &Value) -> usize {
 /// (simple-path fast executions, sequence-deferred projections).
 pub struct QueryCursor {
     lobs: std::collections::HashMap<u64, Vec<u8>>,
-    schema: Vec<ColumnMeta>,
+    /// Shared with the plan that produced it where the plan keeps one.
+    schema: std::sync::Arc<[ColumnMeta]>,
     source: CursorSource,
     /// Deferred mid-stream error captured after earlier rows were already
     /// buffered into a batch: delivered on the next fetch so prior rows are
@@ -224,10 +225,10 @@ impl std::fmt::Debug for CursorSource {
 }
 
 impl QueryCursor {
-    pub fn from_parts(schema: Vec<ColumnMeta>, rows: Vec<Row>) -> Self {
+    pub fn from_parts(schema: impl Into<std::sync::Arc<[ColumnMeta]>>, rows: Vec<Row>) -> Self {
         Self {
             lobs: Default::default(),
-            schema,
+            schema: schema.into(),
             source: CursorSource::Materialized(rows.into()),
             pending_error: None,
             owner: None,
@@ -236,13 +237,13 @@ impl QueryCursor {
     }
 
     pub fn streaming(
-        schema: Vec<ColumnMeta>,
+        schema: impl Into<std::sync::Arc<[ColumnMeta]>>,
         exec: Box<dyn trixdb_executor::operators::Executor>,
         cancel: Option<CursorCancelGuard>,
     ) -> Self {
         Self {
             lobs: Default::default(),
-            schema,
+            schema: schema.into(),
             source: CursorSource::Streaming {
                 exec,
                 pending: None,

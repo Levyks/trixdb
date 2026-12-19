@@ -310,7 +310,7 @@ pub struct IndexRangeExec<D> {
     view: Arc<FrozenReadView>,
     walk: IndexWalk,
     decoder: D,
-    schema: Vec<ColumnMeta>,
+    schema: std::sync::Arc<[ColumnMeta]>,
     cancel: Cancel,
     batch: usize,
     queue: VecDeque<Row>,
@@ -324,7 +324,7 @@ impl<D: RowDecoder> IndexRangeExec<D> {
         view: Arc<FrozenReadView>,
         walk: IndexWalk,
         decoder: D,
-        schema: Vec<ColumnMeta>,
+        schema: std::sync::Arc<[ColumnMeta]>,
         cancel: Cancel,
     ) -> Self {
         Self {

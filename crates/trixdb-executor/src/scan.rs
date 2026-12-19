@@ -594,7 +594,8 @@ pub struct LazyScan {
     /// rebuilding the scan — the list is invariant for a scan shape.
     partition_list: std::sync::Arc<Vec<PartitionMeta>>,
     partition_pos: usize,
-    current_partition: Option<PartitionMeta>,
+    /// The partition being read.
+    current_partition: Option<PartitionId>,
     access: KeyAccess,
     needed_columns: Option<Vec<bool>>,
     instr: Option<std::sync::Arc<PlanInstrumentation>>,
@@ -1352,11 +1353,7 @@ impl LazyScan {
         self.keep_keys = true;
         loop {
             if let Some((key, values)) = self.covering_rows.pop_front() {
-                let partition = self
-                    .current_partition
-                    .as_ref()
-                    .expect("active partition")
-                    .id;
+                let partition = self.current_partition.expect("active partition");
                 return Ok(Some(LocatedRow {
                     partition,
                     key,
@@ -1370,11 +1367,7 @@ impl LazyScan {
                     break;
                 };
                 if accepted {
-                    let partition = self
-                        .current_partition
-                        .as_ref()
-                        .expect("active partition")
-                        .id;
+                    let partition = self.current_partition.expect("active partition");
                     return Ok(Some(LocatedRow {
                         partition,
                         key,
@@ -1384,7 +1377,10 @@ impl LazyScan {
             }
             match self.phase {
                 ScanPhase::PartitionDone => {
-                    let Some(partition) = self.partition_list.get(self.partition_pos).cloned()
+                    let Some(partition) = self
+                        .partition_list
+                        .get(self.partition_pos)
+                        .map(|partition| partition.id)
                     else {
                         return Ok(None);
                     };
@@ -1417,7 +1413,10 @@ impl LazyScan {
             }
             match self.phase {
                 ScanPhase::PartitionDone => {
-                    let Some(partition) = self.partition_list.get(self.partition_pos).cloned()
+                    let Some(partition) = self
+                        .partition_list
+                        .get(self.partition_pos)
+                        .map(|partition| partition.id)
                     else {
                         return Ok(false);
                     };
@@ -1434,7 +1433,7 @@ impl LazyScan {
         }
     }
 
-    fn begin_partition(&mut self, partition: PartitionMeta) -> Result<(), DbError> {
+    fn begin_partition(&mut self, partition: PartitionId) -> Result<(), DbError> {
         self.current_partition = Some(partition);
         self.resume = None;
         self.point_done = false;
@@ -1442,16 +1441,24 @@ impl LazyScan {
         // one partition says nothing about the next.
         self.index_range_done = false;
         match &self.access {
-            KeyAccess::Point { key } => {
-                let key = key.clone();
-                let partition_id = self.current_partition.as_ref().expect("partition").id;
+            KeyAccess::Point { .. } => {
+                // The key is taken out of the access for the read and put
+                // back, rather than copied.
+                let KeyAccess::Point { key } = &mut self.access else {
+                    unreachable!("matched a point access")
+                };
+                let key = std::mem::take(key);
+                let partition_id = self.current_partition.expect("partition");
                 let read = std::sync::Arc::clone(&self.read);
                 let mut buffered: Result<(), DbError> = Ok(());
                 let found = read.get_with(partition_id, &key, &mut |bytes| {
                     buffered = self.buffer_row_slice(&key, bytes);
                     Ok(())
-                })?;
-                if found {
+                });
+                if let KeyAccess::Point { key: slot } = &mut self.access {
+                    *slot = key;
+                }
+                if found? {
                     buffered?;
                 }
                 self.phase = ScanPhase::PartitionDone;
@@ -1462,7 +1469,7 @@ impl LazyScan {
                 } else {
                     keys.clone()
                 };
-                let partition_id = self.current_partition.as_ref().expect("partition").id;
+                let partition_id = self.current_partition.expect("partition");
                 let read = std::sync::Arc::clone(&self.read);
                 for key in &keys {
                     let mut buffered: Result<(), DbError> = Ok(());
@@ -1530,6 +1537,36 @@ impl LazyScan {
         access_start.extend_from_slice(&start);
         access_end.clear();
         access_end.extend_from_slice(&end);
+        self.restart();
+        Ok(())
+    }
+
+    /// Whether this scan reads one primary key, so a probe can aim it at
+    /// another with [`Self::reset_point`].
+    pub(crate) fn reads_point(&self) -> bool {
+        matches!(self.access, KeyAccess::Point { .. }) && self.covering.is_none()
+    }
+
+    /// Aim a point scan at the key `write` puts into its (cleared) key
+    /// buffer, reusing the scan and its buffers.
+    pub(crate) fn reset_point(&mut self, write: impl FnOnce(&mut Vec<u8>)) -> Result<(), DbError> {
+        let KeyAccess::Point { key } = &mut self.access else {
+            return Err(DbError::Internal(
+                "point probe reuse requires a point scan".into(),
+            ));
+        };
+        key.clear();
+        write(key);
+        // Counted as the point scan a new scan would have been.
+        if let Some(instr) = self.instr.as_deref() {
+            instr.stats.count(&instr.stats.point_scans, 1);
+        }
+        self.restart();
+        Ok(())
+    }
+
+    /// Start reading the access from its first partition again.
+    fn restart(&mut self) {
         self.partition_pos = 0;
         self.current_partition = None;
         self.chunk_limit = FIRST_CHUNK;
@@ -1546,7 +1583,6 @@ impl LazyScan {
         // partition fresh, which seeds resume/range/phase from the access
         // range exactly like a newly constructed scan.
         self.phase = ScanPhase::PartitionDone;
-        Ok(())
     }
 
     /// Push-consumption variant of the scan (P3.2): walks every remaining
@@ -1603,9 +1639,13 @@ impl LazyScan {
         let column_count = self.table.columns.len();
         let index_id = self.index_id();
         let filter = &mut self.filter;
-        while let Some(partition) = self.partition_list.get(self.partition_pos).cloned() {
+        while let Some(partition) = self
+            .partition_list
+            .get(self.partition_pos)
+            .map(|partition| partition.id)
+        {
             self.partition_pos += 1;
-            let partition_id = partition.id;
+            let partition_id = partition;
             match &shape {
                 AccessShape::Point(keys) => {
                     for key in keys.iter() {
@@ -1754,11 +1794,7 @@ impl LazyScan {
         let accepted = match entry {
             ChunkEntry::Stored { row, .. } => decode_accepted(filter, row, needed, instr, out)?,
             ChunkEntry::Deferred { key } => {
-                let partition = self
-                    .current_partition
-                    .as_ref()
-                    .expect("active partition")
-                    .id;
+                let partition = self.current_partition.expect("active partition");
                 let mut accepted = false;
                 let mut filter = filter;
                 self.read.get_with(partition, key, &mut |bytes| {
@@ -1786,7 +1822,7 @@ impl LazyScan {
     /// bound — the smallest key visited — so no key is repeated or skipped
     /// (P3.1.3); a forward scan resumes just past the largest.
     fn refill_rows(&mut self) -> Result<(), DbError> {
-        let partition = self.current_partition.as_ref().expect("partition").id;
+        let partition = self.current_partition.expect("partition");
         let (start, end) = if self.desc {
             (
                 self.range_start.clone().expect("range start"),
@@ -1952,7 +1988,7 @@ impl LazyScan {
                 self.phase = ScanPhase::PartitionDone;
                 return Ok(());
             }
-            let partition = self.current_partition.as_ref().expect("partition").id;
+            let partition = self.current_partition.expect("partition");
             // Take the resume buffer rather than cloning it: the scan only
             // borrows the bounds for the duration of the visit, and the
             // per-entry progress update reassigns `resume` anyway — so the
@@ -2056,7 +2092,7 @@ impl LazyScan {
             self.covering_rows.push_back((row_key.clone(), values));
             return Ok(true);
         }
-        let partition = self.current_partition.as_ref().expect("partition").id;
+        let partition = self.current_partition.expect("partition");
         let read = std::sync::Arc::clone(&self.read);
         let mut buffered = false;
         let mut buf_err: Result<(), DbError> = Ok(());
@@ -2102,9 +2138,13 @@ impl LazyScan {
         let instr = self.instr.clone();
         let desc = self.desc;
         let mut total: u64 = 0;
-        while let Some(partition) = self.partition_list.get(self.partition_pos).cloned() {
+        while let Some(partition) = self
+            .partition_list
+            .get(self.partition_pos)
+            .map(|partition| partition.id)
+        {
             self.partition_pos += 1;
-            let partition_id = partition.id;
+            let partition_id = partition;
             match &shape {
                 AccessShape::Point(keys) => {
                     for key in keys.iter() {

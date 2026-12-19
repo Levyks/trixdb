@@ -30,8 +30,8 @@ const MAX_MATERIALIZED_LIMIT: usize = 1024;
 use trixdb_ir::spec::{FetchCount, RowWindow};
 
 pub(crate) enum DirectOutput {
-    Rows(Vec<ColumnMeta>, Vec<Row>),
-    Stream(Box<dyn Executor>, Vec<ColumnMeta>),
+    Rows(Arc<[ColumnMeta]>, Vec<Row>),
+    Stream(Box<dyn Executor>, Arc<[ColumnMeta]>),
 }
 
 #[derive(Clone, Copy)]
@@ -52,7 +52,7 @@ pub(crate) struct DirectPlan {
     sort_keys: Vec<DirectSortKey>,
     needed_columns: Vec<bool>,
     proj_needed_columns: Vec<bool>,
-    output_schema: Vec<ColumnMeta>,
+    output_schema: Arc<[ColumnMeta]>,
     direct_point: Option<PointSpec>,
     direct_index_range: Option<IndexSpec>,
 }
@@ -376,7 +376,7 @@ impl DirectPlan {
             sort_keys,
             needed_columns,
             proj_needed_columns,
-            output_schema: logical.output_schema.clone(),
+            output_schema: logical.output_schema.as_slice().into(),
             direct_point,
             direct_index_range,
         })
@@ -1111,7 +1111,7 @@ fn eval_conjunct_on_row(
     Ok(cmp.op.holds(ord))
 }
 
-type DirectQueryRows = (Vec<ColumnMeta>, Vec<Row>);
+type DirectQueryRows = (Arc<[ColumnMeta]>, Vec<Row>);
 
 #[inline]
 fn eval_conjunct_raw(

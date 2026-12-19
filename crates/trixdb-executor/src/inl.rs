@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use trixdb_catalog::{IndexDef, TableDef};
-use trixdb_core::{DataType, DbError, PartitionMeta, Row, Value};
+use trixdb_core::{DataType, DbError, PartitionMeta, Value};
 use trixdb_ir::access::{AccessPath, ProbeShape};
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_storage::{FrozenReadView, key_codec};
@@ -38,20 +38,25 @@ pub struct ScanInlAccess {
     probes: Vec<Probe>,
     needed_columns: Option<Vec<bool>>,
     instr: Option<Arc<PlanInstrumentation>>,
-    spare_scan: Option<LazyScan>,
+    /// The last probe, kept with its scan so the next probe re-aims both.
+    spare_probe: Option<Box<ScanProbe>>,
+    /// A probe's primary key values, reused.
+    key_scratch: Vec<Value>,
     count_keys: Vec<u8>,
 }
 
 struct ScanProbe {
-    scan: LazyScan,
+    /// Always present while the probe is handed out; empty only while
+    /// [`ScanInlAccess::open`] re-aims it.
+    scan: Option<LazyScan>,
 }
 
 impl crate::volcano::RowProbe for ScanProbe {
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        Ok(self
-            .scan
-            .next_row()?
-            .map(|located| Row::new(located.values)))
+    fn next_row_into(&mut self, out: &mut Vec<Value>) -> Result<bool, DbError> {
+        self.scan
+            .as_mut()
+            .expect("an open probe has its scan")
+            .next_row_into(out)
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
@@ -115,7 +120,8 @@ impl ScanInlAccess {
             probes,
             needed_columns,
             instr,
-            spare_scan: None,
+            spare_probe: None,
+            key_scratch: Vec::new(),
             count_keys: Vec::new(),
         })
     }
@@ -145,13 +151,30 @@ impl ScanInlAccess {
         )
     }
 
-    fn build_probe(&mut self, key_values: &[Value]) -> Result<LazyScan, DbError> {
+    fn build_probe(
+        &mut self,
+        key_values: &[Value],
+        mut spare: Option<LazyScan>,
+    ) -> Result<LazyScan, DbError> {
         for probe in &self.probes {
             match probe {
                 Probe::Point { positions } => {
-                    let values = self.primary_key_values(positions, key_values);
+                    let values = &mut self.key_scratch;
+                    values.clear();
+                    values.extend(self.table.primary_key.iter().zip(positions).map_while(
+                        |(column, position)| {
+                            self.table.columns[*column].probe_key(&key_values[*position])
+                        },
+                    ));
                     if values.len() == positions.len() {
-                        let key = key_codec::row_key(self.table.id, &values);
+                        // The previous probe's point scan is re-aimed in place.
+                        if let Some(mut scan) = spare.take_if(|scan| scan.reads_point()) {
+                            scan.reset_point(|key| {
+                                key_codec::row_key_into(self.table.id, values, key)
+                            })?;
+                            return Ok(scan);
+                        }
+                        let key = key_codec::row_key(self.table.id, values);
                         return Ok(self.scan(KeyAccess::Point { key }, None));
                     }
                 }
@@ -180,10 +203,7 @@ impl ScanInlAccess {
                         .unwrap_or_else(|| key_codec::row_prefix_end(self.table.id));
                     // The exhausted scan of this index resets to the new
                     // range in place: no construction, no allocation.
-                    if let Some(mut scan) = self
-                        .spare_scan
-                        .take_if(|scan| scan.walks_index(probe.index.id))
-                    {
+                    if let Some(mut scan) = spare.take_if(|scan| scan.walks_index(probe.index.id)) {
                         scan.reset_index_range(start, end)?;
                         return Ok(scan);
                     }
@@ -204,14 +224,19 @@ impl ScanInlAccess {
 
 impl crate::volcano::InlAccess for ScanInlAccess {
     fn open(&mut self, key_values: &[Value]) -> Result<Box<dyn crate::volcano::RowProbe>, DbError> {
-        let scan = self.build_probe(key_values)?;
-        Ok(Box::new(ScanProbe { scan }))
+        let mut probe = self
+            .spare_probe
+            .take()
+            .unwrap_or_else(|| Box::new(ScanProbe { scan: None }));
+        let spare = probe.scan.take();
+        probe.scan = Some(self.build_probe(key_values, spare)?);
+        Ok(probe)
     }
 
     fn recycle(&mut self, probe: Box<dyn crate::volcano::RowProbe>) {
         let any = probe.into_any();
         if let Ok(probe) = any.downcast::<ScanProbe>() {
-            self.spare_scan = Some(probe.scan);
+            self.spare_probe = Some(probe);
         }
     }
 

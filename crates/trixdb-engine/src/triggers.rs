@@ -497,7 +497,7 @@ impl ProceduralHost for TriggerHost<'_, '_> {
         self.conditions.clear();
         Ok(match output {
             Output::Rows { schema, rows } => {
-                HostOutcome::Rows(Box::new(MaterializedCursor::new(schema, rows)))
+                HostOutcome::Rows(Box::new(MaterializedCursor::new(schema.to_vec(), rows)))
             }
             _ => HostOutcome::Done,
         })
@@ -586,7 +586,7 @@ impl ProceduralHost for TriggerHost<'_, '_> {
         binds: &[Value],
     ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
         Ok(match self.run(sql, binds)?.materialize()? {
-            Output::Rows { schema, rows } => (schema, rows),
+            Output::Rows { schema, rows } => (schema.to_vec(), rows),
             _ => (Vec::new(), Vec::new()),
         })
     }

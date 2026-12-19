@@ -336,7 +336,10 @@ pub struct IndexedNestedLoopExec<E: VolcanoExpr> {
     active_scan: Option<Box<dyn RowProbe>>,
     active_positions: Vec<usize>,
     active_coerced: Vec<Value>,
-    active_right: Option<Row>,
+    /// The probed row being joined, decoded in place; `has_right` says
+    /// whether it holds one.
+    right: Row,
+    has_right: bool,
     active_pos_index: usize,
     examined: u64,
     /// A `LEFT JOIN`: after a chunk's probes, its left rows that matched
@@ -380,7 +383,8 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             active_scan: None,
             active_positions: Vec::new(),
             active_coerced: Vec::new(),
-            active_right: None,
+            right: Row::new(Vec::new()),
+            has_right: false,
             active_pos_index: 0,
             examined: 0,
             keep_unmatched: false,
@@ -597,41 +601,40 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
                 self.active_coerced = coerced;
                 self.active_scan =
                     Some(timed(Phase::ProbeSetup, || self.access.open(&key_values))?);
-                self.active_right = None;
+                self.has_right = false;
                 self.active_pos_index = 0;
             }
             loop {
-                if self.active_right.is_none() {
+                if !self.has_right {
                     let scan = self.active_scan.as_mut().expect("active scan");
-                    match timed(Phase::ProbeNext, || scan.next_row())? {
-                        Some(right) => {
-                            self.active_right = Some(right);
-                            self.active_pos_index = 0;
-                        }
-                        None => break,
+                    let right = &mut self.right.values;
+                    if !timed(Phase::ProbeNext, || scan.next_row_into(right))? {
+                        break;
                     }
-                }
-                let right = self.active_right.take().expect("right row present");
-                if !timed(Phase::KeyCheck, || {
-                    self.key_matches(&right, &self.active_coerced)
-                })? {
-                    continue;
+                    self.active_pos_index = 0;
+                    if !timed(Phase::KeyCheck, || {
+                        self.key_matches(&self.right, &self.active_coerced)
+                    })? {
+                        continue;
+                    }
+                    self.has_right = true;
                 }
                 while self.active_pos_index < self.active_positions.len() {
                     let position = self.active_positions[self.active_pos_index];
                     self.active_pos_index += 1;
                     let left = &self.chunk_rows[position];
+                    let right = &self.right.values;
                     let values = out.values_mut();
                     values.clear();
-                    values.reserve(left.values.len() + right.values.len());
+                    values.reserve(left.values.len() + right.len());
                     values.extend_from_slice(&left.values);
-                    values.extend_from_slice(&right.values);
+                    values.extend_from_slice(right);
                     if self.residual_matches(out.as_row())? {
                         self.matched[position] = true;
-                        self.active_right = Some(right);
                         return Ok(true);
                     }
                 }
+                self.has_right = false;
             }
             if let Some(scan) = self.active_scan.take() {
                 self.access.recycle(scan);
@@ -675,7 +678,8 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
             }
             let mut right_count: u64 = 0;
             let scan = self.active_scan.as_mut().expect("active scan");
-            while let Some(right) = timed(Phase::ProbeNext, || scan.next_row())? {
+            let right = &mut self.right;
+            while timed(Phase::ProbeNext, || scan.next_row_into(&mut right.values))? {
                 self.examined += 1;
                 if self.examined.is_multiple_of(256) {
                     self.limits.cancel.check()?;
@@ -684,7 +688,7 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
                     Self::key_matches_in(
                         &self.right_keys,
                         &self.key_domains,
-                        &right,
+                        right,
                         &self.active_coerced,
                     )
                 })? {

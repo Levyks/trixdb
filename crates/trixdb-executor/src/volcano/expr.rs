@@ -56,7 +56,9 @@ pub trait VolcanoShape<'a>: Copy {
 
 /// One probed inner row. The SQL scan adapter converts located rows.
 pub trait RowProbe: Send {
-    fn next_row(&mut self) -> Result<Option<Row>, DbError>;
+    /// Decode the next probed row into `out`, reusing its values; `false`
+    /// once the probe is exhausted.
+    fn next_row_into(&mut self, out: &mut Vec<Value>) -> Result<bool, DbError>;
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
 }
 

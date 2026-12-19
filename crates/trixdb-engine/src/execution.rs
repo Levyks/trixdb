@@ -86,11 +86,11 @@ pub(crate) struct Call<'a> {
 /// What a statement produced, before the session wraps it.
 pub(crate) enum Output {
     Rows {
-        schema: Vec<ColumnMeta>,
+        schema: Arc<[ColumnMeta]>,
         rows: Vec<Row>,
     },
     Stream {
-        schema: Vec<ColumnMeta>,
+        schema: Arc<[ColumnMeta]>,
         exec: Box<dyn Executor>,
         cancel: Option<CursorCancelGuard>,
     },
@@ -417,12 +417,12 @@ impl StatementEnv<'_> {
                         sequences,
                     )?;
                     Ok(Output::Rows {
-                        schema: deferred.schema,
+                        schema: deferred.schema.into(),
                         rows,
                     })
                 }
                 None => Ok(Output::Stream {
-                    schema: exec.schema().to_vec(),
+                    schema: Arc::from(exec.schema()),
                     exec,
                     cancel: None,
                 }),
@@ -633,7 +633,10 @@ impl Output {
         match self {
             Self::Stream { exec, .. } => {
                 let (schema, rows) = collect(exec)?;
-                Ok(Self::Rows { schema, rows })
+                Ok(Self::Rows {
+                    schema: schema.into(),
+                    rows,
+                })
             }
             other => Ok(other),
         }
@@ -759,13 +762,18 @@ fn retype_bound_columns(program: &dyn QueryProgram, binds: &[Value], output: &mu
     let (Output::Rows { schema, .. } | Output::Stream { schema, .. }) = output else {
         return;
     };
+    if program.bound_columns().is_empty() {
+        return;
+    }
+    let mut retyped = schema.to_vec();
     for (column, slot) in program.bound_columns() {
         if let Some(data_type) = binds.get(*slot).and_then(value_type)
-            && let Some(column) = schema.get_mut(*column)
+            && let Some(column) = retyped.get_mut(*column)
         {
             column.data_type = data_type;
         }
     }
+    *schema = retyped.into();
 }
 
 impl Session {
@@ -1544,7 +1552,7 @@ impl Session {
         } else if client_returning && let Ok(output) = &mut result {
             effect.returned = output.affected();
             *output = Output::Rows {
-                schema: returned_schema,
+                schema: returned_schema.into(),
                 rows: returned,
             };
         }
