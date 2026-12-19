@@ -1793,53 +1793,6 @@ fn return_row(
     Ok(())
 }
 
-/// Sequence-free assignments can be evaluated directly from the bound program.
-/// Sequence allocation remains per row and precedes evaluation of every assignment.
-struct UpdateAssignments<'a> {
-    assignments: &'a [(usize, BoundExpr)],
-    has_sequences: bool,
-}
-
-impl<'a> UpdateAssignments<'a> {
-    fn new(assignments: &'a [(usize, BoundExpr)]) -> Self {
-        Self {
-            assignments,
-            has_sequences: assignments
-                .iter()
-                .any(|(_, expr)| trixdb_ir::expr::contains_sequence_ref(expr)),
-        }
-    }
-
-    fn materialize(
-        &self,
-        env: &WriteEnv<'_>,
-        currval: &mut trixdb_executor::seqproj::SequenceCurrval,
-    ) -> Result<Option<Vec<BoundExpr>>, DbError> {
-        if !self.has_sequences {
-            return Ok(None);
-        }
-        let exprs: Vec<_> = self
-            .assignments
-            .iter()
-            .map(|(_, expr)| expr.clone())
-            .collect();
-        trixdb_executor::seqproj::allocate_for_row_exprs(env.storage, env.catalog, &exprs, currval)
-            .map(Some)
-    }
-
-    fn expressions<'b>(
-        &'b self,
-        materialized: Option<&'b [BoundExpr]>,
-    ) -> impl Iterator<Item = (usize, &'b BoundExpr)> {
-        self.assignments
-            .iter()
-            .enumerate()
-            .map(move |(index, (column, expr))| {
-                (*column, materialized.map_or(expr, |exprs| &exprs[index]))
-            })
-    }
-}
-
 pub fn update_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
@@ -1848,6 +1801,7 @@ pub fn update_tracked(
     source: &dyn UpdatePlanSource,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
 ) -> Result<(Vec<(u32, u64)>, DmlCounts), DbError> {
+    let storage = env.storage;
     let catalog = env.catalog;
     let binds = inputs.values;
     let returned = env.collector(source.returning_requested())?;
@@ -1898,7 +1852,6 @@ pub fn update_tracked(
     writer.defer_uniqueness(config.semantics().deferred_uniqueness);
 
     let changed: Vec<usize> = assignments.iter().map(|(index, _)| *index).collect();
-    let update_assignments = UpdateAssignments::new(assignments);
 
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
@@ -1991,8 +1944,15 @@ pub fn update_tracked(
         let original = Row::new(old_values.clone());
         let mut new_values = old_values.clone();
         let mut eval_row = original.clone();
-        let materialized = update_assignments.materialize(env, sequence_currval)?;
-        for (column_idx, expr) in update_assignments.expressions(materialized.as_deref()) {
+        let exprs: Vec<trixdb_ir::expr::BoundExpr> =
+            assignments.iter().map(|(_, expr)| expr.clone()).collect();
+        let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
+            storage,
+            catalog,
+            &exprs,
+            sequence_currval,
+        )?;
+        for ((column_idx, _), expr) in assignments.iter().zip(&materialized) {
             // Oracle evaluates all assignments against the old row (parallel
             // semantics); MySQL single-table UPDATE is left-to-right.
             let source = if config.semantics().sequential_assignment {
@@ -2004,12 +1964,12 @@ pub fn update_tracked(
                 Some(eval) => eval.eval(txn, expr, source)?,
                 None => expr.eval(source)?,
             };
-            let data_type = &table.columns[column_idx].data_type;
+            let data_type = &table.columns[*column_idx].data_type;
             let value = localize(value, data_type, config.time_zone_minutes())?;
-            let coerced = coerce_column(value, &table.columns[column_idx], env.mysql())?;
-            new_values[column_idx] = coerced.clone();
+            let coerced = coerce_column(value, &table.columns[*column_idx], env.mysql())?;
+            new_values[*column_idx] = coerced.clone();
             if config.semantics().sequential_assignment {
-                eval_row.values[column_idx] = coerced;
+                eval_row.values[*column_idx] = coerced;
             }
         }
         if new_values != old_values
@@ -2336,7 +2296,6 @@ fn update_join_tracked(
         } = target_plan;
         let table = std::sync::Arc::clone(&target.table);
         let changed: Vec<usize> = assignments.iter().map(|(index, _)| *index).collect();
-        let update_assignments = UpdateAssignments::new(&assignments);
         let mut writer = TableWriter::compiled(env, target)?;
         writer.defer_uniqueness(config.semantics().deferred_uniqueness);
         writer.before_statement(txn, TriggerEvent::Update, &changed)?;
@@ -2379,17 +2338,23 @@ fn update_join_tracked(
             set_join_target_columns(&mut eval_values, &columns, &old_values)?;
             let mut eval_row = Row::new(eval_values);
             let mut new_values = old_values.clone();
-            let materialized = update_assignments.materialize(env, sequence_currval)?;
-            for (column_idx, expr) in update_assignments.expressions(materialized.as_deref()) {
+            let exprs: Vec<BoundExpr> = assignments.iter().map(|(_, expr)| expr.clone()).collect();
+            let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
+                env.storage,
+                catalog,
+                &exprs,
+                sequence_currval,
+            )?;
+            for ((column_idx, _), expr) in assignments.iter().zip(&materialized) {
                 let value = match &mut subq_eval {
                     Some(eval) => eval.eval(txn, expr, &eval_row)?,
                     None => expr.eval(&eval_row)?,
                 };
-                let data_type = &table.columns[column_idx].data_type;
+                let data_type = &table.columns[*column_idx].data_type;
                 let value = localize(value, data_type, config.time_zone_minutes())?;
-                let coerced = coerce_column(value, &table.columns[column_idx], env.mysql())?;
-                new_values[column_idx] = coerced.clone();
-                eval_row.values[columns[column_idx]] = coerced;
+                let coerced = coerce_column(value, &table.columns[*column_idx], env.mysql())?;
+                new_values[*column_idx] = coerced.clone();
+                eval_row.values[columns[*column_idx]] = coerced;
             }
             if new_values != old_values
                 && let Some(mysql) = env.mysql()
