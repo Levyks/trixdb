@@ -33,7 +33,7 @@ public sealed class TrixTestStore : RelationalTestStore
         : base(name, shared, source.CreateConnection()) => this.source = source;
 
     public override DbContextOptionsBuilder AddProviderOptions(DbContextOptionsBuilder builder)
-        => builder.UseTrixDB(source, Dialect);
+        => builder.UseTrixDB((TrixDbConnection)Connection);
 
     protected override async Task InitializeAsync(Func<DbContext> createContext, Func<DbContext, Task>? seed, Func<DbContext, Task>? clean)
     {
