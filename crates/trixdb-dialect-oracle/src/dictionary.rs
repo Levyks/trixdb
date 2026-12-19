@@ -1826,10 +1826,10 @@ impl OracleCursor {
                 let mut privileges = BTreeSet::new();
                 if let Some(subject) = subject {
                     for (grant, _) in catalog.grants() {
-                        if subject.holders.contains(&grant.grantee) {
-                            if let Privilege::System(name) = &grant.privilege {
-                                privileges.insert(name.clone());
-                            }
+                        if subject.holders.contains(&grant.grantee)
+                            && let Privilege::System(name) = &grant.privilege
+                        {
+                            privileges.insert(name.clone());
                         }
                     }
                     if subject.holders.contains(&trixdb_catalog::CONNECT_ID) {

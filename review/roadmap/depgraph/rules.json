@@ -543,6 +543,7 @@
       "program": "engine",
       "variables": "engine",
       "mysql_values": "engine",
+      "named_locks": "engine",
       "login": "engine",
       "procedure": "engine",
       "rights": "engine",

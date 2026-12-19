@@ -450,7 +450,7 @@ class SpecTests(unittest.TestCase):
         "sql-frontend": ["engine", "core", "storage", "catalog", "ir", "rowstore", "planner", "executor", "frontend-support", "dialect-oracle", "dialect-mysql"],
         "server": ["engine", "core", "sql-frontend"], "facade": ["engine", "core", "server", "sql-frontend"],
     }
-    EXTRA_COMPONENTS = {"frontend-support", "compiler-port", "sql-monolith", "observer"}
+    EXTRA_COMPONENTS = {"frontend-support", "compiler-port", "sql-monolith", "observer", "wire-codec"}
     EXTRA_EDGES = {("dialect-oracle", "frontend-support"), ("dialect-mysql", "frontend-support"),
                    ("dialect-oracle", "compiler-port"), ("dialect-mysql", "compiler-port"),
                    ("dialect-oracle", "executor"), ("dialect-mysql", "executor"),
@@ -458,7 +458,7 @@ class SpecTests(unittest.TestCase):
                    ("frontend-support", "compiler-port"),
                    ("frontend-support", "executor"), ("frontend-support", "rowstore"),
                    ("engine", "compiler-port"),
-                   ("sql-frontend", "compiler-port")}
+                   ("sql-frontend", "compiler-port"), ("server", "wire-codec")}
 
     def test_rules_equal_g08_table(self):
         comps = REAL_RULES["components"]
