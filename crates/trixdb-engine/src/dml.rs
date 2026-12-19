@@ -2765,7 +2765,12 @@ fn merge_target_keys(
     let mut columns = Vec::new();
     trixdb_ir::expr::collect_expr_columns(on.as_ref(), &mut columns);
     let exact = |column: &trixdb_catalog::ColumnDef| {
-        let declared = column.declared.trim_start().to_ascii_uppercase();
+        let declared = column.declared.trim_start().as_bytes();
+        let starts = |prefix: &str| {
+            declared
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        };
         matches!(
             column.data_type,
             trixdb_core::DataType::Int64
@@ -2773,9 +2778,8 @@ fn merge_target_keys(
                 | trixdb_core::DataType::Varchar { .. }
                 | trixdb_core::DataType::Date
                 | trixdb_core::DataType::Timestamp { .. }
-        ) && !declared.starts_with("CHAR")
-            && !declared.starts_with("NCHAR")
-            && !declared.starts_with("CHARACTER")
+        ) && !starts("CHAR")
+            && !starts("NCHAR")
     };
     if columns
         .iter()
@@ -2826,12 +2830,62 @@ fn merge_target_keys(
             _ => expr,
         }
     }
+    // Comparisons joined by AND whose operands are a target column or read no
+    // target column: such an operand is its value for the source row, which
+    // is what folding and evaluating the filled condition would make of it.
+    fn reads_target(expr: ExprRef<'_>, width: usize) -> bool {
+        matches!(expr.node(), ExprKind::Column { index, .. } if *index < width)
+            || expr
+                .try_for_each_child(|child| {
+                    if reads_target(child, width) {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_err()
+    }
+    fn keyable(expr: ExprRef<'_>, width: usize) -> bool {
+        let operand = |side: ExprRef<'_>| {
+            matches!(side.node(), ExprKind::Column { index, .. } if *index < width)
+                || !reads_target(side, width)
+        };
+        match expr.node() {
+            ExprKind::Binary {
+                left,
+                op: trixdb_ir::BinaryOp::And,
+                right,
+            } => keyable(left, width) && keyable(right, width),
+            ExprKind::Binary { left, op, right } if op.comparison().is_some() => {
+                operand(left) && operand(right)
+            }
+            _ => false,
+        }
+    }
+    fn keyed(expr: ExprRef<'_>, width: usize, row: &Row) -> Result<BoundExpr, DbError> {
+        match expr.node() {
+            ExprKind::Binary { left, op, right } => Ok(BoundExpr::binary(
+                keyed(left, width, row)?,
+                *op,
+                keyed(right, width, row)?,
+            )),
+            ExprKind::Column { index, .. } if *index < width => Ok(expr.to_expr()),
+            _ => expr.eval(row).map(BoundExpr::literal),
+        }
+    }
+    let keyable = keyable(on.as_ref(), width);
     sources
         .iter()
         .map(|source| {
-            let predicate = evaluated(trixdb_ir::expr::fold_constants(
-                with_source(on.as_ref(), width, source).ok()?,
-            ));
+            let predicate = if keyable {
+                let mut values = vec![Value::Null; width + source.len()];
+                values[width..].clone_from_slice(source);
+                keyed(on.as_ref(), width, &Row::new(values)).ok()?
+            } else {
+                evaluated(trixdb_ir::expr::fold_constants(
+                    with_source(on.as_ref(), width, source).ok()?,
+                ))
+            };
             let path = trixdb_planner::access::choose_access(table, Some(&predicate), false);
             (!matches!(path, AccessPath::Full)).then_some(path)
         })
