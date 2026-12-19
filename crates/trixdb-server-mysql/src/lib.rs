@@ -1,14 +1,15 @@
 //! MySQL-compatible wire adapter for TrixDB.
 //!
-//! The protocol framing is `opensrv-mysql`'s; SQL execution is
+//! The protocol framing is `mysqlwire`'s; SQL execution is
 //! `trixdb-sql`'s, run in the MySQL dialect. This crate converts values and
 //! sessions across that boundary and authenticates against the verifiers
 //! stored with each user.
 
 #[allow(unused_imports)]
 mod convert;
-mod inbound;
+mod protocol;
 mod session;
+mod wire;
 
 use std::future::Future;
 use std::io;
@@ -115,7 +116,7 @@ impl Default for MysqlOptions {
             max_batch_bytes: 256 * 1024,
             fetch_rows: 256,
             max_single_row_bytes: 8 * 1024 * 1024,
-            max_packet_bytes: opensrv_mysql::U24_MAX,
+            max_packet_bytes: mysqlwire::MAX_PAYLOAD,
             max_inbound_bytes: 64 * 1024 * 1024,
             max_workers: Some(256),
             handshake_timeout: Duration::from_secs(30),
@@ -252,7 +253,6 @@ impl MysqlHandle {
 struct ReadDeadline<S> {
     inner: S,
     timeout: DirectionTimeout,
-    meter: inbound::InboundMeter,
     /// Set by the shim once the login verified.
     established: Arc<AtomicBool>,
     handshake: DirectionTimeout,
@@ -301,13 +301,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for ReadDeadline<S> {
         {
             return Poll::Ready(Err(error));
         }
-        let before = buf.filled().len();
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(result) => {
                 self.timeout.reset();
-                if result.is_ok() {
-                    self.meter.observe(&buf.filled()[before..])?;
-                }
                 Poll::Ready(result)
             }
             Poll::Pending => match self.timeout.poll_deadline(cx, "read") {
@@ -346,7 +342,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
         }
     }
 
-    // `opensrv-mysql` writes header and payload vectored; the default would
+    // Buffer header and payload writes to avoid separate socket calls.
     // send the header alone.
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
@@ -472,7 +468,6 @@ pub async fn serve_with_listener(
     let read_timeout = options.read_timeout;
     let write_timeout = options.write_timeout;
     let handshake_timeout = options.handshake_timeout;
-    let max_inbound_bytes = options.max_inbound_bytes.max(1024);
     let options = Arc::new(options);
     let scheduler = (options.event_scheduler && !options.read_only)
         .then(|| AbortOnDrop(tokio::spawn(run_events(engine.clone()))));
@@ -505,7 +500,7 @@ pub async fn serve_with_listener(
                     };
                     next_id = next_id.wrapping_add(1);
                     accept_accounting.accepted.fetch_add(1, Ordering::AcqRel);
-                    let shim = TrixdbShim::new(
+                    let mut shim = TrixdbShim::new(
                         engine.clone(),
                         Arc::clone(&options),
                         Arc::clone(&accept_accounting),
@@ -525,7 +520,6 @@ pub async fn serve_with_listener(
                         let reader = ReadDeadline {
                             inner: reader,
                             timeout: DirectionTimeout::new(read_timeout),
-                            meter: inbound::InboundMeter::new(max_inbound_bytes),
                             established,
                             handshake: DirectionTimeout::new(Some(handshake_timeout)),
                         };
@@ -539,16 +533,7 @@ pub async fn serve_with_listener(
                                 timeout: DirectionTimeout::new(write_timeout),
                             },
                         );
-                        let result = opensrv_mysql::AsyncMysqlIntermediary::run_with_options(
-                            shim,
-                            reader,
-                            writer,
-                            &opensrv_mysql::IntermediaryOptions {
-                                process_use_statement_on_query: true,
-                                reject_connection_on_dbname_absence: false,
-                            },
-                        )
-                        .await;
+                        let result = shim.serve(tokio_util::compat::TokioAsyncReadCompatExt::compat(reader), tokio_util::compat::TokioAsyncWriteCompatExt::compat_write(writer)).await;
                         match result {
                             Ok(()) => {
                                 conn_acc.drained.fetch_add(1, Ordering::AcqRel);

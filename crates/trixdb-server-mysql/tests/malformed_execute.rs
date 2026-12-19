@@ -1,9 +1,7 @@
 //! End-to-end malformed COM_STMT_EXECUTE regression coverage.
 //!
-//! The vendored `opensrv-mysql` parameter iterator assumes a well-formed
-//! execute body and panics on truncated maps, unknown type codes or missing
-//! value bytes. `TrixdbShim` catches that boundary and must return a protocol
-//! error while keeping the connection and listener healthy.
+//! Truncated maps, unknown types and missing value bytes must produce a
+//! protocol error while keeping the connection and listener healthy.
 
 #[allow(unused_imports)]
 use std::time::Duration;

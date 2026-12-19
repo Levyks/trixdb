@@ -3,14 +3,30 @@
 #[allow(unused_imports)]
 use std::io::{self, Write};
 
-use opensrv_mysql::{
-    Column, ColumnFlags, ColumnType, ErrorCode, ErrorKind, ParamValue, ToMysqlValue, ValueInner,
-};
+use crate::protocol::{Column, ColumnFlags, ColumnType, ErrorCode, ErrorKind};
+
+pub(crate) trait ToMysqlValue {
+    fn to_mysql_text<W: Write>(&self, w: &mut W) -> io::Result<()>;
+    fn to_mysql_bin<W: Write>(&self, w: &mut W, c: &Column) -> io::Result<()>;
+    fn is_null(&self) -> bool;
+}
 use trixdb_core::{
     CharsetId, CollationId, ColumnMeta, DataType, DbError, FaultContext, Phase, Value,
 };
 use trixdb_engine::mysql_values::temporal::{Fields, Kind};
 use trixdb_engine::mysql_values::{Class, NOT_FIXED, Ty, convert};
+
+impl<T: ToMysqlValue + ?Sized> ToMysqlValue for &T {
+    fn to_mysql_text<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        (**self).to_mysql_text(w)
+    }
+    fn to_mysql_bin<W: Write>(&self, w: &mut W, c: &Column) -> io::Result<()> {
+        (**self).to_mysql_bin(w, c)
+    }
+    fn is_null(&self) -> bool {
+        (**self).is_null()
+    }
+}
 
 /// The protocol type and flags a column of `data_type` is described with.
 pub(crate) fn column_type(data_type: &DataType) -> (ColumnType, ColumnFlags) {
@@ -336,9 +352,7 @@ impl ToMysqlValue for WireCell<'_> {
             Cell::Null => unreachable!("NULL is carried by the null bitmap"),
             Cell::Int(v) => match c.coltype {
                 ColumnType::MYSQL_TYPE_LONGLONG => w.write_all(&v.to_le_bytes()),
-                ColumnType::MYSQL_TYPE_LONG | ColumnType::MYSQL_TYPE_INT24 => {
-                    w.write_all(&(*v as i32).to_le_bytes())
-                }
+                ColumnType::MYSQL_TYPE_LONG => w.write_all(&(*v as i32).to_le_bytes()),
                 ColumnType::MYSQL_TYPE_SHORT | ColumnType::MYSQL_TYPE_YEAR => {
                     w.write_all(&(*v as i16).to_le_bytes())
                 }
@@ -347,9 +361,7 @@ impl ToMysqlValue for WireCell<'_> {
             },
             Cell::UInt(v) => match c.coltype {
                 ColumnType::MYSQL_TYPE_LONGLONG => w.write_all(&v.to_le_bytes()),
-                ColumnType::MYSQL_TYPE_LONG | ColumnType::MYSQL_TYPE_INT24 => {
-                    w.write_all(&(*v as u32).to_le_bytes())
-                }
+                ColumnType::MYSQL_TYPE_LONG => w.write_all(&(*v as u32).to_le_bytes()),
                 ColumnType::MYSQL_TYPE_SHORT | ColumnType::MYSQL_TYPE_YEAR => {
                     w.write_all(&(*v as u16).to_le_bytes())
                 }
@@ -716,7 +728,7 @@ impl RowEncoder {
         Ok(())
     }
 
-    /// Exact bytes `opensrv-mysql` will write for this row (without the packet
+    /// Exact bytes the wire writer emits for this row (without the packet
     /// header), including the binary NULL bitmap. Used to enforce the protocol
     /// packet limit before the row reaches the socket (G20.B).
     pub(crate) fn wire_row_bytes(&self, row: &[Cell], arena: &[u8], mode: ResultMode) -> usize {
@@ -753,20 +765,16 @@ impl RowEncoder {
 }
 
 /// The value of a parameter a client bound to a prepared statement.
-pub(crate) fn param_value(param: ParamValue<'_>) -> Result<Value, DbError> {
-    let blob = matches!(
-        param.coltype,
-        ColumnType::MYSQL_TYPE_BLOB
-            | ColumnType::MYSQL_TYPE_TINY_BLOB
-            | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
-            | ColumnType::MYSQL_TYPE_LONG_BLOB
-    );
-    // The wire type that accompanies a NULL is the client library's buffer
-    // type, not a declared domain: MySQL ignores it, so it is not asserted.
-    Ok(match param.value.into_inner() {
-        ValueInner::NULL => Value::Null,
-        ValueInner::Int(v) => Value::Int64(v),
-        ValueInner::UInt(v) => {
+pub(crate) fn param_value(
+    param: mysqlwire::params::Parameter<'_>,
+    code: u8,
+) -> Result<Value, DbError> {
+    use mysqlwire::params::Parameter as P;
+    let blob = matches!(code, 249..=252);
+    Ok(match param {
+        P::Null => Value::Null,
+        P::Signed(v) => Value::Int64(v),
+        P::Unsigned(v) => {
             match i64::try_from(v) {
                 Ok(v) => Value::Int64(v),
                 Err(_) => Value::Decimal(v.to_string().parse().map_err(|_| {
@@ -774,14 +782,13 @@ pub(crate) fn param_value(param: ParamValue<'_>) -> Result<Value, DbError> {
                 })?),
             }
         }
-        ValueInner::Double(v) => Value::Float64(v),
-        ValueInner::Bytes(bytes) => match std::str::from_utf8(bytes) {
+        P::Float(v) => Value::Float64(v),
+        P::Bytes(bytes) => match std::str::from_utf8(bytes) {
             Ok(text) if !blob => Value::Varchar(text.to_string()),
             _ => Value::Bytes(bytes.to_vec()),
         },
-        ValueInner::Date(bytes) => Value::Timestamp(parse_datetime(bytes)?),
-        ValueInner::Datetime(bytes) => Value::Timestamp(parse_datetime(bytes)?),
-        ValueInner::Time(bytes) => Value::Time(parse_time(bytes)?),
+        P::Date(bytes) | P::DateTime(bytes) => Value::Timestamp(parse_datetime(bytes)?),
+        P::Time(bytes) => Value::Time(parse_time(bytes)?),
     })
 }
 
@@ -875,33 +882,6 @@ fn error_code(diagnostic: &trixdb_core::Diagnostic) -> ErrorCode {
             .as_deref()
             .and_then(|state| state.as_bytes().try_into().ok())
             .unwrap_or(*b"HY000"),
-    }
-}
-
-#[cfg(test)]
-mod wire_tests {
-    use super::*;
-
-    fn emitted() -> &'static [u16] {
-        trixdb_sql::mysql::EMITTED_CODES
-    }
-
-    #[test]
-    fn every_emitted_code_is_supported() {
-        for code in emitted() {
-            // `ErrorKind::from` panics on a number the library lacks.
-            let kind = ErrorKind::from(*code);
-            assert_eq!(kind as u16, *code);
-        }
-    }
-
-    #[test]
-    fn library_sqlstate_agrees_with_the_renderer() {
-        for code in emitted() {
-            let ours = trixdb_sql::mysql::sqlstate(*code);
-            let library = std::str::from_utf8(ErrorKind::from(*code).sqlstate()).unwrap();
-            assert_eq!(ours, library, "SQLSTATE for {code}");
-        }
     }
 }
 

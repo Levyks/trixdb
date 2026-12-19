@@ -179,12 +179,19 @@
         "engine"
       ]
     },
+    "wire-codec": {
+      "packages": [
+        "mysqlwire"
+      ],
+      "allow": []
+    },
     "server": {
       "packages": [
         "trixdb-server-tns",
         "trixdb-server-mysql"
       ],
       "allow": [
+        "wire-codec",
         "engine",
         "core",
         "sql-frontend"
@@ -239,12 +246,13 @@
       "mio"
     ],
     "runtime_allowed_in": [
+      "wire-codec",
       "server",
       "observer"
     ],
     "server_crates": [
       "tnswire",
-      "opensrv-mysql",
+      "mysqlwire",
       "mysql_async",
       "mysql_common",
       "oracle-rs"
@@ -312,7 +320,7 @@
       "async-global-executor",
       "mio",
       "tnswire",
-      "opensrv-mysql",
+      "mysqlwire",
       "mysql_async",
       "mysql_common",
       "oracle-rs",
@@ -359,9 +367,10 @@
         "async-global-executor",
         "mio",
         "tnswire",
-        "opensrv-mysql",
+        "mysqlwire",
         "mysql_async",
         "trixdb-server-tns",
+        "mysqlwire",
         "trixdb-server-mysql"
       ]
     },
@@ -373,8 +382,9 @@
         "tokio",
         "async-std",
         "mio",
-        "opensrv-mysql",
+        "mysqlwire",
         "mysql_async",
+        "mysqlwire",
         "trixdb-server-mysql"
       ]
     },
@@ -479,7 +489,7 @@
       "smol",
       "async_std",
       "tnswire",
-      "opensrv_mysql",
+      "mysqlwire",
       "mysql_async",
       "futures",
       "trixdb_core"
@@ -491,7 +501,7 @@
         "smol",
         "async_std",
         "tnswire",
-        "opensrv_mysql",
+        "mysqlwire",
         "mysql_async",
         "futures"
       ],
@@ -727,10 +737,11 @@
         "trixdb-frontend-support",
         "trixdb-sql",
         "trixdb-server-tns",
+        "mysqlwire",
         "trixdb-server-mysql",
         "trixdb",
         "tnswire",
-        "opensrv-mysql",
+        "mysqlwire",
         "mysql_async",
         "mysql_common",
         "oracle-rs"
@@ -842,7 +853,7 @@
   ],
   "external_path_packages": [
     "tnswire",
-    "opensrv-mysql",
+    "mysqlwire",
     "oracle-rs"
   ],
   "unsupported_target_edges": {

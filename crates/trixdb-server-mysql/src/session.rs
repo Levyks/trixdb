@@ -16,13 +16,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use async_trait::async_trait;
-use opensrv_mysql::{
-    AsyncMysqlShim, CapabilityFlags, Column, ErrorKind, InitWriter, OkResponse, ParamParser,
-    QueryResultWriter, StatementMetaWriter, StatusFlags,
-};
+use crate::protocol::{CapabilityFlags, Column, ErrorKind, OkResponse, StatusFlags};
+use futures_util::io::AsyncWrite;
 use rand::RngCore;
-use tokio::io::AsyncWrite;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_core::stage::{self, Stage};
@@ -33,6 +29,7 @@ use trixdb_engine::result::{CallResult, Execution, MutationResult, Outcome, Sess
 use trixdb_sql::{Engine, Prepared, Session, SessionConfig};
 
 use crate::convert::{Cell, ResultMode, RowEncoder, param_value, wire_error, wire_fault};
+use crate::wire::{InitWriter, QueryResultWriter, StatementMetaWriter};
 
 const MYSQL_NATIVE_PASSWORD: &str = "mysql_native_password";
 /// Maximum pending result batches per connection: one queued and one being
@@ -42,7 +39,7 @@ const STREAM_MAX_PENDING_BATCHES: usize = 2;
 /// currently being written by the connection task.
 const STREAM_CHANNEL_CAPACITY: usize = 1;
 
-/// The shim `opensrv-mysql` drives for one client connection.
+/// Engine state for one MySQL client connection.
 pub struct TrixdbShim {
     engine: Engine,
     options: Arc<crate::MysqlOptions>,
@@ -588,13 +585,11 @@ fn ok_response(
         info.push_str(&format!("Warnings: {}", status.warning_count));
     }
     OkResponse {
-        header: 0,
         affected_rows,
         last_insert_id,
         status_flags: status_flags(status),
         warnings: warning_count(status),
         info: info.trim_end().to_string(),
-        session_state_info: String::new(),
     }
 }
 
@@ -691,40 +686,6 @@ fn unlocated(error: DbError) -> Fault {
     Fault::new(error, FaultContext::in_phase(Phase::Execute))
 }
 
-/// Decode client-prepared parameters inside a panic boundary. The vendored
-/// `opensrv-mysql` parameter iterator uses unchecked slicing and `unwrap` for
-/// malformed EXECUTE bodies; a hostile payload must become a protocol error,
-/// not unwind the connection task or poison the listener accounting.
-fn collect_params(
-    params: ParamParser<'_>,
-    max_packet_bytes: usize,
-) -> Result<Vec<trixdb_core::Value>, DbError> {
-    let parsed = catch_unwind(AssertUnwindSafe(|| {
-        params
-            .into_iter()
-            .map(param_value)
-            .collect::<Result<Vec<_>, _>>()
-    }));
-    let binds = match parsed {
-        Ok(result) => result?,
-        Err(_) => {
-            return Err(DbError::TypeMismatch(
-                "malformed prepared statement parameter payload".into(),
-            ));
-        }
-    };
-    if let Some(oversize) = binds
-        .iter()
-        .find(|value| trixdb_engine::cursor::value_cost(value) > max_packet_bytes)
-    {
-        return Err(DbError::ResourceExceeded(format!(
-            "parameter value exceeds MySQL packet limit {max_packet_bytes}: {}",
-            trixdb_engine::cursor::value_cost(oversize)
-        )));
-    }
-    Ok(binds)
-}
-
 /// Convert an execution outcome into an OK reply or a credit-bounded stream.
 /// Rows are encoded by the compiled [`RowEncoder`]; the blocking worker holds
 /// the only cursor and sends owned batches, never borrowed storage pages.
@@ -788,9 +749,9 @@ async fn stream_outcome(
             let batch_rows =
                 std::num::NonZeroUsize::new(fetch_rows.max(1)).expect("nonzero fetch rows");
             let mut limits = FetchLimits::new(batch_rows, max_batch_bytes.max(1024));
-            // `opensrv-mysql` splits at U24_MAX without the empty terminator a
-            // payload of exactly that multiple needs, so stay strictly below.
-            let max_packet_bytes = max_packet_bytes.clamp(1, opensrv_mysql::U24_MAX - 1);
+            // The wire writer splits large logical packets and emits the
+            // required empty terminator for exact multiples.
+            let max_packet_bytes = max_packet_bytes.max(1);
             limits.hard_value_cap_bytes = max_single_row_bytes.clamp(1, max_packet_bytes);
             let worker_token = token;
             tokio::task::spawn_blocking(move || {
@@ -1012,22 +973,7 @@ async fn send<W: AsyncWrite + Send + Unpin>(
     }
 }
 
-#[async_trait]
-impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
-    type Error = io::Error;
-
-    fn version(&self) -> String {
-        self.options.server_version.clone()
-    }
-
-    fn connect_id(&self) -> u32 {
-        self.connection_id
-    }
-
-    fn salt(&self) -> [u8; 20] {
-        self.salt
-    }
-
+impl TrixdbShim {
     async fn authenticate(
         &self,
         auth_plugin: &str,
@@ -1076,11 +1022,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         self.found_rows = capabilities.contains(CapabilityFlags::CLIENT_FOUND_ROWS);
     }
 
-    fn status_response(&self) -> OkResponse {
-        ok_response(self.last_status, None, self.found_rows)
-    }
-
-    async fn on_prepare<'a>(
+    async fn on_prepare<'a, W: AsyncWrite + Send + Unpin>(
         &'a mut self,
         query: &'a str,
         info: StatementMetaWriter<'a, W>,
@@ -1163,10 +1105,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         }
     }
 
-    async fn on_execute<'a>(
+    async fn on_execute<'a, W: AsyncWrite + Send + Unpin>(
         &'a mut self,
         id: u32,
-        params: ParamParser<'a>,
+        binds: Result<Vec<trixdb_core::Value>, DbError>,
         results: QueryResultWriter<'a, W>,
     ) -> io::Result<()> {
         let Some((sql, prepared)) = self.prepared.get(&id).cloned() else {
@@ -1177,8 +1119,6 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 )
                 .await;
         };
-        let max_packet_bytes = self.options.max_packet_bytes;
-        let binds = collect_params(params, max_packet_bytes);
         let session = match self.session() {
             Ok(session) => session,
             Err(error) => return send(results, Err(unlocated(error))).await,
@@ -1244,10 +1184,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         send(results, reply).await
     }
 
-    async fn on_close<'a>(&'a mut self, stmt: u32)
-    where
-        W: 'async_trait,
-    {
+    fn on_close(&mut self, stmt: u32) {
         if let Some((text, prepared)) = self.prepared.remove(&stmt) {
             self.prepared_bytes = self
                 .prepared_bytes
@@ -1255,7 +1192,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         }
     }
 
-    async fn on_query<'a>(
+    async fn on_query<'a, W: AsyncWrite + Send + Unpin>(
         &'a mut self,
         query: &'a str,
         results: QueryResultWriter<'a, W>,
@@ -1318,7 +1255,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         Ok(())
     }
 
-    async fn on_init<'a>(
+    async fn on_init<'a, W: AsyncWrite + Send + Unpin>(
         &'a mut self,
         database: &'a str,
         writer: InitWriter<'a, W>,
@@ -1400,7 +1337,7 @@ mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(<TrixdbShim as AsyncMysqlShim<Vec<u8>>>::authenticate(
+            .block_on(TrixdbShim::authenticate(
                 shim,
                 MYSQL_NATIVE_PASSWORD,
                 user.as_bytes(),
@@ -1619,5 +1556,297 @@ mod tests {
         assert_eq!(gate.available(), (1, 2));
         gate.close();
         assert!(!gate.take(&token));
+    }
+}
+impl TrixdbShim {
+    pub(crate) async fn serve<R, W>(&mut self, mut reader: R, writer: W) -> io::Result<()>
+    where
+        R: futures_util::io::AsyncRead + Unpin,
+        W: AsyncWrite + Send + Unpin,
+    {
+        use mysqlwire::{
+            command::{Command, LongDataBudget, Statement},
+            handshake,
+        };
+        let mut wire = crate::wire::Wire::new(writer);
+        let mut packet = Vec::new();
+        let mut greeting = Vec::new();
+        let caps = handshake::capability::PROTOCOL_41
+            | handshake::capability::SECURE_CONNECTION
+            | handshake::capability::PLUGIN_AUTH
+            | handshake::capability::LENENC_AUTH
+            | handshake::capability::CONNECT_WITH_DB
+            | handshake::capability::FOUND_ROWS;
+        handshake::greeting(
+            &mut greeting,
+            &self.options.server_version,
+            self.connection_id,
+            &self.salt,
+            caps,
+            45,
+            2,
+        );
+        wire.send(&greeting).await?;
+        wire.flush().await?;
+        let seq = mysqlwire::transport::read_message(
+            &mut reader,
+            &mut packet,
+            1,
+            self.options.max_inbound_bytes,
+        )
+        .await?;
+        wire.sequence(seq);
+        let response = handshake::response(&packet).map_err(|_| io::ErrorKind::InvalidData)?;
+        self.on_handshake(
+            CapabilityFlags::from_bits_truncate(response.capabilities),
+            u16::from(response.collation),
+        );
+        let mut switched = Vec::new();
+        let auth = if response
+            .plugin
+            .is_some_and(|p| p != MYSQL_NATIVE_PASSWORD.as_bytes())
+        {
+            let mut request = Vec::new();
+            request.push(0xfe);
+            request.extend_from_slice(MYSQL_NATIVE_PASSWORD.as_bytes());
+            request.push(0);
+            request.extend_from_slice(&self.salt);
+            request.push(0);
+            wire.send(&request).await?;
+            wire.flush().await?;
+            let next = mysqlwire::transport::read_message(
+                &mut reader,
+                &mut switched,
+                seq,
+                self.options.max_inbound_bytes,
+            )
+            .await?;
+            wire.sequence(next);
+            switched.as_slice()
+        } else {
+            response.auth
+        };
+        if !self
+            .authenticate(MYSQL_NATIVE_PASSWORD, response.user, &self.salt, auth)
+            .await
+        {
+            wire.error(
+                ErrorKind::ER_ACCESS_DENIED_NO_PASSWORD_ERROR.into(),
+                b"Access denied",
+            )
+            .await?;
+            wire.flush().await?;
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if let Some(db) = response.database.filter(|db| !db.is_empty()) {
+            let db = std::str::from_utf8(db).map_err(|_| io::ErrorKind::InvalidData)?;
+            self.on_init(db, wire.init()).await?;
+        } else {
+            wire.init()
+                .ok_with(ok_response(self.last_status, None, self.found_rows))
+                .await?;
+        }
+        wire.flush().await?;
+        let mut statements: HashMap<u32, Statement> = HashMap::new();
+        let mut budget = LongDataBudget::default();
+        loop {
+            let seq = match mysqlwire::transport::read_message(
+                &mut reader,
+                &mut packet,
+                0,
+                self.options.max_inbound_bytes,
+            )
+            .await
+            {
+                Ok(seq) => seq,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            wire.sequence(seq);
+            let cmd =
+                mysqlwire::command::command(&packet).map_err(|_| io::ErrorKind::InvalidData)?;
+            match cmd {
+                Command::Quit => return Ok(()),
+                Command::Query(sql) => {
+                    let sql = std::str::from_utf8(sql).map_err(|_| io::ErrorKind::InvalidData)?;
+                    self.on_query(sql, wire.query(false)).await?;
+                }
+                Command::InitDb(db) => {
+                    let db = std::str::from_utf8(db).map_err(|_| io::ErrorKind::InvalidData)?;
+                    self.on_init(db, wire.init()).await?;
+                }
+                Command::Ping => {
+                    wire.init()
+                        .ok_with(ok_response(self.last_status, None, self.found_rows))
+                        .await?
+                }
+                Command::Prepare(sql) => {
+                    let sql = std::str::from_utf8(sql).map_err(|_| io::ErrorKind::InvalidData)?;
+                    let previous = self.next_statement;
+                    self.on_prepare(sql, wire.statement()).await?;
+                    if self.next_statement != previous {
+                        let count = self
+                            .prepared
+                            .get(&self.next_statement)
+                            .expect("newly prepared statement")
+                            .1
+                            .describe()
+                            .parameters
+                            .len();
+                        statements.insert(
+                            self.next_statement,
+                            Statement {
+                                parameter_count: count,
+                                ..Statement::default()
+                            },
+                        );
+                    }
+                }
+                Command::Execute {
+                    id,
+                    flags,
+                    parameters,
+                } => {
+                    let count = statements.get(&id).map(|s| s.parameter_count);
+                    let Some(count) = count else {
+                        wire.error(
+                            ErrorKind::ER_UNKNOWN_STMT_HANDLER.into(),
+                            b"Unknown prepared statement handler",
+                        )
+                        .await?;
+                        wire.flush().await?;
+                        continue;
+                    };
+                    let mut values = Vec::new();
+                    let state = statements.entry(id).or_default();
+                    let binds = if flags != 0 {
+                        Err(DbError::TypeMismatch("unsupported statement cursor".into()))
+                    } else {
+                        mysqlwire::params::parameters(
+                            parameters,
+                            count,
+                            &mut state.types,
+                            &state.long,
+                            &mut values,
+                        )
+                        .map_err(|_| {
+                            DbError::TypeMismatch(
+                                "malformed prepared statement parameter payload".into(),
+                            )
+                        })
+                        .and_then(|()| {
+                            values
+                                .iter()
+                                .zip(&state.types)
+                                .map(|(v, t)| param_value(*v, t.code))
+                                .collect()
+                        })
+                    };
+                    // Values borrow long data until conversion has finished.
+                    values.clear();
+                    budget.clear(state);
+                    self.on_execute(id, binds, wire.query(true)).await?;
+                }
+                Command::LongData {
+                    id,
+                    parameter,
+                    data,
+                } => {
+                    if let Some(state) = statements.get_mut(&id) {
+                        let count = state.parameter_count;
+                        budget
+                            .append(
+                                state,
+                                count,
+                                parameter,
+                                data,
+                                self.options.max_inbound_bytes,
+                            )
+                            .map_err(|_| io::ErrorKind::InvalidData)?;
+                    }
+                    continue;
+                }
+                Command::Close(id) => {
+                    if let Some(mut state) = statements.remove(&id) {
+                        budget.clear(&mut state);
+                    }
+                    self.on_close(id);
+                    continue;
+                }
+                Command::Reset(id) => {
+                    if let Some(state) = statements.get_mut(&id) {
+                        budget.clear(state);
+                        wire.init()
+                            .ok_with(ok_response(self.last_status, None, self.found_rows))
+                            .await?;
+                    } else {
+                        wire.error(
+                            ErrorKind::ER_UNKNOWN_STMT_HANDLER.into(),
+                            b"Unknown prepared statement handler",
+                        )
+                        .await?;
+                    }
+                }
+                Command::ResetConnection | Command::Unsupported(_) => {
+                    wire.error(ErrorKind::ER_UNKNOWN_COM_ERROR.into(), b"Unknown command")
+                        .await?;
+                }
+            }
+            wire.flush().await?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod smol_transport_test {
+    use super::*;
+    use mysql_async::prelude::*;
+    use trixdb_sql::EngineExt;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn real_client_over_smol_transport() {
+        let engine = Engine::in_memory().unwrap();
+        engine
+            .session(SessionConfig::oracle())
+            .execute("CREATE USER alice IDENTIFIED BY secret1", &[])
+            .unwrap();
+        engine
+            .session(SessionConfig::oracle())
+            .execute("GRANT CREATE SESSION TO alice", &[])
+            .unwrap();
+        let listener = smol::block_on(smol::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let runtime = tokio::runtime::Handle::current();
+        let thread = std::thread::spawn(move || {
+            // The SQL adapter owns Tokio blocking workers. Socket I/O and
+            // protocol framing run on the independent smol executor.
+            let _context = runtime.enter();
+            smol::block_on(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, writer) = futures_util::io::AsyncReadExt::split(stream);
+                let mut shim = TrixdbShim::new(
+                    engine,
+                    Arc::new(crate::MysqlOptions::default()),
+                    Arc::new(crate::WorkerAccounting::default()),
+                    None,
+                    1,
+                );
+                shim.serve(reader, writer).await.unwrap();
+            });
+        });
+        let options = mysql_async::OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(port)
+            .user(Some("alice"))
+            .pass(Some("secret1"));
+        let mut client = mysql_async::Conn::new(options).await.unwrap();
+        let text: Option<(i64,)> = client.query_first("SELECT 1").await.unwrap();
+        let binary: Option<(i64,)> = client.exec_first("SELECT ?", (42i64,)).await.unwrap();
+        assert_eq!(text, Some((1,)));
+        assert_eq!(binary, Some((42,)));
+        client.disconnect().await.unwrap();
+        tokio::task::spawn_blocking(move || thread.join().unwrap())
+            .await
+            .unwrap();
     }
 }

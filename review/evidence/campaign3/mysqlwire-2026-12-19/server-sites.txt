@@ -1,0 +1,48 @@
+baseline pk_point
+server 49.0 allocs/request, client 32.0
+      7.0  RINvXs3_NtNtCsdVvDNkamqnn_13opensrv_mysql5value6encodemNtB6_12ToMysqlValue13to_mysql_textI @???:0:0 <- RNCNvXsb_NtCskcLHPsbqlQY_19trixdb_server_mysql7sessionNtB7_10TrixdbShimINtCsdVvDNkamqnn_13 @???:0:0
+      5.0  <trixdb_server_mysql::convert::RowEncoder>::new @???:0:0 <- RINvXs3_NtNtCsdVvDNkamqnn_13opensrv_mysql5value6encodemNtB6_12ToMysqlValue13to_mysql_textI @???:0:0
+      4.0  RNCNvYNtNtCskcLHPsbqlQY_19trixdb_server_mysql7session10TrixdbShimINtCsdVvDNkamqnn_13opensr @???:0:0 <- RINvXs3_NtNtCsdVvDNkamqnn_13opensrv_mysql5value6encodemNtB6_12ToMysqlValue13to_mysql_textI @???:0:0
+      3.0  <trixdb_server_mysql::convert::RowEncoder>::with_results @???:0:0 <- RINvXs3_NtNtCsdVvDNkamqnn_13opensrv_mysql5value6encodemNtB6_12ToMysqlValue13to_mysql_textI @???:0:0
+      3.0  trixdb_server_mysql::convert::column @???:0:0 <- <trixdb_server_mysql::convert::RowEncoder>::new @???:0:0
+      3.0  RINvMs1_NtCsdVvDNkamqnn_13opensrv_mysql9resultsetINtB6_9RowWriterINtNtNtNtCs91ZV20Csk3K_5t @???:0:0 <- RINvXs3_NtNtCsdVvDNkamqnn_13opensrv_mysql5value6encodemNtB6_12ToMysqlValue13to_mysql_textI @???:0:0
+candidate pk_point
+server 46.0 allocs/request, client 34.0
+      7.0  <tnswire::contract::CancelToken>::cancelled::{closure#0} @???:0:0 <- trixdb_server_mysql::relay_socket::<tokio::net::tcp::split_owned::OwnedReadHalf>::{closure @???:0:0
+      5.0  <trixdb_server_mysql::convert::RowEncoder>::new @???:0:0 <- <tnswire::contract::CancelToken>::cancelled::{closure#0} @???:0:0
+      4.0  <tnswire::contract::CancelToken>::cancelled::{closure#0} @???:0:0 <- <tnswire::contract::CancelToken>::cancelled::{closure#0} @???:0:0
+      3.0  trixdb_server_mysql::convert::column @???:0:0 <- <trixdb_server_mysql::convert::RowEncoder>::new @???:0:0
+      3.0  <trixdb_server_mysql::convert::RowEncoder>::with_results @???:0:0 <- <tnswire::contract::CancelToken>::cancelled::{closure#0} @???:0:0
+      2.0  <trixdb_storage::kv::InMemoryKv as trixdb_storage::kv::OrderedKv>::snapshot @???:0:0 <- RINvMsb_NtCsaJfBAz2yYPM_14trixdb_storage3txnNtB6_7Storage10begin_withTINtNtCsckSb6QcKe7J_5 @???:0:0
+baseline range_100
+server 137.7 allocs/request, client 532.0
+     16.0  <trixdb_server_mysql::convert::RowEncoder>::encode_row_ref @???:0:0 <- RINvNtNtCsckSb6QcKe7J_5alloc3vec16in_place_collect18from_iter_in_placeINtNtNtCs9OCfJ4KTcUD @???:0:0
+     13.7  <hashbrown::raw::RawTable<(u64, alloc::vec::Vec<usize>)> as core::ops::drop::Drop>::drop @???:0:0 <- <trixdb_storage::memory_tree::Tree>::visit_range::walk::<trixdb_core::error::DbError> @???:0:0
+      7.0  RINvXs3_NtNtCsdVvDNkamqnn_13opensrv_mysql5value6encodemNtB6_12ToMysqlValue13to_mysql_textI @???:0:0 <- RNCNvXsb_NtCskcLHPsbqlQY_19trixdb_server_mysql7sessionNtB7_10TrixdbShimINtCsdVvDNkamqnn_13 @???:0:0
+      5.0  trixdb_sql::frontend_compiler::compiled::collect_conjuncts::<&trixdb_ir::expr::arena::Boun @???:0:0 <- trixdb_sql::frontend_compiler::compiled::view_context @???:0:0
+      5.0  <trixdb_server_mysql::convert::RowEncoder>::new @???:0:0 <- RINvXs3_NtNtCsdVvDNkamqnn_13opensrv_mysql5value6encodemNtB6_12ToMysqlValue13to_mysql_textI @???:0:0
+      4.0  trixdb_sql::frontend_compiler::compiled::unshift_columns @???:0:0 <- trixdb_sql::frontend_compiler::compiled::lock_target @???:0:0
+candidate range_100
+server 134.7 allocs/request, client 534.0
+     16.0  <trixdb_server_mysql::convert::RowEncoder>::encode_row_ref @???:0:0
+     13.7  <hashbrown::raw::RawTable<(u64, alloc::vec::Vec<usize>)> as core::ops::drop::Drop>::drop @???:0:0 <- <trixdb_storage::memory_tree::Tree>::visit_range::walk::<trixdb_core::error::DbError> @???:0:0
+      7.0  <tnswire::contract::CancelToken>::cancelled::{closure#0} @???:0:0 <- trixdb_server_mysql::relay_socket::<tokio::net::tcp::split_owned::OwnedReadHalf>::{closure @???:0:0
+      5.0  trixdb_sql::frontend_compiler::compiled::collect_conjuncts::<&trixdb_ir::expr::arena::Boun @???:0:0 <- trixdb_sql::frontend_compiler::compiled::view_context @???:0:0
+      5.0  <trixdb_server_mysql::convert::RowEncoder>::new @???:0:0 <- <tnswire::contract::CancelToken>::cancelled::{closure#0} @???:0:0
+      4.0  trixdb_sql::frontend_compiler::compiled::lock_target @???:0:0 <- trixdb_sql::frontend_compiler::compiled::open_query @???:0:0
+baseline insert_commit
+server 48.1 allocs/request, client 10.0
+      5.0  trixdb_server_mysql::session::ok_response @???:0:0 <- RINvXs3_NtNtCsdVvDNkamqnn_13opensrv_mysql5value6encodemNtB6_12ToMysqlValue13to_mysql_textI @???:0:0
+      3.0  <trixdb_storage::txn::Transaction>::put @???:0:0 <- trixdb_rowstore::mutate::find_or_create_partition @???:0:0
+      2.0  <trixdb_storage::txn::Transaction>::lock_relation @???:0:0 <- <trixdb_storage::txn::Transaction>::intend_write @???:0:0
+      2.0  <trixdb_engine::execution::StatementEnv>::dispatch @???:0:0 <- <trixdb_engine::session::Session>::session_cut @???:0:0
+      2.0  <trixdb_storage::txn::Transaction>::submit_commit @???:0:0 <- <trixdb_engine::session::SessionCore>::commit_outcome @???:0:0
+      2.0  <trixdb_storage::kv::InMemoryKv as trixdb_storage::kv::OrderedKv>::snapshot @???:0:0 <- RINvMsb_NtCsiPRI3nPC7q0_14trixdb_storage3txnNtB6_7Storage10begin_withTINtNtCsckSb6QcKe7J_5 @???:0:0
+candidate insert_commit
+server 48.1 allocs/request, client 10.0
+      5.0  trixdb_server_mysql::session::ok_response @???:0:0 <- <tnswire::contract::CancelToken>::cancelled::{closure#0} @???:0:0
+      3.0  <trixdb_storage::txn::Transaction>::put @???:0:0 <- trixdb_rowstore::mutate::find_or_create_partition @???:0:0
+      2.0  <trixdb_storage::kv::InMemoryKv as trixdb_storage::kv::OrderedKv>::snapshot @???:0:0 <- RINvMsb_NtCsaJfBAz2yYPM_14trixdb_storage3txnNtB6_7Storage10begin_withTINtNtCsckSb6QcKe7J_5 @???:0:0
+      2.0  <trixdb_engine::dml::InsertProgram>::prepare_row_into @???:0:0 <- trixdb_engine::dml::insert_tracked @???:0:0
+      2.0  <trixdb_storage::txn::Transaction>::lock_relation @???:0:0 <- <trixdb_storage::txn::Transaction>::intend_write @???:0:0
+      2.0  RNvXNtNtCsckSb6QcKe7J_5alloc3vec21spec_from_iter_nestedINtB4_3VecTyIBS_TIBS_hENtNtCsaJfBAz @???:0:0 <- <trixdb_storage::txn::Transaction>::submit_commit @???:0:0

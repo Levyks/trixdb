@@ -107,7 +107,7 @@ Reporting REPEATABLE-READ over a snapshot implementation needs a behavioral proo
 1. Trace SET, transaction begin, statement admission, mutation and OK/EOF generation. Introduce one state transition for changing autocommit. Compare changing it with pending work, assigning the same value again, forcing commit failure and then reading status through the wire. Use two connections so visibility is independently observable.
 2. Represent transaction defaults, next-transaction options, current isolation, read-view acquisition and lock intent separately. Route consistent and locking reads through explicit access modes in the physical plan. A committed-read shortcut must still see private writes.
 3. Represent lock resources using stable object and index IDs plus encoded key bounds, including open endpoints and gaps. Validate interval conflicts against inserts, moves and deletes. Recheck predicates after a wait. Preserve lock ordering, victim selection evidence, deadlines and release scope. Compare against reference histories before specializing unique equality or skipping gaps.
-4. Derive listener status, affected rows, generated IDs and warning counts from the same completed statement receipt. Check the legacy column EOF and final terminators in [the MySQL wire dependency](vendor/opensrv-mysql). Deliver incomplete results as errors or connection closure.
+4. Derive listener status, affected rows, generated IDs and warning counts from the same completed statement receipt. Check the legacy column EOF and final terminators in [mysqlwire](crates/mysqlwire). Deliver incomplete results as errors or connection closure.
 
 ## Stored programs and protocol
 
