@@ -37,7 +37,7 @@ TNS, server allocations per request:
 | 100-row range read | ~16 per row | about 160 total |
 | Insert and commit | 876 (with client) | about 121 |
 | Update and commit | | about 114 |
-| Point read as literal SQL text | | 324 |
+| Point read as literal SQL text | | about 265 (about 190 in sqlparser) |
 
 Embedded, Oracle prepared statements, allocations per execution (round 2 → round 3):
 point read 24 → 14; 100-row range 391 → 224; join with grouping over 10k
@@ -87,8 +87,13 @@ Across all 104 measured patterns, the median round 3 count is 0.84× round 2's.
   - Lock and conflict keys are shared `Arc<[u8]>`, so the lock table, lock
     log, commit validation and history hold one copy.
   - Released lock-table containers are reused.
-- **Statements.** An idle cancel flag is reused, and the PL/SQL block check
-  doesn't copy the text.
+- **Statements.**
+  - An idle cancel flag is reused.
+  - The PL/SQL block check doesn't copy the text.
+  - Oracle's text and token rewrite passes return their input when nothing
+    applies.
+  - Literal normalization matches keywords without copying words.
+- **tnswire** is clippy-clean.
 
 MySQL wire work in this round was limited to buffering and in-place row
 encoding. The listener is to be replaced by a TrixDB-owned `mysqlwire` crate,
@@ -116,9 +121,6 @@ New regressions:
 - NUMBER decoding and the SQL rejection checks.
 
 Not verified, or open:
-- tnswire's clippy still reports four lints that predate this round
-  (`buffer.rs` checked division, `server.rs` `unwrap_or_default` and a
-  ten-argument function).
 - `c4_sweep::manual_partition_drop_leaves_debt_that_sweep_reclaims` failed
   once under full-suite load and passed in six reruns: it is timing-sensitive.
 - A NUMBER-declared bind compared with a VARCHAR2 column is refused at prepare
