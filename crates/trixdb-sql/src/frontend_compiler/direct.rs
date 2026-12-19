@@ -441,6 +441,48 @@ fn bind_value<'a>(value: &'a Value, config: &dyn BindConfig) -> std::borrow::Cow
     }
 }
 
+/// Whether Oracle typing would leave every comparison of `plan` as it is for
+/// these values, so the plan runs unchanged: each parameter or literal is
+/// compared with a column of its own kind (an integer or decimal against a
+/// number, non-empty text against variable-length text). Anything else, NULL,
+/// empty text that Oracle reads as NULL, blank-padded or national text, dates,
+/// and outer columns, goes through [`oracle_prepared_plan`].
+fn oracle_completes_unchanged(plan: &DirectPlan, binds: &[Value]) -> bool {
+    // The column's domain decides padding: a CHAR column is typed as text.
+    fn same_kind(column: &DataType, domain: &Domain, value: &Value) -> bool {
+        let unpadded = matches!(
+            domain,
+            Domain::Text {
+                padding: trixdb_core::domain::Pad::None,
+                ..
+            }
+        );
+        match (column, value) {
+            (DataType::Decimal { .. } | DataType::Int64, Value::Int64(_)) => true,
+            (DataType::Decimal { .. }, Value::Decimal(_)) => true,
+            (DataType::Varchar { .. }, Value::Varchar(text)) => unpadded && !text.is_empty(),
+            (DataType::Text(text_type), Value::Varchar(text)) => {
+                unpadded && text_type.kind == trixdb_core::TextKind::Varchar2 && !text.is_empty()
+            }
+            _ => false,
+        }
+    }
+    plan.predicate.iter().all(|comparison| {
+        let (column, domain, other) = match (&comparison.left, &comparison.right) {
+            (Operand::Column { data_type, domain, .. }, other)
+            | (other, Operand::Column { data_type, domain, .. }) => (data_type, domain, other),
+            _ => return false,
+        };
+        match other {
+            Operand::Bind { index } => binds
+                .get(*index)
+                .is_some_and(|value| same_kind(column, domain, value)),
+            Operand::Literal(value) => same_kind(column, domain, value),
+            Operand::Column { .. } | Operand::OuterCol { .. } => false,
+        }
+    })
+}
+
 /// Complete a direct plan's comparisons with the values this execution
 /// supplies. A comparison whose column itself must be converted (text against
 /// a number) cannot keep the direct path; returning `None` sends the execution
@@ -788,7 +830,9 @@ pub(crate) fn execute_with_outer(
         ));
     }
     let prepared;
-    let plan = if config.dialect() == trixdb_core::Dialect::Oracle {
+    let plan = if config.dialect() == trixdb_core::Dialect::Oracle
+        && (outer_row.is_some() || !oracle_completes_unchanged(plan, binds))
+    {
         let Some(rewritten) = oracle_prepared_plan(plan, binds, outer_row, config)? else {
             return Ok(None);
         };
@@ -1321,7 +1365,9 @@ pub(crate) fn execute_snapshot(
         return Ok(None);
     }
     let prepared;
-    let plan: &Arc<DirectPlan> = if config.dialect() == trixdb_core::Dialect::Oracle {
+    let plan: &Arc<DirectPlan> = if config.dialect() == trixdb_core::Dialect::Oracle
+        && !oracle_completes_unchanged(plan, binds)
+    {
         let Some(rewritten) = oracle_prepared_plan(plan.as_ref(), binds, None, config)? else {
             return Ok(None);
         };
@@ -1387,7 +1433,9 @@ pub(crate) fn execute_txn(
         return Ok(None);
     }
     let prepared;
-    let plan: &Arc<DirectPlan> = if config.dialect() == trixdb_core::Dialect::Oracle {
+    let plan: &Arc<DirectPlan> = if config.dialect() == trixdb_core::Dialect::Oracle
+        && !oracle_completes_unchanged(plan, binds)
+    {
         let Some(rewritten) = oracle_prepared_plan(plan.as_ref(), binds, None, config)? else {
             return Ok(None);
         };

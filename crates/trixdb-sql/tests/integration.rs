@@ -180,6 +180,8 @@ mod key_lists;
 mod outer_index_joins;
 #[path = "suites/keyed_merge_subquery.rs"]
 mod keyed_merge_subquery;
+#[path = "suites/oracle_direct_binds.rs"]
+mod oracle_direct_binds;
 #[path = "suites/p3_typed_agg.rs"]
 mod p3_typed_agg;
 #[path = "suites/partition_utils.rs"]
