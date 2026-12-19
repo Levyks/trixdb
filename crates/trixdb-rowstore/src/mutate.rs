@@ -37,9 +37,9 @@ pub fn find_or_create_partition(
     live_catalog: &trixdb_catalog::Catalog,
     table: &TableDef,
     row: &[Value],
-) -> Result<PartitionMeta, DbError> {
+) -> Result<PartitionId, DbError> {
     let Some(spec) = &table.partition else {
-        return Ok(PartitionMeta::unpartitioned());
+        return Ok(0);
     };
     let interval_ts = if let Some(column_idx) = spec.interval_column() {
         let value = row
@@ -61,7 +61,7 @@ pub fn find_or_create_partition(
     let (low, high, name) =
         match crate::partition_runtime::locate_partition(spec, &comparison_parts, &comparison_row)?
         {
-            crate::partition_runtime::PartitionRoute::Existing(part) => return Ok(part),
+            crate::partition_runtime::PartitionRoute::Existing(part) => return Ok(part.id),
             crate::partition_runtime::PartitionRoute::IntervalBucket { low, high, name } => {
                 (low, high, name)
             }
@@ -90,9 +90,10 @@ pub fn find_or_create_partition(
         .iter()
         .find(|part| timestamp_contains(part, ts) || timestamp_is(part, low, high))
     {
-        return Ok(part.clone());
+        return Ok(part.id);
     }
     create_interval_partition_committed(storage, live_catalog, table, ts, low, high, name)
+        .map(|partition| partition.id)
 }
 
 /// Create an interval partition in a committed metadata mini-transaction.

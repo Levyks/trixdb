@@ -237,35 +237,50 @@ pub fn insert_row_effects_parts(
     if read_committed
         && catalog.temporary_scope(table.id).is_none()
         && !table.primary_key.is_empty()
+        && let Some(row_key) = row_key_of(table, row)?
     {
-        let pk_vals = table.pk_values(row);
-        if !pk_vals.iter().any(Value::is_null) {
-            let pk_vals = table.canonical_pk(&pk_vals)?;
-            let row_key = key_codec::row_key(table.id, &pk_vals);
-            acquire_dml_row_lock(
-                txn,
-                storage,
-                partition.id,
-                &row_key,
-                None,
-                snapshot_seq,
-                retry_flag,
-            )?;
-        }
+        acquire_dml_row_lock(
+            txn,
+            storage,
+            partition,
+            &row_key,
+            None,
+            snapshot_seq,
+            retry_flag,
+        )?;
     }
     constraints.row_written(row)?;
     match scratch {
         Some(scratch) => trixdb_executor::publish_visible_row_with_scratch(
-            txn,
-            catalog,
-            table,
-            partition.id,
-            row,
-            scratch,
+            txn, catalog, table, partition, row, scratch,
         )?,
-        None => write_row_and_indexes_visible(txn, catalog, table, partition.id, row)?,
+        None => write_row_and_indexes_visible(txn, catalog, table, partition, row)?,
     }
-    Ok(partition.id)
+    Ok(partition)
+}
+
+/// The row key of `row`, or `None` when a key column is null. A single
+/// column key is canonicalized in place, without collecting the key values.
+fn row_key_of(table: &TableDef, row: &[Value]) -> Result<Option<Vec<u8>>, DbError> {
+    if let [index] = table.primary_key.as_slice() {
+        let value = &row[*index];
+        if value.is_null() {
+            return Ok(None);
+        }
+        let canonical = table.columns[*index].domain.canonical_key(value)?;
+        return Ok(Some(key_codec::row_key(
+            table.id,
+            std::slice::from_ref(&canonical),
+        )));
+    }
+    let pk_vals = table.pk_values(row);
+    if pk_vals.iter().any(Value::is_null) {
+        return Ok(None);
+    }
+    Ok(Some(key_codec::row_key(
+        table.id,
+        &table.canonical_pk(&pk_vals)?,
+    )))
 }
 
 /// Shared delete row effects: physical row/index removal and foreign-key
@@ -327,7 +342,7 @@ fn update_row_effects(
             table,
             new_values,
         )?;
-        if target.id != partition {
+        if target != partition {
             return Err(DbError::PartitionMoveDisabled);
         }
     }
@@ -354,7 +369,7 @@ fn update_row_effects(
         new_values,
     )?;
     delete_row_and_indexes(txn, table, partition, key.to_vec(), old_values)?;
-    write_row_and_indexes_visible(txn, env.catalog, table, target_partition.id, new_values)?;
+    write_row_and_indexes_visible(txn, env.catalog, table, target_partition, new_values)?;
     Ok(())
 }
 
@@ -486,7 +501,7 @@ impl<'a> TableWriter<'a> {
                 &self.table,
                 &values,
             )?;
-            write_row_and_indexes_visible(txn, env.catalog, &self.table, partition.id, &values)?;
+            write_row_and_indexes_visible(txn, env.catalog, &self.table, partition, &values)?;
         }
         env.clear_row();
         Ok(())
@@ -1006,10 +1021,9 @@ pub fn acquire_dml_row_lock(
     snapshot_seq: u64,
     retry_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), DbError> {
-    let key_owned = key.to_vec();
     let wait = trixdb_storage::LockWait::Wait(txn.lock_wait());
     txn.lock_key(
-        (partition, std::sync::Arc::from(key_owned.as_slice())),
+        (partition, std::sync::Arc::from(key)),
         trixdb_storage::LockMode::Exclusive,
         wait,
     )?;
@@ -1020,7 +1034,7 @@ pub fn acquire_dml_row_lock(
         .context()
         .write_buf
         .get(&partition)
-        .is_some_and(|p| p.contains_key(key_owned.as_slice()))
+        .is_some_and(|p| p.contains_key(key))
     {
         let (latest_seq, latest_bytes) = storage.committed_get(partition, key)?;
         // Without an expected image (an insert), the key conflicts only if it
@@ -1255,6 +1269,9 @@ pub fn insert_tracked(
     let mut affected = 0u64;
     // Duplicates `ON DUPLICATE KEY UPDATE` left as they were: found, not changed.
     let mut unchanged = 0u64;
+    // Each row is prepared in these, kept from row to row.
+    let mut assignments = Vec::new();
+    let mut row = Vec::new();
     for (row_number, input) in rows.into_iter().enumerate() {
         // Cooperative cancellation + executor fairness in long batches (G):
         // the loop body is effectively synchronous - its awaits resolve
@@ -1279,7 +1296,7 @@ pub fn insert_tracked(
             }
             None => None,
         };
-        let input = match input {
+        let mut input = match input {
             PendingRow::Cells(cells) => cells,
             PendingRow::Exprs(cells) => evaluate_cells(
                 txn,
@@ -1291,12 +1308,14 @@ pub fn insert_tracked(
                 &mut value_subq_eval,
             )?,
         };
-        let mut row = program.prepare_row(
+        program.prepare_row_into(
             storage,
             catalog,
-            &input,
+            &mut input,
             rowid,
             sequence_currval,
+            &mut assignments,
+            &mut row,
             env.mysql(),
             writer.triggers.is_some(),
         )?;
@@ -1315,7 +1334,7 @@ pub fn insert_tracked(
                 txn,
                 env,
                 &mut writer,
-                partition.id,
+                partition,
                 &row,
                 &mut affected,
                 &mut updated,
@@ -1527,8 +1546,19 @@ impl InsertProgram {
     }
 
     /// The program one statement runs: defaults that read the clock or the
-    /// session are bound for it, the others are shared.
-    pub fn for_statement(&self, lowering: &Lowering<'_>) -> Result<Self, DbError> {
+    /// session are bound for it, the others are shared. Without such a
+    /// default it is this program itself.
+    pub fn for_statement(
+        &self,
+        lowering: &Lowering<'_>,
+    ) -> Result<std::borrow::Cow<'_, Self>, DbError> {
+        if !self
+            .defaults
+            .iter()
+            .any(|default| default.as_ref().is_some_and(|default| !default.fixed))
+        {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
         let mut program = self.clone();
         let clock = lowering.config.capture_runtime_frame().clock_micros;
         for (index, default) in program.defaults.iter_mut().enumerate() {
@@ -1536,7 +1566,7 @@ impl InsertProgram {
                 *default = compile_default(&self.table, index, lowering, clock)?;
             }
         }
-        Ok(program)
+        Ok(std::borrow::Cow::Owned(program))
     }
 
     /// Prepare one physical row, whose mandatory columns are not checked yet,
@@ -1548,7 +1578,7 @@ impl InsertProgram {
         &self,
         storage: &Storage,
         catalog: &crate::catalog::CatalogState,
-        input: &[InputCell],
+        input: &mut [InputCell],
         rowid: Option<i64>,
         sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
         mysql: Option<&trixdb_ir::mysql::Env>,
@@ -1571,11 +1601,12 @@ impl InsertProgram {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// The supplied values are moved out of `input`.
     pub fn prepare_row_into(
         &self,
         storage: &Storage,
         catalog: &crate::catalog::CatalogState,
-        input: &[InputCell],
+        input: &mut [InputCell],
         rowid: Option<i64>,
         sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
         assignments: &mut Vec<InputCell>,
@@ -1598,7 +1629,7 @@ impl InsertProgram {
         assignments.clear();
         assignments.resize(table.columns.len(), InputCell::Omitted);
         for (column_idx, cell) in self.target_columns.iter().zip(input) {
-            assignments[*column_idx] = cell.clone();
+            assignments[*column_idx] = std::mem::replace(cell, InputCell::Omitted);
         }
         // MySQL rejects an explicitly supplied NULL for a mandatory column
         // before reporting an omitted column without a default (1048 before
@@ -1630,7 +1661,7 @@ impl InsertProgram {
             if column.hidden {
                 continue;
             }
-            let supplied = match &assignments[index] {
+            let supplied = match &mut assignments[index] {
                 InputCell::Supplied(value) => Some(value),
                 InputCell::Omitted | InputCell::DefaultKeyword => None,
             };
@@ -1653,7 +1684,8 @@ impl InsertProgram {
             };
             match supplied.filter(|value| !generates(value)) {
                 Some(value) => {
-                    let value = localize(value.clone(), &column.data_type, self.offset_minutes)?;
+                    let value = std::mem::replace(value, Value::Null);
+                    let value = localize(value, &column.data_type, self.offset_minutes)?;
                     row[index] = coerce_column(value, column, mysql)?;
                     if let Some((_, sequence)) = auto
                         && let Some(explicit) = counter_past(&row[index])
@@ -3102,7 +3134,7 @@ pub fn merge_tracked(
                 continue;
             }
             for cells in rows {
-                let input = evaluate_cells(
+                let mut input = evaluate_cells(
                     txn,
                     env.storage,
                     env.catalog,
@@ -3119,7 +3151,7 @@ pub fn merge_tracked(
                 let mut new_row = program.prepare_row(
                     env.storage,
                     env.catalog,
-                    &input,
+                    &mut input,
                     rowid,
                     sequence_currval,
                     env.mysql(),
@@ -3290,7 +3322,7 @@ fn emit_multi_into_row<'a>(
     total_affected: &mut u64,
 ) -> Result<(), DbError> {
     let table = &target.program.table;
-    let input = match &target.values {
+    let mut input = match &target.values {
         None => source_row
             .values
             .iter()
@@ -3318,7 +3350,7 @@ fn emit_multi_into_row<'a>(
     let mut new_row = target.program.prepare_row(
         env.storage,
         env.catalog,
-        &input,
+        &mut input,
         rowid,
         sequence_currval,
         env.mysql(),

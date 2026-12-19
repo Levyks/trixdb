@@ -118,6 +118,9 @@ pub struct Session {
     pub(crate) results: Vec<QueryCursor>,
     /// Statements prepared by name.
     pub(crate) named: std::collections::HashMap<String, Arc<Statement>>,
+    /// The last statement's retry flag, which the next one reuses when no
+    /// function service kept it.
+    pub(crate) retry: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "test-support")]
     pub(crate) observers: crate::admission::Observers,
 }
@@ -1310,6 +1313,7 @@ impl Session {
         core.refresh_user_id(engine);
         Self {
             function_output: FunctionOutput::new(Arc::clone(&engine.inner.compiler)),
+            retry: Arc::default(),
             engine: engine.clone(),
             config,
             core,

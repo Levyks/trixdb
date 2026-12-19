@@ -594,7 +594,7 @@ impl MergeClause {
             } => Self::Insert {
                 clause: frame.option(clause)?,
                 insert: frame.option(insert)?,
-                program: program.for_statement(lowering)?,
+                program: program.for_statement(lowering)?.into_owned(),
                 rows: rows
                     .iter()
                     .map(|row| fill_cells(frame, row))
@@ -632,7 +632,7 @@ pub struct InsertAllTarget {
 impl InsertAllTarget {
     fn instantiate(&self, lowering: &Lowering<'_>, frame: &Frame<'_>) -> Result<Self, DbError> {
         Ok(Self {
-            program: self.program.for_statement(lowering)?,
+            program: self.program.for_statement(lowering)?.into_owned(),
             values: self
                 .values
                 .as_deref()

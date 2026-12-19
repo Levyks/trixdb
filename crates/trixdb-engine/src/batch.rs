@@ -457,7 +457,7 @@ impl Session {
                 insert.prepare_row_into(
                     &inner.storage,
                     cut,
-                    &input,
+                    &mut input,
                     rowid,
                     &mut self.sequences,
                     &mut assignments,

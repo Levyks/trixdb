@@ -1202,7 +1202,14 @@ impl Session {
             )),
             StatementAction::Compiled(source) => {
                 self.require_live_identity()?;
-                self.run_compiled(permit, call, source.as_ref(), cancel, slot_guard)
+                let result = self.run_compiled(permit, call, source.as_ref(), cancel, slot_guard);
+                // The statement is over and its generation left the session's
+                // slot, so no cancel reaches this token any more; letting it
+                // go lets the next statement reuse the flag.
+                if let Some(txn) = self.txn_manager.txn.as_mut() {
+                    txn.set_cancel(Cancel::never());
+                }
+                result
             }
         }
     }
@@ -1448,21 +1455,21 @@ impl Session {
                         slot_guard,
                     );
                 }
-                Attempt::Overtaken(frame, churn) if attempt < MAX_READ_COMMITTED_RESTARTS => {
-                    self.undo_statement(frame, churn)?;
+                Attempt::Overtaken(frame) if attempt < MAX_READ_COMMITTED_RESTARTS => {
+                    self.undo_statement(frame)?;
                     self.core
                         .refresh_read_committed(&self.engine, &mut self.txn_manager)?;
                     self.core.language.diagnostics.truncate(warnings_before);
                     self.sequences.rewind_keys(keys);
                     attempt += 1;
                 }
-                Attempt::Overtaken(frame, churn) => {
+                Attempt::Overtaken(frame) => {
                     self.sequences.rewind_keys(keys);
-                    return self.fail(DbError::SerializationConflict, ddl, frame, churn);
+                    return self.fail(DbError::SerializationConflict, ddl, frame);
                 }
-                Attempt::Failed(error, frame, churn) => {
+                Attempt::Failed(error, frame) => {
                     self.sequences.rewind_keys(keys);
-                    return self.fail(error, ddl, frame, churn);
+                    return self.fail(error, ddl, frame);
                 }
             }
         }
@@ -1480,10 +1487,9 @@ impl Session {
         read_committed: bool,
         view: Option<&ReadView>,
     ) -> Attempt {
-        let churn = self.txn_manager.pending_stat_churn.clone();
-        if self.txn_manager.batch_scope.is_none() {
-            self.txn_manager.saved_stat_churn = Some(churn.clone());
-        }
+        // The statement adds its row churn only once it settles, and nothing
+        // changes the pending churn while it runs (the statement reads it
+        // through a shared borrow), so a failed attempt has nothing to restore.
         let slots = self.core.language.capture_runtime_frame();
         let lock_wait = self.core.language.lock_wait();
         self.sequences.series = self.core.language.key_series();
@@ -1498,7 +1504,15 @@ impl Session {
         };
         nested.returning = (self.returning.is_some() || client_returning).then(Vec::new);
         let nested = RefCell::new(nested);
-        let retry = Arc::new(AtomicBool::new(false));
+        // Each attempt starts with a clear flag of its own.
+        let retry = if Arc::strong_count(&self.retry) == 1 {
+            self.retry.store(false, Ordering::Relaxed);
+            Arc::clone(&self.retry)
+        } else {
+            let fresh = Arc::new(AtomicBool::new(false));
+            self.retry = Arc::clone(&fresh);
+            fresh
+        };
         let instr = self.statement_instrumentation(
             view.map_or(self.txn_manager.txn_generation, |view| view.generation),
         );
@@ -1585,9 +1599,9 @@ impl Session {
             Err(DbError::SerializationConflict)
                 if (txn.take_overtaken() || retry.load(Ordering::Acquire)) && read_committed =>
             {
-                Attempt::Overtaken(frame, churn)
+                Attempt::Overtaken(frame)
             }
-            Err(error) => Attempt::Failed(error, frame, churn),
+            Err(error) => Attempt::Failed(error, frame),
         }
     }
 
@@ -1636,9 +1650,6 @@ impl Session {
                     .entry(table)
                     .or_default() += rows;
             }
-        }
-        if self.txn_manager.batch_scope.is_none() {
-            self.txn_manager.saved_stat_churn = None;
         }
         if let Some(admission) = schema_admission {
             // The statement's catalog writes are complete: derive the
@@ -1694,19 +1705,11 @@ impl Session {
 
     /// Take back one attempt. A statement that cannot be undone leaves a
     /// transaction whose contents are unknown.
-    fn undo_statement(
-        &mut self,
-        frame: StatementFrameToken,
-        churn: BTreeMap<u32, u64>,
-    ) -> Result<(), DbError> {
+    fn undo_statement(&mut self, frame: StatementFrameToken) -> Result<(), DbError> {
         let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         if let Err(error) = txn.rollback_statement_frame(frame) {
             self.txn_manager.poisoned = true;
             return Err(error);
-        }
-        self.txn_manager.pending_stat_churn = churn;
-        if self.txn_manager.batch_scope.is_none() {
-            self.txn_manager.saved_stat_churn = None;
         }
         Ok(())
     }
@@ -1716,7 +1719,6 @@ impl Session {
         error: DbError,
         ddl: bool,
         frame: StatementFrameToken,
-        churn: BTreeMap<u32, u64>,
     ) -> Result<Output, DbError> {
         self.core.language.row_count = -1;
         let _ = self
@@ -1734,7 +1736,7 @@ impl Session {
             self.rollback()?;
             self.core.last_fault_row = row;
         } else {
-            self.undo_statement(frame, churn)?;
+            self.undo_statement(frame)?;
         }
         Err(error)
     }
@@ -1847,6 +1849,6 @@ impl Session {
 enum Attempt {
     Done(Output, Effect, StatementFrameToken),
     /// A concurrent commit changed a row the statement locked.
-    Overtaken(StatementFrameToken, BTreeMap<u32, u64>),
-    Failed(DbError, StatementFrameToken, BTreeMap<u32, u64>),
+    Overtaken(StatementFrameToken),
+    Failed(DbError, StatementFrameToken),
 }

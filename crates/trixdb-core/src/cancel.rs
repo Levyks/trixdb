@@ -150,7 +150,7 @@ impl CancelSignal {
 /// generation executing right now, never a future statement.
 #[derive(Clone)]
 pub struct CancelHandle {
-    slot: Arc<std::sync::Mutex<Option<CancelSignal>>>,
+    slot: Arc<std::sync::Mutex<Slot>>,
     /// Monotonic generation of this cancellation slot. Reset bumps it so a
     /// pooled borrower can never observe or cancel the previous borrower's
     /// statement generation.
@@ -160,10 +160,27 @@ pub struct CancelHandle {
     armed: Arc<std::sync::Mutex<Option<i64>>>,
 }
 
+/// The statement generation a session's cancel reaches, and the last one
+/// that ended, whose flag the next statement may reuse.
+#[derive(Default)]
+struct Slot {
+    active: Option<CancelSignal>,
+    spare: Option<CancelSignal>,
+}
+
+impl Slot {
+    /// End the active generation, keeping its flag for reuse.
+    fn end(&mut self) {
+        if let Some(signal) = self.active.take() {
+            self.spare = Some(signal);
+        }
+    }
+}
+
 impl Default for CancelHandle {
     fn default() -> Self {
         Self {
-            slot: Arc::new(std::sync::Mutex::new(None)),
+            slot: Arc::default(),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(feature = "test-support")]
             armed: Arc::new(std::sync::Mutex::new(None)),
@@ -175,7 +192,7 @@ impl CancelHandle {
     /// Cancel the in-flight statement, if any. Cancelling between statements
     /// is a no-op - a break never reaches into a future request.
     pub fn cancel(&self) {
-        if let Some(signal) = self.slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(signal) = &self.slot.lock().unwrap_or_else(|e| e.into_inner()).active {
             signal.cancel();
         }
     }
@@ -206,29 +223,36 @@ impl CancelHandle {
             Some(i64::try_from(polls).unwrap_or(i64::MAX));
     }
 
-    /// The token of the next statement. The previous statement's flag is
-    /// reused when this slot alone still holds it and it was never
-    /// cancelled: nothing else can observe it, so it is as fresh as a new
-    /// one. Otherwise a new flag is made. Cancellers go through the slot's
-    /// lock, which this check holds.
+    /// The token of the next statement. The flag of the statement that
+    /// ended last is reused when this slot alone still holds it and it was
+    /// never cancelled: nothing else can observe it, so it is as fresh as a
+    /// new one. Otherwise a new flag is made. Cancellers go through the
+    /// slot's lock, which this check holds.
     pub fn next_statement(&self) -> (Cancel, CancelSignal) {
-        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(signal) = slot.as_ref()
-            && Arc::strong_count(&signal.flag) == 1
-            && !signal.flag.cancelled.load(Ordering::Relaxed)
-        {
-            #[cfg(feature = "test-support")]
-            signal.flag.polls_left.store(i64::MAX, Ordering::Relaxed);
-            let flag = Arc::clone(&signal.flag);
-            return (
-                Cancel {
-                    flag: Some(Arc::clone(&flag)),
-                },
-                CancelSignal { flag },
-            );
-        }
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let reusable = |signal: &CancelSignal| {
+            Arc::strong_count(&signal.flag) == 1 && !signal.flag.cancelled.load(Ordering::Relaxed)
+        };
+        let flag = match slot.spare.take() {
+            Some(spare) if reusable(&spare) => Some(spare.flag),
+            _ => slot
+                .active
+                .as_ref()
+                .filter(|signal| reusable(signal))
+                .map(|signal| Arc::clone(&signal.flag)),
+        };
         drop(slot);
-        Cancel::new()
+        let Some(flag) = flag else {
+            return Cancel::new();
+        };
+        #[cfg(feature = "test-support")]
+        flag.polls_left.store(i64::MAX, Ordering::Relaxed);
+        (
+            Cancel {
+                flag: Some(Arc::clone(&flag)),
+            },
+            CancelSignal { flag },
+        )
     }
 
     pub fn install(&self, signal: CancelSignal) {
@@ -238,11 +262,11 @@ impl CancelHandle {
         if let Some(polls) = self.armed.lock().unwrap_or_else(|e| e.into_inner()).take() {
             signal.flag.polls_left.store(polls, Ordering::Relaxed);
         }
-        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(signal);
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).active = Some(signal);
     }
 
     pub fn clear(&self) {
-        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).end();
     }
 
     /// Clear only when the installed signal is the exact generation `flag`
@@ -252,10 +276,11 @@ impl CancelHandle {
     pub fn clear_if(&self, flag: &Arc<CancelFlag>) {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if slot
+            .active
             .as_ref()
             .is_some_and(|signal| Arc::ptr_eq(&signal.flag, flag))
         {
-            *slot = None;
+            slot.end();
         }
     }
 }
