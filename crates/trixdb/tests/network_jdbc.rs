@@ -232,3 +232,13 @@ async fn jdbc_thin_reads_lobs_through_locators_without_prefetch() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jdbc_thin_reads_partition_high_value_as_long() {
+    run_probe("PartitionLongProbe", &[], &["TRIXDB"], "PARTITION_LONG_OK").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jdbc_thin_writes_temporary_and_streamed_lobs() {
+    run_probe("LobWriteProbe", &[], &["TRIXDB"], "LOB_WRITE_OK").await;
+}

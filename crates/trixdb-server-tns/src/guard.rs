@@ -692,21 +692,28 @@ impl TnsGuard {
         }
 
         let had_piggyback = data.get(2) == Some(&0x11);
+        // Most packets cannot carry a guarded execute or reexecute. The
+        // validation prefix can borrow the capture in the ordinary case.
+        if !had_piggyback
+            && (data.get(2) != Some(&0x03) || !matches!(data.get(3), Some(0x04 | 0x4e | 0x5e)))
+        {
+            return Ok(());
+        }
+        let mut normalized_storage = [0u8; VALIDATION_PREFIX + 2];
         let normalized = if had_piggyback {
             if !full_capture {
                 return Err("rejected oversized piggyback request".into());
             }
             match wire::strip_piggyback(data) {
                 Some(inner) => {
-                    let mut out = Vec::with_capacity(2 + inner.len().min(VALIDATION_PREFIX));
-                    out.extend_from_slice(&[0, 0]);
-                    out.extend_from_slice(&inner[..inner.len().min(VALIDATION_PREFIX)]);
-                    out
+                    let len = inner.len().min(VALIDATION_PREFIX);
+                    normalized_storage[2..2 + len].copy_from_slice(&inner[..len]);
+                    &normalized_storage[..2 + len]
                 }
-                None => data[..data.len().min(VALIDATION_PREFIX)].to_vec(),
+                None => &data[..data.len().min(VALIDATION_PREFIX)],
             }
         } else {
-            data[..data.len().min(VALIDATION_PREFIX)].to_vec()
+            &data[..data.len().min(VALIDATION_PREFIX)]
         };
         if normalized.len() < 4 || normalized[2] != 0x03 {
             return Ok(());
@@ -728,16 +735,16 @@ impl TnsGuard {
                 }
             }
             0x5e if self.handshake.oci_dialect => {
-                let check = if had_piggyback { &normalized } else { data };
+                let check = if had_piggyback { normalized } else { data };
                 oci_execute_safe(check, self.packet_payload_len, full_capture)?;
             }
-            0x5e if !self.handshake.oci_dialect => match thin_num_binds(&normalized) {
+            0x5e if !self.handshake.oci_dialect => match thin_num_binds(normalized) {
                 ThinCheck::Safe => {}
                 ThinCheck::Unsafe(reason) => return Err(reason),
                 ThinCheck::NeedMore => {
-                    if !had_piggyback && wire::execute_declared_sql_len(&normalized).is_some() {
+                    if !had_piggyback && wire::execute_declared_sql_len(normalized).is_some() {
                         self.pending_thin = Some(PendingThin {
-                            prefix: normalized,
+                            prefix: normalized.to_vec(),
                             started: Instant::now(),
                         });
                     }
