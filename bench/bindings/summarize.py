@@ -12,8 +12,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("files", nargs="+", type=Path)
     args = parser.parse_args()
-    print("| Host | Binding | Mode | Workload | TrixDB ops/s | SQLite ops/s | TrixDB p95 µs | SQLite p95 µs |")
-    print("|---|---|---|---|---:|---:|---:|---:|")
+    print("| Host | Binding | Mode | Workload | Engine | ops/s | p50 us | p95 us | p99 us |")
+    print("|---|---|---|---|---|---:|---:|---:|---:|")
     for file in args.files:
         groups = defaultdict(list)
         for line in file.read_text(encoding="utf-8").splitlines():
@@ -31,13 +31,13 @@ def main():
                         if sorted(r["trial"] for r in rows) != [1, 2, 3]:
                             raise ValueError("Missing or duplicate trial")
                         checksums.update(r["checksum"] for r in rows)
-                        metrics.append((median(r["iterations"] * 1e9 / r["total_ns"] for r in rows),
-                                        median(r["p95_ns"] / 1000 for r in rows)))
+                        metrics.append((engine, median(r["iterations"] * 1e9 / r["total_ns"] for r in rows),
+                                        *(median(r[f"p{p}_ns"] / 1000 for r in rows) for p in (50, 95, 99))))
                     if len(checksums) != 1:
                         raise ValueError("Checksum mismatch")
-                    print(f"| {file.stem} | {language} | {mode} | {workload} | "
-                          f"{metrics[0][0]:.0f} | {metrics[1][0]:.0f} | "
-                          f"{metrics[0][1]:.1f} | {metrics[1][1]:.1f} |")
+                    for engine, rate, p50, p95, p99 in metrics:
+                        print(f"| {file.stem} | {language} | {mode} | {workload} | {engine} | "
+                              f"{rate:.0f} | {p50:.1f} | {p95:.1f} | {p99:.1f} |")
 
 
 if __name__ == "__main__":
