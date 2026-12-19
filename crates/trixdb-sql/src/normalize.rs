@@ -202,8 +202,18 @@ pub(crate) fn literals(
                 i += 1;
             }
             let word = &sql[start..i];
-            let upper = word.to_ascii_uppercase();
-            match upper.as_str() {
+            // Keywords are short ASCII words: uppercase into a stack buffer.
+            // A longer word is no keyword and matches nothing below.
+            let mut buffer = [0u8; 24];
+            let upper = match buffer.get_mut(..word.len()) {
+                Some(slot) => {
+                    slot.copy_from_slice(word.as_bytes());
+                    slot.make_ascii_uppercase();
+                    std::str::from_utf8(slot).unwrap_or("")
+                }
+                None => "",
+            };
+            match upper {
                 "SELECT" => {
                     select_count += 1;
                     if select_count > 1 {

@@ -31,8 +31,9 @@ pub struct ProceduralEntry<'a> {
 /// identifiers and line and block comments. Comments before a statement are
 /// dropped, so nothing but comments is no statement at all.
 pub fn split(sql: &str, lexis: ScriptLexis) -> Result<Vec<String>, DbError> {
-    let mut statements = Vec::new();
-    let mut current = String::new();
+    let mut statements = Vec::with_capacity(1);
+    // Sized for the whole text, so building a statement never regrows it.
+    let mut current = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
     let mut single = false;
     let mut double = false;

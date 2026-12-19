@@ -103,6 +103,12 @@ pub fn parse_select_query(sql: &str) -> Result<Query, DbError> {
 /// word and quoted-string tokens into the national literal token the rest of
 /// the frontend already handles.
 fn rewrite_unicode_literals(tokens: Vec<TokenWithSpan>) -> Result<Vec<TokenWithSpan>, DbError> {
+    // Most statements have no `u` word: nothing to merge.
+    if !tokens.iter().any(|token| {
+        matches!(&token.token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("u"))
+    }) {
+        return Ok(tokens);
+    }
     let mut out = Vec::with_capacity(tokens.len());
     let mut tokens = tokens.into_iter().peekable();
     while let Some(token) = tokens.next() {
@@ -184,6 +190,10 @@ fn rewrite_fetch_quantities(
     }
     fn significant(token: &Token) -> bool {
         !matches!(token, Token::Whitespace(_))
+    }
+    // Without a FETCH there is nothing to rewrite or copy.
+    if !tokens.iter().any(|token| word(&token.token, "FETCH")) {
+        return Ok((tokens, Vec::new()));
     }
     let mut out = Vec::with_capacity(tokens.len());
     let mut quantities = Vec::new();
@@ -276,6 +286,14 @@ fn rewrite_quantified_lists(
             token,
             Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
         )
+    }
+    // Only ANY, SOME or ALL after a comparison is rewritten.
+    if !tokens.iter().any(|token| {
+        matches!(&token.token, Token::Word(word) if word.value.eq_ignore_ascii_case("ANY")
+            || word.value.eq_ignore_ascii_case("SOME")
+            || word.value.eq_ignore_ascii_case("ALL"))
+    }) {
+        return tokens;
     }
     let significant_at: Vec<usize> = tokens
         .iter()

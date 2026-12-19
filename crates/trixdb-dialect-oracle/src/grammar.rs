@@ -35,14 +35,16 @@ pub fn parse_statements<L>(
 ) -> Result<OracleParse<L>, DbError> {
     let (base_sql, partition_clause, for_update_wait) = if plain {
         (
-            json_clause::fold_constructor_keys(&json_clause::fold(&preprocess_hidden_rowid(sql))),
+            json_clause::fold_constructor_keys(&json_clause::fold(&preprocess_hidden_rowid(sql)))
+                .into_owned(),
             None,
             None,
         )
     } else {
         let sql = normalize_explain_plan_for(sql);
-        let sql = json_clause::fold(&preprocess_hidden_rowid(&sql));
-        let sql = json_clause::fold_constructor_keys(&sql);
+        let sql =
+            json_clause::fold_constructor_keys(&json_clause::fold(&preprocess_hidden_rowid(&sql)))
+                .into_owned();
         let sql = blank_cascade_constraints(&sql)?.unwrap_or(sql);
         let (base_sql, partition_clause) = extract_partition_clause(&sql)?;
         let (base_sql, for_update_wait) = extract_for_update_wait(&base_sql)?;
@@ -135,7 +137,14 @@ fn starts_with_word(text: &[u8], word: &[u8]) -> bool {
 /// Quote Oracle's hidden `_rowid` pseudo-column before invoking sqlparser.
 /// sqlparser's Oracle tokenizer does not accept identifiers beginning with
 /// `_`, while unquoted Oracle references normalize to `_ROWID`.
-fn preprocess_hidden_rowid(sql: &str) -> String {
+fn preprocess_hidden_rowid(sql: &str) -> std::borrow::Cow<'_, str> {
+    // The text changes only where one of the rewritten spellings occurs.
+    if !["_rowid", "siblings", "dbms_lob.substr"]
+        .iter()
+        .any(|needle| json_clause::contains_ignore_ascii_case(sql, needle))
+    {
+        return std::borrow::Cow::Borrowed(sql);
+    }
     let bytes = sql.as_bytes();
     // Copy bytes rather than widening each byte to a `char`. UTF-8 continuation
     // bytes never collide with the ASCII quotes/comments/`_rowid` token being
@@ -251,7 +260,9 @@ fn preprocess_hidden_rowid(sql: &str) -> String {
             }
         }
     }
-    String::from_utf8(out).expect("preprocessing only removes ASCII `_rowid` bytes")
+    std::borrow::Cow::Owned(
+        String::from_utf8(out).expect("preprocessing only removes ASCII `_rowid` bytes"),
+    )
 }
 
 /// A lexical word in DDL text: byte span plus whether it was double-quoted.

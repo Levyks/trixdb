@@ -112,6 +112,10 @@ pub fn parse_with(
 /// governs the whole list, so it is the last clause that carries it.
 fn split_lock_lists(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let word = |token: &TokenWithSpan, text: &str| matches!(&token.token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(text));
+    // Only a locking clause has a list to split.
+    if !tokens.iter().any(|token| word(token, "OF")) {
+        return tokens;
+    }
     let significant: Vec<usize> = (0..tokens.len())
         .filter(|index| !matches!(tokens[*index].token, Token::Whitespace(_)))
         .collect();

@@ -51,9 +51,18 @@ fn mask(text: &str) -> Vec<u8> {
 
 /// Fold the clauses of every JSON call in `sql`. Returns the text unchanged
 /// when no call has clauses.
-pub fn fold(sql: &str) -> String {
-    if !sql.to_ascii_uppercase().contains("JSON_") {
-        return sql.to_string();
+/// Whether `text` contains the ASCII `needle` in any letter case, without
+/// copying either.
+pub(crate) fn contains_ignore_ascii_case(text: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    text.as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+pub fn fold(sql: &str) -> std::borrow::Cow<'_, str> {
+    if !contains_ignore_ascii_case(sql, "JSON_") {
+        return std::borrow::Cow::Borrowed(sql);
     }
     let masked = mask(sql);
     let upper: Vec<u8> = masked.iter().map(u8::to_ascii_uppercase).collect();
@@ -149,19 +158,19 @@ pub fn fold(sql: &str) -> String {
         at = close;
     }
     if copied == 0 {
-        return sql.to_string();
+        return std::borrow::Cow::Borrowed(sql);
     }
     out.push_str(&sql[copied..]);
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// Oracle's JSON_OBJECT accepts an optional `KEY` keyword before each key
 /// expression. sqlparser 0.62 parses `'a' VALUE 1` as a named argument but
 /// not `KEY 'a' VALUE 1`; blank the keyword in place so byte positions stay
 /// unchanged for diagnostics.
-pub fn fold_constructor_keys(sql: &str) -> String {
-    if !sql.to_ascii_uppercase().contains("JSON_OBJECT") {
-        return sql.to_string();
+pub fn fold_constructor_keys(sql: &str) -> std::borrow::Cow<'_, str> {
+    if !contains_ignore_ascii_case(sql, "JSON_OBJECT") {
+        return std::borrow::Cow::Borrowed(sql);
     }
     let masked = mask(sql);
     let upper: Vec<u8> = masked.iter().map(u8::to_ascii_uppercase).collect();
@@ -218,10 +227,9 @@ pub fn fold_constructor_keys(sql: &str) -> String {
         }
         at = close + 1;
     }
-    if changed {
-        String::from_utf8(bytes).unwrap_or_else(|_| sql.to_string())
-    } else {
-        sql.to_string()
+    match changed.then(|| String::from_utf8(bytes)) {
+        Some(Ok(text)) => std::borrow::Cow::Owned(text),
+        _ => std::borrow::Cow::Borrowed(sql),
     }
 }
 
