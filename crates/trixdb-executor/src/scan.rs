@@ -10,9 +10,7 @@ use trixdb_ir::access::{AccessPath, KeyBound};
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_rowstore::encode::{decode_scanned_row, decode_scanned_row_into};
-use trixdb_rowstore::keyutil::{
-    index_key_pk_suffix, index_key_pk_suffix_slice, row_key_for_pk_suffix,
-};
+use trixdb_rowstore::keyutil::{index_key_pk_suffix_slice, row_key_for_pk_suffix};
 use trixdb_rowstore::partition_runtime::{
     TimestampComparison, bounds_from_comparisons, prune_fixed_partitions, prune_partitions,
 };
@@ -388,16 +386,16 @@ fn scan_index_range(
                 // be reconstructed. Deriving it is byte slicing plus a
                 // prefix concatenation — the covering win is avoiding the
                 // base-row fetch, which is unaffected.
-                let suffix = index_key_pk_suffix(key, table_id, index_id, &index_columns)?;
+                let suffix = index_key_pk_suffix_slice(key, table_id, index_id, &index_columns)?;
                 out.push(LocatedRow {
                     partition,
-                    key: row_key_for_pk_suffix(table_id, &suffix),
+                    key: row_key_for_pk_suffix(table_id, suffix),
                     values,
                 });
                 return Ok(());
             }
-            let suffix = index_key_pk_suffix(key, table_id, index_id, &index_columns)?;
-            let row_key = row_key_for_pk_suffix(table_id, &suffix);
+            let suffix = index_key_pk_suffix_slice(key, table_id, index_id, &index_columns)?;
+            let row_key = row_key_for_pk_suffix(table_id, suffix);
             let mut decoded: Option<Vec<Value>> = None;
             view.get_with(partition, &row_key, &mut |bytes| {
                 decoded = Some(decode_scanned_row(bytes, needed, instr)?);
@@ -1199,8 +1197,9 @@ impl UniqueProbe {
                         )
                     })
                     .collect::<Vec<_>>();
-                let suffix = index_key_pk_suffix(&entry, self.table.id, index.id, &index_columns)?;
-                row_key = row_key_for_pk_suffix(self.table.id, &suffix);
+                let suffix =
+                    index_key_pk_suffix_slice(&entry, self.table.id, index.id, &index_columns)?;
+                row_key = row_key_for_pk_suffix(self.table.id, suffix);
                 &row_key
             }
         };

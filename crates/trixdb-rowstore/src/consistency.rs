@@ -182,9 +182,13 @@ pub fn check_table_consistency(
                         )
                     })
                     .collect::<Vec<_>>();
-                let suffix =
-                    crate::keyutil::index_key_pk_suffix(&key, table.id, index.id, &index_columns)?;
-                let row_key = row_key_for_pk_suffix(table.id, &suffix);
+                let suffix = crate::keyutil::index_key_pk_suffix_slice(
+                    &key,
+                    table.id,
+                    index.id,
+                    &index_columns,
+                )?;
+                let row_key = row_key_for_pk_suffix(table.id, suffix);
                 if !row_keys.contains(&row_key) {
                     report.dangling_secondaries.push(key.clone());
                 }

@@ -204,6 +204,7 @@ impl SubqueryRunner for AstSubqueryRunner {
                 } else {
                     Some(2)
                 },
+                self.runtime.instr.as_deref(),
                 &self.runtime.cancel,
             )?
         {
@@ -736,6 +737,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 self.binds,
                 Some(&outer_values),
                 Some(if spec.first_row_only { 1 } else { 2 }),
+                None,
                 self.cancel,
             )?
         {

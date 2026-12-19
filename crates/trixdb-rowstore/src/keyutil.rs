@@ -180,20 +180,11 @@ pub fn index_key_pk_suffix_slice<'a>(
     Ok(&key[pos..])
 }
 
-/// Return the encoded ascending primary-key suffix in an index key.
-pub fn index_key_pk_suffix(
-    key: &[u8],
-    table_id: u32,
-    index_id: u32,
-    index_columns: &[(DataType, bool)],
-) -> Result<Vec<u8>, DbError> {
-    index_key_pk_suffix_slice(key, table_id, index_id, index_columns).map(|s| s.to_vec())
-}
-
 /// Construct the row key for an encoded ascending PK suffix copied from an
 /// index key.
 pub fn row_key_for_pk_suffix(table_id: u32, suffix: &[u8]) -> Vec<u8> {
-    let mut out = key_codec::row_prefix(table_id);
+    let mut out = Vec::with_capacity(5 + suffix.len());
+    key_codec::row_prefix_into(table_id, &mut out);
     out.extend_from_slice(suffix);
     out
 }

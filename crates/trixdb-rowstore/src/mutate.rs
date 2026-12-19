@@ -7,7 +7,7 @@ use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
 use crate::keyutil::{
-    index_key_pk_suffix, partitioned_primary_key_guard_key, row_key_for_pk_suffix,
+    index_key_pk_suffix_slice, partitioned_primary_key_guard_key, row_key_for_pk_suffix,
     unique_index_guard_key,
 };
 use trixdb_catalog::{
@@ -526,8 +526,8 @@ fn enforce_unique_indexes_impl(
                         )
                     })
                     .collect::<Vec<_>>();
-                let suffix = index_key_pk_suffix(&key, table.id, index.id, &index_columns)?;
-                let existing_row_key = row_key_for_pk_suffix(table.id, &suffix);
+                let suffix = index_key_pk_suffix_slice(&key, table.id, index.id, &index_columns)?;
+                let existing_row_key = row_key_for_pk_suffix(table.id, suffix);
                 if Some(existing_row_key.as_slice()) != ignore_row_key {
                     return Err(unique_violation(table, Some(index), row));
                 }

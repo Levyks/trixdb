@@ -47,6 +47,9 @@ pub(crate) struct DirectPlan {
     table: Arc<TableDef>,
     projection: Vec<Projection>,
     is_count_star: bool,
+    /// A subquery's one aggregate over a column, folded by the executor's
+    /// own accumulator; `COUNT(*)` is `is_count_star` instead.
+    aggregate: Option<trixdb_ir::spec::AggregateSpec<BoundExpr>>,
     projection_unique: bool,
     predicate: Vec<Conjunct>,
     sort_keys: Vec<DirectSortKey>,
@@ -221,6 +224,7 @@ impl DirectPlan {
             } => Some(usize::try_from(count).ok()?),
             _ => return None,
         };
+        let mut aggregate = None;
         let (relation, outputs) = match logical.body.as_ref() {
             LogicalPlan::Project {
                 input,
@@ -237,14 +241,11 @@ impl DirectPlan {
                 ..
             } if subquery
                 && group_exprs.is_empty()
-                && matches!(specs.as_slice(), [spec]
-                    if spec.func == AggregateFunc::Count
-                        && spec.arg.is_none()
-                        && !spec.distinct
-                        && spec.ordered.is_none())
+                && matches!(specs.as_slice(), [spec] if direct_aggregate(spec))
                 && matches!(output_exprs.as_slice(), [output]
                     if matches!(output.node(), ExprKind::AggregateRef(0))) =>
             {
+                aggregate = specs.first().filter(|spec| spec.arg.is_some()).cloned();
                 (input, None)
             }
             _ => return None,
@@ -272,7 +273,15 @@ impl DirectPlan {
         let mut needed_columns = vec![false; width];
         let mut proj_needed_columns = vec![false; width];
 
-        let is_count_star = outputs.is_none();
+        let is_count_star = outputs.is_none() && aggregate.is_none();
+        if let Some(spec) = &aggregate {
+            match spec.arg.as_deref().map(BoundExpr::node) {
+                Some(ExprKind::Column { index, .. }) if *index < width => {
+                    needed_columns[*index] = true;
+                }
+                _ => return None,
+            }
+        }
         let mut projection = Vec::new();
         match outputs {
             None => projection.push(Projection::CountStar),
@@ -318,9 +327,8 @@ impl DirectPlan {
         let output_width = logical.output_schema.len();
         let mut sort_keys = Vec::new();
         if let Some(keys) = &logical.order_by {
-            if is_count_star {
-                return None;
-            }
+            // An aggregate's one row has no order.
+            outputs?;
             for key in keys {
                 let ExprKind::Column { index, .. } = key.expr.node() else {
                     return None;
@@ -371,6 +379,7 @@ impl DirectPlan {
             table,
             projection,
             is_count_star,
+            aggregate,
             projection_unique,
             predicate,
             sort_keys,
@@ -447,7 +456,11 @@ fn bind_value<'a>(value: &'a Value, config: &dyn BindConfig) -> std::borrow::Cow
 /// number, non-empty text against variable-length text). Anything else, NULL,
 /// empty text that Oracle reads as NULL, blank-padded or national text, dates,
 /// and outer columns, goes through [`oracle_prepared_plan`].
-fn oracle_completes_unchanged(plan: &DirectPlan, binds: &[Value]) -> bool {
+fn oracle_completes_unchanged(
+    plan: &DirectPlan,
+    binds: &[Value],
+    outer_row: Option<&[Value]>,
+) -> bool {
     // The column's domain decides padding: a CHAR column is typed as text.
     fn same_kind(column: &DataType, domain: &Domain, value: &Value) -> bool {
         let unpadded = matches!(
@@ -487,8 +500,11 @@ fn oracle_completes_unchanged(plan: &DirectPlan, binds: &[Value]) -> bool {
             Operand::Bind { index } => binds
                 .get(*index)
                 .is_some_and(|value| same_kind(column, domain, value)),
+            Operand::OuterCol { index } => outer_row
+                .and_then(|values| values.get(*index))
+                .is_some_and(|value| same_kind(column, domain, value)),
             Operand::Literal(value) => same_kind(column, domain, value),
-            Operand::Column { .. } | Operand::OuterCol { .. } => false,
+            Operand::Column { .. } => false,
         }
     })
 }
@@ -819,6 +835,20 @@ fn instantiate_predicate(
     Ok(predicate)
 }
 
+/// An ungrouped subquery aggregate the direct path folds: `COUNT(*)`, or one
+/// plain aggregate whose argument the plan checks is a column.
+fn direct_aggregate(spec: &trixdb_ir::spec::AggregateSpec<BoundExpr>) -> bool {
+    !spec.distinct
+        && spec.ordered.is_none()
+        && match spec.func {
+            AggregateFunc::Count => true,
+            AggregateFunc::Min | AggregateFunc::Max | AggregateFunc::Sum | AggregateFunc::Avg => {
+                spec.arg.is_some()
+            }
+            _ => false,
+        }
+}
+
 /// Evaluate a scalar or `EXISTS` subquery body for one outer row. The access
 /// path is chosen from the instantiated bounds, so each row can take a point,
 /// range, index or full read.
@@ -832,6 +862,7 @@ pub(crate) fn execute_with_outer(
     binds: &[Value],
     outer_row: Option<&[Value]>,
     row_limit: Option<usize>,
+    instr: Option<&crate::controls::PlanInstrumentation>,
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<DirectQueryRows>, DbError> {
     if plan.catalog_generation != catalog.generation() {
@@ -841,7 +872,7 @@ pub(crate) fn execute_with_outer(
     }
     let prepared;
     let plan = if config.dialect() == trixdb_core::Dialect::Oracle
-        && (outer_row.is_some() || !oracle_completes_unchanged(plan, binds))
+        && !oracle_completes_unchanged(plan, binds, outer_row)
     {
         let Some(rewritten) = oracle_prepared_plan(plan, binds, outer_row, config)? else {
             return Ok(None);
@@ -883,12 +914,34 @@ pub(crate) fn execute_with_outer(
         &partition_list,
         &choose_access(&plan.table, predicate.as_ref(), false),
         Some(needed),
-        None,
+        instr,
         cancel,
     )?;
     // The residual filter may only be skipped when the chosen access enforces
     // the predicate exactly.
     let residual = if exact { None } else { predicate };
+
+    if let Some(spec) = &plan.aggregate {
+        let mut state = trixdb_executor::volcano::agg::AggState::new(spec);
+        let mut examined = 0u64;
+        for located in rows {
+            examined += 1;
+            if examined.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            let row = Row::new(located.values);
+            if let Some(predicate) = &residual
+                && predicate.eval(&row)?.truthy() != Some(true)
+            {
+                continue;
+            }
+            state.update(spec, &row)?;
+        }
+        return Ok(Some((
+            plan.output_schema.clone(),
+            vec![Row::new(vec![state.finish()?])],
+        )));
+    }
 
     if plan.is_count_star {
         let count = if let Some(predicate) = &residual {
@@ -1381,7 +1434,7 @@ pub(crate) fn execute_snapshot(
     }
     let prepared;
     let plan: &Arc<DirectPlan> = if config.dialect() == trixdb_core::Dialect::Oracle
-        && !oracle_completes_unchanged(plan, binds)
+        && !oracle_completes_unchanged(plan, binds, None)
     {
         let Some(rewritten) = oracle_prepared_plan(plan.as_ref(), binds, None, config)? else {
             return Ok(None);
@@ -1449,7 +1502,7 @@ pub(crate) fn execute_txn(
     }
     let prepared;
     let plan: &Arc<DirectPlan> = if config.dialect() == trixdb_core::Dialect::Oracle
-        && !oracle_completes_unchanged(plan, binds)
+        && !oracle_completes_unchanged(plan, binds, None)
     {
         let Some(rewritten) = oracle_prepared_plan(plan.as_ref(), binds, None, config)? else {
             return Ok(None);

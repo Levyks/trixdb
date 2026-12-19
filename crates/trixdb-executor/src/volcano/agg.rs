@@ -1237,7 +1237,7 @@ impl<E: VolcanoExpr> OrderedState<E> {
 }
 
 impl<E: VolcanoExpr> AggState<E> {
-    pub(super) fn new(spec: &AggregateSpec<E>) -> Self {
+    pub fn new(spec: &AggregateSpec<E>) -> Self {
         let input_column = spec.arg.as_ref().map(|arg| arg.column_index());
         let keep = match spec.func {
             AggregateFunc::Keep { first, inner } => {
@@ -1290,7 +1290,7 @@ impl<E: VolcanoExpr> AggState<E> {
         }
     }
 
-    pub(super) fn update(&mut self, spec: &AggregateSpec<E>, row: &Row) -> Result<(), DbError> {
+    pub fn update(&mut self, spec: &AggregateSpec<E>, row: &Row) -> Result<(), DbError> {
         if let Some(keep) = self.keep.as_mut() {
             return keep.update(spec, row);
         }
@@ -1415,7 +1415,7 @@ impl<E: VolcanoExpr> AggState<E> {
         Ok(())
     }
 
-    pub(super) fn finish(&self) -> Result<Value, DbError> {
+    pub fn finish(&self) -> Result<Value, DbError> {
         Ok(match self.func {
             AggregateFunc::Keep { .. } => match &self.keep {
                 Some(keep) => keep.inner.finish()?,

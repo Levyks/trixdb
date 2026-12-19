@@ -1202,3 +1202,57 @@ fn covering_join_lookup_reconstructs_exact_index_values() {
 }
 
 use trixdb_sql::EngineExt as _;
+
+/// Correlated aggregate subqueries folded per outer row on the direct path
+/// agree with the same aggregates grouped over a join, in both dialects:
+/// NULL arguments, a group with no rows, a group of only NULLs, text under
+/// each dialect's ordering, and decimal sums and averages.
+#[test]
+fn correlated_aggregate_subqueries_match_grouped_aggregates() {
+    for config in [SessionConfig::oracle(), SessionConfig::mysql()] {
+        let engine = engine();
+        let mut s = engine.session(config);
+        s.execute("CREATE TABLE ag_g (id INT PRIMARY KEY)", &[])
+            .unwrap();
+        s.execute(
+            "CREATE TABLE ag_t (id INT PRIMARY KEY, g INT, n DECIMAL(10,2), w VARCHAR(10))",
+            &[],
+        )
+        .unwrap();
+        s.execute("CREATE INDEX ag_t_g ON ag_t (g)", &[]).unwrap();
+        s.execute("INSERT INTO ag_g VALUES (1), (2), (3), (4)", &[])
+            .unwrap();
+        s.execute(
+            "INSERT INTO ag_t VALUES (1, 1, 2.50, 'b'), (2, 1, NULL, 'A'), (3, 1, 7.25, 'a'), \
+             (4, 2, NULL, NULL), (5, 2, NULL, NULL), (6, 4, -1.00, 'Z'), (7, 4, 3.00, 'z')",
+            &[],
+        )
+        .unwrap();
+        for aggregate in [
+            "MAX(n)", "MIN(n)", "SUM(n)", "AVG(n)", "COUNT(n)", "MAX(w)", "MIN(w)",
+        ] {
+            let correlated = rows(
+                s.execute(
+                    &format!(
+                        "SELECT g.id, (SELECT {aggregate} FROM ag_t t WHERE t.g = g.id) \
+                         FROM ag_g g ORDER BY g.id"
+                    ),
+                    &[],
+                )
+                .unwrap(),
+            );
+            let grouped = rows(
+                s.execute(
+                    &format!(
+                        "SELECT g.id, {} FROM ag_g g LEFT JOIN ag_t t ON t.g = g.id \
+                         GROUP BY g.id ORDER BY g.id",
+                        aggregate.replace('(', "(t.")
+                    ),
+                    &[],
+                )
+                .unwrap(),
+            );
+            assert_eq!(correlated, grouped, "{aggregate}");
+        }
+    }
+}
