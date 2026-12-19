@@ -113,6 +113,13 @@ pub type VirtualRelationOpener =
         &ReadContext<'_, '_>,
     ) -> Result<Box<dyn trixdb_executor::operators::Executor>, DbError>;
 
+/// The enclosing query's scope a correlated body binds against, and the
+/// outer row an execution supplies.
+pub type SubqueryOuter = (
+    std::sync::Arc<trixdb_ir::Scope>,
+    Option<std::sync::Arc<Vec<Value>>>,
+);
+
 pub struct ReadContext<'a, 't> {
     pub txn: &'t Transaction,
     /// Frozen scan read position for this statement (P3.1.3): the snapshot
@@ -155,10 +162,7 @@ pub struct ReadContext<'a, 't> {
     /// scope references cascade into, plus the row values to substitute as
     /// literals (None = probe planning, which substitutes NULL purely for
     /// shape validation). `None` for ordinary statement planning.
-    pub subquery_outer: Option<(
-        std::sync::Arc<trixdb_ir::Scope>,
-        Option<std::sync::Arc<Vec<Value>>>,
-    )>,
+    pub subquery_outer: Option<SubqueryOuter>,
     /// Correlation observation channel: when planning a subquery body, the
     /// binder's outer-resolution hits are mirrored here so the caller can
     /// distinguish correlated from uncorrelated captures (cache eligibility).
@@ -322,10 +326,7 @@ impl<'a, 't> ReadContext<'a, 't> {
     /// This context planning a body that correlates against `outer`.
     pub(crate) fn with_subquery_outer<'b>(
         &'b self,
-        outer: Option<(
-            std::sync::Arc<trixdb_ir::Scope>,
-            Option<std::sync::Arc<Vec<Value>>>,
-        )>,
+        outer: Option<SubqueryOuter>,
     ) -> ReadContext<'b, 't>
     where
         'a: 'b,
