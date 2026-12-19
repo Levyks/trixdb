@@ -477,3 +477,4 @@ async fn oracle_rs_literal_spellings_keep_their_own_values() {
     assert_eq!(result.rows.len(), 1);
     assert_eq!(row_i64(&result.rows[0], 0), Some(2));
 }
+

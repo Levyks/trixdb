@@ -129,6 +129,13 @@ Not verified, or open:
   statement, makes oracle-rs fail with "early eof". The pre-round baseline
   fails the same way. oracle-rs never surfaces the "more rows" flag, so it
   fetches past the end; drivers that read the flag may never take this path.
+  Narrowed down: it needs bind values whose encoded length changes between
+  runs (ranges 1-100, 151-250, 301-400 over a larger table). The client's
+  third execute packet holds exactly the bytes its header declares. After
+  answering it, the server reads its next TNS header from mid-stream bytes
+  that look like NUMBER bind data (length 0xC2050102), and drops the
+  connection. `TNSWIRE_WIRE_DUMP=1` shows the exchange. Whether oracle-rs or
+  tnswire is out of step needs a capture against real Oracle.
 - `c4_sweep::sweep_reclaims_across_reopen` is timing-sensitive under
   full-suite load too.
 - `c4_sweep::manual_partition_drop_leaves_debt_that_sweep_reclaims` failed

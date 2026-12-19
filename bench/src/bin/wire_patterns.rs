@@ -252,8 +252,8 @@ async fn tns(db: &Database, args: &Args) -> Result<Vec<u64>> {
                 last = result.rows.len();
                 rows += last;
             }
-            if i == 0 && std::env::var_os("WIRE_PATTERNS_ROWS").is_some() {
-                eprintln!("rows: {rows}");
+            if std::env::var_os("WIRE_PATTERNS_ROWS").is_some() {
+                eprintln!("run {i}: rows {rows}");
             }
             std::hint::black_box(rows);
         }
