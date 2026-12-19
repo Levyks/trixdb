@@ -495,6 +495,30 @@ pub(crate) struct TnsGuard {
     capture: Vec<u8>,
     handshake: HandshakeState,
     pending_thin: Option<PendingThin>,
+    /// The payload so far of an oracle-rs fetch request whose length fields
+    /// run past its declared length, until where it ends is known.
+    fetch_prefix: Option<Vec<u8>>,
+    /// Bytes of such a request still to come past its declared length.
+    fetch_extra: usize,
+}
+
+/// Where a thin fetch request's payload ends: after its two variable-length
+/// fields (cursor id and row count) at payload offset 5, `None` until their
+/// length bytes are present. oracle-rs counts its request two bytes short,
+/// and tnswire's framing reads to this end; the guard must follow it or lose
+/// its place in the stream.
+fn fetch_payload_end(payload: &[u8]) -> Option<usize> {
+    let mut end = 5usize;
+    for _ in 0..2 {
+        let length = (*payload.get(end)? & 0x7f) as usize;
+        end += 1 + length;
+    }
+    Some(end)
+}
+
+/// Whether `payload` is a thin fetch request (TTC function message, fetch).
+fn is_fetch(payload: &[u8]) -> bool {
+    payload.get(2) == Some(&0x03) && payload.get(3) == Some(&0x05)
 }
 
 impl TnsGuard {
@@ -516,6 +540,8 @@ impl TnsGuard {
                 locked: false,
             },
             pending_thin: None,
+            fetch_prefix: None,
+            fetch_extra: 0,
         }
     }
 
@@ -525,6 +551,23 @@ impl TnsGuard {
 
     fn feed(&mut self, mut bytes: &[u8]) -> Result<(), String> {
         while !bytes.is_empty() {
+            if self.fetch_extra > 0 {
+                let take = self.fetch_extra.min(bytes.len());
+                self.fetch_extra -= take;
+                bytes = &bytes[take..];
+                continue;
+            }
+            if let Some(prefix) = self.fetch_prefix.as_mut() {
+                prefix.push(bytes[0]);
+                bytes = &bytes[1..];
+                if let Some(end) = fetch_payload_end(prefix) {
+                    self.fetch_extra = end.saturating_sub(prefix.len());
+                    self.fetch_prefix = None;
+                } else if prefix.len() > 64 {
+                    return Err("malformed fetch request length fields".into());
+                }
+                continue;
+            }
             if self.remaining == 0 {
                 let take = (8 - self.header_len).min(bytes.len());
                 self.header[self.header_len..self.header_len + take]
@@ -558,9 +601,27 @@ impl TnsGuard {
             bytes = &bytes[take..];
             if self.remaining == 0 {
                 self.complete_packet()?;
+                self.follow_fetch_tail();
             }
         }
         Ok(())
+    }
+
+    /// After a thin data packet, continue past its declared length when it is
+    /// an oracle-rs fetch request whose fields run beyond it.
+    fn follow_fetch_tail(&mut self) {
+        const PACKET_DATA: u8 = 6;
+        if self.packet_type != PACKET_DATA
+            || self.handshake.oci_dialect
+            || self.packet_payload_len > CAPTURE_LIMIT
+            || !is_fetch(&self.capture)
+        {
+            return;
+        }
+        match fetch_payload_end(&self.capture) {
+            Some(end) => self.fetch_extra = end.saturating_sub(self.capture.len()),
+            None => self.fetch_prefix = Some(self.capture.clone()),
+        }
     }
 
     fn complete_packet(&mut self) -> Result<(), String> {

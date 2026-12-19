@@ -45,11 +45,16 @@ impl World {
         self.served = Some(Served { db, tns, mysql });
     }
 
-    /// Stop both listeners, close the file and open it again.
+    /// Stop both listeners, close the file and open it again. The shutdown
+    /// waits for the listeners' engine workers: an immediate stop can return
+    /// while one still holds the database, which then cannot be reopened.
     async fn restart(&mut self) {
         let Served { db, tns, mysql } = self.served.take().unwrap();
-        tns.stop().await;
-        mysql.stop().await;
+        let grace = std::time::Duration::from_secs(10);
+        let tns = tns.shutdown(grace).await.unwrap();
+        assert_eq!(tns.outstanding_workers, 0, "TNS workers settled");
+        let mysql = mysql.shutdown(grace).await;
+        assert_eq!(mysql.outstanding_workers, 0, "MySQL workers settled");
         drop(db);
         self.open().await;
     }

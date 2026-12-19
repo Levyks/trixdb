@@ -124,18 +124,16 @@ New regressions:
 - NUMBER decoding and the SQL rejection checks.
 
 Not verified, or open:
-- Over TNS, a `fetch_more` after an execute that already returned the whole
-  result (exactly one full first batch), followed by re-running the cached
-  statement, makes oracle-rs fail with "early eof". The pre-round baseline
-  fails the same way. oracle-rs never surfaces the "more rows" flag, so it
-  fetches past the end; drivers that read the flag may never take this path.
-  Narrowed down: it needs bind values whose encoded length changes between
-  runs (ranges 1-100, 151-250, 301-400 over a larger table). The client's
-  third execute packet holds exactly the bytes its header declares. After
-  answering it, the server reads its next TNS header from mid-stream bytes
-  that look like NUMBER bind data (length 0xC2050102), and drops the
-  connection. `TNSWIRE_WIRE_DUMP=1` shows the exchange. Whether oracle-rs or
-  tnswire is out of step needs a capture against real Oracle.
+- Fixed here: the listener's packet guard followed each packet's declared
+  length. oracle-rs counts its fetch request two bytes short, and tnswire reads
+  it to its real end, so the guard lost its place after such a fetch and
+  closed the connection a few statements later ("early eof"). The guard now
+  follows tnswire's rule. The pre-round tree had the same bug.
+  `network_oracle_rs::oracle_rs_fetches_keep_the_packet_guard_in_step`
+  covers it.
+- `both_listeners` reopened its database right after an immediate listener
+  stop, which can return while an engine worker still holds the file. It now
+  shuts down with a grace period that waits for the workers.
 - `c4_sweep::sweep_reclaims_across_reopen` is timing-sensitive under
   full-suite load too.
 - `c4_sweep::manual_partition_drop_leaves_debt_that_sweep_reclaims` failed

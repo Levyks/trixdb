@@ -478,3 +478,51 @@ async fn oracle_rs_literal_spellings_keep_their_own_values() {
     assert_eq!(row_i64(&result.rows[0], 0), Some(2));
 }
 
+/// oracle-rs counts its fetch request two bytes short; tnswire reads the
+/// request to its real end, and the listener's packet guard must follow it.
+/// A guard that went by the declared length lost its place after a fetch and
+/// closed the connection a few statements later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oracle_rs_fetches_keep_the_packet_guard_in_step() {
+    let db = facade::developer_database();
+    let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
+    let conn = connect(listener.local_addr().port()).await;
+    conn.execute(
+        "CREATE TABLE exact_batch (id NUMBER PRIMARY KEY, name VARCHAR2(24), v NUMBER)",
+        &[],
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        "INSERT INTO exact_batch SELECT LEVEL, 'item ' || LEVEL, LEVEL * 3 FROM DUAL CONNECT BY LEVEL <= 2000",
+        &[],
+    )
+    .await
+    .unwrap();
+    for run in 0..10 {
+        let mut result = conn
+            .query(
+                "SELECT id, name, v FROM exact_batch WHERE id BETWEEN :1 AND :2",
+                &[
+                    OracleValue::Integer(run * 150 + 1),
+                    OracleValue::Integer(run * 150 + 100),
+                ],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("run {run}: {e}"));
+        // oracle-rs does not surface the continuation flag: read past a full
+        // first batch until an empty one, as the client must.
+        let mut rows = result.rows.len();
+        let (cursor_id, columns) = (result.cursor_id, std::mem::take(&mut result.columns));
+        let mut last = rows;
+        while last == 100 {
+            result = conn
+                .fetch_more(cursor_id, &columns, 100)
+                .await
+                .unwrap_or_else(|e| panic!("run {run} fetch: {e}"));
+            last = result.rows.len();
+            rows += last;
+        }
+        assert_eq!(rows, 100, "run {run}");
+    }
+}
