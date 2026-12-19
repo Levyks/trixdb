@@ -363,7 +363,7 @@ impl SessionCore {
                 cancel.check()?;
                 (cancel, signal)
             }
-            None => Cancel::new(),
+            None => self.cancel_handle.next_statement(),
         };
         self.cancel_handle.install(signal);
         Ok((cancel, CancelSlotGuard(Some(self.cancel_handle.clone()))))

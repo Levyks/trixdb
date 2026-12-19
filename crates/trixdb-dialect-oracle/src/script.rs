@@ -48,12 +48,12 @@ pub fn split_statements(sql: &str) -> Result<Vec<String>, DbError> {
 /// word decides.
 pub fn is_plsql_block(sql: &str) -> bool {
     let rest = skip_leading_comments(sql);
-    let upper = rest.to_uppercase();
     ["DECLARE", "BEGIN"].iter().any(|keyword| {
-        upper.strip_prefix(keyword).is_some_and(|after| {
-            // The keyword must end at a word boundary; DECLAREX is not a block.
-            !after.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#'))
-        })
+        rest.get(..keyword.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(keyword))
+            && !rest[keyword.len()..]
+                // The keyword must end at a word boundary; DECLAREX is not a block.
+                .starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#'))
     })
 }
 

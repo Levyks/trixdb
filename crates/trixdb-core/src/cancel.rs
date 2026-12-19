@@ -189,6 +189,31 @@ impl CancelHandle {
             Some(i64::try_from(polls).unwrap_or(i64::MAX));
     }
 
+    /// The token of the next statement. The previous statement's flag is
+    /// reused when this slot alone still holds it and it was never
+    /// cancelled: nothing else can observe it, so it is as fresh as a new
+    /// one. Otherwise a new flag is made. Cancellers go through the slot's
+    /// lock, which this check holds.
+    pub fn next_statement(&self) -> (Cancel, CancelSignal) {
+        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(signal) = slot.as_ref()
+            && Arc::strong_count(&signal.flag) == 1
+            && !signal.flag.cancelled.load(Ordering::Relaxed)
+        {
+            #[cfg(feature = "test-support")]
+            signal.flag.polls_left.store(i64::MAX, Ordering::Relaxed);
+            let flag = Arc::clone(&signal.flag);
+            return (
+                Cancel {
+                    flag: Some(Arc::clone(&flag)),
+                },
+                CancelSignal { flag },
+            );
+        }
+        drop(slot);
+        Cancel::new()
+    }
+
     pub fn install(&self, signal: CancelSignal) {
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
