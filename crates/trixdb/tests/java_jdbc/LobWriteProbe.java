@@ -92,6 +92,32 @@ public class LobWriteProbe {
                     conn.rollback();
                 }
             }
+            try (PreparedStatement update = conn.prepareStatement(
+                    "UPDATE lob_write_probe SET c=?, n=?, b=? WHERE id=1")) {
+                update.setCharacterStream(1, new StringReader(DIRECT));
+                update.setNCharacterStream(2, new StringReader(DIRECT));
+                update.setBinaryStream(3, new ByteArrayInputStream(BYTES));
+                check(update.executeUpdate() == 1, "update");
+                conn.commit();
+                try (ResultSet rs = stmt.executeQuery("SELECT c,n,b FROM lob_write_probe WHERE id=1")) {
+                    check(rs.next(), "updated row");
+                    checkText(DIRECT, rs.getString(1), "updated clob");
+                    checkText(DIRECT, rs.getNString(2), "updated nclob");
+                    check(Arrays.equals(BYTES, rs.getBytes(3)), "updated blob");
+                }
+                update.setNull(1, java.sql.Types.CLOB);
+                update.setNull(2, java.sql.Types.NCLOB);
+                update.setNull(3, java.sql.Types.BLOB);
+                check(update.executeUpdate() == 1, "null update");
+                conn.commit();
+                try (ResultSet rs = stmt.executeQuery("SELECT c,n,b FROM lob_write_probe WHERE id=1")) {
+                    check(rs.next(), "null row");
+                    String c = rs.getString(1), n = rs.getNString(2);
+                    byte[] b = rs.getBytes(3);
+                    check(c == null && n == null && b == null, "null LOBs c=" + (c == null ? "null" : c.length())
+                            + " n=" + (n == null ? "null" : n.length()) + " b=" + (b == null ? "null" : b.length));
+                }
+            }
             try { stmt.execute("DROP TABLE lob_write_probe"); } catch (SQLException ignored) { }
             if (failures != 0) throw new Exception("failures=" + failures);
             System.out.println("LOB_WRITE_OK");

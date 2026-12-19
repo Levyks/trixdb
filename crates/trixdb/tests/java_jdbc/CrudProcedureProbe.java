@@ -19,21 +19,30 @@ public class CrudProcedureProbe {
             s.execute("CREATE TABLE proc_items (id NUMBER PRIMARY KEY, v NUMBER)");
             s.execute("CREATE PROCEDURE put_item(p_id IN NUMBER, p_v IN NUMBER, p_result OUT NUMBER) IS BEGIN INSERT INTO proc_items VALUES (p_id, p_v); p_result := p_v + 1; END;");
             c.setAutoCommit(false);
-            put(c, 1);
+            try (CallableStatement p = c.prepareCall("{call put_item(?,?,?)}")) {
+            p.setInt(1, 1);
+            p.setInt(2, 40);
+            p.registerOutParameter(3, Types.NUMERIC);
+            p.execute();
+            check(p.getInt(3) == 41, "first out");
             c.rollback();
             try (ResultSet r = s.executeQuery("SELECT COUNT(*) FROM proc_items")) {
                 check(r.next() && r.getInt(1) == 0, "rollback");
             }
-            put(c, 1);
+            p.execute();
+            check(p.getInt(3) == 41, "repeated out");
             c.commit();
             boolean failed = false;
-            try { put(c, 1); } catch (SQLException expected) { failed = true; }
+            try { p.execute(); } catch (SQLException expected) { failed = true; }
             check(failed, "duplicate must fail");
             c.rollback();
-            put(c, 2);
+            p.setInt(1, 2);
+            p.execute();
+            check(p.getInt(3) == 41, "recovered out");
             c.commit();
             try (ResultSet r = s.executeQuery("SELECT SUM(v) FROM proc_items")) {
                 check(r.next() && r.getInt(1) == 80, "committed values");
+            }
             }
             System.out.println("PROCEDURE_OK");
         }

@@ -247,3 +247,8 @@ async fn jdbc_thin_writes_temporary_and_streamed_lobs() {
 async fn jdbc_thin_calls_procedures_with_out_and_rollback() {
     run_probe("CrudProcedureProbe", &[], &["TRIXDB"], "PROCEDURE_OK").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jdbc_cached_statements_keep_their_own_cursors() {
+    run_probe("CachedCrudProbe", &[], &["TRIXDB"], "CACHED_CRUD_OK").await;
+}
