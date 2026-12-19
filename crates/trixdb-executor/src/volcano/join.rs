@@ -339,6 +339,13 @@ pub struct IndexedNestedLoopExec<E: VolcanoExpr> {
     active_right: Option<Row>,
     active_pos_index: usize,
     examined: u64,
+    /// A `LEFT JOIN`: after a chunk's probes, its left rows that matched
+    /// nothing (NULL keys included) come out once with NULL right columns.
+    keep_unmatched: bool,
+    /// Per row of the chunk, whether a pair was emitted for it.
+    matched: Vec<bool>,
+    /// The next chunk row to consider for unmatched output.
+    unmatched_next: usize,
 }
 
 const JOIN_CHUNK_ROWS: usize = 256;
@@ -376,7 +383,36 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             active_right: None,
             active_pos_index: 0,
             examined: 0,
+            keep_unmatched: false,
+            matched: Vec::new(),
+            unmatched_next: 0,
         }
+    }
+
+    pub fn keeping_unmatched(mut self, keep_unmatched: bool) -> Self {
+        self.keep_unmatched = keep_unmatched;
+        self
+    }
+
+    /// The next left row of the finished chunk that matched nothing, padded
+    /// with NULLs, into `out`.
+    fn next_unmatched(&mut self, out: &mut RowBuf) -> bool {
+        let width = self.schema.len();
+        while self.unmatched_next < self.chunk_rows.len() {
+            let position = self.unmatched_next;
+            self.unmatched_next += 1;
+            if self.matched[position] {
+                continue;
+            }
+            let left = &self.chunk_rows[position];
+            let values = out.values_mut();
+            values.clear();
+            values.reserve(width);
+            values.extend_from_slice(&left.values);
+            values.resize(width, Value::Null);
+            return true;
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -417,6 +453,9 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             if self.chunk_rows.is_empty() {
                 return Ok(false);
             }
+            self.matched.clear();
+            self.matched.resize(self.chunk_rows.len(), false);
+            self.unmatched_next = 0;
             // Coerced key forms per group, parallel to the insertion order
             // — grouping compares in domain space, never raw bytes.
             let grouping = trixdb_storage::profile::start();
@@ -479,7 +518,8 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             }
             trixdb_storage::profile::record(Phase::Grouping, grouping);
             self.groups = ordered.into();
-            if !self.groups.is_empty() {
+            // A chunk of NULL keys still has rows for an outer join to emit.
+            if !self.groups.is_empty() || self.keep_unmatched {
                 return Ok(true);
             }
         }
@@ -542,6 +582,9 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
         loop {
             if self.active_scan.is_none() {
                 let Some((key_values, coerced, positions)) = self.groups.pop_front() else {
+                    if self.keep_unmatched && self.next_unmatched(out) {
+                        return Ok(true);
+                    }
                     if !self.refill_chunk()? {
                         return Ok(false);
                     }
@@ -581,6 +624,7 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
                     values.extend_from_slice(&left.values);
                     values.extend_from_slice(&right.values);
                     if self.residual_matches(out.as_row())? {
+                        self.matched[position] = true;
                         self.active_right = Some(right);
                         return Ok(true);
                     }
@@ -601,7 +645,7 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
     /// an access-path superset must not count. What disappears is only the
     /// per-match pair construction COUNT(*) would discard.
     fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
-        if self.residual.is_some() {
+        if self.residual.is_some() || self.keep_unmatched {
             return Ok(None);
         }
         let mut total: u64 = 0;

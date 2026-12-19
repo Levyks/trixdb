@@ -349,6 +349,7 @@ fn compile_node(
                     needed_columns,
                     left_key_types,
                     output_reachable,
+                    keep_unmatched: *join_type == JoinType::Left,
                 }))
             } else {
                 JoinStrategy::General(Box::new(general()?))
@@ -748,7 +749,7 @@ fn check_indexed_nested_loop(
     cand: &LogicalRightJoinCandidate,
     ctx: &ReadContext<'_, '_>,
 ) -> Option<SelectedRightJoinPlan> {
-    if join_type != JoinType::Inner || ctx.explain_only {
+    if !matches!(join_type, JoinType::Inner | JoinType::Left) || ctx.explain_only {
         return None;
     }
     if ctx

@@ -165,6 +165,8 @@ pub enum PhysicalPlan {
         needed_columns: Option<Vec<bool>>,
         left_key_types: Vec<DataType>,
         output_reachable: Vec<bool>,
+        /// A `LEFT JOIN`: unmatched left rows come out with NULLs.
+        keep_unmatched: bool,
     },
     HashJoin {
         left: Box<PhysicalPlan>,
@@ -429,6 +431,7 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
             needed_columns,
             left_key_types,
             output_reachable,
+            keep_unmatched,
         } => {
             let left_exec = build_node(*left, ctx)?;
             let access = ScanInlAccess::new(
@@ -450,6 +453,7 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
                     schema,
                     &left_key_types,
                 )
+                .keeping_unmatched(keep_unmatched)
                 .with_limits(limits()),
             )
         }

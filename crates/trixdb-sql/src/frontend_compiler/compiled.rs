@@ -216,6 +216,8 @@ pub(super) struct IndexedSpec {
     pub(super) needed_columns: Option<Vec<bool>>,
     pub(super) left_key_types: Vec<DataType>,
     pub(super) output_reachable: Vec<bool>,
+    /// A `LEFT JOIN`: a left row nothing matches comes out once with NULLs.
+    pub(super) keep_unmatched: bool,
     /// The join to run instead when the statistics of an execution favor
     /// hashing the inner side.
     pub(super) hashed: Option<GeneralJoin>,
@@ -1302,6 +1304,7 @@ fn open_join(
                     needed_columns: spec.needed_columns.clone(),
                     left_key_types: spec.left_key_types.clone(),
                     output_reachable: spec.output_reachable.clone(),
+                    keep_unmatched: spec.keep_unmatched,
                 },
                 enforced,
             )
