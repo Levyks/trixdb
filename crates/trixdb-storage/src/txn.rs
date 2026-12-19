@@ -3014,7 +3014,7 @@ mod tests {
         let mut txn = storage.begin().unwrap();
         txn.put(0, b"a".to_vec(), b"new".to_vec());
         txn.put(0, b"b".to_vec(), b"shadow".to_vec());
-        txn.delete(0, b"c".to_vec().into());
+        txn.delete(0, b"c".to_vec());
         assert_eq!(txn.get(0, b"a").unwrap(), Some(b"new".to_vec()));
         assert_eq!(txn.get(0, b"b").unwrap(), Some(b"shadow".to_vec()));
         let rows = txn.scan(0, b"a", b"z").unwrap();
@@ -3034,7 +3034,7 @@ mod tests {
         setup.put(0, b"x".to_vec(), b"old".to_vec());
         setup.commit().unwrap();
         let mut txn = storage.begin().unwrap();
-        txn.delete(0, b"x".to_vec().into());
+        txn.delete(0, b"x".to_vec());
         assert_eq!(txn.get(0, b"x").unwrap(), None);
         assert!(txn.scan(0, b"a", b"z").unwrap().is_empty());
     }

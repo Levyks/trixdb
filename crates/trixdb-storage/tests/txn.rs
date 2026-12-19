@@ -345,7 +345,7 @@ fn stale_writer_conflicts_after_ten_thousand_commits() {
         let mut churn = storage.begin().unwrap();
         match round % 3 {
             0 => churn.put(0, b"target".to_vec(), round.to_string().into_bytes()),
-            1 => churn.delete(0, b"target".to_vec().into()),
+            1 => churn.delete(0, b"target".to_vec()),
             _ => churn.put(0, b"target".to_vec(), b"recreated".to_vec()),
         }
         churn.commit().unwrap();
