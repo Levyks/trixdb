@@ -501,3 +501,137 @@ fn direct_plans_match_the_generic_program() {
 }
 
 use trixdb_sql::EngineExt as _;
+
+/// Ordered scalar bodies must keep their physical plan as the outer range grows.
+/// Each outer row still needs its own execution with the current correlation.
+#[test]
+fn ordered_correlated_scalar_plans_do_not_grow_with_outer_rows() {
+    for oracle in [true, false] {
+        let engine = Engine::in_memory().unwrap();
+        let mut config = if oracle {
+            SessionConfig::oracle()
+        } else {
+            SessionConfig::mysql()
+        };
+        config.autocommit = false;
+        let mut session = engine.session(config);
+        for sql in [
+            "CREATE TABLE a(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE b(id INTEGER PRIMARY KEY, aid INTEGER, n INTEGER)",
+            "CREATE INDEX b_aid ON b(aid)",
+        ] {
+            session.execute(sql, &[]).unwrap();
+        }
+        for id in 1..=32i64 {
+            session.execute("INSERT INTO a VALUES(?)", &[Value::Int64(id)]).unwrap();
+            for offset in [0, 1] {
+                session.execute(
+                    "INSERT INTO b VALUES(?, ?, ?)",
+                    &[Value::Int64(id * 2 + offset), Value::Int64(id), Value::Int64(id * 10 + offset)],
+                ).unwrap();
+            }
+        }
+        session.execute("COMMIT", &[]).unwrap();
+        let limit = if oracle { "FETCH FIRST 1 ROW ONLY" } else { "LIMIT 1" };
+        let sql = format!(
+            "SELECT a.id, (SELECT b.n + a.id FROM b WHERE b.aid = a.id ORDER BY b.id DESC {limit}) FROM a WHERE a.id <= ? ORDER BY a.id"
+        );
+        let statement = session.prepare(&sql).unwrap();
+        let mut lowering_counts = Vec::new();
+        for upper in [2i64, 32] {
+            session.reset_plan_stats();
+            let result = session.execute_prepared(&statement, &[Value::Int64(upper)]).unwrap();
+            let Outcome::Rows(cursor) = result.outcome else { panic!("expected rows") };
+            let actual: Vec<_> = cursor.into_rows().unwrap().into_iter().map(|r| r.values).collect();
+            let expected: Vec<_> = (1..=upper).map(|id| vec![Value::Int64(id), Value::Int64(id * 11 + 1)]).collect();
+            assert_eq!(actual, expected, "{sql}");
+            let stats = session.plan_stats();
+            assert_eq!(stats.subquery_fallback_plans, 0, "{sql}: {stats:?}");
+            assert_eq!(stats.program_opens, upper as u64 + 1, "{sql}: {stats:?}");
+            lowering_counts.push(stats.plan_lowerings);
+        }
+        assert!(lowering_counts[1] <= lowering_counts[0], "{sql}: {lowering_counts:?}");
+    }
+}
+
+#[test]
+fn correlated_exists_rebinds_and_observes_transaction_changes() {
+    for oracle in [true, false] {
+        let engine = Engine::in_memory().unwrap();
+        let mut config = if oracle {
+            SessionConfig::oracle()
+        } else {
+            SessionConfig::mysql()
+        };
+        config.autocommit = false;
+        let mut session = engine.session(config);
+        for sql in [
+            "CREATE TABLE a(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE b(id INTEGER PRIMARY KEY, aid INTEGER, n INTEGER)",
+            "INSERT INTO a VALUES(1)",
+            "INSERT INTO a VALUES(2)",
+            "INSERT INTO a VALUES(3)",
+            "INSERT INTO b VALUES(1, 1, 5)",
+            "INSERT INTO b VALUES(2, 1, 8)",
+            "INSERT INTO b VALUES(3, 2, NULL)",
+            "COMMIT",
+        ] {
+            session.execute(sql, &[]).unwrap();
+        }
+        let sql = "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.aid = a.id AND b.n > a.id + ?) ORDER BY a.id";
+        let statement = session.prepare(sql).unwrap();
+        let check = |session: &mut Session, threshold, expected: Vec<Vec<Value>>| {
+            let result = session.execute_prepared(&statement, &[threshold]).unwrap();
+            let Outcome::Rows(cursor) = result.outcome else { panic!("expected rows") };
+            let actual: Vec<_> = cursor.into_rows().unwrap().into_iter().map(|r| r.values).collect();
+            assert_eq!(actual, expected);
+        };
+        check(&mut session, Value::Int64(0), vec![vec![Value::Int64(1)]]);
+        check(&mut session, Value::Int64(10), vec![]);
+        check(&mut session, Value::Null, vec![]);
+        session.execute("UPDATE b SET n = 20 WHERE aid = 2", &[]).unwrap();
+        check(&mut session, Value::Int64(10), vec![vec![Value::Int64(2)]]);
+        session.execute("ROLLBACK", &[]).unwrap();
+        check(&mut session, Value::Int64(10), vec![]);
+    }
+}
+
+#[test]
+fn correlated_scalar_rechecks_cardinality_after_data_changes() {
+    for oracle in [true, false] {
+        let engine = Engine::in_memory().unwrap();
+        let mut config = if oracle {
+            SessionConfig::oracle()
+        } else {
+            SessionConfig::mysql()
+        };
+        config.autocommit = false;
+        let mut session = engine.session(config);
+        for sql in [
+            "CREATE TABLE a(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE b(id INTEGER PRIMARY KEY, aid INTEGER, n INTEGER)",
+            "INSERT INTO a VALUES(1)",
+            "INSERT INTO a VALUES(2)",
+            "INSERT INTO b VALUES(1, 1, 7)",
+            "COMMIT",
+        ] {
+            session.execute(sql, &[]).unwrap();
+        }
+        let sql = "SELECT a.id, (SELECT b.n + a.id FROM b WHERE b.aid = a.id) FROM a ORDER BY a.id";
+        let statement = session.prepare(sql).unwrap();
+        let result = session.execute_prepared(&statement, &[]).unwrap();
+        let Outcome::Rows(cursor) = result.outcome else { panic!("expected rows") };
+        let actual: Vec<_> = cursor.into_rows().unwrap().into_iter().map(|r| r.values).collect();
+        assert_eq!(actual, vec![vec![Value::Int64(1), Value::Int64(8)], vec![Value::Int64(2), Value::Null]]);
+        session.execute("INSERT INTO b VALUES(2, 1, 9)", &[]).unwrap();
+        let failed = session.execute_prepared(&statement, &[]).and_then(|result| {
+            match result.outcome {
+                Outcome::Rows(cursor) => cursor.into_rows().map(|_| ()),
+                _ => panic!("expected rows"),
+            }
+        });
+        assert!(failed.is_err());
+        session.execute("ROLLBACK", &[]).unwrap();
+        assert_eq!(rows(&mut session, sql, &[]), actual);
+    }
+}

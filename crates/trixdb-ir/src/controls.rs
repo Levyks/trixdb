@@ -82,6 +82,8 @@ pub struct PlanStats {
     pub program_opens: AtomicU64,
     /// Captured subquery bodies compiled into a program.
     pub subquery_compiles: AtomicU64,
+    /// Subquery opens that bind and plan from syntax instead of a program.
+    pub subquery_fallback_plans: AtomicU64,
     /// Physical plans compiled: access, join and order decisions made.
     pub plan_lowerings: AtomicU64,
 }
@@ -122,6 +124,7 @@ impl PlanStats {
             program_uncacheable,
             program_opens,
             subquery_compiles,
+            subquery_fallback_plans,
             plan_lowerings
         )
     }
@@ -149,6 +152,7 @@ impl PlanStats {
             &self.program_uncacheable,
             &self.program_opens,
             &self.subquery_compiles,
+            &self.subquery_fallback_plans,
             &self.plan_lowerings,
         ] {
             counter.store(0, Ordering::Relaxed);
@@ -180,6 +184,7 @@ pub struct PlanStatsSnapshot {
     pub program_uncacheable: u64,
     pub program_opens: u64,
     pub subquery_compiles: u64,
+    pub subquery_fallback_plans: u64,
     pub plan_lowerings: u64,
 }
 

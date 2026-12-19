@@ -350,7 +350,12 @@ impl ScalarSubquerySpec {
     ) -> Result<trixdb_executor::PlannedQuery, DbError> {
         match &self.program {
             Some(program) if program.is_current(ctx.catalog.generation()) => program.open(ctx),
-            _ => super::plan_query_with_column_usage(&self.query, ctx, &self.column_usage),
+            _ => {
+                if let Some(instr) = &ctx.instr {
+                    instr.stats.count(&instr.stats.subquery_fallback_plans, 1);
+                }
+                super::plan_query_with_column_usage(&self.query, ctx, &self.column_usage)
+            }
         }
     }
 
