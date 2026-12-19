@@ -16,10 +16,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use async_trait::async_trait;
 use opensrv_mysql::{
-    AsyncMysqlShim, CapabilityFlags, Column, ErrorKind, InitWriter, OkResponse, ParamParser,
-    QueryResultWriter, StatementMetaWriter, StatusFlags,
+    CapabilityFlags, Column, ErrorKind, OkResponse, StatusFlags,
 };
 use rand::RngCore;
 use tokio::io::AsyncWrite;
@@ -33,6 +31,7 @@ use trixdb_engine::result::{CallResult, Execution, MutationResult, Outcome, Sess
 use trixdb_sql::{Engine, Prepared, Session, SessionConfig};
 
 use crate::convert::{Cell, ResultMode, RowEncoder, param_value, wire_error, wire_fault};
+use crate::wire::{InitWriter, QueryResultWriter, StatementMetaWriter};
 
 const MYSQL_NATIVE_PASSWORD: &str = "mysql_native_password";
 /// Maximum pending result batches per connection: one queued and one being
@@ -691,40 +690,6 @@ fn unlocated(error: DbError) -> Fault {
     Fault::new(error, FaultContext::in_phase(Phase::Execute))
 }
 
-/// Decode client-prepared parameters inside a panic boundary. The vendored
-/// `opensrv-mysql` parameter iterator uses unchecked slicing and `unwrap` for
-/// malformed EXECUTE bodies; a hostile payload must become a protocol error,
-/// not unwind the connection task or poison the listener accounting.
-fn collect_params(
-    params: ParamParser<'_>,
-    max_packet_bytes: usize,
-) -> Result<Vec<trixdb_core::Value>, DbError> {
-    let parsed = catch_unwind(AssertUnwindSafe(|| {
-        params
-            .into_iter()
-            .map(param_value)
-            .collect::<Result<Vec<_>, _>>()
-    }));
-    let binds = match parsed {
-        Ok(result) => result?,
-        Err(_) => {
-            return Err(DbError::TypeMismatch(
-                "malformed prepared statement parameter payload".into(),
-            ));
-        }
-    };
-    if let Some(oversize) = binds
-        .iter()
-        .find(|value| trixdb_engine::cursor::value_cost(value) > max_packet_bytes)
-    {
-        return Err(DbError::ResourceExceeded(format!(
-            "parameter value exceeds MySQL packet limit {max_packet_bytes}: {}",
-            trixdb_engine::cursor::value_cost(oversize)
-        )));
-    }
-    Ok(binds)
-}
-
 /// Convert an execution outcome into an OK reply or a credit-bounded stream.
 /// Rows are encoded by the compiled [`RowEncoder`]; the blocking worker holds
 /// the only cursor and sends owned batches, never borrowed storage pages.
@@ -1012,9 +977,7 @@ async fn send<W: AsyncWrite + Send + Unpin>(
     }
 }
 
-#[async_trait]
-impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
-    type Error = io::Error;
+impl TrixdbShim {
 
     fn version(&self) -> String {
         self.options.server_version.clone()
@@ -1080,7 +1043,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         ok_response(self.last_status, None, self.found_rows)
     }
 
-    async fn on_prepare<'a>(
+    async fn on_prepare<'a, W: AsyncWrite + Send + Unpin>(
         &'a mut self,
         query: &'a str,
         info: StatementMetaWriter<'a, W>,
@@ -1163,10 +1126,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         }
     }
 
-    async fn on_execute<'a>(
+    async fn on_execute<'a, W: AsyncWrite + Send + Unpin>(
         &'a mut self,
         id: u32,
-        params: ParamParser<'a>,
+        binds: Result<Vec<trixdb_core::Value>, DbError>,
         results: QueryResultWriter<'a, W>,
     ) -> io::Result<()> {
         let Some((sql, prepared)) = self.prepared.get(&id).cloned() else {
@@ -1177,8 +1140,6 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 )
                 .await;
         };
-        let max_packet_bytes = self.options.max_packet_bytes;
-        let binds = collect_params(params, max_packet_bytes);
         let session = match self.session() {
             Ok(session) => session,
             Err(error) => return send(results, Err(unlocated(error))).await,
@@ -1244,10 +1205,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         send(results, reply).await
     }
 
-    async fn on_close<'a>(&'a mut self, stmt: u32)
-    where
-        W: 'async_trait,
-    {
+    fn on_close(&mut self, stmt: u32) {
         if let Some((text, prepared)) = self.prepared.remove(&stmt) {
             self.prepared_bytes = self
                 .prepared_bytes
@@ -1255,7 +1213,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         }
     }
 
-    async fn on_query<'a>(
+    async fn on_query<'a, W: AsyncWrite + Send + Unpin>(
         &'a mut self,
         query: &'a str,
         results: QueryResultWriter<'a, W>,
@@ -1318,7 +1276,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         Ok(())
     }
 
-    async fn on_init<'a>(
+    async fn on_init<'a, W: AsyncWrite + Send + Unpin>(
         &'a mut self,
         database: &'a str,
         writer: InitWriter<'a, W>,
@@ -1400,7 +1358,7 @@ mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(<TrixdbShim as AsyncMysqlShim<Vec<u8>>>::authenticate(
+            .block_on(TrixdbShim::authenticate(
                 shim,
                 MYSQL_NATIVE_PASSWORD,
                 user.as_bytes(),

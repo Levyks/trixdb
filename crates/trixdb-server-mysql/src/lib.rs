@@ -9,6 +9,7 @@
 mod convert;
 mod inbound;
 mod session;
+mod wire;
 
 use std::future::Future;
 use std::io;

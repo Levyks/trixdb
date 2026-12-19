@@ -4,3 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+
+[features]
+default = []
+transport = ["dep:futures-util"]
+tokio = ["transport", "dep:tokio-util"]
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["io"], optional = true }
+tokio-util = { version = "0.7", default-features = false, features = ["compat"], optional = true }

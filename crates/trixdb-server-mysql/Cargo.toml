@@ -12,6 +12,7 @@ trixdb-engine.workspace = true
 trixdb-sql.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
+mysqlwire = { path = "../mysqlwire" }
 opensrv-mysql = { path = "../../vendor/opensrv-mysql", default-features = false }
 rand.workspace = true
 tokio.workspace = true

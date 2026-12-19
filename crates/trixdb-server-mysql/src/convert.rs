@@ -4,7 +4,7 @@
 use std::io::{self, Write};
 
 use opensrv_mysql::{
-    Column, ColumnFlags, ColumnType, ErrorCode, ErrorKind, ParamValue, ToMysqlValue, ValueInner,
+    Column, ColumnFlags, ColumnType, ErrorCode, ErrorKind, ToMysqlValue,
 };
 use trixdb_core::{
     CharsetId, CollationId, ColumnMeta, DataType, DbError, FaultContext, Phase, Value,
@@ -753,35 +753,23 @@ impl RowEncoder {
 }
 
 /// The value of a parameter a client bound to a prepared statement.
-pub(crate) fn param_value(param: ParamValue<'_>) -> Result<Value, DbError> {
-    let blob = matches!(
-        param.coltype,
-        ColumnType::MYSQL_TYPE_BLOB
-            | ColumnType::MYSQL_TYPE_TINY_BLOB
-            | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
-            | ColumnType::MYSQL_TYPE_LONG_BLOB
-    );
-    // The wire type that accompanies a NULL is the client library's buffer
-    // type, not a declared domain: MySQL ignores it, so it is not asserted.
-    Ok(match param.value.into_inner() {
-        ValueInner::NULL => Value::Null,
-        ValueInner::Int(v) => Value::Int64(v),
-        ValueInner::UInt(v) => {
-            match i64::try_from(v) {
-                Ok(v) => Value::Int64(v),
-                Err(_) => Value::Decimal(v.to_string().parse().map_err(|_| {
-                    DbError::TypeMismatch("unsigned parameter out of range".into())
-                })?),
-            }
-        }
-        ValueInner::Double(v) => Value::Float64(v),
-        ValueInner::Bytes(bytes) => match std::str::from_utf8(bytes) {
+pub(crate) fn param_value(param: mysqlwire::params::Parameter<'_>, code: u8) -> Result<Value, DbError> {
+    use mysqlwire::params::Parameter as P;
+    let blob = matches!(code, 249 | 250 | 251 | 252);
+    Ok(match param {
+        P::Null => Value::Null,
+        P::Signed(v) => Value::Int64(v),
+        P::Unsigned(v) => match i64::try_from(v) {
+            Ok(v) => Value::Int64(v),
+            Err(_) => Value::Decimal(v.to_string().parse().map_err(|_| DbError::TypeMismatch("unsigned parameter out of range".into()))?),
+        },
+        P::Float(v) => Value::Float64(v),
+        P::Bytes(bytes) => match std::str::from_utf8(bytes) {
             Ok(text) if !blob => Value::Varchar(text.to_string()),
             _ => Value::Bytes(bytes.to_vec()),
         },
-        ValueInner::Date(bytes) => Value::Timestamp(parse_datetime(bytes)?),
-        ValueInner::Datetime(bytes) => Value::Timestamp(parse_datetime(bytes)?),
-        ValueInner::Time(bytes) => Value::Time(parse_time(bytes)?),
+        P::Date(bytes) | P::DateTime(bytes) => Value::Timestamp(parse_datetime(bytes)?),
+        P::Time(bytes) => Value::Time(parse_time(bytes)?),
     })
 }
 

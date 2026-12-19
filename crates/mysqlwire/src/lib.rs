@@ -128,3 +128,13 @@ mod tests {
 }
 
 pub mod params;
+pub mod output;
+pub mod handshake;
+pub mod command;
+
+#[cfg(feature = "transport")]
+pub mod transport;
+
+#[cfg(feature = "tokio")]
+pub use tokio_util::compat::TokioAsyncReadCompatExt;
+pub mod resultset;
