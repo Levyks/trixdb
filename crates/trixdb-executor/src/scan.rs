@@ -655,6 +655,9 @@ pub struct LazyScan {
     point_done: bool,
 }
 
+/// A byte range of a [`RawChunk`]'s buffer.
+type Span = (usize, usize);
+
 /// Stored rows end to end in one reused buffer. A row larger than the
 /// read-ahead is not copied: only its key is kept, and it is read again when
 /// handed out, so a large value is never held twice.
@@ -663,7 +666,7 @@ struct RawChunk {
     bytes: Vec<u8>,
     /// Per row, its key's span, its stored bytes' span, and whether those
     /// bytes were left in storage.
-    rows: std::collections::VecDeque<((usize, usize), (usize, usize), bool)>,
+    rows: std::collections::VecDeque<(Span, Span, bool)>,
 }
 
 enum ChunkEntry<'a> {

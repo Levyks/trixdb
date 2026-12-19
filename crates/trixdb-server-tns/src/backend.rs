@@ -530,10 +530,11 @@ pub(crate) fn alter_session_setting(oracle_sql: &str) -> Option<String> {
     let normalized =
         trixdb_core::sqltext::skip_leading_comments(oracle_sql.trim_end().trim_end_matches(';'));
     let mut leading = normalized.split_whitespace();
-    if !["ALTER", "SESSION", "SET"]
-        .iter()
-        .all(|keyword| leading.next().is_some_and(|word| word.eq_ignore_ascii_case(keyword)))
-    {
+    if !["ALTER", "SESSION", "SET"].iter().all(|keyword| {
+        leading
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+    }) {
         return None;
     }
     leading

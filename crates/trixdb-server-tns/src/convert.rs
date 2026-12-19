@@ -373,27 +373,26 @@ impl ColumnEncoder {
     fn sends_as_is(&self, value: &Value) -> bool {
         !self.national
             && !matches!(self.oracle_type, 100 | 101)
-            && match (value, &self.data_type) {
+            && matches!(
+                (value, &self.data_type),
                 (
                     Value::Varchar(_),
                     DataType::Varchar { .. }
-                    | DataType::Text(_)
-                    | DataType::RowId { .. }
-                    | DataType::Json
-                    | DataType::Collated { .. }
-                    | DataType::Enum { .. }
-                    | DataType::Set { .. },
-                ) => true,
-                (
+                        | DataType::Text(_)
+                        | DataType::RowId { .. }
+                        | DataType::Json
+                        | DataType::Collated { .. }
+                        | DataType::Enum { .. }
+                        | DataType::Set { .. },
+                ) | (
                     Value::Bytes(_) | Value::Varchar(_),
                     DataType::Bytes
-                    | DataType::Blob
-                    | DataType::Raw { .. }
-                    | DataType::LongRaw
-                    | DataType::Geometry { .. },
-                ) => true,
-                _ => false,
-            }
+                        | DataType::Blob
+                        | DataType::Raw { .. }
+                        | DataType::LongRaw
+                        | DataType::Geometry { .. },
+                )
+            )
     }
 
     /// Whether [`Self::encode`] sends an integer as an Oracle NUMBER.

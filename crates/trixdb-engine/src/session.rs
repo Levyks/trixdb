@@ -37,6 +37,16 @@ use crate::rights::{EffectiveRights, FunctionOutput, NameScope, RightsSubject};
 use crate::statement_cache::{CacheStats, ParseLanguage, Resolved, StatementCache};
 use crate::transaction::{CommitSettlement, TransactionManager};
 
+/// A handle compiled for SQL text under the bind types it declared.
+pub(crate) type TypedHandle = (
+    String,
+    Vec<Option<trixdb_core::DataType>>,
+    crate::prepared::Prepared,
+);
+
+/// Top-level rights and what they were built from.
+pub(crate) type CachedRights = (RightsInputs, Arc<crate::rights::RightsContext>);
+
 /// What a top-level statement's rights are built from.
 /// The live catalog is compared by identity: a grant or revoke publishes a
 /// new one without necessarily changing the generation objects are cut at.
@@ -83,18 +93,12 @@ pub struct Session {
     bind_key: RefCell<Option<(crate::result::ContextFingerprint, Arc<trixdb_ir::BindKey>)>>,
     /// The rights of the last top-level statement and what they were built
     /// from; the next statement reuses them while nothing of that changed.
-    pub(crate) rights: RefCell<Option<(RightsInputs, Arc<crate::rights::RightsContext>)>>,
+    pub(crate) rights: RefCell<Option<CachedRights>>,
     /// Handles compiled for SQL text run with typed binds (the network
     /// listeners' path), keyed by the text and the declared types, most
     /// recently used first. A handle the catalog or the session's settings
     /// outdated fails validation before any effect and is compiled again.
-    pub(crate) typed_handles: RefCell<
-        Vec<(
-            String,
-            Vec<Option<trixdb_core::DataType>>,
-            crate::prepared::Prepared,
-        )>,
-    >,
+    pub(crate) typed_handles: RefCell<Vec<TypedHandle>>,
     /// The stored units running inside the current statement, innermost last.
     /// Empty outside stored code. The session's restrictions are not here:
     /// they are read from the session whenever rights are used.

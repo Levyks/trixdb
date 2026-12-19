@@ -350,7 +350,7 @@ impl Clone for Value {
             Value::Bool(v) => Value::Bool(*v),
             Value::Int64(v) => Value::Int64(*v),
             Value::Float64(v) => Value::Float64(*v),
-            Value::Decimal(v) => Value::Decimal(v.clone()),
+            Value::Decimal(v) => Value::Decimal(*v),
             Value::Varchar(v) => Value::Varchar(v.clone()),
             Value::Timestamp(v) => Value::Timestamp(*v),
             Value::Bytes(v) => Value::Bytes(v.clone()),
@@ -384,13 +384,11 @@ impl Clone for Value {
 pub fn assign_values(dst: &mut Vec<Value>, parts: &[&[Value]]) {
     let len = parts.iter().map(|part| part.len()).sum();
     dst.truncate(len);
-    let mut at = 0;
-    for value in parts.iter().flat_map(|part| part.iter()) {
+    for (at, value) in parts.iter().flat_map(|part| part.iter()).enumerate() {
         match dst.get_mut(at) {
             Some(slot) => slot.clone_from(value),
             None => dst.push(value.clone()),
         }
-        at += 1;
     }
 }
 

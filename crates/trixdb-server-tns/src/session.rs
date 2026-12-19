@@ -546,7 +546,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
         let routed = match cached {
             Some(routed) => routed,
             None => {
-                let routed = Arc::new(self.route(&request.statement, value_count)?);
+                let routed = Arc::new(self.route(request.statement, value_count)?);
                 self.analyses
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

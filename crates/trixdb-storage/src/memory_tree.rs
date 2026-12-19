@@ -108,6 +108,9 @@ impl Node {
     }
 }
 
+/// Called with each key and value of a range; `Ok(false)` stops the visit.
+pub type RangeVisitor<'a, E> = dyn FnMut(&[u8], &[u8]) -> Result<bool, E> + 'a;
+
 impl Tree {
     /// An empty tree: one empty root leaf, height zero.
     pub fn new() -> Self {
@@ -203,14 +206,14 @@ impl Tree {
         &self,
         start: &[u8],
         end: &[u8],
-        visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, E>,
+        visit: &mut RangeVisitor<'_, E>,
     ) -> Result<(), E> {
         /// `Ok(false)` once the range ended or `visit` stopped.
         fn walk<E>(
             node: &Node,
             start: Option<&[u8]>,
             end: &[u8],
-            visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, E>,
+            visit: &mut RangeVisitor<'_, E>,
         ) -> Result<bool, E> {
             match node {
                 Node::Leaf(entries) => {

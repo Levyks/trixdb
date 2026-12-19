@@ -74,15 +74,16 @@ fn query_of(parsed: &ParsedStatement) -> Result<&Query, DbError> {
 /// NUMBER, text declared character data.
 fn direct_reads_declared(declared: &Option<trixdb_core::DataType>) -> bool {
     use trixdb_core::DataType;
-    match declared {
-        None => true,
-        Some(DataType::Decimal {
-            precision: None,
-            scale: None,
-        }) => true,
-        Some(DataType::Int64 | DataType::Varchar { max_len: None }) => true,
-        Some(_) => false,
-    }
+    matches!(
+        declared,
+        None | Some(
+            DataType::Decimal {
+                precision: None,
+                scale: None,
+            } | DataType::Int64
+                | DataType::Varchar { max_len: None }
+        )
+    )
 }
 
 /// Whether every value is of its declared family (NULL is of every family), so
@@ -90,18 +91,18 @@ fn direct_reads_declared(declared: &Option<trixdb_core::DataType>) -> bool {
 /// plan would.
 fn values_fit_declared(declared: &[Option<trixdb_core::DataType>], binds: &[Value]) -> bool {
     use trixdb_core::DataType;
-    declared
-        .iter()
-        .zip(binds)
-        .all(|(declared, value)| match (declared, value) {
-            (None, _) | (_, Value::Null) => true,
-            (
-                Some(DataType::Decimal { .. } | DataType::Int64),
-                Value::Int64(_) | Value::Decimal(_),
-            ) => true,
-            (Some(DataType::Varchar { .. }), Value::Varchar(_)) => true,
-            _ => false,
-        })
+    declared.iter().zip(binds).all(|(declared, value)| {
+        matches!(
+            (declared, value),
+            (None, _)
+                | (_, Value::Null)
+                | (
+                    Some(DataType::Decimal { .. } | DataType::Int64),
+                    Value::Int64(_) | Value::Decimal(_),
+                )
+                | (Some(DataType::Varchar { .. }), Value::Varchar(_))
+        )
+    })
 }
 
 impl SqlQuery {

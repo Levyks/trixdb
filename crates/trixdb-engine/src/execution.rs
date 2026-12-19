@@ -914,7 +914,7 @@ impl Session {
             let Some(table) = cut.table(&schema, &name) else {
                 continue;
             };
-            if let Err(error) = storage.wait_relation_readable(table.id, &skip, wait, cancel) {
+            if let Err(error) = storage.wait_relation_readable(table.id, skip, wait, cancel) {
                 return Some(error);
             }
         }
