@@ -53,6 +53,9 @@ impl Default for TrixdbLimits {
 pub(crate) struct CancelClaims {
     next_generation: AtomicU64,
     active: StdMutex<Option<ActiveClaim>>,
+    /// The released claim's signal, whose flag the next claim reuses when
+    /// nothing else still holds it.
+    idle: StdMutex<Option<CancelSignal>>,
 }
 
 struct ActiveClaim {
@@ -132,6 +135,7 @@ impl Default for CancelClaims {
         Self {
             next_generation: AtomicU64::new(0),
             active: StdMutex::new(None),
+            idle: StdMutex::new(None),
         }
     }
 }
@@ -142,7 +146,14 @@ impl CancelClaims {
             .next_generation
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        let (request, signal) = Cancel::new();
+        let idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let (request, signal) = idle
+            .and_then(CancelSignal::reuse)
+            .unwrap_or_else(Cancel::new);
         let mut active = self
             .active
             .lock()
@@ -206,8 +217,13 @@ impl CancelClaims {
         if active
             .as_ref()
             .is_some_and(|claim| claim.generation == generation)
+            && let Some(released) = active.take()
         {
-            *active = None;
+            drop(active);
+            *self
+                .idle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(released.signal);
         }
     }
 }

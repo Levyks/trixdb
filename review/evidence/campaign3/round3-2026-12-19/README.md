@@ -29,16 +29,19 @@ steering signal, not timings: the host was in use during the round.
 
 ## Results
 
-TNS, server allocations per request:
+TNS, server allocations per request (dhat, final tree; clients excluded):
 
 | Request | Before round 3 | After |
 |---|---:|---:|
-| Prepared point read | 888 (with client) | 44 |
-| 100-row range read | ~16 per row | about 160 total |
-| Insert and commit | 876 (with client) | about 121 |
-| Update and commit | | about 114 |
-| Point read as literal SQL text | | about 74 |
-| 1,000-row fetch (11 round trips) | | 262 total, about 24 per round trip |
+| Prepared point read | 888 (with client) | 42 |
+| Point read as literal SQL text | | 72 |
+| 100-row range read | ~16 per row | 152 |
+| 1,000-row range read (11 round trips) | | 282 |
+| Insert and commit | 876 (with client) | 120 |
+| Update and commit | | 113 |
+
+The 1,000-row read costs about 13 allocations more per 100 rows than the
+100-row read: one fetch round trip each, nothing per row.
 
 Embedded, Oracle prepared statements, allocations per execution (round 2 → round 3):
 point read 24 → 14; 100-row range 391 → 224; join with grouping over 10k

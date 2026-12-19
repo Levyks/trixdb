@@ -123,6 +123,23 @@ pub struct CancelSignal {
 }
 
 impl CancelSignal {
+    /// This generation's flag as a new token pair, when nothing else holds
+    /// it and it was never cancelled: nothing can observe it, so it is as
+    /// good as a fresh one.
+    pub fn reuse(self) -> Option<(Cancel, CancelSignal)> {
+        if Arc::strong_count(&self.flag) != 1 || self.flag.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        #[cfg(feature = "test-support")]
+        self.flag.polls_left.store(i64::MAX, Ordering::Relaxed);
+        Some((
+            Cancel {
+                flag: Some(Arc::clone(&self.flag)),
+            },
+            self,
+        ))
+    }
+
     pub fn cancel(&self) {
         self.flag.cancelled.store(true, Ordering::Relaxed);
     }
