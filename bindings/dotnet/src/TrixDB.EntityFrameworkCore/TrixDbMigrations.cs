@@ -113,6 +113,38 @@ public sealed class TrixDbMigrationsSqlGenerator(
     MigrationsSqlGeneratorDependencies dependencies, TrixDbSingletonOptions options)
     : MigrationsSqlGenerator(dependencies)
 {
+    // The driver executes one statement per command. End each data operation row
+    // independently while retaining EF's property mapping and literal generation.
+    protected override void Generate(InsertDataOperation operation, IModel? model, MigrationCommandListBuilder builder, bool terminate = true)
+    {
+        foreach (var command in GenerateModificationCommands(operation, model))
+        {
+            var sql = new System.Text.StringBuilder();
+            SqlGenerator.AppendInsertOperation(sql, command, 0);
+            builder.Append(sql.ToString());
+            EndStatement(builder);
+        }
+    }
+    protected override void Generate(UpdateDataOperation operation, IModel? model, MigrationCommandListBuilder builder)
+    {
+        foreach (var command in GenerateModificationCommands(operation, model))
+        {
+            var sql = new System.Text.StringBuilder();
+            SqlGenerator.AppendUpdateOperation(sql, command, 0);
+            builder.Append(sql.ToString());
+            EndStatement(builder);
+        }
+    }
+    protected override void Generate(DeleteDataOperation operation, IModel? model, MigrationCommandListBuilder builder)
+    {
+        foreach (var command in GenerateModificationCommands(operation, model))
+        {
+            var sql = new System.Text.StringBuilder();
+            SqlGenerator.AppendDeleteOperation(sql, command, 0);
+            builder.Append(sql.ToString());
+            EndStatement(builder);
+        }
+    }
     public override IReadOnlyList<MigrationCommand> Generate(IReadOnlyList<MigrationOperation> operations, IModel? model = null,
         MigrationsSqlGenerationOptions options = MigrationsSqlGenerationOptions.Default)
     {

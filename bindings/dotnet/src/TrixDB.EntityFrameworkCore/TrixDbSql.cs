@@ -86,6 +86,46 @@ public sealed class TrixDbQuerySqlGenerator(QuerySqlGeneratorDependencies depend
         }
         return base.VisitSqlBinary(expression);
     }
+
+    protected override Expression VisitJsonScalar(JsonScalarExpression expression)
+    {
+        if (expression.Path.Count == 0)
+        {
+            Visit(expression.Json);
+            return expression;
+        }
+
+        // Oracle requires a literal JSON path. MySQL also accepts expressions for
+        // paths, but dynamic array access needs a separate translation.
+        var path = new System.Text.StringBuilder("$");
+        foreach (var segment in expression.Path)
+        {
+            if (segment.PropertyName is { } name)
+                path.Append('.').Append(System.Text.Json.JsonSerializer.Serialize(name));
+            else if (segment.ArrayIndex is SqlConstantExpression { Value: not null } index)
+                path.Append('[').Append(Convert.ToString(index.Value, System.Globalization.CultureInfo.InvariantCulture)).Append(']');
+            else
+                throw new NotSupportedException("Dynamic JSON array paths are not supported.");
+        }
+        var structural = expression.TypeMapping is TrixDbJsonTypeMapping || expression.TypeMapping?.ElementTypeMapping != null;
+        var cast = !structural && expression.TypeMapping is not StringTypeMapping;
+        if (cast) Sql.Append("CAST(");
+        if (options.Dialect == TrixDbDialect.MySql)
+            Sql.Append(structural ? "JSON_EXTRACT(" : "JSON_UNQUOTE(JSON_EXTRACT(");
+        else
+            Sql.Append(structural ? "JSON_QUERY(" : "JSON_VALUE(");
+        Visit(expression.Json);
+        Sql.Append(", '").Append(path.ToString().Replace("'", "''")).Append("')");
+        if (options.Dialect == TrixDbDialect.MySql && !structural) Sql.Append(")");
+        if (cast)
+        {
+            var type = Nullable.GetUnderlyingType(expression.Type) ?? expression.Type;
+            var store = options.Dialect == TrixDbDialect.MySql && (type == typeof(int) || type == typeof(long) || type == typeof(short) || type == typeof(bool))
+                ? "SIGNED" : expression.TypeMapping!.StoreType;
+            Sql.Append(" AS ").Append(store).Append(")");
+        }
+        return expression;
+    }
     protected override string GetOperator(SqlBinaryExpression binaryExpression)
         => binaryExpression.OperatorType == ExpressionType.Add && binaryExpression.Type == typeof(string)
             ? " || " : base.GetOperator(binaryExpression);

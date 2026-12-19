@@ -12,8 +12,16 @@ public sealed class TrixDbUpdateSqlGenerator(
     public override ResultSetMapping AppendInsertOperation(
         StringBuilder builder, IReadOnlyModificationCommand command, int commandPosition, out bool requiresTransaction)
     {
-        AppendInsertCommand(builder, command.TableName, command.Schema,
-            command.ColumnModifications.Where(c => c.IsWrite).ToList(), []);
+        var writes = command.ColumnModifications.Where(c => c.IsWrite).ToList();
+        if (writes.Count == 0 && command.ColumnModifications.FirstOrDefault() is { } column)
+        {
+            builder.Append("INSERT INTO ");
+            SqlGenerationHelper.DelimitIdentifier(builder, command.TableName, command.Schema);
+            builder.Append(" (");
+            SqlGenerationHelper.DelimitIdentifier(builder, column.ColumnName);
+            builder.Append(") VALUES (DEFAULT)").AppendLine(SqlGenerationHelper.StatementTerminator);
+        }
+        else AppendInsertCommand(builder, command.TableName, command.Schema, writes, []);
         requiresTransaction = false;
         return ResultSetMapping.NoResults;
     }

@@ -92,7 +92,7 @@ public sealed class TrixDbModificationCommandBatch(ModificationCommandBatchFacto
             throw new InvalidOperationException("The insert receipt does not match the requested columns.");
         for (var i = 0; i < reads.Length; i++)
         {
-            object? value = keys[0][i];
+            object? value = keys[0][i] is DBNull ? null : keys[0][i];
             if (reads[i].TypeMapping?.Converter is { } converter) value = converter.ConvertFromProvider(value);
             var type = reads[i].Property!.ClrType;
             if (value != null && !type.IsInstanceOfType(value))
