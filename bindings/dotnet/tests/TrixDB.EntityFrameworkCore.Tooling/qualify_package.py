@@ -10,9 +10,10 @@ import subprocess
 parser = argparse.ArgumentParser()
 parser.add_argument("--native", required=True, type=Path)
 parser.add_argument("--rid", required=True, choices=["win-x64", "linux-x64"])
+parser.add_argument("--source", type=Path, help="Alternate bindings/dotnet source directory")
 args = parser.parse_args()
 native = args.native.resolve(strict=True)
-root = Path(__file__).resolve().parents[2]
+root = args.source.resolve() if args.source else Path(__file__).resolve().parents[2]
 
 with TemporaryDirectory(prefix="trixdb-ef-package-") as directory:
     temp = Path(directory)
