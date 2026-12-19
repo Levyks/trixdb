@@ -2743,10 +2743,40 @@ fn merge_target_keys(
         }
         trixdb_ir::expr::map_bound_children(expr, |child| with_source(child, width, source))
     }
+    // A comparison operand without columns has one value for this source row:
+    // evaluated here, it is the literal key access needs. One that fails to
+    // evaluate stays as it is, and its row reads the whole target.
+    fn evaluated(expr: BoundExpr) -> BoundExpr {
+        let ExprKind::Binary { left, op, right } = expr.node() else {
+            return expr;
+        };
+        let operand = |side: ExprRef<'_>| {
+            let mut columns = Vec::new();
+            trixdb_ir::expr::collect_expr_columns(side, &mut columns);
+            if !columns.is_empty() || matches!(side.node(), ExprKind::Literal(_)) {
+                return side.to_expr();
+            }
+            match side.eval(&Row::new(Vec::new())) {
+                Ok(value) => BoundExpr::literal(value),
+                Err(_) => side.to_expr(),
+            }
+        };
+        match op {
+            trixdb_ir::BinaryOp::And => BoundExpr::binary(
+                evaluated(left.to_expr()),
+                *op,
+                evaluated(right.to_expr()),
+            ),
+            op if op.comparison().is_some() => BoundExpr::binary(operand(left), *op, operand(right)),
+            _ => expr,
+        }
+    }
     sources
         .iter()
         .map(|source| {
-            let predicate = trixdb_ir::expr::fold_constants(with_source(on.as_ref(), width, source).ok()?);
+            let predicate = evaluated(trixdb_ir::expr::fold_constants(
+                with_source(on.as_ref(), width, source).ok()?,
+            ));
             let path = trixdb_planner::access::choose_access(table, Some(&predicate), false);
             (!matches!(path, AccessPath::Full)).then_some(path)
         })
