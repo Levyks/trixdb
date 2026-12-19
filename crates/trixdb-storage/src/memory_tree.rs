@@ -195,6 +195,53 @@ impl Tree {
         }
     }
 
+    /// Visit the half-open range `[start, end)` in key order until `visit`
+    /// returns `false`. Unlike [`Self::scan`] it walks the tree recursively
+    /// on the stack, so a visit allocates nothing; the tree is a few levels
+    /// deep.
+    pub fn visit_range<E>(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        /// `Ok(false)` once the range ended or `visit` stopped.
+        fn walk<E>(
+            node: &Node,
+            start: Option<&[u8]>,
+            end: &[u8],
+            visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, E>,
+        ) -> Result<bool, E> {
+            match node {
+                Node::Leaf(entries) => {
+                    let from = start.map_or(0, |start| {
+                        entries.partition_point(|(probe, _)| probe.as_ref() < start)
+                    });
+                    for (key, value) in &entries[from..] {
+                        if key.as_ref() >= end || !visit(key, value)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                Node::Branch(children) => {
+                    let first = start.map_or(0, |start| child_index(children, start));
+                    for (at, child) in children[first..].iter().enumerate() {
+                        let start = if at == 0 { start } else { None };
+                        if !walk(&child.ptr, start, end, visit)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+            }
+        }
+        if start >= end {
+            return Ok(());
+        }
+        walk(&self.root, Some(start), end, visit).map(|_| ())
+    }
+
     /// Iterate the half-open range `[start, end)` in key order. An empty or
     /// inverted range yields nothing. `end` may be a shared prefix of longer
     /// keys without overflow — comparison is byte-wise, not arithmetic.

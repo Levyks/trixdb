@@ -324,14 +324,11 @@ impl KvSnapshot for InMemorySnapshot {
         let Some(tree) = self.partitions.get(&partition) else {
             return Ok(());
         };
-        // Native borrowed walk: no per-pair allocation, and Stop terminates
-        // the descent without touching the remainder of the range.
-        for (key, value) in tree.scan(start, end) {
-            if visitor(key.as_ref(), value.as_ref())? == Visit::Stop {
-                break;
-            }
-        }
-        Ok(())
+        // Native borrowed walk: nothing allocated, and Stop terminates the
+        // descent without touching the remainder of the range.
+        tree.visit_range(start, end, &mut |key, value| {
+            Ok(visitor(key, value)? == Visit::Continue)
+        })
     }
 
     fn visit_reverse(

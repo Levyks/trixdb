@@ -405,3 +405,45 @@ fn ascending_insert_copy_bound() {
     );
     drop(snapshot);
 }
+
+/// The stack walk visits exactly what the cursor yields, for ranges that
+/// start and end inside, between and beyond leaves, and stops when asked.
+#[test]
+fn visit_range_matches_scan() {
+    let mut tree = Tree::new();
+    for n in (0u32..5000).step_by(3) {
+        let key = n.to_be_bytes().to_vec();
+        tree.insert(key.clone().into(), key.into());
+    }
+    let bounds = [
+        0u32, 1, 2, 3, 300, 301, 1499, 1500, 2999, 4998, 4999, 5000, 9000,
+    ];
+    for &start in &bounds {
+        for &end in &bounds {
+            let (start, end) = (start.to_be_bytes(), end.to_be_bytes());
+            let scanned: Vec<Vec<u8>> = tree.scan(&start, &end).map(|(k, _)| k.to_vec()).collect();
+            let mut visited = Vec::new();
+            tree.visit_range::<()>(&start, &end, &mut |key, value| {
+                assert_eq!(key, value);
+                visited.push(key.to_vec());
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(visited, scanned);
+            let mut first_three = Vec::new();
+            tree.visit_range::<()>(&start, &end, &mut |key, _| {
+                first_three.push(key.to_vec());
+                Ok(first_three.len() < 3)
+            })
+            .unwrap();
+            assert_eq!(
+                first_three,
+                scanned.iter().take(3).cloned().collect::<Vec<_>>()
+            );
+        }
+    }
+    let failed = tree.visit_range(&0u32.to_be_bytes(), &9000u32.to_be_bytes(), &mut |_, _| {
+        Err("stop")
+    });
+    assert_eq!(failed, Err("stop"));
+}
