@@ -686,3 +686,14 @@ fn session_privileges_and_roles_follow_grants() {
         vec![vec![Value::Varchar("READERS".into())]]);
     assert!(rows(&mut bob, "SELECT PRIVILEGE FROM SESSION_PRIVS WHERE PRIVILEGE = 'CREATE USER'").is_empty());
 }
+
+#[test]
+fn oracle_dictionary_union_accepts_character_literals() {
+    let (_engine, mut session) = fixture();
+    let result = rows(&mut session,
+        "SELECT DISTINCT OBJECT_TYPE FROM ALL_OBJECTS WHERE OBJECT_TYPE = 'TABLE' UNION SELECT 'MATERIALIZED VIEW LOG' FROM DUAL");
+    assert_eq!(result.len(), 2);
+    assert!(result.iter().any(|row| varchar(&row[0]) == "TABLE"));
+    assert!(result.iter().any(|row| varchar(&row[0]) == "MATERIALIZED VIEW LOG"));
+    assert!(session.execute("SELECT OBJECT_TYPE FROM ALL_OBJECTS UNION SELECT 1 FROM DUAL", &[]).is_err());
+}

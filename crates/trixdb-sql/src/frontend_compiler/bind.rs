@@ -1232,6 +1232,7 @@ fn unify_branch_type(
     left_null: bool,
     right_null: bool,
     converts: bool,
+    oracle: bool,
 ) -> Result<(DataType, bool, bool), DbError> {
     use trixdb_core::DataType as T;
     if left_null && right_null {
@@ -1246,7 +1247,35 @@ fn unify_branch_type(
     if left == right {
         return Ok((left.clone(), false, false));
     }
-    let widened = match (left, right) {
+    // Oracle combines CHAR and VARCHAR2 within the character type group.
+    // Different CHAR widths also produce VARCHAR2 in a set operation.
+    let oracle_character = |ty: &T| match ty {
+        T::Varchar { max_len } => Some((false, *max_len)),
+        T::Text(text) if matches!(text.kind, trixdb_core::TextKind::Char | trixdb_core::TextKind::Varchar2) =>
+            Some((text.kind == trixdb_core::TextKind::Char, text.max_len)),
+        _ => None,
+    };
+    let character_type = if oracle {
+        match (oracle_character(left), oracle_character(right)) {
+            (Some((lc, ll)), Some((rc, rl))) => {
+                let len = match (ll, rl) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+                Some(if lc && rc && ll == rl {
+                    T::Text(trixdb_core::TextType::new(trixdb_core::TextKind::Char, len, true))
+                } else {
+                    T::Varchar { max_len: len }
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let widened = if let Some(ty) = character_type {
+        ty
+    } else { match (left, right) {
         (T::Int64, T::Decimal { precision, scale })
         | (T::Decimal { precision, scale }, T::Int64) => T::Decimal {
             precision: *precision,
@@ -1297,7 +1326,7 @@ fn unify_branch_type(
                 right: format!("{right:?}"),
             });
         }
-    };
+    }};
     let lc = &widened != left;
     let rc = &widened != right;
     Ok((widened, lc, rc))
@@ -1427,6 +1456,7 @@ fn bind_set_operation_body<'t>(
             left_null,
             right_null,
             ctx.config.semantics().set_operations_convert,
+            ctx.config.dialect() == Dialect::Oracle,
         )?;
         left_targets.push((lc && !left_null).then_some(unified.clone()));
         right_targets.push((rc && !right_null).then_some(unified.clone()));
