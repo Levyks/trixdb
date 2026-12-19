@@ -42,9 +42,6 @@ pub(crate) fn bind_to_param(bind: &BindValue) -> Result<BoundParam> {
         // inventing data — the PL/SQL idiom that produces real cursor results
         // is engine-side work, not bind conversion.
         BindValue::RefCursor => (Value::Null, None),
-        BindValue::LobLocator(_) => {
-            return Err(Error::DataConversionError("unresolved LOB locator".into()));
-        }
     };
     Ok(match data_type {
         Some(data_type) => BoundParam::value(value).with_data_type(data_type),
