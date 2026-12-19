@@ -81,10 +81,11 @@ public sealed class TrixDbCommand : DbCommand
         }
         catch (TrixErrorException e) { ClearPrepared(); throw TrixDbException.From(e); }
     }
-    private FfiParam[] Bind()
+    private FfiParam[] Bind(IReadOnlyList<object?>? values = null)
     {
         var layout = description.Parameters;
         if (parameters.Count != layout.Length) throw new ArgumentException("Parameter count does not match the statement.");
+        if (values is not null && values.Count != parameters.Count) throw new ArgumentException("Batch row parameter count mismatch.");
         var result = new FfiParam[layout.Length];
         for (int i = 0; i < layout.Length; i++)
         {
@@ -96,7 +97,9 @@ public sealed class TrixDbCommand : DbCommand
                 _ => i
             };
             if (index < 0 || index >= parameters.Count) throw new ArgumentException($"Missing parameter {meta.Name ?? i.ToString()}.");
-            result[i] = Values.Encode((TrixDbParameter)parameters[index]);
+            var parameter = (TrixDbParameter)parameters[index];
+            result[i] = Values.Encode(values is null ? parameter : new TrixDbParameter(parameter.ParameterName, values[index])
+                { DbType = parameter.DbType });
         }
         return result;
     }
@@ -107,6 +110,11 @@ public sealed class TrixDbCommand : DbCommand
         var session = Session();
         if (parameters.Count > 0) Prepare();
         var args = parameters.Count > 0 ? Bind() : Array.Empty<FfiParam>();
+        return WithCancellation(token => parameters.Count == 0 ? session.ExecuteWithCancel(token, text, args, Keys())
+            : session.ExecutePreparedWithCancel(token, prepared!, args, Keys()), cancellationToken);
+    }
+    private T WithCancellation<T>(Func<TrixCancelToken, T> action, CancellationToken cancellationToken)
+    {
         cancellationToken.ThrowIfCancellationRequested();
         var token = TrixNative.NewCancelToken();
         lock (cancelGate)
@@ -116,13 +124,25 @@ public sealed class TrixDbCommand : DbCommand
         }
         using var registration = cancellationToken.Register(() => { lock (cancelGate) { if (ReferenceEquals(active, token)) token.Cancel(); } });
         using var timer = timeout > 0 ? new Timer(_ => { lock (cancelGate) { if (ReferenceEquals(active, token)) token.Cancel(); } }, null, TimeSpan.FromSeconds(timeout), Timeout.InfiniteTimeSpan) : null;
-        try { return parameters.Count == 0 ? session.ExecuteWithCancel(token, text, args, Keys()) : session.ExecutePreparedWithCancel(token, prepared!, args, Keys()); }
+        try { return action(token); }
         catch (TrixErrorException) when (cancellationToken.IsCancellationRequested) { throw new OperationCanceledException(cancellationToken); }
         catch (TrixErrorException e) { throw TrixDbException.From(e); }
         finally
         {
             lock (cancelGate) { active = null; token.Dispose(); }
         }
+    }
+    public IReadOnlyList<ulong> ExecuteBatch(IReadOnlyList<IReadOnlyList<object?>> rows, bool atomic = true, uint chunkSize = 256)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        ArgumentOutOfRangeException.ThrowIfZero(chunkSize);
+        var session = Session();
+        Prepare();
+        var bound = rows.Select(row => new ParamRow(Bind(row))).ToArray();
+        var result = WithCancellation(token => session.ExecuteBatchPreparedWithCancel(token, prepared!, bound,
+            atomic, chunkSize, Keys()), default);
+        GeneratedKeys = result.Keys.Rows.Select(r => r.Values.Select(Values.Decode).Cast<object?>().ToArray()).ToArray();
+        return result.Counts;
     }
     public override void Cancel() { lock (cancelGate) active?.Cancel(); }
     public override int ExecuteNonQuery() => ExecuteNonQueryCore(default);
@@ -176,6 +196,7 @@ public sealed class TrixDbCommand : DbCommand
         ExecuteDbDataReaderAsync(CommandBehavior.SingleRow, cancellationToken);
     protected override void Dispose(bool disposing) { if (disposing) ClearPrepared(); base.Dispose(disposing); }
 }
+
 
 
 

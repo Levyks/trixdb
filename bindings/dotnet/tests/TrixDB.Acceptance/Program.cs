@@ -37,6 +37,19 @@ static void Run(TrixDbDialect dialect, string cs)
     }
     using (var tx = connection.BeginTransaction())
     {
+        using var batch = connection.CreateCommand();
+        batch.Transaction = tx;
+        batch.CommandText = dialect == TrixDbDialect.Oracle
+            ? "INSERT INTO sample (id, name) VALUES (:id, :name)"
+            : "INSERT INTO sample (id, name) VALUES (?, ?)";
+        batch.Parameters.Add(new TrixDbParameter("id", null));
+        batch.Parameters.Add(new TrixDbParameter("name", null));
+        var counts = batch.ExecuteBatch(new object?[][] { new object?[] { 3, "gamma" }, new object?[] { 4, "delta" } });
+        Check(counts.SequenceEqual(new ulong[] { 1, 1 }), "batch counts");
+        tx.Rollback();
+    }
+    using (var tx = connection.BeginTransaction())
+    {
         using var cmd = connection.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = "UPDATE sample SET name = 'changed' WHERE id = 1";
@@ -63,6 +76,13 @@ static void Run(TrixDbDialect dialect, string cs)
     var foreignKeys = connection.GetSchema("ForeignKeys");
     Check(foreignKeys.Rows.Cast<DataRow>().Any(r => string.Equals(Convert.ToString(r["TABLE_NAME"]), "child", StringComparison.OrdinalIgnoreCase)
         && string.Equals(Convert.ToString(r["REFERENCED_TABLE_NAME"]), "sample", StringComparison.OrdinalIgnoreCase)), "foreign key metadata");
+    using (var cancelled = connection.CreateCommand())
+    {
+        cancelled.CommandText = "SELECT COUNT(*) FROM sample";
+        try { cancelled.ExecuteScalarAsync(new CancellationToken(true)).GetAwaiter().GetResult(); throw new Exception("missing cancellation"); }
+        catch (OperationCanceledException) { }
+        Check(Convert.ToInt32(cancelled.ExecuteScalarAsync().GetAwaiter().GetResult()) == 1, "async recovery");
+    }
     foreach (string collection in new[] { "Tables", "Columns", "PrimaryKeys" })
     {
         var schema = connection.GetSchema(collection);
@@ -74,6 +94,17 @@ static void Run(TrixDbDialect dialect, string cs)
     Check(Convert.ToInt32(Scalar(connection, "SELECT COUNT(*) FROM sample")) == 1, "failure recovery");
     using var second = source.OpenConnection();
     Check(Convert.ToInt32(Scalar(second, "SELECT COUNT(*) FROM sample")) == 1, "shared session");
+}
+using (var native = TrixDB.Native.TrixNative.OpenInMemory())
+{
+    using var session = native.Connect(new TrixDB.Native.SessionOptions(TrixDB.Native.SqlDialect.MySql, null, null, true, false, null, null, false));
+    using var statement = session.Prepare("SELECT 1");
+    statement.Release();
+    try { statement.Describe(); throw new Exception("released statement remained usable"); }
+    catch (TrixDB.Native.TrixErrorException) { }
+    session.Release();
+    try { session.State(); throw new Exception("released session remained usable"); }
+    catch (TrixDB.Native.TrixErrorException) { }
 }
 foreach (var dialect in new[] { TrixDbDialect.MySql, TrixDbDialect.Oracle })
 {
@@ -103,6 +134,8 @@ foreach (var dialect in new[] { TrixDbDialect.MySql, TrixDbDialect.Oracle })
     }
     Console.WriteLine($"{dialect} passed");
 }
+
+
 
 
 

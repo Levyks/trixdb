@@ -11,14 +11,10 @@ public sealed class TrixDbSqlGenerationHelper(
     RelationalSqlGenerationHelperDependencies dependencies, TrixDbSingletonOptions options)
     : RelationalSqlGenerationHelper(dependencies)
 {
-    public override string GenerateParameterNamePlaceholder(string name) => options.Dialect == TrixDbDialect.Oracle ? ":" + name : "?";
+    public override string GenerateParameterNamePlaceholder(string name) => TrixDbSql.ParameterPlaceholder(options.Dialect, name);
     public override void GenerateParameterNamePlaceholder(System.Text.StringBuilder builder, string name)
         => builder.Append(GenerateParameterNamePlaceholder(name));
-    public override string DelimitIdentifier(string identifier)
-    {
-        var quote = options.Dialect == TrixDbDialect.MySql ? "`" : "\"";
-        return quote + identifier.Replace(quote, quote + quote) + quote;
-    }
+    public override string DelimitIdentifier(string identifier) => TrixDbSql.DelimitIdentifier(options.Dialect, identifier);
     public override void DelimitIdentifier(System.Text.StringBuilder builder, string identifier)
         => builder.Append(DelimitIdentifier(identifier));
     public override string DelimitIdentifier(string name, string? schema)
@@ -84,6 +80,7 @@ public sealed class TrixDbQuerySqlGenerator(QuerySqlGeneratorDependencies depend
         => binaryExpression.OperatorType == ExpressionType.Add && binaryExpression.Type == typeof(string)
             ? " || " : base.GetOperator(binaryExpression);
 }
+
 
 
 
