@@ -10,6 +10,8 @@ namespace TrixDB.Native
     /// </summary>
     public sealed class TrixTemplate : global::System.IDisposable
     {
+        private readonly NativeLifetime lifetime = new();
+        internal NativeLease AcquireLease() => lifetime.Acquire(this);
         private long handle;
 
         internal ulong Handle => unchecked((ulong)(ulong)global::System.Threading.Interlocked.Read(ref handle));
@@ -22,6 +24,7 @@ namespace TrixDB.Native
 
         public TrixDatabase Fork()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixTemplateFork(this.Handle, out ulong boltffiHandle);
             if (boltffiErrorBuffer.ptr != 0)
@@ -42,6 +45,7 @@ namespace TrixDB.Native
 
         public void Release()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiStatus status = NativeMethods.NativeTrixTemplateInvalidate(this.Handle);
             if (status.code != 0)
@@ -81,8 +85,11 @@ namespace TrixDB.Native
 
         private void ReleaseHandle()
         {
-            ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
-            if (released != 0) NativeMethods.NativeTrixTemplateRelease(released);
+            lifetime.Close(() =>
+            {
+                ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
+                if (released != 0) NativeMethods.NativeTrixTemplateRelease(released);
+            });
         }
 
         ~TrixTemplate() => ReleaseHandle();

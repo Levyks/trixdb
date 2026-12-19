@@ -10,6 +10,8 @@ namespace TrixDB.Native
     /// </summary>
     public sealed class TrixCursor : global::System.IDisposable
     {
+        private readonly NativeLifetime lifetime = new();
+        internal NativeLease AcquireLease() => lifetime.Acquire(this);
         private long handle;
 
         internal ulong Handle => unchecked((ulong)(ulong)global::System.Threading.Interlocked.Read(ref handle));
@@ -22,6 +24,7 @@ namespace TrixDB.Native
 
         public global::TrixDB.Native.ColumnDescriptor[] Columns()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiResultBuffer = NativeMethods.NativeTrixCursorColumns(this.Handle);
             try
@@ -38,6 +41,7 @@ namespace TrixDB.Native
 
         public global::TrixDB.Native.RowBatch FetchWithLobs(uint maxRows, ulong maxBytes, uint inlineBytes)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixCursorFetchWithLobs(this.Handle, maxRows, maxBytes, inlineBytes, out FfiBuf boltffiResultBuffer);
             if (boltffiErrorBuffer.ptr != 0)
@@ -66,6 +70,7 @@ namespace TrixDB.Native
 
         public byte[] ReadLob(ulong id, ulong offset, uint maxBytes)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixCursorReadLob(this.Handle, id, offset, maxBytes, out FfiBuf boltffiResultBuffer);
             if (boltffiErrorBuffer.ptr != 0)
@@ -94,6 +99,7 @@ namespace TrixDB.Native
 
         public void ReleaseLob(ulong id)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixCursorReleaseLob(this.Handle, id);
             if (boltffiErrorBuffer.ptr != 0)
@@ -113,6 +119,7 @@ namespace TrixDB.Native
 
         public global::TrixDB.Native.RowBatch Fetch(uint maxRows, ulong maxBytes)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixCursorFetch(this.Handle, maxRows, maxBytes, out FfiBuf boltffiResultBuffer);
             if (boltffiErrorBuffer.ptr != 0)
@@ -141,6 +148,7 @@ namespace TrixDB.Native
 
         public void CloseChecked()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixCursorCloseChecked(this.Handle);
             if (boltffiErrorBuffer.ptr != 0)
@@ -186,17 +194,20 @@ namespace TrixDB.Native
                 throw new global::System.ObjectDisposedException(nameof(TrixCursor));
         }
 
-        private void Release()
+        private void ReleaseHandle()
         {
-            ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
-            if (released != 0) NativeMethods.NativeTrixCursorRelease(released);
+            lifetime.Close(() =>
+            {
+                ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
+                if (released != 0) NativeMethods.NativeTrixCursorRelease(released);
+            });
         }
 
-        ~TrixCursor() => Release();
+        ~TrixCursor() => ReleaseHandle();
 
         public void Dispose()
         {
-            Release();
+            ReleaseHandle();
             global::System.GC.SuppressFinalize(this);
         }
     }

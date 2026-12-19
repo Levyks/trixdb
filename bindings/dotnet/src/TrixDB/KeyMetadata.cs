@@ -36,7 +36,22 @@ public sealed partial class TrixDbConnection
                 bool foreign = row["REFERENCED_TABLE_NAME"] is not DBNull;
                 if (collection == "PrimaryKeys" ? !primary : !foreign) keys.Rows.Remove(row);
             }
-            return keys;
+            if (collection == "ForeignKeys")
+            {
+                var rules = QueryMetadata("SELECT CONSTRAINT_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, DELETE_RULE, UPDATE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS", "rules");
+                keys.Columns.Add("DELETE_RULE", typeof(string));
+                keys.Columns.Add("UPDATE_RULE", typeof(string));
+                foreach (DataRow key in keys.Rows)
+                {
+                    var rule = rules.Rows.Cast<DataRow>().FirstOrDefault(r =>
+                        Equals(r["CONSTRAINT_SCHEMA"], key["TABLE_SCHEMA"]) && Equals(r["TABLE_NAME"], key["TABLE_NAME"]) &&
+                        Equals(r["CONSTRAINT_NAME"], key["CONSTRAINT_NAME"]));
+                    key["DELETE_RULE"] = rule?["DELETE_RULE"] ?? DBNull.Value;
+                    key["UPDATE_RULE"] = rule?["UPDATE_RULE"] ?? DBNull.Value;
+                }
+            }
+            keys.DefaultView.Sort = "TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION";
+            return keys.DefaultView.ToTable();
         }
         var constraints = QueryMetadata(
             "SELECT OWNER, TABLE_NAME, CONSTRAINT_NAME, CONSTRAINT_TYPE, R_OWNER, R_CONSTRAINT_NAME, DELETE_RULE FROM ALL_CONSTRAINTS", collection);
@@ -51,8 +66,10 @@ public sealed partial class TrixDbConnection
         {
             if (Text(constraint, "CONSTRAINT_TYPE") != type) continue;
             string owner = Text(constraint, "OWNER"), name = Text(constraint, "CONSTRAINT_NAME");
-            foreach (DataRow column in columns.Rows)
+            columns.DefaultView.Sort = "OWNER, CONSTRAINT_NAME, POSITION";
+            foreach (DataRowView columnView in columns.DefaultView)
             {
+                var column = columnView.Row;
                 if (Text(column, "OWNER") != owner || Text(column, "CONSTRAINT_NAME") != name) continue;
                 DataRow? referenced = null;
                 if (type == "R")

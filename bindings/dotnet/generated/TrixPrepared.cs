@@ -10,6 +10,8 @@ namespace TrixDB.Native
     /// </summary>
     public sealed class TrixPrepared : global::System.IDisposable
     {
+        private readonly NativeLifetime lifetime = new();
+        internal NativeLease AcquireLease() => lifetime.Acquire(this);
         private long handle;
 
         internal ulong Handle => unchecked((ulong)(ulong)global::System.Threading.Interlocked.Read(ref handle));
@@ -22,6 +24,7 @@ namespace TrixDB.Native
 
         public global::TrixDB.Native.StatementDescription Describe()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixPreparedDescribe(this.Handle, out FfiBuf boltffiResultBuffer);
             if (boltffiErrorBuffer.ptr != 0)
@@ -50,6 +53,7 @@ namespace TrixDB.Native
 
         public ulong RetainedBytes()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixPreparedRetainedBytes(this.Handle, out ulong boltffiResult);
             if (boltffiErrorBuffer.ptr != 0)
@@ -70,6 +74,7 @@ namespace TrixDB.Native
 
         public void Release()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiStatus status = NativeMethods.NativeTrixPreparedInvalidate(this.Handle);
             if (status.code != 0)
@@ -109,8 +114,11 @@ namespace TrixDB.Native
 
         private void ReleaseHandle()
         {
-            ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
-            if (released != 0) NativeMethods.NativeTrixPreparedRelease(released);
+            lifetime.Close(() =>
+            {
+                ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
+                if (released != 0) NativeMethods.NativeTrixPreparedRelease(released);
+            });
         }
 
         ~TrixPrepared() => ReleaseHandle();

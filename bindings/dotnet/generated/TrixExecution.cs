@@ -10,6 +10,8 @@ namespace TrixDB.Native
     /// </summary>
     public sealed class TrixExecution : global::System.IDisposable
     {
+        private readonly NativeLifetime lifetime = new();
+        internal NativeLease AcquireLease() => lifetime.Acquire(this);
         private long handle;
 
         internal ulong Handle => unchecked((ulong)(ulong)global::System.Threading.Interlocked.Read(ref handle));
@@ -22,6 +24,7 @@ namespace TrixDB.Native
 
         public global::TrixDB.Native.ExecutionSummary Summary()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiResultBuffer = NativeMethods.NativeTrixExecutionSummary(this.Handle);
             try
@@ -38,6 +41,7 @@ namespace TrixDB.Native
 
         public TrixCursor? TakeCursor()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixExecutionTakeCursor(this.Handle, out ulong boltffiHandle);
             if (boltffiErrorBuffer.ptr != 0)
@@ -58,6 +62,7 @@ namespace TrixDB.Native
 
         public void CloseChecked()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixExecutionCloseChecked(this.Handle);
             if (boltffiErrorBuffer.ptr != 0)
@@ -103,17 +108,20 @@ namespace TrixDB.Native
                 throw new global::System.ObjectDisposedException(nameof(TrixExecution));
         }
 
-        private void Release()
+        private void ReleaseHandle()
         {
-            ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
-            if (released != 0) NativeMethods.NativeTrixExecutionRelease(released);
+            lifetime.Close(() =>
+            {
+                ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
+                if (released != 0) NativeMethods.NativeTrixExecutionRelease(released);
+            });
         }
 
-        ~TrixExecution() => Release();
+        ~TrixExecution() => ReleaseHandle();
 
         public void Dispose()
         {
-            Release();
+            ReleaseHandle();
             global::System.GC.SuppressFinalize(this);
         }
     }

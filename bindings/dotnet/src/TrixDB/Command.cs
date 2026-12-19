@@ -105,32 +105,69 @@ public sealed class TrixDbCommand : DbCommand
     }
     private KeyRequest Keys() => GeneratedKeyColumns is { Length: > 0 } names
         ? new KeyRequest.Named(names) : new KeyRequest.Identity();
-    private TrixExecution Run(CancellationToken cancellationToken = default)
+    internal sealed class ExecutionScope : IDisposable
+    {
+        private readonly TrixDbCommand command;
+        private readonly CancellationToken cancellation;
+        private readonly CancellationTokenRegistration registration;
+        private readonly Timer? timer;
+        private int timedOut, disposed;
+        internal TrixCancelToken Token { get; }
+        internal ExecutionScope(TrixDbCommand command, CancellationToken cancellation)
+        {
+            this.command = command;
+            this.cancellation = cancellation;
+            cancellation.ThrowIfCancellationRequested();
+            Token = TrixNative.NewCancelToken();
+            lock (command.cancelGate)
+            {
+                if (command.active is not null) { Token.Dispose(); throw new InvalidOperationException("Command is already executing."); }
+                command.active = Token;
+            }
+            registration = cancellation.Register(Cancel);
+            if (command.timeout > 0)
+                timer = new Timer(_ => { Interlocked.Exchange(ref timedOut, 1); Cancel(); }, null,
+                    TimeSpan.FromSeconds(command.timeout), Timeout.InfiniteTimeSpan);
+        }
+        internal void Cancel()
+        {
+            lock (command.cancelGate) if (ReferenceEquals(command.active, Token)) Token.Cancel();
+        }
+        internal Exception Map(TrixErrorException e)
+        {
+            if (cancellation.IsCancellationRequested) return new OperationCanceledException(cancellation);
+            if (Volatile.Read(ref timedOut) != 0) return new TimeoutException("TrixDB command timed out.", e);
+            return TrixDbException.From(e);
+        }
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            lock (command.cancelGate) if (ReferenceEquals(command.active, Token)) command.active = null;
+            timer?.Dispose();
+            registration.Dispose();
+            Token.Dispose();
+        }
+    }
+    private (TrixExecution Execution, ExecutionScope Scope) Run(CancellationToken cancellationToken = default)
     {
         var session = Session();
         if (parameters.Count > 0) Prepare();
         var args = parameters.Count > 0 ? Bind() : Array.Empty<FfiParam>();
-        return WithCancellation(token => parameters.Count == 0 ? session.ExecuteWithCancel(token, text, args, Keys())
-            : session.ExecutePreparedWithCancel(token, prepared!, args, Keys()), cancellationToken);
+        var scope = new ExecutionScope(this, cancellationToken);
+        try
+        {
+            var execution = parameters.Count == 0 ? session.ExecuteWithCancel(scope.Token, text, args, Keys())
+                : session.ExecutePreparedWithCancel(scope.Token, prepared!, args, Keys());
+            return (execution, scope);
+        }
+        catch (TrixErrorException e) { var mapped = scope.Map(e); scope.Dispose(); throw mapped; }
+        catch { scope.Dispose(); throw; }
     }
     private T WithCancellation<T>(Func<TrixCancelToken, T> action, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        var token = TrixNative.NewCancelToken();
-        lock (cancelGate)
-        {
-            if (active is not null) { token.Dispose(); throw new InvalidOperationException("Command is already executing."); }
-            active = token;
-        }
-        using var registration = cancellationToken.Register(() => { lock (cancelGate) { if (ReferenceEquals(active, token)) token.Cancel(); } });
-        using var timer = timeout > 0 ? new Timer(_ => { lock (cancelGate) { if (ReferenceEquals(active, token)) token.Cancel(); } }, null, TimeSpan.FromSeconds(timeout), Timeout.InfiniteTimeSpan) : null;
-        try { return action(token); }
-        catch (TrixErrorException) when (cancellationToken.IsCancellationRequested) { throw new OperationCanceledException(cancellationToken); }
-        catch (TrixErrorException e) { throw TrixDbException.From(e); }
-        finally
-        {
-            lock (cancelGate) { active = null; token.Dispose(); }
-        }
+        using var scope = new ExecutionScope(this, cancellationToken);
+        try { return action(scope.Token); }
+        catch (TrixErrorException e) { throw scope.Map(e); }
     }
     public IReadOnlyList<ulong> ExecuteBatch(IReadOnlyList<IReadOnlyList<object?>> rows, bool atomic = true, uint chunkSize = 256)
     {
@@ -148,7 +185,9 @@ public sealed class TrixDbCommand : DbCommand
     public override int ExecuteNonQuery() => ExecuteNonQueryCore(default);
     private int ExecuteNonQueryCore(CancellationToken cancellationToken)
     {
-        using var execution = Run(cancellationToken);
+        var (execution, scope) = Run(cancellationToken);
+        using var scopeOwner = scope;
+        using var executionOwner = execution;
         var summary = execution.Summary();
         UpdateReceipt(summary);
         using var cursor = execution.TakeCursor();
@@ -170,13 +209,18 @@ public sealed class TrixDbCommand : DbCommand
             Prepare();
             return new TrixDbDataReader(description.Columns, null, behavior, connection!, -1);
         }
-        using var execution = Run(cancellationToken);
-        var summary = execution.Summary();
-        UpdateReceipt(summary);
-        var cursor = execution.TakeCursor();
-        try { return new TrixDbDataReader(cursor?.Columns() ?? [], cursor, behavior, connection!,
-            summary.Mutation is { } m ? checked((int)m.Affected) : -1); }
-        catch { cursor?.Dispose(); throw; }
+        var (execution, scope) = Run(cancellationToken);
+        using var executionOwner = execution;
+        try
+        {
+            var summary = execution.Summary();
+            UpdateReceipt(summary);
+            var cursor = execution.TakeCursor();
+            try { return new TrixDbDataReader(cursor?.Columns() ?? [], cursor, behavior, connection!,
+                summary.Mutation is { } m ? checked((int)m.Affected) : -1, scope); }
+            catch { cursor?.Dispose(); throw; }
+        }
+        catch { scope.Dispose(); throw; }
     }
     public override object? ExecuteScalar()
     {

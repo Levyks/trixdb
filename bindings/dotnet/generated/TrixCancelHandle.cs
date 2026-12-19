@@ -10,6 +10,8 @@ namespace TrixDB.Native
     /// </summary>
     public sealed class TrixCancelHandle : global::System.IDisposable
     {
+        private readonly NativeLifetime lifetime = new();
+        internal NativeLease AcquireLease() => lifetime.Acquire(this);
         private long handle;
 
         internal ulong Handle => unchecked((ulong)(ulong)global::System.Threading.Interlocked.Read(ref handle));
@@ -22,6 +24,7 @@ namespace TrixDB.Native
 
         public void Cancel()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiStatus status = NativeMethods.NativeTrixCancelHandleCancel(this.Handle);
             if (status.code != 0)
@@ -33,6 +36,7 @@ namespace TrixDB.Native
 
         public ulong Generation()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             return NativeMethods.NativeTrixCancelHandleGeneration(this.Handle);
         }
@@ -66,17 +70,20 @@ namespace TrixDB.Native
                 throw new global::System.ObjectDisposedException(nameof(TrixCancelHandle));
         }
 
-        private void Release()
+        private void ReleaseHandle()
         {
-            ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
-            if (released != 0) NativeMethods.NativeTrixCancelHandleRelease(released);
+            lifetime.Close(() =>
+            {
+                ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
+                if (released != 0) NativeMethods.NativeTrixCancelHandleRelease(released);
+            });
         }
 
-        ~TrixCancelHandle() => Release();
+        ~TrixCancelHandle() => ReleaseHandle();
 
         public void Dispose()
         {
-            Release();
+            ReleaseHandle();
             global::System.GC.SuppressFinalize(this);
         }
     }

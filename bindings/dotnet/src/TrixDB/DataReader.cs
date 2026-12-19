@@ -13,14 +13,15 @@ public sealed class TrixDbDataReader : DbDataReader
     private readonly CommandBehavior behavior;
     private readonly TrixDbConnection connection;
     private readonly int affected;
+    private readonly TrixDbCommand.ExecutionScope? scope;
     private RowBatch batch;
     private int index = -1;
     private bool closed, hasRows, started, current;
     internal TrixDbDataReader(ColumnDescriptor[] columns, TrixCursor? cursor, CommandBehavior behavior,
-        TrixDbConnection connection, int affected)
+        TrixDbConnection connection, int affected, TrixDbCommand.ExecutionScope? scope = null)
     {
         this.columns = columns; this.cursor = cursor; this.behavior = behavior;
-        this.connection = connection; this.affected = affected;
+        this.connection = connection; this.affected = affected; this.scope = scope;
         batch = new RowBatch([], 0, cursor is null);
     }
     private void Fill()
@@ -28,7 +29,7 @@ public sealed class TrixDbDataReader : DbDataReader
         if (closed) throw new InvalidOperationException("Reader is closed.");
         if (cursor is null || batch.Eof) return;
         try { batch = cursor.Fetch(256, 1024 * 1024); index = -1; }
-        catch (TrixErrorException e) { throw TrixDbException.From(e); }
+        catch (TrixErrorException e) { throw scope?.Map(e) ?? TrixDbException.From(e); }
         if (batch.Rows.Length == 0 && !batch.Eof) throw new InvalidOperationException("Native fetch made no progress.");
         hasRows |= batch.Rows.Length > 0;
     }
@@ -41,6 +42,14 @@ public sealed class TrixDbDataReader : DbDataReader
         current = ++index < batch.Rows.Length;
         return current;
     }
+    public override Task<bool> ReadAsync(CancellationToken cancellationToken) =>
+        Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var registration = cancellationToken.Register(() => scope?.Cancel());
+            try { return Read(); }
+            catch when (cancellationToken.IsCancellationRequested) { throw new OperationCanceledException(cancellationToken); }
+        }, CancellationToken.None);
     public override bool HasRows
     {
         get { if (!started && batch.Rows.Length == 0 && !batch.Eof) Fill(); return hasRows; }
@@ -63,7 +72,14 @@ public sealed class TrixDbDataReader : DbDataReader
     public override object GetValue(int ordinal)
     {
         if (!current || closed) throw new InvalidOperationException("Reader is not on a row.");
-        return Values.Decode(batch.Rows[index].Values[ordinal]);
+        object value = Values.Decode(batch.Rows[index].Values[ordinal]);
+        if (value is DBNull) return value;
+        return columns[ordinal].TypeTag switch
+        {
+            TrixDB.Native.SqlTypeTag.Unsigned => Convert.ToUInt64(value, CultureInfo.InvariantCulture),
+            TrixDB.Native.SqlTypeTag.Decimal => Convert.ToDecimal(value, CultureInfo.InvariantCulture),
+            _ => value
+        };
     }
     public override int GetValues(object[] values)
     {
@@ -133,6 +149,7 @@ public sealed class TrixDbDataReader : DbDataReader
         finally
         {
             cursor?.Dispose(); cursor = null;
+            scope?.Dispose();
             if (behavior.HasFlag(CommandBehavior.CloseConnection)) connection.Close();
         }
     }

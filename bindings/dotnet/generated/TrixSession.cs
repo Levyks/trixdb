@@ -10,6 +10,8 @@ namespace TrixDB.Native
     /// </summary>
     public sealed class TrixSession : global::System.IDisposable
     {
+        private readonly NativeLifetime lifetime = new();
+        internal NativeLease AcquireLease() => lifetime.Acquire(this);
         private long handle;
 
         internal ulong Handle => unchecked((ulong)(ulong)global::System.Threading.Interlocked.Read(ref handle));
@@ -25,6 +27,7 @@ namespace TrixDB.Native
         /// </summary>
         public void Cancel()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiStatus status = NativeMethods.NativeTrixSessionCancel(this.Handle);
             if (status.code != 0)
@@ -39,6 +42,7 @@ namespace TrixDB.Native
         /// </summary>
         public TrixCancelHandle CancelHandle()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             ulong boltffiHandle = NativeMethods.NativeTrixSessionCancelHandle(this.Handle);
             return boltffiHandle == 0 ? throw new global::System.InvalidOperationException("BoltFFI returned a null TrixCancelHandle handle") : new TrixCancelHandle(boltffiHandle);
@@ -47,6 +51,7 @@ namespace TrixDB.Native
 
         public TrixPrepared Prepare(string sql)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             WireWriter sqlWriter = new WireWriter();
             {
@@ -72,6 +77,7 @@ namespace TrixDB.Native
 
         public TrixExecution Execute(string sql, global::TrixDB.Native.FfiParam[] @params)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             WireWriter sqlWriter = new WireWriter();
             {
@@ -106,6 +112,8 @@ namespace TrixDB.Native
 
         public TrixExecution ExecuteWithCancel(TrixCancelToken token, string sql, global::TrixDB.Native.FfiParam[] @params, global::TrixDB.Native.KeyRequest keys)
         {
+            using var receiverLease = AcquireLease();
+            using var argumentLease0 = token.AcquireLease();
             ThrowIfDisposed();
             WireWriter sqlWriter = new WireWriter();
             {
@@ -145,6 +153,7 @@ namespace TrixDB.Native
 
         public TrixCursor Query(string sql, global::TrixDB.Native.FfiParam[] @params)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             WireWriter sqlWriter = new WireWriter();
             {
@@ -179,6 +188,8 @@ namespace TrixDB.Native
 
         public TrixCursor QueryWithCancel(TrixCancelToken token, string sql, global::TrixDB.Native.FfiParam[] @params)
         {
+            using var receiverLease = AcquireLease();
+            using var argumentLease0 = token.AcquireLease();
             ThrowIfDisposed();
             WireWriter sqlWriter = new WireWriter();
             {
@@ -213,6 +224,8 @@ namespace TrixDB.Native
 
         public TrixExecution ExecutePrepared(TrixPrepared stmt, global::TrixDB.Native.FfiParam[] @params)
         {
+            using var receiverLease = AcquireLease();
+            using var argumentLease0 = stmt.AcquireLease();
             ThrowIfDisposed();
             WireWriter paramsWriter = new WireWriter();
             {
@@ -242,6 +255,9 @@ namespace TrixDB.Native
 
         public TrixExecution ExecutePreparedWithCancel(TrixCancelToken token, TrixPrepared stmt, global::TrixDB.Native.FfiParam[] @params, global::TrixDB.Native.KeyRequest keys)
         {
+            using var receiverLease = AcquireLease();
+            using var argumentLease0 = stmt.AcquireLease();
+            using var argumentLease1 = token.AcquireLease();
             ThrowIfDisposed();
             WireWriter paramsWriter = new WireWriter();
             {
@@ -276,6 +292,8 @@ namespace TrixDB.Native
 
         public TrixCursor QueryPrepared(TrixPrepared stmt, global::TrixDB.Native.FfiParam[] @params)
         {
+            using var receiverLease = AcquireLease();
+            using var argumentLease0 = stmt.AcquireLease();
             ThrowIfDisposed();
             WireWriter paramsWriter = new WireWriter();
             {
@@ -305,6 +323,9 @@ namespace TrixDB.Native
 
         public TrixCursor QueryPreparedWithCancel(TrixCancelToken token, TrixPrepared stmt, global::TrixDB.Native.FfiParam[] @params)
         {
+            using var receiverLease = AcquireLease();
+            using var argumentLease0 = stmt.AcquireLease();
+            using var argumentLease1 = token.AcquireLease();
             ThrowIfDisposed();
             WireWriter paramsWriter = new WireWriter();
             {
@@ -334,6 +355,8 @@ namespace TrixDB.Native
 
         public global::TrixDB.Native.BatchOutcome ExecuteBatchPrepared(TrixPrepared stmt, global::TrixDB.Native.ParamRow[] rows, bool atomic, uint chunkSize)
         {
+            using var receiverLease = AcquireLease();
+            using var argumentLease0 = stmt.AcquireLease();
             ThrowIfDisposed();
             WireWriter rowsWriter = new WireWriter();
             {
@@ -371,6 +394,9 @@ namespace TrixDB.Native
 
         public global::TrixDB.Native.BatchOutcome ExecuteBatchPreparedWithCancel(TrixCancelToken token, TrixPrepared stmt, global::TrixDB.Native.ParamRow[] rows, bool atomic, uint chunkSize, global::TrixDB.Native.KeyRequest keys)
         {
+            using var receiverLease = AcquireLease();
+            using var argumentLease0 = stmt.AcquireLease();
+            using var argumentLease1 = token.AcquireLease();
             ThrowIfDisposed();
             WireWriter rowsWriter = new WireWriter();
             {
@@ -413,6 +439,7 @@ namespace TrixDB.Native
 
         public void Commit()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixSessionCommit(this.Handle);
             if (boltffiErrorBuffer.ptr != 0)
@@ -432,6 +459,7 @@ namespace TrixDB.Native
 
         public void Rollback()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixSessionRollback(this.Handle);
             if (boltffiErrorBuffer.ptr != 0)
@@ -451,6 +479,7 @@ namespace TrixDB.Native
 
         public void Savepoint(string name)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             WireWriter nameWriter = new WireWriter();
             {
@@ -475,6 +504,7 @@ namespace TrixDB.Native
 
         public void RollbackToSavepoint(string name)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             WireWriter nameWriter = new WireWriter();
             {
@@ -499,6 +529,7 @@ namespace TrixDB.Native
 
         public void ReleaseSavepoint(string name)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             WireWriter nameWriter = new WireWriter();
             {
@@ -523,6 +554,7 @@ namespace TrixDB.Native
 
         public bool Autocommit()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixSessionAutocommit(this.Handle, out bool boltffiResult);
             if (boltffiErrorBuffer.ptr != 0)
@@ -543,6 +575,7 @@ namespace TrixDB.Native
 
         public void SetAutocommit(bool enabled)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixSessionSetAutocommit(this.Handle, enabled);
             if (boltffiErrorBuffer.ptr != 0)
@@ -562,6 +595,7 @@ namespace TrixDB.Native
 
         public void SetReadOnly(bool readOnly)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixSessionSetReadOnly(this.Handle, readOnly);
             if (boltffiErrorBuffer.ptr != 0)
@@ -581,6 +615,7 @@ namespace TrixDB.Native
 
         public bool InTransaction()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixSessionInTransaction(this.Handle, out bool boltffiResult);
             if (boltffiErrorBuffer.ptr != 0)
@@ -601,6 +636,7 @@ namespace TrixDB.Native
 
         public global::TrixDB.Native.SessionStateSnapshot State()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixSessionState(this.Handle, out FfiBuf boltffiResultBuffer);
             if (boltffiErrorBuffer.ptr != 0)
@@ -629,6 +665,7 @@ namespace TrixDB.Native
 
         public void Reset()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixSessionReset(this.Handle);
             if (boltffiErrorBuffer.ptr != 0)
@@ -648,6 +685,7 @@ namespace TrixDB.Native
 
         public void Release()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiStatus status = NativeMethods.NativeTrixSessionInvalidate(this.Handle);
             if (status.code != 0)
@@ -687,8 +725,11 @@ namespace TrixDB.Native
 
         private void ReleaseHandle()
         {
-            ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
-            if (released != 0) NativeMethods.NativeTrixSessionRelease(released);
+            lifetime.Close(() =>
+            {
+                ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
+                if (released != 0) NativeMethods.NativeTrixSessionRelease(released);
+            });
         }
 
         ~TrixSession() => ReleaseHandle();

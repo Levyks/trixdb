@@ -68,7 +68,8 @@ internal static class Values
     internal static Type ClrType(SqlTypeTag tag) => tag switch
     {
         SqlTypeTag.Bool => typeof(bool),
-        SqlTypeTag.Int64 or SqlTypeTag.Unsigned => typeof(long),
+        SqlTypeTag.Int64 => typeof(long),
+        SqlTypeTag.Unsigned => typeof(ulong),
         SqlTypeTag.Decimal => typeof(decimal),
         SqlTypeTag.Float64 => typeof(double),
         SqlTypeTag.Bytes or SqlTypeTag.Blob => typeof(byte[]),

@@ -10,6 +10,8 @@ namespace TrixDB.Native
     /// </summary>
     public sealed class TrixDatabase : global::System.IDisposable
     {
+        private readonly NativeLifetime lifetime = new();
+        internal NativeLease AcquireLease() => lifetime.Acquire(this);
         private long handle;
 
         internal ulong Handle => unchecked((ulong)(ulong)global::System.Threading.Interlocked.Read(ref handle));
@@ -92,6 +94,7 @@ namespace TrixDB.Native
 
         public TrixSession Connect(global::TrixDB.Native.SessionOptions options)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             WireWriter optionsWriter = new WireWriter();
             {
@@ -117,6 +120,7 @@ namespace TrixDB.Native
 
         public TrixSession Login(global::TrixDB.Native.SessionOptions options)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             WireWriter optionsWriter = new WireWriter();
             {
@@ -142,6 +146,7 @@ namespace TrixDB.Native
 
         public TrixSession AuthenticateAndConnect(string user, string password, global::TrixDB.Native.SessionOptions options)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             WireWriter userWriter = new WireWriter();
             {
@@ -177,6 +182,7 @@ namespace TrixDB.Native
 
         public void EnsureBootstrapAdmin(string user, string password)
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             WireWriter userWriter = new WireWriter();
             {
@@ -206,6 +212,7 @@ namespace TrixDB.Native
 
         public TrixTemplate MemoryTemplate()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixDatabaseMemoryTemplate(this.Handle, out ulong boltffiHandle);
             if (boltffiErrorBuffer.ptr != 0)
@@ -226,6 +233,7 @@ namespace TrixDB.Native
 
         public void Sync()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixDatabaseSync(this.Handle);
             if (boltffiErrorBuffer.ptr != 0)
@@ -245,6 +253,7 @@ namespace TrixDB.Native
 
         public ulong ActiveSessions()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             return NativeMethods.NativeTrixDatabaseActiveSessions(this.Handle);
         }
@@ -252,6 +261,7 @@ namespace TrixDB.Native
 
         public bool IsShutdown()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             return NativeMethods.NativeTrixDatabaseIsShutdown(this.Handle);
         }
@@ -259,6 +269,7 @@ namespace TrixDB.Native
 
         public void CloseChecked()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixDatabaseCloseChecked(this.Handle);
             if (boltffiErrorBuffer.ptr != 0)
@@ -278,6 +289,7 @@ namespace TrixDB.Native
 
         public void Shutdown()
         {
+            using var receiverLease = AcquireLease();
             ThrowIfDisposed();
             FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixDatabaseShutdown(this.Handle);
             if (boltffiErrorBuffer.ptr != 0)
@@ -323,17 +335,20 @@ namespace TrixDB.Native
                 throw new global::System.ObjectDisposedException(nameof(TrixDatabase));
         }
 
-        private void Release()
+        private void ReleaseHandle()
         {
-            ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
-            if (released != 0) NativeMethods.NativeTrixDatabaseRelease(released);
+            lifetime.Close(() =>
+            {
+                ulong released = unchecked((ulong)(ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0));
+                if (released != 0) NativeMethods.NativeTrixDatabaseRelease(released);
+            });
         }
 
-        ~TrixDatabase() => Release();
+        ~TrixDatabase() => ReleaseHandle();
 
         public void Dispose()
         {
-            Release();
+            ReleaseHandle();
             global::System.GC.SuppressFinalize(this);
         }
     }

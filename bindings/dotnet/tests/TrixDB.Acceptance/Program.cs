@@ -72,6 +72,18 @@ static void Run(TrixDbDialect dialect, string cs)
         Check(reader.Read() && reader.GetInt32(0) == 1 && reader.GetString(1) == "alpha", "rollback");
         Check(!reader.Read(), "commit");
     }
+    if (dialect == TrixDbDialect.MySql)
+    {
+        Sql(connection, "CREATE TABLE unsigned_values (n BIGINT UNSIGNED)");
+        using var insert = connection.CreateCommand();
+        insert.CommandText = "INSERT INTO unsigned_values VALUES (?)";
+        insert.Parameters.Add(new TrixDbParameter("n", ulong.MaxValue) { DbType = DbType.UInt64 });
+        insert.ExecuteNonQuery();
+        using var query = connection.CreateCommand();
+        query.CommandText = "SELECT n FROM unsigned_values";
+        using var reader = query.ExecuteReader();
+        Check(reader.GetFieldType(0) == typeof(ulong) && reader.Read() && Equals(reader.GetValue(0), ulong.MaxValue), "unsigned boundary");
+    }
     Sql(connection, "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER, FOREIGN KEY (parent_id) REFERENCES sample(id))");
     var foreignKeys = connection.GetSchema("ForeignKeys");
     Check(foreignKeys.Rows.Cast<DataRow>().Any(r => string.Equals(Convert.ToString(r["TABLE_NAME"]), "child", StringComparison.OrdinalIgnoreCase)
@@ -83,6 +95,22 @@ static void Run(TrixDbDialect dialect, string cs)
         catch (OperationCanceledException) { }
         Check(Convert.ToInt32(cancelled.ExecuteScalarAsync().GetAwaiter().GetResult()) == 1, "async recovery");
     }
+    Sql(connection, "CREATE TABLE cancel_rows (id INTEGER PRIMARY KEY)");
+    using (var insert = connection.CreateCommand())
+    {
+        insert.CommandText = dialect == TrixDbDialect.MySql ? "INSERT INTO cancel_rows VALUES (?)" : "INSERT INTO cancel_rows VALUES (:id)";
+        insert.Parameters.Add(new TrixDbParameter("id", 0));
+        insert.ExecuteBatch(Enumerable.Range(1, 600).Select(i => (IReadOnlyList<object?>)new object?[] { i }).ToArray());
+    }
+    using (var query = connection.CreateCommand())
+    {
+        query.CommandText = "SELECT id FROM cancel_rows";
+        using var reader = query.ExecuteReader();
+        query.Cancel();
+        try { reader.Read(); throw new Exception("fetch ignored cancellation"); }
+        catch (TrixDbException e) { Check(e.NativeErrorCode == TrixDB.Native.ErrorCode.Cancelled, "fetch cancellation diagnostics"); }
+    }
+    Check(Convert.ToInt32(Scalar(connection, "SELECT COUNT(*) FROM cancel_rows")) == 600, "fetch cancellation recovery");
     foreach (string collection in new[] { "Tables", "Columns", "PrimaryKeys" })
     {
         var schema = connection.GetSchema(collection);
@@ -105,6 +133,26 @@ using (var native = TrixDB.Native.TrixNative.OpenInMemory())
     session.Release();
     try { session.State(); throw new Exception("released session remained usable"); }
     catch (TrixDB.Native.TrixErrorException) { }
+}
+for (int iteration = 0; iteration < 20; iteration++)
+{
+    using var native = TrixDB.Native.TrixNative.OpenInMemory();
+    using var session = native.Connect(new TrixDB.Native.SessionOptions(TrixDB.Native.SqlDialect.MySql, null, null, true, false, null, null, false));
+    using var statement = session.Prepare("SELECT 1");
+    using var start = new ManualResetEventSlim();
+    var worker = Task.Run(() =>
+    {
+        start.Wait();
+        for (int i = 0; i < 30; i++)
+        {
+            try { _ = statement.Describe(); }
+            catch (ObjectDisposedException) { return; }
+        }
+    });
+    start.Set();
+    GC.Collect();
+    statement.Dispose();
+    worker.GetAwaiter().GetResult();
 }
 foreach (var dialect in new[] { TrixDbDialect.MySql, TrixDbDialect.Oracle })
 {
