@@ -125,4 +125,6 @@ Close test sessions and pools before the child. Verify committed-only capture, s
 
 Build the Java artifacts and platform-specific native libraries from pinned sources. Test on clean Windows and Linux hosts with supported JDKs, including a packaged Spring Boot application, missing or mismatched native libraries, class-loader reuse and explicit shutdown. Verify native resources settle after connection churn and abandoned results. Compare embedded JDBC with direct Rust and the network drivers under equivalent transactions and consumption. Run image exchange across hosts and compare restored state against SQL replay. Record evidence in [qualification](QUALIFICATION.md#integrated-release-checks).
 
-Keep the common binding contract usable by future Python DB-API, .NET ADO.NET, Swift and Kotlin adapters. Defer those adapters until the JDBC path demonstrates the ownership and transport model.
+The [.NET provider plan](bindings/dotnet/PLAN.md) defines the ADO.NET and EF Core work. Keep the common binding contract usable for future Python DB-API, Swift and Kotlin adapters.
+
+
