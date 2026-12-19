@@ -47,6 +47,13 @@ public sealed class TrixTestStore : RelationalTestStore
     protected override async Task InitializeAsync(Func<DbContext> createContext, Func<DbContext, Task>? seed, Func<DbContext, Task>? clean)
     {
         using var context = createContext();
+        // A non-shared fixture may initialize several different models in the
+        // same store. EnsureCreated alone sees existing tables and skips the model.
+        if (!Shared)
+        {
+            if (clean != null) await clean(context);
+            await CleanAsync(context);
+        }
         await context.Database.EnsureCreatedAsync();
         if (seed != null) await seed(context);
     }
