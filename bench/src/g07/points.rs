@@ -344,8 +344,9 @@ fn unsigned_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
             autocommit: true,
             ..trixdb_sql::SessionConfig::mysql()
         });
+        // MySQL sessions start in REPEATABLE READ, read from one snapshot.
         ensure!(
-            session.isolation_level() == IsolationLevel::Snapshot,
+            session.isolation_level() == IsolationLevel::RepeatableRead,
             "mysql session isolation read back {:?}",
             session.isolation_level()
         );

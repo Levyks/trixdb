@@ -146,6 +146,11 @@ pub fn read_fixture(ctx: &mut Ctx, dataset: &str, rows: u64) -> Result<Arc<ReadF
         .dir
         .path()
         .join(format!("read-{dataset}-{rows}"));
+    // A point that cleared the cache leaves the previous fixture's files; the
+    // fixture is built afresh, so it starts from an empty directory.
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
     std::fs::create_dir_all(&dir)?;
     let engine = open_engine(ctx.env.file, &dir, "engine.redb")?;
     let mut session = open_session(&engine, IsolationLevel::ReadCommitted, true)?;

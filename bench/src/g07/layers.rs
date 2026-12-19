@@ -750,8 +750,20 @@ impl Worker for SessionRead {
     fn op(&mut self, i: usize) -> Result<OpOut> {
         let binds = self.plan.params_at(i);
         let started = std::time::Instant::now();
-        let exec = match &self.prepared {
-            Some(p) => self.session.execute_prepared(p, binds)?,
+        let exec = match self
+            .prepared
+            .as_ref()
+            .map(|p| self.session.execute_prepared(p, binds))
+        {
+            // A concurrent DDL (a retention sweep, say) outdated the statement:
+            // re-prepare and re-describe, as the error asks a client to.
+            Some(Err(trixdb_core::DbError::StaleStatement(_))) => {
+                let fresh = self.session.prepare(&self.plan.sql)?;
+                let exec = self.session.execute_prepared(&fresh, binds)?;
+                self.prepared = Some(fresh);
+                exec
+            }
+            Some(result) => result?,
             None => self.session.execute(&self.plan.sql, binds)?,
         };
         let Outcome::Rows(mut cursor) = exec.outcome else {
