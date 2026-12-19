@@ -37,7 +37,7 @@ TNS, server allocations per request:
 | 100-row range read | ~16 per row | about 160 total |
 | Insert and commit | 876 (with client) | about 121 |
 | Update and commit | | about 114 |
-| Point read as literal SQL text | | about 265 (about 190 in sqlparser) |
+| Point read as literal SQL text | | about 74 |
 
 Embedded, Oracle prepared statements, allocations per execution (round 2 → round 3):
 point read 24 → 14; 100-row range 391 → 224; join with grouping over 10k
@@ -93,6 +93,8 @@ Across all 104 measured patterns, the median round 3 count is 0.84× round 2's.
   - Oracle's text and token rewrite passes return their input when nothing
     applies.
   - Literal normalization matches keywords without copying words.
+  - Over TNS, bind-free statements are analysed by their literal shape, so a
+    literal point read skips the parser.
 - **tnswire** is clippy-clean.
 
 MySQL wire work in this round was limited to buffering and in-place row
@@ -138,9 +140,9 @@ Not verified, or open:
   and ROWNUM now share their schema and the outer scope is shared, but the
   other operators still copy theirs, and Oracle completes the filled
   expressions again on each open.
-- **Statements sent as literal text:** parsed by sqlparser on each distinct
-  text, about 190 allocations. Only replacing literals with binds before
-  parsing would avoid this.
+- **Statements sent as literal text:** a simple statement is analysed and
+  cached by its literal shape, both in the engine and on the TNS connection;
+  a complex one is still parsed per distinct text.
 - **Clients:** the oracle-rs client allocates more than the server on every
   pattern (1,344 per 100-row fetch).
 
