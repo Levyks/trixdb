@@ -215,6 +215,63 @@ impl CancelClaims {
 /// Bounded per-connection prepared statement cache (G20.A, G05.C). FIFO
 /// eviction with a hit refresh; the cache never outlives the connection or
 /// exceeds its entry or byte cap.
+/// What this connection learned about each SQL text it ran: the text the
+/// engine runs (binds renumbered) and its routing summary, keyed by the
+/// client's text and bind count, most recently used first. Both depend on the
+/// text alone, so a request repeated by the client is not parsed to route it.
+/// What the adapter derives from one client statement text and bind count:
+/// the text the engine runs, its routing analysis and the bind shape. Kept
+/// per connection, so a statement the client re-executes is analysed once.
+pub(crate) struct RoutedStatement {
+    /// The text the engine runs, placeholders renumbered `:1..`.
+    pub(crate) sql: String,
+    pub(crate) analysis: trixdb_engine::compiler_port::ScriptAnalysis,
+    /// Distinct bind slots of the client text.
+    pub(crate) slots: usize,
+    /// Named binds with the label the client wrote, for column headings.
+    pub(crate) bind_labels: Vec<(usize, String)>,
+    /// OUT binds of `RETURNING ... INTO`.
+    pub(crate) out_binds: Option<usize>,
+    /// `RETURNING` without `INTO`, which Oracle clients cannot receive.
+    pub(crate) returning_without_into: bool,
+    /// The description of the rows it last returned: re-executions return
+    /// the same columns, checked before reuse.
+    pub(crate) described: StdMutex<Option<Arc<crate::session::Described>>>,
+}
+
+pub(crate) struct AnalysisCache {
+    max: usize,
+    entries: Vec<(String, usize, Arc<RoutedStatement>)>,
+}
+
+impl AnalysisCache {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            max,
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn get(&mut self, sql: &str, values: usize) -> Option<Arc<RoutedStatement>> {
+        let found = self
+            .entries
+            .iter()
+            .position(|(text, count, _)| *count == values && text == sql)?;
+        let entry = self.entries.remove(found);
+        let analysis = Arc::clone(&entry.2);
+        self.entries.insert(0, entry);
+        Some(analysis)
+    }
+
+    pub(crate) fn keep(&mut self, sql: &str, values: usize, analysis: Arc<RoutedStatement>) {
+        if self.max == 0 {
+            return;
+        }
+        self.entries.insert(0, (sql.to_string(), values, analysis));
+        self.entries.truncate(self.max);
+    }
+}
+
 pub(crate) struct StatementCache {
     max: usize,
     max_bytes: usize,
@@ -427,6 +484,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
                 self.limits.max_cached_statements,
                 self.limits.max_statement_bytes,
             ))),
+            analyses: StdMutex::new(AnalysisCache::new(self.limits.max_cached_statements)),
             claims: Arc::new(CancelClaims::default()),
             workers: self.workers.clone(),
         }))
@@ -455,6 +513,7 @@ pub struct TrixdbBackend<R: AsyncRuntime> {
     pub(crate) limits: TrixdbLimits,
     pub(crate) caps: DescribeCaps,
     pub(crate) statements: Arc<StdMutex<StatementCache>>,
+    pub(crate) analyses: StdMutex<AnalysisCache>,
     pub(crate) claims: Arc<CancelClaims>,
     pub(crate) workers: Workers,
 }

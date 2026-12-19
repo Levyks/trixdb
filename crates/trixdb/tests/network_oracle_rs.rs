@@ -381,3 +381,59 @@ async fn oracle_rs_reads_lobs_through_locators_in_chunks() {
     };
     assert_eq!(&bytes[..], &[0, 1, 0]);
 }
+
+/// One connection re-executes the same texts around DDL: the adapter's
+/// per-statement routing, its cached column description and the session's
+/// typed handle must all follow the new table shape, not replay the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oracle_rs_repeated_statements_follow_ddl() {
+    let db = facade::developer_database();
+    let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
+    let conn = connect(listener.local_addr().port()).await;
+    conn.execute(
+        "CREATE TABLE ddl_shape (id NUMBER PRIMARY KEY, a VARCHAR2(10))",
+        &[],
+    )
+    .await
+    .unwrap();
+    conn.execute("INSERT INTO ddl_shape VALUES (1, 'one')", &[])
+        .await
+        .unwrap();
+    let select = "SELECT * FROM ddl_shape WHERE id = :1";
+    for _ in 0..3 {
+        let result = conn
+            .query(select, &[OracleValue::Integer(1)])
+            .await
+            .unwrap();
+        assert_eq!(result.columns.len(), 2);
+        assert_eq!(result.rows.len(), 1);
+    }
+    conn.execute("ALTER TABLE ddl_shape ADD (b NUMBER DEFAULT 5)", &[])
+        .await
+        .unwrap();
+    let result = conn
+        .query(select, &[OracleValue::Integer(1)])
+        .await
+        .unwrap();
+    let names: Vec<_> = result.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["ID", "A", "B"]);
+    assert_eq!(result.columns[2].oracle_type, OracleType::Number);
+    assert_eq!(row_i64(&result.rows[0], 2), Some(5));
+    conn.execute("DROP TABLE ddl_shape", &[]).await.unwrap();
+    conn.execute(
+        "CREATE TABLE ddl_shape (id NUMBER PRIMARY KEY, a NUMBER)",
+        &[],
+    )
+    .await
+    .unwrap();
+    conn.execute("INSERT INTO ddl_shape VALUES (1, 42)", &[])
+        .await
+        .unwrap();
+    let result = conn
+        .query(select, &[OracleValue::Integer(1)])
+        .await
+        .unwrap();
+    assert_eq!(result.columns.len(), 2);
+    assert_eq!(result.columns[1].oracle_type, OracleType::Number);
+    assert_eq!(row_i64(&result.rows[0], 1), Some(42));
+}

@@ -318,6 +318,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for ReadDeadline<S> {
     }
 }
 
+/// Bytes of responses gathered before a socket write.
+const WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
 /// Writes are only bounded while a write is pending; progress resets the
 /// deadline so a large result can stream to a slow but live reader (G20.A/B).
 struct WriteDeadline<S> {
@@ -526,10 +529,16 @@ pub async fn serve_with_listener(
                             established,
                             handshake: DirectionTimeout::new(Some(handshake_timeout)),
                         };
-                        let writer = WriteDeadline {
-                            inner: writer,
-                            timeout: DirectionTimeout::new(write_timeout),
-                        };
+                        // Buffered: a result's column definitions and rows
+                        // leave in as few writes as fit the buffer. The command
+                        // loop flushes after every response.
+                        let writer = tokio::io::BufWriter::with_capacity(
+                            WRITE_BUFFER_BYTES,
+                            WriteDeadline {
+                                inner: writer,
+                                timeout: DirectionTimeout::new(write_timeout),
+                            },
+                        );
                         let result = opensrv_mysql::AsyncMysqlIntermediary::run_with_options(
                             shim,
                             reader,

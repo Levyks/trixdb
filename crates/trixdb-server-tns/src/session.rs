@@ -25,7 +25,9 @@ use tnswire::wire::ColumnMeta;
 use trixdb_engine::result::Outcome;
 
 use crate::Result;
-use crate::backend::{CancelClaims, TrixdbBackend, TrixdbLimits, execute_batch_cached};
+use crate::backend::{
+    CancelClaims, RoutedStatement, TrixdbBackend, TrixdbLimits, execute_batch_cached,
+};
 use crate::convert::{
     ColumnEncoder, bind_to_param, bind_to_value, column_meta, db_error, encode_value, in_phase,
 };
@@ -96,12 +98,62 @@ fn returning_reply(cursor: QueryCursor, caps: DescribeCaps) -> Result<Reply> {
     })
 }
 
+/// The wire description of a result's columns and the encoders of their
+/// values, made for one schema and describe capability set.
+pub(crate) struct Described {
+    schema: Vec<trixdb_core::ColumnMeta>,
+    caps: DescribeCaps,
+    columns: Vec<ColumnMeta>,
+    encoders: Vec<ColumnEncoder>,
+}
+
+impl Described {
+    fn new(
+        schema: &[trixdb_core::ColumnMeta],
+        labels: &[(usize, String)],
+        caps: DescribeCaps,
+    ) -> Result<Self> {
+        let mut columns = Vec::with_capacity(schema.len());
+        let mut encoders = Vec::with_capacity(schema.len());
+        for (i, column) in schema.iter().enumerate() {
+            let mut meta = column.clone();
+            meta.name = restore_bind_names(&meta.name, labels);
+            encoders.push(ColumnEncoder::new(&meta, caps)?);
+            columns.push(column_meta(&meta, i + 1, caps));
+        }
+        Ok(Self {
+            schema: schema.to_vec(),
+            caps,
+            columns,
+            encoders,
+        })
+    }
+
+    /// The description `routed` returned last time when it still fits.
+    fn reuse(
+        routed: &RoutedStatement,
+        schema: &[trixdb_core::ColumnMeta],
+        caps: DescribeCaps,
+    ) -> Result<Arc<Self>> {
+        let mut slot = routed.described.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(described) = slot.as_ref()
+            && described.caps == caps
+            && described.schema == schema
+        {
+            return Ok(Arc::clone(described));
+        }
+        let described = Arc::new(Self::new(schema, &routed.bind_labels, caps)?);
+        *slot = Some(Arc::clone(&described));
+        Ok(described)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_typed_reply<R: AsyncRuntime>(
     outcome: Outcome,
     caps: DescribeCaps,
     bind_count: usize,
-    labels: &[(usize, String)],
+    routed: &RoutedStatement,
     runtime: &R,
     workers: &Workers,
     limits: TrixdbLimits,
@@ -114,18 +166,10 @@ fn build_typed_reply<R: AsyncRuntime>(
             "an Oracle session ran a MySQL statement".into(),
         ))),
         Outcome::Rows(cursor) => {
-            let mut columns = Vec::with_capacity(cursor.schema().len());
-            let mut encoders = Vec::with_capacity(cursor.schema().len());
-            for (i, c) in cursor.schema().iter().enumerate() {
-                let mut meta = c.clone();
-                meta.name = restore_bind_names(&meta.name, labels);
-                encoders.push(ColumnEncoder::new(&meta, caps)?);
-                columns.push(column_meta(&meta, i + 1, caps));
-            }
+            let described = Described::reuse(routed, cursor.schema(), caps)?;
             let cursor_cancel = cursor.cancel_generation();
             Ok(Reply::Rows(Box::new(TypedCursor::new(
-                columns,
-                encoders,
+                described,
                 cursor,
                 cursor_cancel,
                 limits,
@@ -170,21 +214,15 @@ fn build_typed_reply<R: AsyncRuntime>(
                         tnswire::contract::PlsqlOutValue::Scalar(encoded)
                     }
                     trixdb_sql::VarValue::Cursor(cursor) => {
-                        let mut columns = Vec::with_capacity(cursor.schema().len());
-                        let mut encoders = Vec::with_capacity(cursor.schema().len());
                         // A REF CURSOR is fetched without LOB locators.
                         let inline = DescribeCaps {
                             lob_locators: false,
                             ..caps
                         };
-                        for (i, c) in cursor.schema().iter().enumerate() {
-                            encoders.push(ColumnEncoder::new(c, inline)?);
-                            columns.push(column_meta(c, i + 1, inline));
-                        }
+                        let described = Arc::new(Described::new(cursor.schema(), &[], inline)?);
                         let cursor_cancel = cursor.cancel_generation();
                         tnswire::contract::PlsqlOutValue::Cursor(Box::new(TypedCursor::new(
-                            columns,
-                            encoders,
+                            described,
                             cursor,
                             cursor_cancel,
                             limits,
@@ -225,8 +263,7 @@ impl<J: AsyncJoinHandle<()>> Drop for AbortOnDrop<J> {
 /// backend enforces row count, soft batch bytes and the hard oversized-row
 /// cap.
 struct TypedCursor<R: AsyncRuntime> {
-    columns: Vec<ColumnMeta>,
-    encoders: Vec<ColumnEncoder>,
+    described: Arc<Described>,
     cursor: Arc<StdMutex<Option<QueryCursor>>>,
     cursor_cancel: Option<Arc<CancelFlag>>,
     closed: Arc<AtomicBool>,
@@ -240,8 +277,7 @@ struct TypedCursor<R: AsyncRuntime> {
 impl<R: AsyncRuntime> TypedCursor<R> {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        columns: Vec<ColumnMeta>,
-        encoders: Vec<ColumnEncoder>,
+        described: Arc<Described>,
         cursor: QueryCursor,
         cursor_cancel: Option<Arc<CancelFlag>>,
         limits: TrixdbLimits,
@@ -250,8 +286,7 @@ impl<R: AsyncRuntime> TypedCursor<R> {
         runtime: R,
     ) -> Self {
         Self {
-            columns,
-            encoders,
+            described,
             cursor: Arc::new(StdMutex::new(Some(cursor))),
             cursor_cancel,
             closed: Arc::new(AtomicBool::new(false)),
@@ -281,7 +316,7 @@ impl<R: AsyncRuntime> Drop for TypedCursor<R> {
 #[async_trait::async_trait]
 impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
     fn columns(&self) -> &[ColumnMeta] {
-        &self.columns
+        &self.described.columns
     }
 
     fn is_exhausted(&self) -> bool {
@@ -301,6 +336,7 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
         limits.hard_value_cap_bytes = self.limits.max_single_row_bytes.max(1);
         let cursor_arc = Arc::clone(&self.cursor);
         let closed = Arc::clone(&self.closed);
+        let described = Arc::clone(&self.described);
         // Only this cursor's generation: a fetch must never cancel whatever
         // else the session has in its latest-statement slot.
         let mut claim = self.claims.begin(self.cursor_cancel.clone());
@@ -308,7 +344,7 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
         let active = self.workers.admit().await;
         let joined = self
             .runtime
-            .spawn_blocking(move || -> Result<trixdb_engine::cursor::FetchedBatch> {
+            .spawn_blocking(move || -> Result<(Vec<Vec<Option<Vec<u8>>>>, bool)> {
                 let _active = active;
                 if worker_token.is_cancelled() {
                     return Err(db_error(trixdb_core::DbError::Cancelled));
@@ -317,51 +353,59 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let Some(cursor) = guard.as_mut() else {
-                    return Ok(trixdb_engine::cursor::FetchedBatch {
-                        rows: Vec::new(),
-                        bytes: 0,
-                        eof: true,
-                    });
+                    return Ok((Vec::new(), true));
                 };
-                let result = cursor.fetch_bounded(limits).map_err(db_error);
-                if result.is_ok() && closed.load(Ordering::Acquire) {
+                // Rows are encoded as the cursor yields them, straight from its
+                // row buffer.
+                let mut out = Vec::new();
+                let mut conversion = None;
+                let result = cursor.fetch_bounded_with(limits, |values| {
+                    let encoders = &described.encoders;
+                    let _encoding =
+                        trixdb_core::stage::enter(trixdb_core::stage::Stage::ClientEncoding);
+                    let mut failed = |error: Error| {
+                        conversion = Some(error);
+                        trixdb_core::DbError::Internal("row encoding failed".into())
+                    };
+                    if values.len() != encoders.len() {
+                        return Err(failed(Error::DataConversionError(format!(
+                            "result row has {} values for {} described columns",
+                            values.len(),
+                            encoders.len()
+                        ))));
+                    }
+                    let mut encoded = Vec::with_capacity(encoders.len());
+                    for (value, encoder) in values.drain(..).zip(encoders.iter()) {
+                        match encoder.encode_owned(value) {
+                            Ok(column) => encoded.push(column),
+                            Err(error) => return Err(failed(error)),
+                        }
+                    }
+                    out.push(encoded);
+                    Ok(())
+                });
+                if let Some(error) = conversion {
+                    return Err(error);
+                }
+                let summary = result.map_err(db_error)?;
+                if closed.load(Ordering::Acquire) {
                     if let Some(cursor) = guard.take() {
                         let _ = cursor.close();
                     }
-                    return Ok(trixdb_engine::cursor::FetchedBatch {
-                        rows: Vec::new(),
-                        bytes: 0,
-                        eof: true,
-                    });
+                    return Ok((Vec::new(), true));
                 }
-                result
+                Ok((out, summary.eof))
             })
             .await;
         claim.finish();
-        let batch = joined.map_err(|join| {
+        let (out, eof) = joined.map_err(|join| {
             db_error(trixdb_core::DbError::Internal(format!(
                 "fetch worker join: {join}"
             )))
         })??;
         // Explicit EOF from FetchedBatch — a short byte-capped batch is NOT EOF (G19.D, G20.B).
-        if batch.eof {
+        if eof {
             self.exhausted = true;
-        }
-        let mut out = Vec::with_capacity(batch.rows.len());
-        let _encoding = trixdb_core::stage::enter(trixdb_core::stage::Stage::ClientEncoding);
-        for row in batch.rows {
-            if row.values.len() != self.encoders.len() {
-                return Err(Error::DataConversionError(format!(
-                    "result row has {} values for {} described columns",
-                    row.values.len(),
-                    self.encoders.len()
-                )));
-            }
-            let mut encoded = Vec::with_capacity(self.encoders.len());
-            for (value, encoder) in row.values.iter().zip(&self.encoders) {
-                encoded.push(encoder.encode(value)?);
-            }
-            out.push(encoded);
         }
         Ok(out)
     }
@@ -388,6 +432,59 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
             // observes `closed` before releasing the lock.
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
+    }
+}
+
+impl<R: AsyncRuntime> TrixdbBackend<R> {
+    /// Derive what executing `statement` with `value_count` values needs.
+    fn route(
+        &self,
+        statement: &tnswire::contract::Statement,
+        value_count: usize,
+    ) -> Result<RoutedStatement> {
+        let layout = statement
+            .layout(value_count)
+            .map_err(|e| Error::DataConversionError(e.to_string()))?;
+        let raw_analysis = self
+            .engine
+            .analyze_source(&statement.sql, trixdb_core::Dialect::Oracle)
+            .map_err(db_error)?;
+        let sql = if raw_analysis.needs_raw_binds {
+            statement.sql.to_string()
+        } else {
+            layout
+                .render_with(&statement.sql, |slot, _| format!(":{}", slot + 1))
+                .map_err(|e| Error::DataConversionError(e.to_string()))?
+        };
+        let analysis = if raw_analysis.needs_raw_binds || sql.as_str() == statement.sql.as_ref() {
+            raw_analysis
+        } else {
+            self.engine
+                .analyze_source(&sql, trixdb_core::Dialect::Oracle)
+                .map_err(db_error)?
+        };
+        // Named binds only: a numeric label is already what the engine shows.
+        let mut bind_labels: Vec<(usize, String)> = Vec::new();
+        for occurrence in &layout.occurrences {
+            if !occurrence.label.chars().all(|c| c.is_ascii_digit())
+                && !bind_labels.iter().any(|(slot, _)| *slot == occurrence.slot)
+            {
+                bind_labels.push((occurrence.slot, occurrence.label.to_ascii_uppercase()));
+            }
+        }
+        let out_binds = tnswire::wire::split_returning_into(&sql).map(|split| split.out_bind_count);
+        let returning_without_into = out_binds.is_none()
+            && analysis.has_returning
+            && sql.to_ascii_uppercase().contains("RETURNING");
+        Ok(RoutedStatement {
+            sql,
+            analysis,
+            slots: layout.slots,
+            bind_labels,
+            out_binds,
+            returning_without_into,
+            described: StdMutex::new(None),
+        })
     }
 }
 
@@ -436,46 +533,31 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
             Input::Single(values) => values.len(),
             Input::Batch(rows) => rows.first().map_or(0, |row| row.len()),
         };
-        let layout = request
-            .statement
-            .layout(value_count)
-            .map_err(|e| Error::DataConversionError(e.to_string()))?;
         // The `:NEW`/`:OLD` references of a stored program unit's body are not
         // binds; its text is kept as written. Routing decisions come from the
         // engine's compiler port, never from parsing SQL in the adapter.
-        let raw_analysis = self
-            .engine
-            .analyze_source(&request.statement.sql, trixdb_core::Dialect::Oracle)
-            .map_err(db_error)?;
-        let sql = if raw_analysis.needs_raw_binds {
-            request.statement.sql.to_string()
-        } else {
-            layout
-                .render_with(&request.statement.sql, |slot, _| format!(":{}", slot + 1))
-                .map_err(|e| Error::DataConversionError(e.to_string()))?
+        let cached = self
+            .analyses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&request.statement.sql, value_count);
+        let routed = match cached {
+            Some(routed) => routed,
+            None => {
+                let routed = Arc::new(self.route(&request.statement, value_count)?);
+                self.analyses
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keep(&request.statement.sql, value_count, Arc::clone(&routed));
+                routed
+            }
         };
-        let analysis =
-            if raw_analysis.needs_raw_binds || sql.as_str() == request.statement.sql.as_ref() {
-                raw_analysis
-            } else {
-                self.engine
-                    .analyze_source(&sql, trixdb_core::Dialect::Oracle)
-                    .map_err(db_error)?
-            };
+        let analysis = routed.analysis;
 
         if self.read_only && (matches!(request.input, Input::Batch(_)) || !analysis.read_only) {
             return Err(read_only_error());
         }
 
-        // Named binds only: a numeric label is already what the engine shows.
-        let mut bind_labels: Vec<(usize, String)> = Vec::new();
-        for occurrence in &layout.occurrences {
-            if !occurrence.label.chars().all(|c| c.is_ascii_digit())
-                && !bind_labels.iter().any(|(slot, _)| *slot == occurrence.slot)
-            {
-                bind_labels.push((occurrence.slot, occurrence.label.to_ascii_uppercase()));
-            }
-        }
         let describe = request.describe;
         let auto_commit = request.auto_commit;
         let cancel_token = request.cancel.clone();
@@ -492,13 +574,9 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
 
         // `RETURNING ... INTO :out`: the OUT binds take no input value, and the
         // engine answers with one column per OUT bind.
-        let out_binds = tnswire::wire::split_returning_into(&sql).map(|split| split.out_bind_count);
-        let input_slots = layout.slots.saturating_sub(out_binds.unwrap_or(0));
-        // Oracle clients receive returned values through OUT binds only.
-        if out_binds.is_none()
-            && sql.to_ascii_uppercase().contains("RETURNING")
-            && analysis.has_returning
-        {
+        let out_binds = routed.out_binds;
+        let input_slots = routed.slots.saturating_sub(out_binds.unwrap_or(0));
+        if routed.returning_without_into {
             return Err(db_error(trixdb_core::DbError::Unsupported(
                 "RETURNING without INTO".into(),
             )));
@@ -541,8 +619,10 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                         // including DDL, PL/SQL and transaction control that
                         // cannot be prepared.
                         let executed = session.run_cancellable(worker_token.request(), |session| {
-                            session
-                                .execute_statement_ref(trixdb_sql::StatementRef::Sql(&sql), &params)
+                            session.execute_statement_ref(
+                                trixdb_sql::StatementRef::Sql(&routed.sql),
+                                &params,
+                            )
                         });
                         let executed = executed.map_err(|error| {
                             crate::convert::db_fault(error, session.last_fault_context())
@@ -556,7 +636,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                                     outcome,
                                     describe,
                                     client_bind_count,
-                                    &bind_labels,
+                                    &routed,
                                     &runtime_for_reply,
                                     &workers,
                                     limits,
@@ -585,7 +665,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                 let mut values = Vec::with_capacity(rows.len());
                 for row in rows {
                     values.push(
-                        row[..row.len().min(layout.slots)]
+                        row[..row.len().min(routed.slots)]
                             .iter()
                             .map(bind_to_value)
                             .collect::<Result<Vec<_>>>()?,
@@ -609,7 +689,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                         }
                         let outcome = session
                             .run_cancellable(worker_token.request(), |session| {
-                                execute_batch_cached(session, &statements, &sql, &values)
+                                execute_batch_cached(session, &statements, &routed.sql, &values)
                             })
                             .map_err(in_phase(trixdb_core::Phase::Prepare))?;
                         match outcome {

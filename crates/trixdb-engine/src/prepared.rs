@@ -697,8 +697,18 @@ impl Session {
             StatementRef::Sql(sql) => sql,
         };
         if has_bind_metadata(params) {
+            let declared = declared_types(params);
+            if let Some(prepared) = self.typed_handle(sql, &declared) {
+                match self.execute_prepared_bound(&prepared, params) {
+                    Err(DbError::StaleStatement(_)) => self.forget_typed_handle(sql, &declared),
+                    executed => return executed,
+                }
+            }
             match self.prepare_typed(sql, params) {
-                Ok(prepared) => return self.execute_prepared_bound(&prepared, params),
+                Ok(prepared) => {
+                    self.keep_typed_handle(sql, declared, &prepared);
+                    return self.execute_prepared_bound(&prepared, params);
+                }
                 // Direct-only statements have no description; their declared
                 // types still apply to the values.
                 Err(DbError::Unsupported(_)) => {}
@@ -774,6 +784,46 @@ impl Session {
     fn count_validation_failure(&self) {
         let stats = &self.core.instrumentation.stats;
         stats.count(&stats.program_validation_failures, 1);
+    }
+}
+
+/// Typed handles a session keeps for SQL text.
+const TYPED_HANDLES: usize = 64;
+
+impl Session {
+    /// The handle compiled earlier for `sql` with these bind types.
+    fn typed_handle(&self, sql: &str, declared: &[Option<DataType>]) -> Option<Prepared> {
+        if self.core.instrumentation.controls.disable_cache {
+            return None;
+        }
+        let mut handles = self.typed_handles.borrow_mut();
+        let found = handles
+            .iter()
+            .position(|(text, types, _)| text == sql && types.as_slice() == declared)?;
+        let entry = handles.remove(found);
+        let prepared = entry.2.clone();
+        handles.insert(0, entry);
+        Some(prepared)
+    }
+
+    /// Keep a handle for `sql`: queries and data changes only, whose text
+    /// carries no credentials and whose handle stays valid until the catalog
+    /// or the session's settings change.
+    fn keep_typed_handle(&self, sql: &str, declared: Vec<Option<DataType>>, prepared: &Prepared) {
+        if self.core.instrumentation.controls.disable_cache
+            || matches!(prepared.describe().kind, StatementKind::Command)
+        {
+            return;
+        }
+        let mut handles = self.typed_handles.borrow_mut();
+        handles.insert(0, (sql.to_string(), declared, prepared.clone()));
+        handles.truncate(TYPED_HANDLES);
+    }
+
+    fn forget_typed_handle(&self, sql: &str, declared: &[Option<DataType>]) {
+        self.typed_handles
+            .borrow_mut()
+            .retain(|(text, types, _)| !(text == sql && types.as_slice() == declared));
     }
 }
 

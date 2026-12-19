@@ -30,6 +30,10 @@ pub(crate) struct SqlQuery {
     program: Option<QueryProgram>,
     /// The point or index walk that runs the statement without operators.
     direct: Option<Arc<DirectPlan>>,
+    /// The bind types the statement was prepared with. The direct walk reads
+    /// values by their own type, so it runs only when each value is of its
+    /// declared family (see [`values_fit_declared`]).
+    declared: Vec<Option<trixdb_core::DataType>>,
     output: Vec<ColumnMeta>,
     bound_columns: Vec<(usize, usize)>,
     /// MySQL text binds carry their own types: an expression built over an
@@ -65,6 +69,41 @@ fn query_of(parsed: &ParsedStatement) -> Result<&Query, DbError> {
     }
 }
 
+/// Whether a declared bind type leaves the direct walk's reading of the value
+/// unchanged once the value is of that type's family: a number declared
+/// NUMBER, text declared character data.
+fn direct_reads_declared(declared: &Option<trixdb_core::DataType>) -> bool {
+    use trixdb_core::DataType;
+    match declared {
+        None => true,
+        Some(DataType::Decimal {
+            precision: None,
+            scale: None,
+        }) => true,
+        Some(DataType::Int64 | DataType::Varchar { max_len: None }) => true,
+        Some(_) => false,
+    }
+}
+
+/// Whether every value is of its declared family (NULL is of every family), so
+/// that the direct walk, which types a value by itself, sees what the declared
+/// plan would.
+fn values_fit_declared(declared: &[Option<trixdb_core::DataType>], binds: &[Value]) -> bool {
+    use trixdb_core::DataType;
+    declared
+        .iter()
+        .zip(binds)
+        .all(|(declared, value)| match (declared, value) {
+            (None, _) | (_, Value::Null) => true,
+            (
+                Some(DataType::Decimal { .. } | DataType::Int64),
+                Value::Int64(_) | Value::Decimal(_),
+            ) => true,
+            (Some(DataType::Varchar { .. }), Value::Varchar(_)) => true,
+            _ => false,
+        })
+}
+
 impl SqlQuery {
     pub(crate) fn compile(
         parsed: Arc<ParsedStatement>,
@@ -85,8 +124,7 @@ impl SqlQuery {
         };
         let direct = program
             .as_ref()
-            // A direct plan reads bind values without their declared types.
-            .filter(|_| input.layout.declared.is_empty())
+            .filter(|_| input.layout.declared.iter().all(direct_reads_declared))
             .and_then(QueryProgram::direct_select)
             .map(Arc::new);
         let bound_columns = bound_columns(query, input.layout);
@@ -105,6 +143,7 @@ impl SqlQuery {
             usage,
             program,
             direct,
+            declared: input.layout.declared.clone(),
             output,
             bound_columns,
             replan_with_binds,
@@ -201,6 +240,7 @@ impl QueryPort for SqlQuery {
         }
         let read = ReadContext::of_query(ctx);
         if let Some(direct) = &self.direct
+            && values_fit_declared(&self.declared, ctx.binds)
             && let Some(output) = direct::execute_txn(
                 direct,
                 ctx.txn,
@@ -235,6 +275,9 @@ impl QueryPort for SqlQuery {
         let Some(direct) = &self.direct else {
             return Ok(None);
         };
+        if !values_fit_declared(&self.declared, read.binds) {
+            return Ok(None);
+        }
         let output = direct::execute_snapshot(
             direct,
             read.snapshot,

@@ -189,7 +189,44 @@ pub(crate) fn cell(value: Value, data_type: &DataType) -> Cell {
     }
 }
 
+/// The kind of `value`, for an error message that does not copy it.
+fn value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NULL",
+        Value::Bool(_) => "boolean",
+        Value::Int64(_) => "integer",
+        Value::Float64(_) => "double",
+        Value::Decimal(_) => "decimal",
+        Value::Varchar(_) => "text",
+        Value::Bytes(_) => "binary",
+        Value::Uuid(_) => "UUID",
+        Value::Timestamp(_) | Value::TimestampTz { .. } => "datetime",
+        Value::Time(_) => "time",
+        Value::IntervalYm(_) | Value::IntervalDs(_) => "interval",
+    }
+}
+
+/// Write an integer as its decimal text, length-encoded, formatted on the
+/// stack.
+fn write_lenenc_integer<W: Write>(w: &mut W, value: impl std::fmt::Display) -> io::Result<()> {
+    let mut digits = [0u8; 24];
+    let free = {
+        let mut rest = &mut digits[..];
+        write!(rest, "{value}")?;
+        rest.len()
+    };
+    write_lenenc(w, &digits[..digits.len() - free])
+}
+
 impl Cell {
+    /// [`Self::text`], moving text the cell already holds.
+    fn into_text(self) -> Option<String> {
+        match self {
+            Cell::Text(text) => Some(text),
+            other => other.text(),
+        }
+    }
+
     /// The value as the text protocol sends it.
     fn text(&self) -> Option<String> {
         Some(match self {
@@ -241,6 +278,8 @@ impl ToMysqlValue for Cell {
             Cell::Null => w.write_all(&[0xFB]),
             Cell::Text(s) => write_lenenc(w, s.as_bytes()),
             Cell::Bytes(b) => write_lenenc(w, b),
+            Cell::Int(v) => write_lenenc_integer(w, v),
+            Cell::UInt(v) => write_lenenc_integer(w, v),
             other => write_lenenc(w, other.text().unwrap_or_default().as_bytes()),
         }
     }
@@ -389,10 +428,11 @@ impl ColumnEncoder {
                 self.column.column
             )));
         }
-        let found = value.clone();
+        // The value moves into the cell; an error names only its kind.
+        let found = value_kind(&value);
         self.conform(value).ok_or_else(|| {
             DbError::Internal(format!(
-                "value {found:?} does not fit the {:?} result column {}",
+                "a {found} value does not fit the {:?} result column {}",
                 self.data_type, self.column.column
             ))
         })
@@ -438,7 +478,7 @@ impl ColumnEncoder {
             _ => match cell(value, &self.data_type) {
                 Cell::Bytes(bytes) => Cell::Bytes(bytes),
                 other => {
-                    let text = other.text()?;
+                    let text = other.into_text()?;
                     match self.results {
                         Some(charset) if !charset.is_unicode() || charset.max_bytes() < 3 => {
                             Cell::Bytes(charset.encode(&text).0)
@@ -523,7 +563,21 @@ impl RowEncoder {
         &self.columns
     }
 
-    pub(crate) fn encode_row(&self, values: Vec<Value>) -> Result<Vec<Cell>, DbError> {
+    /// Encode a row, taking its values and leaving the vector empty for the
+    /// cursor to reuse.
+    pub(crate) fn encode_row(&self, values: &mut Vec<Value>) -> Result<Vec<Cell>, DbError> {
+        let mut cells = Vec::with_capacity(values.len());
+        self.encode_row_into(values, &mut cells)?;
+        Ok(cells)
+    }
+
+    /// Append a row's cells to `out`, which may hold earlier rows of the same
+    /// batch. On error `out` keeps only the earlier rows.
+    pub(crate) fn encode_row_into(
+        &self,
+        values: &mut Vec<Value>,
+        out: &mut Vec<Cell>,
+    ) -> Result<(), DbError> {
         if values.len() != self.encoders.len() {
             return Err(DbError::Internal(format!(
                 "result row has {} values for {} described columns",
@@ -531,11 +585,17 @@ impl RowEncoder {
                 self.encoders.len()
             )));
         }
-        values
-            .into_iter()
-            .zip(&self.encoders)
-            .map(|(value, encoder)| encoder.encode(value))
-            .collect()
+        let start = out.len();
+        for (value, encoder) in values.drain(..).zip(&self.encoders) {
+            match encoder.encode(value) {
+                Ok(cell) => out.push(cell),
+                Err(error) => {
+                    out.truncate(start);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Exact bytes `opensrv-mysql` will write for this row (without the packet
@@ -743,7 +803,7 @@ mod encoder_tests {
         ];
         let encoder = RowEncoder::new(&schema).unwrap();
         let cells = encoder
-            .encode_row(vec![Value::Int64(7), Value::Null])
+            .encode_row(&mut vec![Value::Int64(7), Value::Null])
             .unwrap();
         assert_eq!(cells[0], Cell::Int(7));
         assert_eq!(cells[1], Cell::Null);
@@ -791,7 +851,7 @@ mod encoder_tests {
 
         let decimal = "-12345678901234567890.123456789012345678";
         let cells = encoder
-            .encode_row(vec![
+            .encode_row(&mut vec![
                 Value::Decimal(decimal.parse().unwrap()),
                 Value::TimestampTz {
                     utc_micros: 0,
@@ -834,7 +894,7 @@ mod encoder_tests {
         ];
         let encoder = RowEncoder::new(&schema).unwrap();
         let cells = encoder
-            .encode_row(vec![
+            .encode_row(&mut vec![
                 Value::Decimal("42".parse().unwrap()),
                 Value::Int64(7),
                 Value::Int64(9),
@@ -851,7 +911,7 @@ mod encoder_tests {
         // A fraction cannot travel in an 8-byte integer slot.
         assert!(
             encoder
-                .encode_row(vec![
+                .encode_row(&mut vec![
                     Value::Decimal("1.5".parse().unwrap()),
                     Value::Null,
                     Value::Null
@@ -860,22 +920,22 @@ mod encoder_tests {
         );
         let tiny = RowEncoder::new(&[meta("t", DataType::Unsigned { bits: 8 }, true)]).unwrap();
         assert_eq!(
-            tiny.encode_row(vec![Value::Int64(255)]).unwrap(),
+            tiny.encode_row(&mut vec![Value::Int64(255)]).unwrap(),
             [Cell::Int(255)]
         );
-        assert!(tiny.encode_row(vec![Value::Int64(256)]).is_err());
+        assert!(tiny.encode_row(&mut vec![Value::Int64(256)]).is_err());
     }
 
     #[test]
     fn encoder_rejects_row_width_type_and_not_null_disagreements() {
         let schema = vec![meta("id", DataType::Int64, false)];
         let encoder = RowEncoder::new(&schema).unwrap();
-        assert!(encoder.encode_row(vec![]).is_err());
-        assert!(encoder.encode_row(vec![Value::Null]).is_err());
+        assert!(encoder.encode_row(&mut vec![]).is_err());
+        assert!(encoder.encode_row(&mut vec![Value::Null]).is_err());
         let nullable = RowEncoder::new(&[meta("id", DataType::Int64, true)]).unwrap();
         assert!(
             nullable
-                .encode_row(vec![Value::Varchar("7".into())])
+                .encode_row(&mut vec![Value::Varchar("7".into())])
                 .is_err()
         );
         assert!(
@@ -913,7 +973,7 @@ mod tests {
 
         let exact = "12345678901234567890.000000001";
         let cells = encoder
-            .encode_row(vec![
+            .encode_row(&mut vec![
                 Value::Decimal(exact.parse().unwrap()),
                 Value::Bytes(vec![0, 1, 0]),
             ])
@@ -927,7 +987,9 @@ mod tests {
         expected.extend_from_slice(&[3, 0, 1, 0]);
         assert_eq!(text, expected);
 
-        let null = encoder.encode_row(vec![Value::Null, Value::Null]).unwrap();
+        let null = encoder
+            .encode_row(&mut vec![Value::Null, Value::Null])
+            .unwrap();
         let mut bytes = Vec::new();
         for cell in &null {
             cell.to_mysql_text(&mut bytes).unwrap();
@@ -1124,7 +1186,7 @@ mod fuzz_tests {
             for _ in 0..120 {
                 let value = rng.value();
                 no_panic("mysql row encoding", &[], || {
-                    if let Ok(cells) = encoder.encode_row(vec![value]) {
+                    if let Ok(cells) = encoder.encode_row(&mut vec![value]) {
                         let cell = &cells[0];
                         let _ = encoder.wire_row_bytes(&cells, ResultMode::Text);
                         let _ = encoder.wire_row_bytes(&cells, ResultMode::Binary);

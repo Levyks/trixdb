@@ -305,7 +305,8 @@ impl Drop for CreditConsumer {
 /// indicates a worker panic or abnormal termination and NEVER terminates the
 /// wire result as a successful EOF (G20.B).
 enum StreamEvent {
-    Batch(Vec<Vec<crate::convert::Cell>>),
+    /// The cells of whole rows, row after row, each row one cell per column.
+    Batch(Vec<crate::convert::Cell>),
     Eof,
     Failed(DbError),
 }
@@ -427,8 +428,8 @@ fn encode_sets(
     for cursor in call.results {
         let encoder = RowEncoder::new(cursor.schema())?.with_results(results);
         let mut rows = Vec::new();
-        for row in cursor.into_rows()? {
-            let cells = encoder.encode_row(row.values)?;
+        for mut row in cursor.into_rows()? {
+            let cells = encoder.encode_row(&mut row.values)?;
             let bytes = encoder.wire_row_bytes(&cells, mode);
             if bytes > max_packet {
                 return Err(DbError::ResourceExceeded(format!(
@@ -798,38 +799,29 @@ async fn stream_outcome(
                             let _ = cursor.close();
                             return;
                         }
-                        match cursor.fetch_bounded(limits) {
+                        // Rows are encoded as the cursor yields them, straight
+                        // from its row buffer, into one cell vector per batch.
+                        let mut encoded = Vec::new();
+                        let fetched = cursor.fetch_bounded_with(limits, |values| {
+                            let _encoding = stage::enter(Stage::ClientEncoding);
+                            let start = encoded.len();
+                            encoder.encode_row_into(values, &mut encoded)?;
+                            let bytes = encoder.wire_row_bytes(&encoded[start..], mode);
+                            if bytes > max_packet_bytes {
+                                return Err(DbError::ResourceExceeded(format!(
+                                    "result row of {bytes} bytes exceeds MySQL packet limit {max_packet_bytes}"
+                                )));
+                            }
+                            Ok(())
+                        });
+                        match fetched {
                             Ok(fetched) => {
                                 let eof = fetched.eof;
-                                if fetched.rows.is_empty() {
+                                if fetched.rows == 0 {
                                     // Nothing was queued for the consumer to
                                     // acknowledge.
                                     credits.release();
                                 } else {
-                                    let mut encoded = Vec::with_capacity(fetched.rows.len());
-                                    let encoding = stage::enter(Stage::ClientEncoding);
-                                    for row in fetched.rows {
-                                        let result = encoder.encode_row(row.values).and_then(|cells| {
-                                            let bytes = encoder.wire_row_bytes(&cells, mode);
-                                            if bytes > max_packet_bytes {
-                                                Err(DbError::ResourceExceeded(format!(
-                                                    "result row of {bytes} bytes exceeds MySQL packet limit {max_packet_bytes}"
-                                                )))
-                                            } else {
-                                                Ok(cells)
-                                            }
-                                        });
-                                        match result {
-                                            Ok(cells) => encoded.push(cells),
-                                            Err(error) => {
-                                                let _ =
-                                                    tx.blocking_send(StreamEvent::Failed(error));
-                                                let _ = cursor.close();
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    drop(encoding);
                                     if tx.blocking_send(StreamEvent::Batch(encoded)).is_err() {
                                         accounting.cancelled.fetch_add(1, Ordering::AcqRel);
                                         worker_token.cancel();
@@ -948,16 +940,17 @@ async fn send<W: AsyncWrite + Send + Unpin>(
             let mut saw_eof = false;
             while let Some(event) = rx.recv().await {
                 match event {
-                    StreamEvent::Batch(rows) => {
+                    StreamEvent::Batch(cells) => {
                         let _sink = stage::enter(Stage::Sink);
-                        for row in rows {
-                            for cell in row {
-                                if let Err(error) = writer.write_col(cell) {
-                                    claim.cancel();
-                                    return Err(error);
-                                }
+                        let width = columns.len().max(1);
+                        for (index, cell) in cells.into_iter().enumerate() {
+                            if let Err(error) = writer.write_col(cell) {
+                                claim.cancel();
+                                return Err(error);
                             }
-                            if let Err(io_err) = writer.end_row().await {
+                            if (index + 1) % width == 0
+                                && let Err(io_err) = writer.end_row().await
+                            {
                                 claim.cancel();
                                 return Err(io_err);
                             }

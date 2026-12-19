@@ -61,6 +61,15 @@ pub struct FetchedBatch {
     pub eof: bool,
 }
 
+/// What [`QueryCursor::fetch_bounded_with`] admitted: the row count and value
+/// bytes it handed over, and whether the result is exhausted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchSummary {
+    pub rows: usize,
+    pub bytes: usize,
+    pub eof: bool,
+}
+
 /// Approximate encoded byte cost of one canonical [`Value`] (G19.D).
 pub fn value_cost(value: &Value) -> usize {
     match value {
@@ -376,6 +385,28 @@ impl QueryCursor {
     ///   EOF is reported only by the explicit `fetched.eof` flag, never
     ///   inferred from a short batch under the byte budget.
     pub fn fetch_bounded(&mut self, limits: FetchLimits) -> Result<FetchedBatch, DbError> {
+        let mut rows = Vec::new();
+        let summary = self.fetch_bounded_with(limits, |values| {
+            rows.push(Row::new(std::mem::take(values)));
+            Ok(())
+        })?;
+        Ok(FetchedBatch {
+            rows,
+            bytes: summary.bytes,
+            eof: summary.eof,
+        })
+    }
+
+    /// [`Self::fetch_bounded`] handing each admitted row to `visit` instead of
+    /// collecting it. `visit` may take the values; the vector it leaves is
+    /// reused for the next row, so a consumer that encodes rows as they come
+    /// allocates no row of its own. An error from `visit` ends the fetch and
+    /// is returned as is; the rows it already accepted are consumed.
+    pub fn fetch_bounded_with(
+        &mut self,
+        limits: FetchLimits,
+        mut visit: impl FnMut(&mut Vec<Value>) -> Result<(), DbError>,
+    ) -> Result<FetchSummary, DbError> {
         self.lobs.clear();
         limits.validate()?;
         if self.cursor_cancelled() {
@@ -386,13 +417,13 @@ impl QueryCursor {
         }
         let max_rows = limits.max_rows.get();
         let row_size = |values: &[Value]| -> usize { values.iter().map(value_cost).sum() };
-        let mut out = Vec::new();
+        let mut admitted = 0usize;
         let mut bytes = 0usize;
         let mut eof = false;
 
         match &mut self.source {
             CursorSource::Materialized(rows) => {
-                while out.len() < max_rows {
+                while admitted < max_rows {
                     let Some(row) = rows.front() else {
                         eof = true;
                         break;
@@ -405,26 +436,26 @@ impl QueryCursor {
                         ));
                         // The row stays queued: a later call with a
                         // sufficient cap can still emit it.
-                        if out.is_empty() {
+                        if admitted == 0 {
                             return Err(err);
                         }
                         self.pending_error = Some(err);
                         break;
                     }
-                    if !out.is_empty() && bytes.saturating_add(row_bytes) > limits.max_bytes {
+                    if admitted > 0 && bytes.saturating_add(row_bytes) > limits.max_bytes {
                         break;
                     }
                     bytes = bytes.saturating_add(row_bytes);
-                    out.push(rows.pop_front().expect("front row"));
+                    admitted += 1;
+                    let mut row = rows.pop_front().expect("front row");
+                    visit(&mut row.values)?;
                 }
                 if rows.is_empty() && self.pending_error.is_none() {
                     eof = true;
                 }
             }
             CursorSource::Streaming { exec, pending, .. } => {
-                if out.len() < max_rows
-                    && let Some(row) = pending.take()
-                {
+                if let Some(mut row) = pending.take() {
                     let row_bytes = row_size(&row.values);
                     if row_bytes > limits.hard_value_cap_bytes {
                         let err = DbError::ResourceExceeded(format!(
@@ -438,10 +469,11 @@ impl QueryCursor {
                         return Err(err);
                     }
                     bytes = bytes.saturating_add(row_bytes);
-                    out.push(row);
+                    admitted += 1;
+                    visit(&mut row.values)?;
                 }
                 let mut buf = trixdb_executor::operators::RowBuf::with_capacity(self.schema.len());
-                while out.len() < max_rows {
+                while admitted < max_rows {
                     match exec.next_into(&mut buf) {
                         Ok(false) => {
                             eof = true;
@@ -457,24 +489,24 @@ impl QueryCursor {
                                 // Retain the pulled row as the deferred row so
                                 // the hard-cap failure never skips it.
                                 *pending = Some(buf.take_row());
-                                if out.is_empty() {
+                                if admitted == 0 {
                                     return Err(err);
                                 }
                                 self.pending_error = Some(err);
                                 break;
                             }
-                            if !out.is_empty() && bytes.saturating_add(row_bytes) > limits.max_bytes
-                            {
+                            if admitted > 0 && bytes.saturating_add(row_bytes) > limits.max_bytes {
                                 *pending = Some(buf.take_row());
                                 break;
                             }
                             bytes = bytes.saturating_add(row_bytes);
-                            out.push(buf.take_row());
+                            admitted += 1;
+                            visit(buf.values_mut())?;
                         }
                         Err(err) => {
-                            // Never discard rows already fetched into `out` (G19.D):
+                            // Never discard rows already admitted (G19.D):
                             // deliver them first and surface `err` on the next fetch.
-                            if out.is_empty() {
+                            if admitted == 0 {
                                 return Err(err);
                             }
                             self.pending_error = Some(err);
@@ -484,8 +516,8 @@ impl QueryCursor {
                 }
             }
         }
-        Ok(FetchedBatch {
-            rows: out,
+        Ok(FetchSummary {
+            rows: admitted,
             bytes,
             eof,
         })

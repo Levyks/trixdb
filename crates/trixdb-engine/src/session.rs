@@ -68,6 +68,17 @@ pub struct Session {
     /// against the key; building it allocates, comparing the fingerprint with
     /// the live settings does not.
     bind_key: RefCell<Option<(crate::result::ContextFingerprint, Arc<trixdb_ir::BindKey>)>>,
+    /// Handles compiled for SQL text run with typed binds (the network
+    /// listeners' path), keyed by the text and the declared types, most
+    /// recently used first. A handle the catalog or the session's settings
+    /// outdated fails validation before any effect and is compiled again.
+    pub(crate) typed_handles: RefCell<
+        Vec<(
+            String,
+            Vec<Option<trixdb_core::DataType>>,
+            crate::prepared::Prepared,
+        )>,
+    >,
     /// The stored units running inside the current statement, innermost last.
     /// Empty outside stored code. The session's restrictions are not here:
     /// they are read from the session whenever rights are used.
@@ -1282,6 +1293,7 @@ impl Session {
             txn_manager: TransactionManager::new(isolation, closed),
             statements: RefCell::default(),
             bind_key: RefCell::default(),
+            typed_handles: RefCell::default(),
             frames: Vec::new(),
             sequences: SequenceCurrval::new(),
             returning: None,

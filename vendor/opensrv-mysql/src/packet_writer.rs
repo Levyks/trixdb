@@ -58,7 +58,7 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
     pub async fn end_packet(&mut self) -> io::Result<()> {
         let builder = &mut self.packet_builder;
         if !builder.is_empty() {
-            let raw_packet = builder.take_buffer();
+            let mut raw_packet = builder.take_buffer();
 
             // split the rww buffer at the boundary of size U24_MAX
             let chunks = raw_packet.chunks(U24_MAX);
@@ -89,6 +89,9 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
                     self.output_stream.write_all(&remaining).await?
                 }
             }
+            // The next packet reuses the buffer's allocation.
+            raw_packet.clear();
+            self.packet_builder.buffer = raw_packet;
             Ok(())
         } else {
             Ok(())

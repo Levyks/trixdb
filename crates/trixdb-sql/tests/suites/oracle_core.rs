@@ -177,3 +177,57 @@ fn oracle_dictionary_columns_report_reference_not_null_metadata() {
         "USER_TAB_COLUMNS.DATA_LENGTH is NOT NULL"
     );
 }
+
+/// A bind declared NUMBER, as an Oracle driver sends it, keeps the keyed
+/// direct path when its value is a number.
+#[test]
+fn declared_number_binds_keep_the_direct_path() {
+    let mut s = session();
+    s.execute(
+        "CREATE TABLE db_t (id NUMBER(10) PRIMARY KEY, code VARCHAR2(10), n NUMBER)",
+        &[],
+    )
+    .unwrap();
+    s.execute("INSERT INTO db_t VALUES (7, '007', 1.5)", &[])
+        .unwrap();
+    s.execute("INSERT INTO db_t VALUES (8, 'x', 2)", &[])
+        .unwrap();
+    let mut run = |s: &mut trixdb_sql::Session, sql: &str, value: Value| {
+        let params = [BoundParam::value(value).with_data_type(DataType::number())];
+        let before = s.plan_stats();
+        let execution = s
+            .execute_statement_ref(StatementRef::Sql(sql), &params)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let Outcome::Rows(cursor) = execution.outcome else {
+            panic!("rows expected");
+        };
+        let rows: Vec<Vec<Value>> = cursor
+            .into_rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.values)
+            .collect();
+        let after = s.plan_stats();
+        (rows, after.simple_selects - before.simple_selects)
+    };
+    let by_key = "SELECT id, code FROM db_t WHERE id = :1";
+    let (rows, direct) = run(&mut s, by_key, Value::Int64(7));
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int64(7), Value::Varchar("007".into())]]
+    );
+    assert_eq!(direct, 1, "a numeric value of a NUMBER bind runs directly");
+    let (rows, _) = run(&mut s, by_key, Value::Int64(9));
+    assert!(rows.is_empty());
+    let (rows, direct) = run(&mut s, by_key, Value::Null);
+    assert!(rows.is_empty());
+    assert_eq!(direct, 1);
+    // A value outside its declared family is refused before it runs.
+    let params = [BoundParam::value(Value::Varchar("8".into())).with_data_type(DataType::number())];
+    assert!(
+        s.execute_statement_ref(StatementRef::Sql(by_key), &params)
+            .is_err()
+    );
+    let (rows, _) = run(&mut s, "SELECT id FROM db_t WHERE n = :1", Value::Int64(2));
+    assert_eq!(rows, vec![vec![Value::Int64(8)]]);
+}

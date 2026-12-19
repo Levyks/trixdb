@@ -347,6 +347,40 @@ impl ColumnEncoder {
         &self.heading
     }
 
+    /// [`Self::encode`] taking the value: text and bytes a database-charset
+    /// column carries as they are move into the encoded column instead of
+    /// being copied.
+    pub(crate) fn encode_owned(&self, value: Value) -> Result<Option<Vec<u8>>> {
+        let moves = !self.national
+            && !matches!(self.oracle_type, 100 | 101)
+            && match (&value, &self.data_type) {
+                (
+                    Value::Varchar(_),
+                    DataType::Varchar { .. }
+                    | DataType::Text(_)
+                    | DataType::RowId { .. }
+                    | DataType::Json
+                    | DataType::Collated { .. }
+                    | DataType::Enum { .. }
+                    | DataType::Set { .. },
+                ) => true,
+                (
+                    Value::Bytes(_) | Value::Varchar(_),
+                    DataType::Bytes
+                    | DataType::Blob
+                    | DataType::Raw { .. }
+                    | DataType::LongRaw
+                    | DataType::Geometry { .. },
+                ) => true,
+                _ => false,
+            };
+        match value {
+            Value::Varchar(text) if moves => Ok(Some(text.into_bytes())),
+            Value::Bytes(bytes) if moves => Ok(Some(bytes)),
+            value => self.encode(&value),
+        }
+    }
+
     pub(crate) fn encode(&self, value: &Value) -> Result<Option<Vec<u8>>> {
         let bytes = self.encode_in_database_charset(value)?;
         if !self.national {
