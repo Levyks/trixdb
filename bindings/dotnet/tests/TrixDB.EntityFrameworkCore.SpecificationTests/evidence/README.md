@@ -39,3 +39,33 @@ Run `python qualify-nonquery.py --extra --native-path <absolute-library-path>
 extra fixtures. Omit `--extra` for nonquery. The runner creates a new result
 directory and exits nonzero for failures. Use `summarize-trx.py` to produce
 another compact ledger from a TRX.
+
+## Northwind bulk updates
+
+The method-sharded run used the frozen test assembly with SHA-256
+`96b69fe52b1f1c4305758fa44858118b30e6958fbca0a5f6cc88a80ea43eab9c`
+and the native library hash recorded above. Each method ran in a separate
+process with its own in-memory store. The runner discovered 91 methods.
+
+| Dialect | Passed | Failed | Not executed | Timed-out methods |
+| --- | ---: | ---: | ---: | ---: |
+| MySql | 98 | 74 | 3 | 2 |
+| Oracle | 100 | 72 | 3 | 2 |
+
+Both `Delete_with_cross_apply` and `Delete_with_outer_apply` exceeded the
+60-second method limit in both dialects. Each was retried separately with a
+120-second limit and timed out again. No test outcomes were recorded for those
+methods. The completed cases include unsupported UPDATE forms, translation
+failures, and affected-row count mismatches.
+
+`northwind-update.jsonl.gz` contains one record per method and dialect, with
+case IDs, outcomes and abbreviated failure messages. The retry ledger records
+the four additional timeouts. Full TRX and process logs should be retained in
+the runner output directory when investigating failures.
+
+Run `python qualify-northwind.py --test-assembly <absolute-test-dll>
+--output <owned-output-directory> --timeout 60 --workers 3`. The runner
+expects the matching native library beside the test DLL. Repeat `--method`
+to restrict methods and `--dialect` to restrict dialects. Use
+`summarize-northwind.py <summary.json> <new-ledger.jsonl.gz>` to compress
+the resulting summary.

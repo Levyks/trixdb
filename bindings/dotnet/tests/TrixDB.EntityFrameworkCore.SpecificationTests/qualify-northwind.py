@@ -18,6 +18,7 @@ parser.add_argument("--output", required=True, type=Path)
 parser.add_argument("--timeout", type=int, default=60)
 parser.add_argument("--workers", type=int, default=3)
 parser.add_argument("--dialect", choices=["MySql", "Oracle"], action="append")
+parser.add_argument("--method", action="append", help="Run only this method name; repeat for a focused retry")
 args = parser.parse_args()
 assembly = args.test_assembly.resolve(strict=True)
 native = assembly.parent / "trixdb_ffi.dll"
@@ -26,6 +27,11 @@ discovery = subprocess.run(
     ["dotnet", "vstest", str(assembly), "/ListTests", "/TestCaseFilter:FullyQualifiedName~" + prefix[:-1]],
     capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
 methods = sorted(set(re.findall(re.escape(prefix) + r"\w+", discovery.stdout)))
+if args.method:
+    wanted = set(args.method)
+    methods = [method for method in methods if method.removeprefix(prefix) in wanted]
+    if {method.removeprefix(prefix) for method in methods} != wanted:
+        sys.exit("One or more requested methods were not discovered")
 if not methods:
     sys.exit("No Northwind bulk update methods discovered")
 out = args.output.resolve() / ("northwind-" + uuid.uuid4().hex)
