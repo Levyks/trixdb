@@ -172,14 +172,14 @@ impl BindConfig for CreationBinding {
         let sign = if minutes < 0 { '-' } else { '+' };
         let abs = minutes.unsigned_abs();
         let session_time_zone = match &self.context.settings.time_zone_region {
-            Some(region) => region.clone(),
-            None => format!("{sign}{:02}:{:02}", abs / 60, abs % 60),
+            Some(region) => Arc::from(region.as_str()),
+            None => Arc::from(format!("{sign}{:02}:{:02}", abs / 60, abs % 60)),
         };
         let clock_micros = trixdb_core::datetime::now_micros();
         trixdb_ir::RuntimeSlotFrame {
-            user: self.context.schema.clone(),
+            user: Arc::from(self.context.schema.as_str()),
             user_id: 0,
-            current_schema: self.context.schema.clone(),
+            current_schema: Arc::from(self.context.schema.as_str()),
             clock_micros,
             session_time_zone,
             time_zone_minutes: minutes,

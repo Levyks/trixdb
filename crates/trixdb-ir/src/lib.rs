@@ -318,11 +318,11 @@ impl RuntimeSlot {
 /// trees never own a `RuntimeSlotFrame` (G05.C, D10).
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeSlotFrame {
-    pub user: String,
+    pub user: Arc<str>,
     pub user_id: i64,
-    pub current_schema: String,
+    pub current_schema: Arc<str>,
     pub clock_micros: i64,
-    pub session_time_zone: String,
+    pub session_time_zone: Arc<str>,
     pub time_zone_minutes: i16,
     /// Session zone offset at `clock_micros`, which a region zone moves.
     pub clock_offset_minutes: i16,
@@ -338,9 +338,9 @@ impl RuntimeSlotFrame {
     /// Resolve a [`RuntimeSlot`] from this statement's captured frame.
     pub fn resolve(&self, slot: &RuntimeSlot) -> Value {
         match slot {
-            RuntimeSlot::User => Value::Varchar(self.user.clone()),
+            RuntimeSlot::User => Value::Varchar(self.user.to_string()),
             RuntimeSlot::UserId => Value::Int64(self.user_id),
-            RuntimeSlot::CurrentSchema => Value::Varchar(self.current_schema.clone()),
+            RuntimeSlot::CurrentSchema => Value::Varchar(self.current_schema.to_string()),
             RuntimeSlot::ClockMicros => Value::Timestamp(self.clock_micros),
             RuntimeSlot::ClockTruncated(precision) => Value::Timestamp(
                 trixdb_core::datetime::truncate_to_precision(self.clock_micros, *precision),
@@ -353,7 +353,7 @@ impl RuntimeSlotFrame {
                 utc_micros: self.clock_micros,
                 offset_minutes: self.clock_offset_minutes,
             },
-            RuntimeSlot::SessionTimeZone => Value::Varchar(self.session_time_zone.clone()),
+            RuntimeSlot::SessionTimeZone => Value::Varchar(self.session_time_zone.to_string()),
             RuntimeSlot::TimeZoneMinutes => Value::Int64(i64::from(self.time_zone_minutes)),
             RuntimeSlot::LastInsertId => Value::Int64(self.last_insert_id),
             RuntimeSlot::PreviousRowCount => Value::Int64(self.previous_row_count),

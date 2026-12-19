@@ -68,6 +68,7 @@ impl CreationContextExt for CreationContext {
 
     fn caller_binding_config(&self, caller: &LanguageState) -> LanguageState {
         LanguageState {
+            frame_text: FrameText::default(),
             user: caller.user.clone(),
             user_id: caller.user_id,
             date_format: caller.date_format.clone(),
@@ -125,11 +126,57 @@ pub struct SessionConfig {
     pub spill: Option<SpillPolicy>,
 }
 
+/// The text of the last runtime frames, shared with the next one while it is
+/// unchanged. Not part of the state's value: equal states may differ here.
+#[derive(Default)]
+pub(crate) struct FrameText(std::sync::Mutex<[Option<Arc<str>>; 3]>);
+
+impl Clone for FrameText {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(self.cached().clone()))
+    }
+}
+
+impl PartialEq for FrameText {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for FrameText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FrameText")
+    }
+}
+
+impl FrameText {
+    const USER: usize = 0;
+    const SCHEMA: usize = 1;
+    const ZONE: usize = 2;
+
+    fn cached(&self) -> std::sync::MutexGuard<'_, [Option<Arc<str>>; 3]> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn share(&self, slot: usize, text: &str) -> Arc<str> {
+        let mut cached = self.cached();
+        match &cached[slot] {
+            Some(shared) if **shared == *text => Arc::clone(shared),
+            _ => {
+                let shared: Arc<str> = Arc::from(text);
+                cached[slot] = Some(Arc::clone(&shared));
+                shared
+            }
+        }
+    }
+}
+
 /// Mutable per-session language, identity, display and previous-result state
 /// (G12.A). It is the single owner of every field that used to live on the
 /// public [`SessionConfig`] and is reset wholesale from the opening config.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LanguageState {
+    pub(crate) frame_text: FrameText,
     pub dialect: Dialect,
     pub strict_vendor: bool,
     /// The vendor release whose language the session speaks.
@@ -397,7 +444,12 @@ impl LanguageState {
         if let Some(id) = self.diagnostics.insert_id() {
             self.last_insert_id = id;
         }
-        self.diagnostics = Arc::new(Diagnostics::new(self.variables.settings().limits));
+        let fresh = Diagnostics::new(self.variables.settings().limits);
+        // Reset in place unless a streaming cursor still shares the area.
+        match Arc::get_mut(&mut self.diagnostics) {
+            Some(diagnostics) => *diagnostics = fresh,
+            None => self.diagnostics = Arc::new(fresh),
+        }
     }
 
     /// One statement-boundary snapshot of dynamic session values. Prepared
@@ -405,13 +457,23 @@ impl LanguageState {
     /// `LAST_INSERT_ID` and the statement clock do not move mid-statement.
     pub fn capture_runtime_frame(&self) -> trixdb_ir::RuntimeSlotFrame {
         let user_id = i64::try_from(self.user_id).unwrap_or(i64::MAX);
+        let text = &self.frame_text;
         let session_time_zone = match &self.time_zone_region {
-            Some(region) => region.clone(),
+            Some(region) => text.share(FrameText::ZONE, region),
             None => {
                 let minutes = self.time_zone_minutes;
-                let sign = if minutes < 0 { '-' } else { '+' };
                 let abs = minutes.unsigned_abs();
-                format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
+                let (hours, minutes_part) = ((abs / 60) as u8, (abs % 60) as u8);
+                let offset = [
+                    if minutes < 0 { b'-' } else { b'+' },
+                    b'0' + hours / 10 % 10,
+                    b'0' + hours % 10,
+                    b':',
+                    b'0' + minutes_part / 10,
+                    b'0' + minutes_part % 10,
+                ];
+                let offset = std::str::from_utf8(&offset).expect("ASCII offset");
+                text.share(FrameText::ZONE, offset)
             }
         };
         let clock_micros = match (self.dialect, self.variables.clock()) {
@@ -419,9 +481,9 @@ impl LanguageState {
             _ => trixdb_core::datetime::now_micros(),
         };
         trixdb_ir::RuntimeSlotFrame {
-            user: self.user.clone(),
+            user: text.share(FrameText::USER, &self.user),
             user_id,
-            current_schema: self.schema.clone(),
+            current_schema: text.share(FrameText::SCHEMA, &self.schema),
             clock_micros,
             session_time_zone,
             time_zone_minutes: self.time_zone_minutes,
@@ -494,6 +556,7 @@ impl LanguageState {
     /// Runtime state the session starts with for `config`.
     pub fn from_config(config: &SessionConfig) -> Self {
         Self {
+            frame_text: FrameText::default(),
             dialect: config.dialect,
             strict_vendor: config.strict_vendor,
             release: config.release,

@@ -327,6 +327,19 @@ fn declared_types(params: &[BoundParam]) -> Vec<Option<DataType>> {
         .collect()
 }
 
+/// Whether `params` declare exactly `declared`, compared without building
+/// the list [`declared_types`] makes.
+fn declares(params: &[BoundParam], declared: &[Option<DataType>]) -> bool {
+    params.len() == declared.len()
+        && params.iter().zip(declared).all(|(param, expected)| {
+            match (&param.data_type, &param.null_domain) {
+                (Some(data_type), _) => expected.as_ref() == Some(data_type),
+                (None, Some(domain)) => expected.as_ref() == Some(&domain_data_type(domain)),
+                (None, None) => expected.is_none(),
+            }
+        })
+}
+
 /// The wire type that carries a typed NULL of `domain`.
 fn domain_data_type(domain: &Domain) -> DataType {
     match domain {
@@ -644,7 +657,6 @@ impl Session {
         params: &[BoundParam],
     ) -> Result<Execution, DbError> {
         let values = stmt.describe().admit(params)?;
-        let declared = declared_types(params);
         let projects = matches!(
             stmt.describe().kind,
             StatementKind::Query | StatementKind::MutationReturning
@@ -652,14 +664,12 @@ impl Session {
         // A projecting statement must have been bound under exactly the types
         // the caller declares: an open projected bind otherwise reports its
         // placeholder type instead of the declared result type.
-        if projects
-            && declared.iter().any(Option::is_some)
-            && declared != stmt.bind_layout().declared
+        if projects && has_bind_metadata(params) && !declares(params, &stmt.bind_layout().declared)
         {
             self.begin_request();
             self.txn_manager.repair_pending_statement()?;
             self.validate_handle(stmt)?;
-            let typed = self.compile_handle(&stmt.inner.statement, declared)?;
+            let typed = self.compile_handle(&stmt.inner.statement, declared_types(params))?;
             return self.execute_prepared(&typed, &values);
         }
         self.execute_prepared(stmt, &values)
@@ -697,16 +707,15 @@ impl Session {
             StatementRef::Sql(sql) => sql,
         };
         if has_bind_metadata(params) {
-            let declared = declared_types(params);
-            if let Some(prepared) = self.typed_handle(sql, &declared) {
+            if let Some(prepared) = self.typed_handle(sql, params) {
                 match self.execute_prepared_bound(&prepared, params) {
-                    Err(DbError::StaleStatement(_)) => self.forget_typed_handle(sql, &declared),
+                    Err(DbError::StaleStatement(_)) => self.forget_typed_handle(sql, params),
                     executed => return executed,
                 }
             }
             match self.prepare_typed(sql, params) {
                 Ok(prepared) => {
-                    self.keep_typed_handle(sql, declared, &prepared);
+                    self.keep_typed_handle(sql, declared_types(params), &prepared);
                     return self.execute_prepared_bound(&prepared, params);
                 }
                 // Direct-only statements have no description; their declared
@@ -792,14 +801,14 @@ const TYPED_HANDLES: usize = 64;
 
 impl Session {
     /// The handle compiled earlier for `sql` with these bind types.
-    fn typed_handle(&self, sql: &str, declared: &[Option<DataType>]) -> Option<Prepared> {
+    fn typed_handle(&self, sql: &str, params: &[BoundParam]) -> Option<Prepared> {
         if self.core.instrumentation.controls.disable_cache {
             return None;
         }
         let mut handles = self.typed_handles.borrow_mut();
         let found = handles
             .iter()
-            .position(|(text, types, _)| text == sql && types.as_slice() == declared)?;
+            .position(|(text, types, _)| text == sql && declares(params, types))?;
         let entry = handles.remove(found);
         let prepared = entry.2.clone();
         handles.insert(0, entry);
@@ -820,10 +829,10 @@ impl Session {
         handles.truncate(TYPED_HANDLES);
     }
 
-    fn forget_typed_handle(&self, sql: &str, declared: &[Option<DataType>]) {
+    fn forget_typed_handle(&self, sql: &str, params: &[BoundParam]) {
         self.typed_handles
             .borrow_mut()
-            .retain(|(text, types, _)| !(text == sql && types.as_slice() == declared));
+            .retain(|(text, types, _)| !(text == sql && declares(params, types)));
     }
 }
 
