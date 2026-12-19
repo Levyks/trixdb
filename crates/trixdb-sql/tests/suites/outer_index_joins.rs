@@ -105,3 +105,25 @@ fn left_joins_through_index_match_hash_joins() {
         assert_eq!(missing.len() as i64, CUSTOMERS / 3);
     }
 }
+
+/// A WHERE conjunct on the first relation of LEFT joins selects its rows
+/// before the joins: one point read and one probe per joined table, not a
+/// scan of the first table with a probe for each of its rows.
+#[test]
+fn filter_on_preserved_side_reads_one_row() {
+    for (config, int_type) in [(SessionConfig::oracle(), "NUMBER"), (SessionConfig::mysql(), "INT")] {
+        let (_engine, mut session) = fixture(config, int_type, false);
+        let prepared = session
+            .prepare("SELECT c.id, o.id, l.line_no FROM customers c LEFT JOIN orders o ON o.customer_id = c.id LEFT JOIN lines l ON l.order_id = o.id WHERE c.id = ?")
+            .unwrap();
+        for customer in [7, 8, 9] {
+            let before = session.plan_stats();
+            let rows = bag(session.execute_prepared(&prepared, &[Value::Int64(customer)]).unwrap());
+            let after = session.plan_stats();
+            assert!(!rows.is_empty());
+            assert_eq!(after.full_scans - before.full_scans, 0, "{int_type} {customer}");
+            assert_eq!(after.point_scans - before.point_scans, 1, "{int_type} {customer}");
+            assert!(after.index_scans - before.index_scans <= 3, "{int_type} {customer}");
+        }
+    }
+}

@@ -100,6 +100,8 @@ fn bind_preserving(
     let mut trial = binder.clone();
     let bound = trial.bind(expr, scope)?;
     binder.reaches(trial.outer_reach);
+    // A value baked into the trial's binding bakes it into the plan as well.
+    binder.template_uncacheable |= trial.template_uncacheable;
     binder
         .scalar_subqueries
         .append(&mut trial.scalar_subqueries);
@@ -3680,6 +3682,20 @@ fn bind_table_with_joins<'t>(
             )
         })
     });
+    // The first relation keeps every row through LEFT joins too, so a WHERE
+    // conjunct on it alone selects the same rows before the joins as after.
+    let first_scan_selection = selection.filter(|_| {
+        table.joins.iter().all(|join| {
+            matches!(
+                join.join_operator,
+                JoinOperator::Join(_)
+                    | JoinOperator::Inner(_)
+                    | JoinOperator::CrossJoin(_)
+                    | JoinOperator::Left(_)
+                    | JoinOperator::LeftOuter(_)
+            )
+        })
+    });
     let no_constraint = JoinConstraint::None;
     let mut left = match (before, &table.relation) {
         (
@@ -3707,7 +3723,7 @@ fn bind_table_with_joins<'t>(
         }
         (before, relation) => {
             let Some(first) =
-                bind_table_factor(relation, ctx, binder, scan_selection, mode, column_usage)?
+                bind_table_factor(relation, ctx, binder, first_scan_selection, mode, column_usage)?
             else {
                 return Ok(None);
             };
@@ -4120,6 +4136,15 @@ fn simple_local_scan_predicate(
     dialect: trixdb_core::Dialect,
     unqualified_is_local: bool,
 ) -> bool {
+    // One value per execution: a constant, or, when this table is the query's
+    // only one, a column another qualifier names, which can only be a column
+    // of an enclosing query.
+    let constant_ast_expr = |expr: &Expr| {
+        constant_ast_expr(expr)
+            || (unqualified_is_local
+                && matches!(expr, Expr::CompoundIdentifier(parts) if (2..=3).contains(&parts.len()))
+                && !ast_column_belongs_to_qualifier(expr, qualifier, dialect, false))
+    };
     match expr {
         Expr::BinaryOp {
             left,

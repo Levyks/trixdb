@@ -1393,8 +1393,12 @@ fn push_into_joins(plan: &mut PhysicalPlan, predicate: BoundExpr) -> Option<Boun
 /// Whether evaluating a predicate on rows the join would have discarded can
 /// never raise: comparisons of same-typed columns and literals only.
 fn cannot_fail(expr: ExprRef<'_>) -> bool {
-    let operand =
-        |expr: ExprRef<'_>| matches!(expr.node(), ExprKind::Column { .. } | ExprKind::Literal(_));
+    let operand = |expr: ExprRef<'_>| {
+        matches!(
+            expr.typed_bind().unwrap_or(expr).node(),
+            ExprKind::Column { .. } | ExprKind::Literal(_)
+        )
+    };
     let comparable = |a: ExprRef<'_>, b: ExprRef<'_>| {
         operand(a)
             && operand(b)

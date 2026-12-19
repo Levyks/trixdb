@@ -68,6 +68,8 @@ pub struct ScalarSubqueryRuntime {
     pub(crate) cte_rows: Vec<crate::frontend_compiler::CteRows>,
     /// Engine service for MySQL stored functions that may change data.
     pub(crate) routine_host: Option<std::sync::Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
+    /// The statement's plan counters, which the subquery's reads add to.
+    pub(crate) instr: Option<std::sync::Arc<crate::controls::PlanInstrumentation>>,
 }
 
 /// Build the executor-facing subquery evaluator for the planner's specs. This
@@ -99,6 +101,7 @@ pub fn build_subquery_runner(
         enclosing: crate::frontend_compiler::outer_values(ctx).to_vec(),
         cte_rows: ctx.cte_rows.to_vec(),
         routine_host: ctx.routine_host.clone(),
+        instr: ctx.instr.clone(),
     };
     let shapes = specs.iter().map(|spec| spec.shape()).collect();
     let (cancel, budget) = (
@@ -265,6 +268,7 @@ impl ScalarSubqueryRuntime {
             catalog_pin: Some(self.catalog.clone()),
             slots: Some(&self.slots),
             cte_rows: &self.cte_rows,
+            instr: self.instr.clone(),
             ..ReadContext::new(
                 txn,
                 &self.frozen,
@@ -714,6 +718,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 enclosing: Vec::new(),
                 cte_rows: Vec::new(),
                 routine_host: self.routine_host.clone(),
+                instr: None,
             };
             let value = runtime.call_function(txn, routine, args)?;
             trixdb_ir::value::coerce_value(value, &spec.data_type)?

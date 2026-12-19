@@ -1005,6 +1005,9 @@ impl<'a> Binder<'a> {
                         ExprKind::BindSlot { .. } | ExprKind::Outer { .. }
                     )
                 };
+                // An outer column has its declared type; a parameter's type is
+                // only its value's.
+                let parameter = |side: &BoundExpr| matches!(side.node(), ExprKind::BindSlot { .. });
                 if self.defer_binds
                     && (open(&bound_left) || open(&bound_right))
                     && matches!(op, BinaryOperator::Plus | BinaryOperator::Minus)
@@ -1012,7 +1015,7 @@ impl<'a> Binder<'a> {
                         || bound_right.data_type().is_temporal()
                         // Two parameters may both be dates, which only their
                         // values tell.
-                        || (open(&bound_left) && open(&bound_right)))
+                        || (parameter(&bound_left) && parameter(&bound_right)))
                 {
                     self.template_uncacheable = true;
                 }

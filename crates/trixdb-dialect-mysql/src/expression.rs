@@ -672,9 +672,15 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
 
     /// Bring two operands to values that compare as they are. `false` leaves
     /// them for a comparison that converts each time.
-    fn align(&self, name: &str, a: &mut BoundExpr, b: &mut BoundExpr) -> Result<bool> {
+    fn align(&mut self, name: &str, a: &mut BoundExpr, b: &mut BoundExpr) -> Result<bool> {
         if self.align_constant(name, a, b)? || self.align_constant(name, b, a)? {
             return Ok(true);
+        }
+        if let Some(aligned) = self.align_typed_slot(name, a, b)? {
+            return Ok(aligned);
+        }
+        if let Some(aligned) = self.align_typed_slot(name, b, a)? {
+            return Ok(aligned);
         }
         let (x, y) = (ty(a), ty(b));
         // A parameter beside a column is read as a value of the column.
@@ -739,6 +745,60 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
     }
 
     /// Rewrite the constant `side` as a value of the type of `column`.
+    /// `align_constant` for a parameter of a plan compiled for one set of
+    /// bind types, which has the type of its value but not the value. Where
+    /// that alignment keeps every value of the type as it is, the slot is
+    /// compared bare, as its literal would be. Where it converts the value
+    /// (two-digit years, numbers in quotes, text read as dates, booleans as
+    /// integers), the plan is not reusable and each execution plans from its
+    /// values. `None` when `side` is no such slot.
+    fn align_typed_slot(
+        &mut self,
+        name: &str,
+        column: &mut BoundExpr,
+        side: &mut BoundExpr,
+    ) -> Result<Option<bool>> {
+        let Some(slot) = side.as_ref().typed_bind() else {
+            return Ok(None);
+        };
+        let ExprKind::BindSlot { data_type: kind, .. } = slot.node() else {
+            return Ok(None);
+        };
+        if constant(column).is_some() || is_open(column) || column.as_ref().typed_bind().is_some() {
+            return Ok(None);
+        }
+        let (of, with) = (ty(column), ty(side));
+        if with.class == Class::Null {
+            *side = BoundExpr::literal(Value::Null);
+            return Ok(Some(of.class != Class::Json));
+        }
+        let numeric = matches!(kind, DataType::Int64 | DataType::Decimal { .. } | DataType::Float64);
+        let kept = !matches!(column.data_type(), DataType::Uuid)
+            && match of.class {
+                Class::Int | Class::Decimal => numeric && !yields_truth(column.as_ref()),
+                Class::Double | Class::Float => {
+                    numeric && (of.class == Class::Double || with.class != Class::Decimal)
+                }
+                Class::Date | Class::DateTime => {
+                    column.data_type().is_temporal() && matches!(kind, DataType::Timestamp { .. })
+                }
+                Class::Time => matches!(kind, DataType::Time { .. }),
+                Class::Str if of.is_binary_text() => matches!(kind, DataType::Bytes),
+                Class::Str => {
+                    matches!(kind, DataType::Varchar { .. })
+                        && aggregate_collation(name, &[of, with], self.connection(), true)?.0
+                            == of.collation
+                }
+                _ => false,
+            };
+        if !kept {
+            self.host.mark_unreusable();
+            return Ok(None);
+        }
+        *side = slot.to_expr();
+        Ok(Some(true))
+    }
+
     fn align_constant(
         &self,
         name: &str,
