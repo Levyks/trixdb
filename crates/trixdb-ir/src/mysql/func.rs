@@ -508,6 +508,7 @@ functions! {
     "FROM_BASE64" Func::FromBase64, 1, 1;
     "FROM_DAYS" Func::FromDays, 1, 1;
     "FROM_UNIXTIME" Func::FromUnixtime, 1, 2;
+    "GET_LOCK" Func::NamedLock(super::NamedLockOp::Acquire), 2, 2;
     "GREATEST" Func::Greatest(CompareMode::Int), 2, ANY;
     "HEX" Func::Hex, 1, 1;
     "HOUR" Func::Hour, 1, 1;
@@ -521,10 +522,12 @@ functions! {
     "INSTR" Func::Locate, 2, 2;
     "INTERVAL" Func::Interval, 2, ANY;
     "ISNULL" Func::IsNull, 1, 1;
+    "IS_FREE_LOCK" Func::NamedLock(super::NamedLockOp::IsFree), 1, 1;
     "IS_IPV4" Func::IsIpv4, 1, 1;
     "IS_IPV4_COMPAT" Func::IsIpv4Compat, 1, 1;
     "IS_IPV4_MAPPED" Func::IsIpv4Mapped, 1, 1;
     "IS_IPV6" Func::IsIpv6, 1, 1;
+    "IS_USED_LOCK" Func::NamedLock(super::NamedLockOp::IsUsed), 1, 1;
     "IS_UUID" Func::IsUuid, 1, 1;
     "JSON_ARRAY" Func::JsonArray, 0, ANY;
     "JSON_ARRAY_APPEND" Func::JsonArrayAppend, 3, ANY;
@@ -597,6 +600,8 @@ functions! {
     "REGEXP_LIKE" Func::RegexpLike(false), 2, 3;
     "REGEXP_REPLACE" Func::RegexpReplace, 3, 6;
     "REGEXP_SUBSTR" Func::RegexpSubstr, 2, 5;
+    "RELEASE_ALL_LOCKS" Func::NamedLock(super::NamedLockOp::ReleaseAll), 0, 0;
+    "RELEASE_LOCK" Func::NamedLock(super::NamedLockOp::Release), 1, 1;
     "REPEAT" Func::Repeat, 2, 2;
     "REPLACE" Func::Replace, 3, 3;
     "REVERSE" Func::Reverse, 1, 1;
@@ -612,11 +617,6 @@ functions! {
     "SIGN" Func::Sign, 1, 1;
     "SIN" Func::Sin, 1, 1;
     "SLEEP" Func::Sleep, 1, 1;
-    "GET_LOCK" Func::NamedLock(super::NamedLockOp::Acquire), 2, 2;
-    "RELEASE_LOCK" Func::NamedLock(super::NamedLockOp::Release), 1, 1;
-    "IS_FREE_LOCK" Func::NamedLock(super::NamedLockOp::IsFree), 1, 1;
-    "IS_USED_LOCK" Func::NamedLock(super::NamedLockOp::IsUsed), 1, 1;
-    "RELEASE_ALL_LOCKS" Func::NamedLock(super::NamedLockOp::ReleaseAll), 0, 0;
     "SOUNDEX" Func::Soundex, 1, 1;
     "SPACE" Func::Space, 1, 1;
     "SQRT" Func::Sqrt, 1, 1;
