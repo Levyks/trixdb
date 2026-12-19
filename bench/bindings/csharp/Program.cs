@@ -42,10 +42,11 @@ void Sql(DbConnection c, string sql)
     cmd.CommandText = sql;
     cmd.ExecuteNonQuery();
 }
-DbCommand Prepare(DbConnection c, string sql, int parameters)
+DbCommand Prepare(DbConnection c, string sql, int parameters, DbTransaction? tx = null)
 {
     var cmd = c.CreateCommand();
     cmd.CommandText = sql;
+    cmd.Transaction = tx;
     for (int n = 0; n < parameters; n++)
     {
         var p = cmd.CreateParameter();
@@ -81,7 +82,7 @@ if (engine == "sqlite")
 Sql(connection, engine == "sqlite" ? "CREATE TABLE bench_items(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)"
     : "CREATE TABLE bench_items(id INT PRIMARY KEY, v INT NOT NULL)");
 using (var tx = connection.BeginTransaction())
-using (var insert = Prepare(connection, $"INSERT INTO bench_items(id,v) VALUES ({P(0)},{P(1)})", 2))
+using (var insert = Prepare(connection, $"INSERT INTO bench_items(id,v) VALUES ({P(0)},{P(1)})", 2, tx))
 {
     insert.Transaction = tx;
     for (int id = 1; id <= N; id++)
@@ -194,3 +195,4 @@ Console.WriteLine(JsonSerializer.Serialize(new {
     p50_ns = Percentile(.50), p95_ns = Percentile(.95), p99_ns = Percentile(.99),
     checksum, runtime_version = Environment.Version.ToString(), engine_version = version
 }));
+
