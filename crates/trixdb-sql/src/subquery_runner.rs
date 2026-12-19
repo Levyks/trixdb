@@ -167,7 +167,7 @@ impl SubqueryRunner for AstSubqueryRunner {
                 .outer_values(&row.values, &self.runtime.enclosing),
         );
         let ctx = ReadContext {
-            subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
+            subquery_outer: Some((std::sync::Arc::clone(&spec.outer_scope), Some(outer_values))),
             ..self.runtime.read(txn)
         };
         let planned = spec.open(&ctx)?;
@@ -223,7 +223,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             };
         }
         let ctx = ReadContext {
-            subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
+            subquery_outer: Some((std::sync::Arc::clone(&spec.outer_scope), Some(outer_values))),
             ..self.runtime.read(txn)
         };
         let planned = spec.open(&ctx)?;
@@ -691,7 +691,10 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         let outer_values = std::sync::Arc::new(spec.outer_scope.outer_values(&row.values, &[]));
         let val = if let Some(routine) = &spec.routine {
             let ctx = ReadContext {
-                subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
+                subquery_outer: Some((
+                    std::sync::Arc::clone(&spec.outer_scope),
+                    Some(outer_values),
+                )),
                 ..self.read(txn)
             };
             let planned = spec.open(&ctx)?;
@@ -753,7 +756,10 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             }
         } else {
             let ctx = ReadContext {
-                subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
+                subquery_outer: Some((
+                    std::sync::Arc::clone(&spec.outer_scope),
+                    Some(outer_values),
+                )),
                 ..self.read(txn)
             };
             let planned = spec.open(&ctx)?;
@@ -791,7 +797,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         }
         let outer_values = std::sync::Arc::new(spec.outer_scope.outer_values(&row.values, &[]));
         let ctx = ReadContext {
-            subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
+            subquery_outer: Some((std::sync::Arc::clone(&spec.outer_scope), Some(outer_values))),
             ..self.read(txn)
         };
         let planned = spec.open(&ctx)?;

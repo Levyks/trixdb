@@ -1278,36 +1278,40 @@ fn eval_residual_and_decode(
 #[inline]
 fn project_row_vals(plan: &DirectPlan, row_vals: &mut [Value]) -> Result<Row, DbError> {
     let mut out_vals = Vec::with_capacity(plan.projection.len());
-    if plan.projection_unique {
-        for proj in &plan.projection {
-            match proj {
-                Projection::Column { source_idx } => {
-                    out_vals.push(std::mem::replace(&mut row_vals[*source_idx], Value::Null));
-                }
-                Projection::Literal(lit) => out_vals.push(lit.clone()),
-                Projection::CountStar => {
-                    return Err(DbError::Internal(
-                        "unexpected COUNT(*) in row projection".into(),
-                    ));
-                }
+    project_row_into(plan, row_vals, &mut out_vals)?;
+    Ok(Row::new(out_vals))
+}
+
+/// Project a decoded row into `out`, reusing the values it holds. A column
+/// projected once is swapped with the decoded row's, which gets the old
+/// value back for its next decode; otherwise it is copied in place.
+fn project_row_into(
+    plan: &DirectPlan,
+    row_vals: &mut [Value],
+    out: &mut Vec<Value>,
+) -> Result<(), DbError> {
+    out.truncate(plan.projection.len());
+    for (at, proj) in plan.projection.iter().enumerate() {
+        let slot = if at < out.len() {
+            &mut out[at]
+        } else {
+            out.push(Value::Null);
+            &mut out[at]
+        };
+        match proj {
+            Projection::Column { source_idx } if plan.projection_unique => {
+                std::mem::swap(slot, &mut row_vals[*source_idx]);
             }
-        }
-    } else {
-        for proj in &plan.projection {
-            match proj {
-                Projection::Column { source_idx } => {
-                    out_vals.push(row_vals[*source_idx].clone());
-                }
-                Projection::Literal(lit) => out_vals.push(lit.clone()),
-                Projection::CountStar => {
-                    return Err(DbError::Internal(
-                        "unexpected COUNT(*) in row projection".into(),
-                    ));
-                }
+            Projection::Column { source_idx } => slot.clone_from(&row_vals[*source_idx]),
+            Projection::Literal(lit) => slot.clone_from(lit),
+            Projection::CountStar => {
+                return Err(DbError::Internal(
+                    "unexpected COUNT(*) in row projection".into(),
+                ));
             }
         }
     }
-    Ok(Row::new(out_vals))
+    Ok(())
 }
 
 /// Frontend side of the index range operator: selective decode, typed residual
@@ -1325,7 +1329,7 @@ where
     P: std::ops::Deref<Target = DirectPlan> + Send,
     C: std::borrow::Borrow<dyn BindConfig> + Send,
 {
-    fn decode(&mut self, bytes: &[u8]) -> Result<Option<Row>, DbError> {
+    fn decode(&mut self, bytes: &[u8], out: &mut Vec<Value>) -> Result<bool, DbError> {
         let plan: &DirectPlan = &self.plan;
         let Some(spec) = plan.direct_index_range.as_ref() else {
             return Err(DbError::Internal(
@@ -1341,9 +1345,10 @@ where
             self.instr.as_deref(),
             &mut self.row_vals,
         )? {
-            return Ok(None);
+            return Ok(false);
         }
-        project_row_vals(plan, &mut self.row_vals).map(Some)
+        project_row_into(plan, &mut self.row_vals, out)?;
+        Ok(true)
     }
 
     fn batch_started(&mut self) {

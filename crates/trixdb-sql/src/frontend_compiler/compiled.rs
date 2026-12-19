@@ -716,7 +716,10 @@ fn open_lateral(
                 .left_scope
                 .outer_values(&left_row.values, super::program::outer_values(ctx)),
         );
-        let row_ctx = ctx.with_subquery_outer(Some((lateral.left_scope.clone(), Some(outer))));
+        let row_ctx = ctx.with_subquery_outer(Some((
+            std::sync::Arc::new(lateral.left_scope.clone()),
+            Some(outer),
+        )));
         let mut matched = false;
         for right_row in lateral.right.rows(&row_ctx)? {
             let mut values = left_row.values.clone();

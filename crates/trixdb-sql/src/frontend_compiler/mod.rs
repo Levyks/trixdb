@@ -72,7 +72,9 @@ pub(crate) type LogicalViewScan = logical::LogicalViewScan<SqlPayload>;
 /// [`SubqueryRunnerBuilder`].
 pub struct ScalarSubquerySpec {
     pub query: sqlparser::ast::Query,
-    pub outer_scope: trixdb_ir::Scope,
+    /// Shared with every execution's context: a correlated subquery runs
+    /// once per outer row.
+    pub outer_scope: std::sync::Arc<trixdb_ir::Scope>,
     pub data_type: trixdb_core::DataType,
     pub correlated: bool,
     /// EXISTS evaluation: stop at the first row instead of raising the
@@ -153,7 +155,10 @@ pub struct ReadContext<'a, 't> {
     /// scope references cascade into, plus the row values to substitute as
     /// literals (None = probe planning, which substitutes NULL purely for
     /// shape validation). `None` for ordinary statement planning.
-    pub subquery_outer: Option<(trixdb_ir::Scope, Option<std::sync::Arc<Vec<Value>>>)>,
+    pub subquery_outer: Option<(
+        std::sync::Arc<trixdb_ir::Scope>,
+        Option<std::sync::Arc<Vec<Value>>>,
+    )>,
     /// Correlation observation channel: when planning a subquery body, the
     /// binder's outer-resolution hits are mirrored here so the caller can
     /// distinguish correlated from uncorrelated captures (cache eligibility).
@@ -317,7 +322,10 @@ impl<'a, 't> ReadContext<'a, 't> {
     /// This context planning a body that correlates against `outer`.
     pub(crate) fn with_subquery_outer<'b>(
         &'b self,
-        outer: Option<(trixdb_ir::Scope, Option<std::sync::Arc<Vec<Value>>>)>,
+        outer: Option<(
+            std::sync::Arc<trixdb_ir::Scope>,
+            Option<std::sync::Arc<Vec<Value>>>,
+        )>,
     ) -> ReadContext<'b, 't>
     where
         'a: 'b,

@@ -269,8 +269,9 @@ impl IndexWalk {
 
 /// Turns one base row into an output row.
 pub trait RowDecoder: Send {
-    /// Decode, apply the residual and project. `None` rejects the row.
-    fn decode(&mut self, bytes: &[u8]) -> Result<Option<Row>, DbError>;
+    /// Decode, apply the residual and project into `out`, which holds an
+    /// earlier row's values to reuse. `false` rejects the row.
+    fn decode(&mut self, bytes: &[u8], out: &mut Vec<Value>) -> Result<bool, DbError>;
 
     /// Called once per ordered walk batch, for execution counters.
     fn batch_started(&mut self) {}
@@ -289,9 +290,10 @@ pub fn collect_index_range<D: RowDecoder>(
         return Ok(rows);
     }
     decoder.batch_started();
+    let mut values = Vec::new();
     walk.advance(read, cancel, &mut |bytes| {
-        if let Some(row) = decoder.decode(bytes)? {
-            rows.push(row);
+        if decoder.decode(bytes, &mut values)? {
+            rows.push(Row::new(std::mem::take(&mut values)));
         }
         Ok(if rows.len() >= limit {
             ControlFlow::Break(())
@@ -314,6 +316,8 @@ pub struct IndexRangeExec<D> {
     cancel: Cancel,
     batch: usize,
     queue: VecDeque<Row>,
+    /// Row vectors consumers gave back, decoded into again.
+    spare: Vec<Vec<Value>>,
 }
 
 impl<D: RowDecoder> IndexRangeExec<D> {
@@ -335,6 +339,7 @@ impl<D: RowDecoder> IndexRangeExec<D> {
             cancel,
             batch: Self::FIRST_BATCH,
             queue: VecDeque::with_capacity(Self::FIRST_BATCH),
+            spare: Vec::new(),
         }
     }
 
@@ -348,12 +353,15 @@ impl<D: RowDecoder> IndexRangeExec<D> {
             decoder,
             cancel,
             queue,
+            spare,
             ..
         } = self;
         let mut read_ahead = 0usize;
-        walk.advance(PointRead::Frozen(view.as_ref()), cancel, &mut |bytes| {
-            if let Some(row) = decoder.decode(bytes)? {
-                queue.push_back(row);
+        let mut values = spare.pop().unwrap_or_default();
+        let advanced = walk.advance(PointRead::Frozen(view.as_ref()), cancel, &mut |bytes| {
+            if decoder.decode(bytes, &mut values)? {
+                let next = spare.pop().unwrap_or_default();
+                queue.push_back(Row::new(std::mem::replace(&mut values, next)));
                 read_ahead = read_ahead.saturating_add(bytes.len());
             }
             Ok(if queue.len() >= target || read_ahead >= READ_AHEAD_BYTES {
@@ -361,7 +369,9 @@ impl<D: RowDecoder> IndexRangeExec<D> {
             } else {
                 ControlFlow::Continue(())
             })
-        })
+        });
+        spare.push(values);
+        advanced
     }
 }
 
@@ -372,8 +382,12 @@ impl<D: RowDecoder> Executor for IndexRangeExec<D> {
 
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         loop {
-            if let Some(row) = self.queue.pop_front() {
-                *out.values_mut() = row.values;
+            if let Some(mut row) = self.queue.pop_front() {
+                // The consumer's previous values come back for a later decode.
+                std::mem::swap(out.values_mut(), &mut row.values);
+                if self.spare.len() < Self::MAX_BATCH {
+                    self.spare.push(row.values);
+                }
                 return Ok(true);
             }
             if self.walk.is_done() {

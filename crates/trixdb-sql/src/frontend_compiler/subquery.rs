@@ -166,7 +166,7 @@ fn probe_context<'a, 't>(
     ReadContext {
         explain_only: true,
         view_path: ctx.view_path,
-        subquery_outer: Some((capture.outer_scope.clone(), None)),
+        subquery_outer: Some((std::sync::Arc::new(capture.outer_scope.clone()), None)),
         outer_used_out: Some(reach),
         storage: ctx.storage.clone(),
         catalog_pin: ctx.catalog_pin.clone(),
@@ -315,7 +315,7 @@ pub(crate) fn build_subquery_specs(
         slot_types.push(data_type.clone());
         let spec = Arc::new(ScalarSubquerySpec {
             query: (*capture.query).clone(),
-            outer_scope: capture.outer_scope.clone(),
+            outer_scope: std::sync::Arc::new(capture.outer_scope.clone()),
             data_type,
             correlated,
             first_row_only: capture.first_row_only,

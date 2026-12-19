@@ -175,7 +175,7 @@ pub(crate) fn bind_write_source<'t>(
     binder.defer_binds = defer_binds;
     binder.capture_bind_slots = defer_binds;
     if let Some((outer_scope, outer_values)) = &ctx.subquery_outer {
-        binder.outer_scope = Some(outer_scope.clone());
+        binder.outer_scope = Some((**outer_scope).clone());
         binder.outer_values = outer_values.clone();
     }
     let mut bound: Option<BoundRelation> = None;
@@ -379,7 +379,7 @@ fn bind_query_typed<'t>(
     binder.defer_binds = defer_binds;
     binder.capture_bind_slots = defer_binds;
     if let Some((outer_scope, outer_values)) = &ctx.subquery_outer {
-        binder.outer_scope = Some(outer_scope.clone());
+        binder.outer_scope = Some((**outer_scope).clone());
         binder.outer_values = outer_values.clone();
     }
     if sibling_order.is_some()
@@ -3971,7 +3971,8 @@ fn bind_lateral_join<'t>(
     let dialect = ctx.config.dialect();
     // Compiled against the left scope; its values are read for each left row.
     let left_outer = left.scope.clone().enclosed_by(binder.outer_scope.as_ref());
-    let mut probe_ctx = ctx.with_subquery_outer(Some((left_outer.clone(), None)));
+    let mut probe_ctx =
+        ctx.with_subquery_outer(Some((std::sync::Arc::new(left_outer.clone()), None)));
     probe_ctx.explain_only = true;
     let (right, mut right_schema, reach) =
         super::recursive::Member::compile(subquery.clone(), &probe_ctx)?;
