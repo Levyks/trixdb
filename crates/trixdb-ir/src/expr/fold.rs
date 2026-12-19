@@ -144,10 +144,14 @@ fn is_null_literal(expr: ExprRef<'_>) -> bool {
 /// here, and no value is padded, narrowed or range-checked, because a
 /// comparison reads the literal as written.
 pub fn normalize_literal<'a>(side: impl Into<ExprRef<'a>>, literal: &mut BoundExpr) {
-    let side = side.into();
-    if let Some(value) = literal.literal_mut()
-        && let Some(stored) = stored_spelling(side, value)
-    {
+    if let Some(value) = literal.literal_mut() {
+        normalize_value(side, value);
+    }
+}
+
+/// [`normalize_literal`] of a value that is not in an expression.
+pub fn normalize_value<'a>(side: impl Into<ExprRef<'a>>, value: &mut Value) {
+    if let Some(stored) = stored_spelling(side.into(), value) {
         *value = stored;
     }
 }

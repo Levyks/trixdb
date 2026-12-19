@@ -7,6 +7,7 @@ use trixdb_core::{DataType, DbError, Dialect, Value};
 use trixdb_ir::expr::{
     AggregateSpec, BoundExpr, ExprKind, Filled, HierarchyExtras, HierarchyPath, SlotValues,
     SortKey, WindowFunc, WindowSpec, bind_is_plain, bind_literal, normalize_literal,
+    normalize_value,
 };
 use trixdb_ir::{EvalCtx, RuntimeSlot, RuntimeSlotFrame};
 
@@ -14,7 +15,8 @@ use crate::bind_config::BindConfig;
 
 /// Completes an expression after an execution has filled its bind slots. The
 /// SQL frontend supplies this for dialects whose implicit conversions depend on
-/// the runtime operand values.
+/// the runtime operand values. It leaves a lone literal as it is: a key that is
+/// one bind is read without completing it.
 pub type ExprCompleter = fn(&dyn BindConfig, BoundExpr) -> Result<BoundExpr, DbError>;
 
 /// Binds, session values and the enclosing row of one execution. Opening a
@@ -152,6 +154,16 @@ impl<'a> Frame<'a> {
     /// The value of an operand compared with `side`, in the spelling `side`
     /// stores. `None` when the values of this execution leave it an expression.
     pub fn key(&self, side: &BoundExpr, operand: &BoundExpr) -> Result<Option<Value>, DbError> {
+        // A bind needing no conversion is its value, read without filling an
+        // expression for it.
+        let lone = operand.as_ref().typed_bind().unwrap_or(operand.as_ref());
+        if let ExprKind::BindSlot { index, data_type } = lone.node() {
+            let mut value = self.bind_input(*index)?;
+            if bind_is_plain(&value, data_type) {
+                normalize_value(side, &mut value);
+                return Ok(Some(value));
+            }
+        }
         let mut operand = match operand.as_ref().typed_bind() {
             Some(bind) => self.expr(&bind.to_expr())?,
             None => self.expr(operand)?,

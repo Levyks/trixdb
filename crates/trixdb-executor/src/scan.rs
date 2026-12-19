@@ -1469,24 +1469,33 @@ impl LazyScan {
                 }
                 self.phase = ScanPhase::PartitionDone;
             }
-            KeyAccess::Points { keys } => {
-                let keys = if self.desc {
-                    keys.iter().rev().cloned().collect::<Vec<_>>()
-                } else {
-                    keys.clone()
+            KeyAccess::Points { .. } => {
+                // As for one point, the keys are taken out for the reads and
+                // put back, every partition reading the same keys.
+                let KeyAccess::Points { keys } = &mut self.access else {
+                    unreachable!("matched a points access")
                 };
+                let keys = std::mem::take(keys);
                 let partition_id = self.current_partition.expect("partition");
                 let read = std::sync::Arc::clone(&self.read);
-                for key in &keys {
+                let desc = self.desc;
+                let mut read_key = |key: &Vec<u8>| {
                     let mut buffered: Result<(), DbError> = Ok(());
                     let found = read.get_with(partition_id, key, &mut |bytes| {
                         buffered = self.buffer_row_slice(key, bytes);
                         Ok(())
                     })?;
-                    if found {
-                        buffered?;
-                    }
+                    if found { buffered } else { Ok(()) }
+                };
+                let result = if desc {
+                    keys.iter().rev().try_for_each(&mut read_key)
+                } else {
+                    keys.iter().try_for_each(&mut read_key)
+                };
+                if let KeyAccess::Points { keys: slot } = &mut self.access {
+                    *slot = keys;
                 }
+                result?;
                 self.phase = ScanPhase::PartitionDone;
             }
             KeyAccess::RowRange { start, end } => {

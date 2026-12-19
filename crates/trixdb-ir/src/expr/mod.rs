@@ -16,7 +16,7 @@ pub use arena::*;
 pub use builtin::*;
 pub use coerce::*;
 pub use eval::*;
-pub use fold::{fold_constants, normalize_literal, typed_bind};
+pub use fold::{fold_constants, normalize_literal, normalize_value, typed_bind};
 pub use functions::scalar_data_type;
 pub use json::{CONSTRUCTOR_MARK, JsonFunc};
 pub use nullability::{NullabilityInput, NullabilityRule, Produces};
