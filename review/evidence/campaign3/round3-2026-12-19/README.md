@@ -35,14 +35,15 @@ TNS, server allocations per request:
 |---|---:|---:|
 | Prepared point read | 888 (with client) | 44 |
 | 100-row range read | ~16 per row | about 160 total |
-| Insert and commit | 876 (with client) | 135 |
-| Update and commit | | 128 |
+| Insert and commit | 876 (with client) | about 121 |
+| Update and commit | | about 114 |
 | Point read as literal SQL text | | 324 |
 
 Embedded, Oracle prepared statements, allocations per execution (round 2 → round 3):
 point read 24 → 14; 100-row range 391 → 224; join with grouping over 10k
 customers 341,561 → 12,422; DISTINCT 20,984 → 199; top-N sort 2,571 → 247;
-correlated scalar subquery 2,760 → 1,654; deletes and inserts 7-23% fewer.
+correlated scalar subquery 2,760 → 1,654; insert and commit 108 → 77; update over
+an index range 498 → 380; 100-row insert batch 7,789 → 5,476.
 Across all 104 measured patterns, the median round 3 count is 0.84× round 2's.
 
 ## What changed
@@ -81,7 +82,13 @@ Across all 104 measured patterns, the median round 3 count is 0.84× round 2's.
     scans, groups and outer rows, and assigns joined rows.
   - Top-N reuses the rows it cuts.
   - `Value::clone_from` reuses text buffers.
-- **Storage.** In-memory range visits walk the tree on the stack.
+- **Storage.**
+  - In-memory range visits walk the tree on the stack.
+  - Lock and conflict keys are shared `Arc<[u8]>`, so the lock table, lock
+    log, commit validation and history hold one copy.
+  - Released lock-table containers are reused.
+- **Statements.** An idle cancel flag is reused, and the PL/SQL block check
+  doesn't copy the text.
 
 MySQL wire work in this round was limited to buffering and in-place row
 encoding. The listener is to be replaced by a TrixDB-owned `mysqlwire` crate,
@@ -121,10 +128,8 @@ Not verified, or open:
 
 ## What remains, and why it is structural
 
-- **Commits:** about 30 allocations per commit, because keys and values are
-  copied as `Vec<u8>` through the write set, lock table and coordinator.
-  Sharing them as `Bytes` from the statement's write to the tree removes the
-  copies.
+- **Commits:** what remains is the work itself: the tree's copies of each
+  key and value, the undo and history records, and per-commit containers.
 - **INSERT ... VALUES:** builds literal expressions and four intermediate
   vectors per row. Bind cells could go straight to values.
 - **Correlated subqueries:** re-open their compiled plan per outer row. Scans
@@ -136,3 +141,19 @@ Not verified, or open:
   parsing would avoid this.
 - **Clients:** the oracle-rs client allocates more than the server on every
   pattern (1,344 per 100-row fetch).
+
+## Where the floor is
+
+A prepared point read over TNS makes 44 server allocations. Each is one
+object a request needs in this design:
+- the request packet and bind values;
+- the response buffer;
+- the typed cursor;
+- the result row and its batch;
+- the blocking-task spawn;
+- the snapshot;
+- the cancel claim.
+
+No path allocates per row or per value, and no statement repeats work a
+connection or session already did. Reducing further would mean pooling those
+per-request objects one at a time, for about one allocation each.
