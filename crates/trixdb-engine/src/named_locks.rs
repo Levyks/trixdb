@@ -157,3 +157,36 @@ impl NamedLockService for SessionLocks {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiter_acquires_after_owner_disconnects() {
+        let registry = Arc::new(Registry::default());
+        let owner = registry.session(11, CancelHandle::default()).0.unwrap();
+        let waiter = registry.session(12, CancelHandle::default()).0.unwrap();
+        let cancel = Cancel::never();
+        assert_eq!(
+            owner.execute(NamedLockOp::Acquire, Some("migration"), 0.0, &cancel).unwrap(),
+            Value::Int64(1)
+        );
+        assert_eq!(
+            waiter.execute(NamedLockOp::Acquire, Some("migration"), 0.01, &cancel).unwrap(),
+            Value::Int64(0)
+        );
+        assert_eq!(
+            waiter.execute(NamedLockOp::IsUsed, Some("migration"), 0.0, &cancel).unwrap(),
+            Value::Int64(11)
+        );
+        let (started, ready) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            waiter.execute(NamedLockOp::Acquire, Some("migration"), 2.0, &Cancel::never()).unwrap()
+        });
+        ready.recv().unwrap();
+        owner.close();
+        assert_eq!(thread.join().unwrap(), Value::Int64(1));
+    }
+}
