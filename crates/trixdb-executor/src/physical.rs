@@ -84,7 +84,7 @@ pub struct PhysicalScanSpec {
     /// Which columns reach the output, when canonical covering decode is
     /// permitted.
     pub output_reachable: Option<Vec<bool>>,
-    pub schema: Vec<ColumnMeta>,
+    pub schema: std::sync::Arc<[ColumnMeta]>,
     /// The part of the filtering above the scan that the scan itself applies.
     pub filter: Option<BoundExpr>,
 }
@@ -127,12 +127,12 @@ pub enum PhysicalPlan {
     },
     Rownum {
         input: Box<PhysicalPlan>,
-        output_schema: Vec<ColumnMeta>,
+        output_schema: std::sync::Arc<[ColumnMeta]>,
     },
     RownumFilter {
         input: Box<PhysicalPlan>,
         predicate: BoundExpr,
-        output_schema: Vec<ColumnMeta>,
+        output_schema: std::sync::Arc<[ColumnMeta]>,
     },
     ConnectBy {
         input: Box<PhysicalPlan>,
@@ -268,8 +268,6 @@ impl PhysicalPlan {
             Self::Dual { output_schema }
             | Self::Filter { output_schema, .. }
             | Self::SemiJoin { output_schema, .. }
-            | Self::Rownum { output_schema, .. }
-            | Self::RownumFilter { output_schema, .. }
             | Self::ConnectBy { output_schema, .. }
             | Self::UsingCoalesce { output_schema, .. }
             | Self::Distinct { output_schema, .. }
@@ -278,9 +276,12 @@ impl PhysicalPlan {
             | Self::Sort { output_schema, .. }
             | Self::Limit { output_schema, .. }
             | Self::LockRows { output_schema, .. } => output_schema,
+            Self::Scan(PhysicalScanSpec { schema, .. }) => schema,
+            Self::Rownum { output_schema, .. } | Self::RownumFilter { output_schema, .. } => {
+                output_schema
+            }
             Self::EmptyVec { schema }
             | Self::Materialized { schema, .. }
-            | Self::Scan(PhysicalScanSpec { schema, .. })
             | Self::MergeJoin { schema, .. }
             | Self::IndexedNestedLoop { schema, .. }
             | Self::HashJoin { schema, .. }
@@ -374,15 +375,23 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
                 .with_limits(limits()),
             )
         }
-        PhysicalPlan::Rownum { input, .. } => {
-            let child = build_node(*input, ctx)?;
-            Box::new(RownumExec::new(child))
-        }
-        PhysicalPlan::RownumFilter {
-            input, predicate, ..
+        PhysicalPlan::Rownum {
+            input,
+            output_schema,
         } => {
             let child = build_node(*input, ctx)?;
-            Box::new(RownumFilterExec::new(child, predicate).with_limits(limits()))
+            Box::new(RownumExec::with_schema(child, output_schema))
+        }
+        PhysicalPlan::RownumFilter {
+            input,
+            predicate,
+            output_schema,
+        } => {
+            let child = build_node(*input, ctx)?;
+            Box::new(
+                RownumFilterExec::with_schema(child, predicate, output_schema)
+                    .with_limits(limits()),
+            )
         }
         PhysicalPlan::ConnectBy {
             input,

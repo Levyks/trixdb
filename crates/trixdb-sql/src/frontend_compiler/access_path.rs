@@ -392,6 +392,7 @@ fn compile_node(
             Lowered {
                 node: Node::Selection(Box::new(SelectionNode {
                     input: child.node,
+                    rownum_schema: std::sync::OnceLock::new(),
                     input_width: input.output_schema().len(),
                     scope: scope.clone(),
                     direct_filter: direct_filter.clone(),
@@ -529,7 +530,7 @@ fn compile_table_scan(scan: &LogicalTableScan, ctx: &ReadContext<'_, '_>) -> Low
             predicate: scan.scan_predicate.clone(),
             access,
             needed_columns: scan.needed_columns.clone(),
-            schema: scan.scan_schema.clone(),
+            schema: scan.scan_schema.as_slice().into(),
             pushed_conjunct: scan.pushed_conjunct,
             owns_selection: scan.owns_selection,
             desc_order_hint: scan.desc_order_hint,

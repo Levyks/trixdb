@@ -1710,6 +1710,8 @@ impl LazyScan {
                     if let Some(instr) = instr_ref {
                         instr.stats.count(&instr.stats.scan_visit_calls, 1);
                     }
+                    // Each entry's row key is built in one buffer, not per entry.
+                    let mut row_key = Vec::new();
                     let mut visitor = |index_key: &[u8], _value: &[u8]| {
                         if probe_error.is_some() {
                             return Ok(trixdb_storage::Visit::Stop);
@@ -1736,9 +1738,14 @@ impl LazyScan {
                                 }
                                 return Ok(true);
                             }
-                            let suffix =
-                                index_key_pk_suffix(index_key, table_id, index_id, index_columns)?;
-                            let row_key = row_key_for_pk_suffix(table_id, &suffix);
+                            let suffix = index_key_pk_suffix_slice(
+                                index_key,
+                                table_id,
+                                index_id,
+                                index_columns,
+                            )?;
+                            key_codec::row_prefix_into(table_id, &mut row_key);
+                            row_key.extend_from_slice(suffix);
                             let mut accepted = false;
                             self.read.get_with(partition_id, &row_key, &mut |bytes| {
                                 accepted = decode_accepted(
@@ -2250,7 +2257,7 @@ impl crate::volcano::UniqueLookup for UniqueProbe {
 /// than a bounded chunk of the range behind it.
 pub struct ScanExec {
     scan: LazyScan,
-    schema: Vec<trixdb_core::ColumnMeta>,
+    schema: std::sync::Arc<[trixdb_core::ColumnMeta]>,
     cancel: trixdb_core::cancel::Cancel,
     examined: u64,
 }
@@ -2258,12 +2265,12 @@ pub struct ScanExec {
 impl ScanExec {
     pub fn new(
         scan: LazyScan,
-        schema: Vec<trixdb_core::ColumnMeta>,
+        schema: impl Into<std::sync::Arc<[trixdb_core::ColumnMeta]>>,
         cancel: trixdb_core::cancel::Cancel,
     ) -> Self {
         Self {
             scan,
-            schema,
+            schema: schema.into(),
             cancel,
             examined: 0,
         }

@@ -152,7 +152,8 @@ pub(super) struct ScanNode {
     pub(super) predicate: Option<BoundExpr>,
     pub(super) access: AccessTemplate,
     pub(super) needed_columns: Option<Vec<bool>>,
-    pub(super) schema: Vec<ColumnMeta>,
+    /// Shared with every scan an execution opens from this node.
+    pub(super) schema: Arc<[ColumnMeta]>,
     pub(super) pushed_conjunct: Option<ConjunctId>,
     pub(super) owns_selection: bool,
     pub(super) desc_order_hint: bool,
@@ -160,6 +161,8 @@ pub(super) struct ScanNode {
 
 pub(super) struct SelectionNode {
     pub(super) input: Node,
+    /// The input's schema with ROWNUM appended, made on the first open.
+    pub(super) rownum_schema: std::sync::OnceLock<Arc<[ColumnMeta]>>,
     /// Columns of the input, which is where a row number is appended.
     pub(super) input_width: usize,
     pub(super) scope: Scope,
@@ -1037,7 +1040,7 @@ fn open_scan(
     };
     let plan = if ctx.explain_only {
         PhysicalPlan::EmptyVec {
-            schema: scan.schema.clone(),
+            schema: scan.schema.to_vec(),
         }
     } else {
         PhysicalPlan::Scan(PhysicalScanSpec {
@@ -1166,12 +1169,11 @@ fn open_selection(
         };
     }
     if selection.has_rownum {
-        let mut schema = plan.output_schema().to_vec();
-        schema.push(ColumnMeta::new(
-            "ROWNUM".to_string(),
-            DataType::Int64,
-            false,
-        ));
+        let schema = Arc::clone(
+            selection
+                .rownum_schema
+                .get_or_init(|| trixdb_executor::operators::rownum_schema(plan.output_schema())),
+        );
         plan = if let Some(pred) = rownum_predicate {
             PhysicalPlan::RownumFilter {
                 input: Box::new(plan),
@@ -1231,7 +1233,7 @@ fn open_join(
                 reverse: false,
                 needed_columns: spec.needed_columns.clone(),
                 output_reachable: Some(spec.output_reachable.clone()),
-                schema: spec.right_schema.clone(),
+                schema: spec.right_schema.as_slice().into(),
                 filter: None,
             });
             opened(

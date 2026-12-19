@@ -439,18 +439,32 @@ impl Executor for LimitExec {
 /// referenced.
 pub struct RownumExec {
     input: Box<dyn Executor>,
-    schema: Vec<ColumnMeta>,
+    schema: std::sync::Arc<[ColumnMeta]>,
     next: i64,
+}
+
+/// `input` with the ROWNUM column appended.
+pub fn rownum_schema(input: &[ColumnMeta]) -> std::sync::Arc<[ColumnMeta]> {
+    input
+        .iter()
+        .cloned()
+        .chain(std::iter::once(ColumnMeta::new(
+            "ROWNUM",
+            trixdb_core::DataType::Int64,
+            false,
+        )))
+        .collect()
 }
 
 impl RownumExec {
     pub fn new(input: Box<dyn Executor>) -> Self {
-        let mut schema = input.schema().to_vec();
-        schema.push(ColumnMeta::new(
-            "ROWNUM",
-            trixdb_core::DataType::Int64,
-            false,
-        ));
+        let schema = rownum_schema(input.schema());
+        Self::with_schema(input, schema)
+    }
+
+    /// With the schema [`rownum_schema`] gives for the input, made once by
+    /// the caller.
+    pub fn with_schema(input: Box<dyn Executor>, schema: std::sync::Arc<[ColumnMeta]>) -> Self {
         Self {
             input,
             schema,
@@ -517,7 +531,7 @@ impl Executor for RownumExec {
 pub struct RownumFilterExec {
     input: Box<dyn Executor>,
     predicate: BoundExpr,
-    schema: Vec<ColumnMeta>,
+    schema: std::sync::Arc<[ColumnMeta]>,
     next: i64,
     limits: OperatorLimits,
     examined: u64,
@@ -525,12 +539,16 @@ pub struct RownumFilterExec {
 
 impl RownumFilterExec {
     pub fn new(input: Box<dyn Executor>, predicate: BoundExpr) -> Self {
-        let mut schema = input.schema().to_vec();
-        schema.push(ColumnMeta::new(
-            "ROWNUM",
-            trixdb_core::DataType::Int64,
-            false,
-        ));
+        let schema = rownum_schema(input.schema());
+        Self::with_schema(input, predicate, schema)
+    }
+
+    /// With the schema [`rownum_schema`] gives for the input.
+    pub fn with_schema(
+        input: Box<dyn Executor>,
+        predicate: BoundExpr,
+        schema: std::sync::Arc<[ColumnMeta]>,
+    ) -> Self {
         Self {
             input,
             predicate,
