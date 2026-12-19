@@ -151,7 +151,8 @@ impl Measure {
 /// Optional correctness pass for the same wire workload. Keep validation out
 /// of latency measurements and allocation profiles.
 fn tns_integer(row: &oracle_rs::Row, index: usize) -> Option<i64> {
-    row.get_i64(index).or_else(|| row.get_string(index)?.parse().ok())
+    row.get_i64(index)
+        .or_else(|| row.get_string(index)?.parse().ok())
 }
 
 fn verify_tns_rows(rows: &[oracle_rs::Row], checksum: &mut u64) -> Result<()> {
@@ -370,6 +371,7 @@ async fn mysql(db: &Database, args: &Args) -> Result<Vec<u64>> {
         .await?;
     }
     let mut next_id = ROWS;
+    let mut checksum = 0u64;
     let pattern = args.pattern.clone();
     let mut once = async |conn: &mut mysql_async::Conn, i: usize| -> Result<()> {
         let key = (i as i64 * 7919) % ROWS;
@@ -378,13 +380,23 @@ async fn mysql(db: &Database, args: &Args) -> Result<Vec<u64>> {
                 let rows: Vec<(i64, String, i64)> = conn
                     .exec("SELECT id, name, v FROM items WHERE id = ?", (key,))
                     .await?;
-                std::hint::black_box(rows.len());
+                for (id, name, value) in rows {
+                    if name != format!("item {id}") || value != id % 97 {
+                        bail!("unexpected row {id}: {name}, {value}");
+                    }
+                    checksum = checksum.wrapping_add((id as u64).wrapping_mul(97) ^ value as u64);
+                }
             }
             "pk_point_text" => {
                 let rows: Vec<(i64, String, i64)> = conn
                     .query(format!("SELECT id, name, v FROM items WHERE id = {key}"))
                     .await?;
-                std::hint::black_box(rows.len());
+                for (id, name, value) in rows {
+                    if name != format!("item {id}") || value != id % 97 {
+                        bail!("unexpected row {id}: {name}, {value}");
+                    }
+                    checksum = checksum.wrapping_add((id as u64).wrapping_mul(97) ^ value as u64);
+                }
             }
             "range_100" | "range_1000" => {
                 let span = if pattern == "range_100" { 100 } else { 1000 };
@@ -395,7 +407,12 @@ async fn mysql(db: &Database, args: &Args) -> Result<Vec<u64>> {
                         (low, low + span - 1),
                     )
                     .await?;
-                std::hint::black_box(rows.len());
+                for (id, name, value) in rows {
+                    if name != format!("item {id}") || value != id % 97 {
+                        bail!("unexpected row {id}: {name}, {value}");
+                    }
+                    checksum = checksum.wrapping_add((id as u64).wrapping_mul(97) ^ value as u64);
+                }
             }
             "insert_commit" => {
                 next_id += 1;
@@ -404,10 +421,12 @@ async fn mysql(db: &Database, args: &Args) -> Result<Vec<u64>> {
                     (next_id, "new item", 1),
                 )
                 .await?;
+                checksum = checksum.wrapping_add(conn.affected_rows());
             }
             _ => {
                 conn.exec_drop("UPDATE items SET v = v + 1 WHERE id = ?", (key,))
                     .await?;
+                checksum = checksum.wrapping_add(conn.affected_rows());
             }
         }
         Ok(())
@@ -422,6 +441,7 @@ async fn mysql(db: &Database, args: &Args) -> Result<Vec<u64>> {
         measure.latencies.push(started.elapsed().as_nanos() as u64);
     }
     let latencies = measure.finish(args.iters);
+    println!("verified checksum {checksum:016x}");
     conn.disconnect().await.ok();
     handle.stop().await;
     Ok(latencies)

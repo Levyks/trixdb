@@ -33,8 +33,14 @@ fn length(input: &mut &[u8]) -> Result<usize, InvalidParameters> {
     let tag = take(input, 1)?[0];
     let value = match tag {
         0..=250 => u64::from(tag),
-        252 => { let b = take(input, 2)?; u64::from(u16::from_le_bytes([b[0], b[1]])) },
-        253 => { let b = take(input, 3)?; u64::from(u32::from_le_bytes([b[0], b[1], b[2], 0])) },
+        252 => {
+            let b = take(input, 2)?;
+            u64::from(u16::from_le_bytes([b[0], b[1]]))
+        }
+        253 => {
+            let b = take(input, 3)?;
+            u64::from(u32::from_le_bytes([b[0], b[1], b[2], 0]))
+        }
         254 => u64::from_le_bytes(take(input, 8)?.try_into().map_err(|_| InvalidParameters)?),
         _ => return Err(InvalidParameters),
     };
@@ -52,24 +58,30 @@ pub fn parameters<'a>(
 ) -> Result<(), InvalidParameters> {
     values.clear();
     if count == 0 {
-        return if input.is_empty() { Ok(()) } else { Err(InvalidParameters) };
+        return if input.is_empty() {
+            Ok(())
+        } else {
+            Err(InvalidParameters)
+        };
     }
-    if count > usize::from(u16::MAX) { return Err(InvalidParameters); }
+    if count > usize::from(u16::MAX) {
+        return Err(InvalidParameters);
+    }
     let nulls = take(&mut input, count.div_ceil(8))?;
     let new_types = take(&mut input, 1)?[0];
-    let mut replacement = Vec::new();
-    let active = match new_types {
-        0 if types.len() == count => types.as_slice(),
-        1 => {
-            let raw = take(&mut input, count * 2)?;
-            replacement.extend(raw.chunks_exact(2).map(|b| ParameterType {
-                code: b[0], unsigned: b[1] & 0x80 != 0,
-            }));
-            replacement.as_slice()
-        }
+    let raw_types = match new_types {
+        0 if types.len() == count => None,
+        1 => Some(take(&mut input, count * 2)?),
         _ => return Err(InvalidParameters),
     };
-    for (i, ty) in active.iter().enumerate() {
+    for i in 0..count {
+        let ty = match raw_types {
+            Some(raw) => ParameterType {
+                code: raw[2 * i],
+                unsigned: raw[2 * i + 1] & 0x80 != 0,
+            },
+            None => types[i],
+        };
         let value = if nulls[i / 8] & (1 << (i % 8)) != 0 {
             Parameter::Null
         } else if let Some(bytes) = long.get(&(i as u16)) {
@@ -78,18 +90,33 @@ pub fn parameters<'a>(
             match ty.code {
                 6 => Parameter::Null,
                 1 | 2 | 3 | 8 | 9 | 13 => {
-                    let size = match ty.code { 1 => 1, 2 | 13 => 2, 3 | 9 => 4, _ => 8 };
+                    let size = match ty.code {
+                        1 => 1,
+                        2 | 13 => 2,
+                        3 | 9 => 4,
+                        _ => 8,
+                    };
                     let bytes = take(&mut input, size)?;
                     let mut full = [0u8; 8];
                     full[..size].copy_from_slice(bytes);
                     let n = u64::from_le_bytes(full);
-                    if ty.unsigned { Parameter::Unsigned(n) } else {
+                    if ty.unsigned {
+                        Parameter::Unsigned(n)
+                    } else {
                         let shift = 64 - size * 8;
                         Parameter::Signed(((n << shift) as i64) >> shift)
                     }
                 }
-                4 => Parameter::Float(f64::from(f32::from_le_bytes(take(&mut input, 4)?.try_into().map_err(|_| InvalidParameters)?))),
-                5 => Parameter::Float(f64::from_le_bytes(take(&mut input, 8)?.try_into().map_err(|_| InvalidParameters)?)),
+                4 => Parameter::Float(f64::from(f32::from_le_bytes(
+                    take(&mut input, 4)?
+                        .try_into()
+                        .map_err(|_| InvalidParameters)?,
+                ))),
+                5 => Parameter::Float(f64::from_le_bytes(
+                    take(&mut input, 8)?
+                        .try_into()
+                        .map_err(|_| InvalidParameters)?,
+                )),
                 7 | 10 | 11 | 12 => {
                     let len = usize::from(take(&mut input, 1)?[0]);
                     let bytes = take(&mut input, len)?;
@@ -108,8 +135,16 @@ pub fn parameters<'a>(
         };
         values.push(value);
     }
-    if !input.is_empty() { return Err(InvalidParameters); }
-    if new_types == 1 { *types = replacement; }
+    if !input.is_empty() {
+        return Err(InvalidParameters);
+    }
+    if let Some(raw) = raw_types {
+        types.clear();
+        types.extend(raw.as_chunks::<2>().0.iter().map(|b| ParameterType {
+            code: b[0],
+            unsigned: b[1] & 0x80 != 0,
+        }));
+    }
     Ok(())
 }
 
@@ -124,7 +159,9 @@ mod tests {
         let mut values = Vec::new();
         // Nine parameters span two bitmap bytes.
         let mut packet = vec![0xfe, 0x01, 1];
-        for _ in 0..9 { packet.extend_from_slice(&[1, 0x80]); }
+        for _ in 0..9 {
+            packet.extend_from_slice(&[1, 0x80]);
+        }
         packet.push(255);
         parameters(&packet, 9, &mut types, &long, &mut values).unwrap();
         assert_eq!(values[0], Parameter::Unsigned(255));
@@ -137,11 +174,13 @@ mod tests {
 
     #[test]
     fn long_data_and_reused_types() {
-        let mut types = vec![ParameterType { code: 253, unsigned: false }];
+        let mut types = vec![ParameterType {
+            code: 253,
+            unsigned: false,
+        }];
         let long = HashMap::from([(0, b"hello".to_vec())]);
         let mut values = Vec::new();
         parameters(&[0, 0], 1, &mut types, &long, &mut values).unwrap();
         assert_eq!(values, [Parameter::Bytes(b"hello")]);
     }
 }
-

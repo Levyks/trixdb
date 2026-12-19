@@ -12,7 +12,7 @@ coordinates can use the library with default features and with `tns`.
 Method: copy each publishable crate's sources into a staging dir, rewrite the
 manifest exactly as `cargo package` does (workspace inheritance resolved to
 concrete values, workspace deps resolved to versions, internal paths dropped),
-also stage the path-patched dependencies (`tnswire`, `opensrv-mysql`,
+also stage the path-patched dependencies (`tnswire`,
 `oracle-rs`), then build and run a consumer binary that depends on
 `trixdb = "0.1.0"` with `[patch.crates-io]` aimed at the staged copies.
 
@@ -42,12 +42,12 @@ WORKSPACE_CRATES = [
     "trixdb-dialect-mysql",
     "trixdb-engine",
     "trixdb-server-tns",
+    "mysqlwire",
     "trixdb-server-mysql",
     "trixdb",
 ]
 PATH_PACKAGES = {
     "tnswire": TNSWIRE,
-    "opensrv-mysql": ROOT / "vendor" / "opensrv-mysql",
     "oracle-rs": ROOT / "vendor" / "oracle-rs",
 }
 VERSION = "0.1.0"

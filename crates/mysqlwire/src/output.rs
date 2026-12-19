@@ -4,9 +4,18 @@ use crate::MAX_PAYLOAD;
 pub fn length(out: &mut Vec<u8>, value: u64) {
     match value {
         0..=250 => out.push(value as u8),
-        251..=0xffff => { out.push(0xfc); out.extend_from_slice(&(value as u16).to_le_bytes()); }
-        0x1_0000..=0xff_ffff => { out.push(0xfd); out.extend_from_slice(&value.to_le_bytes()[..3]); }
-        _ => { out.push(0xfe); out.extend_from_slice(&value.to_le_bytes()); }
+        251..=0xffff => {
+            out.push(0xfc);
+            out.extend_from_slice(&(value as u16).to_le_bytes());
+        }
+        0x1_0000..=0xff_ffff => {
+            out.push(0xfd);
+            out.extend_from_slice(&value.to_le_bytes()[..3]);
+        }
+        _ => {
+            out.push(0xfe);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
     }
 }
 
@@ -28,10 +37,17 @@ impl<'a> Packet<'a> {
     pub fn new(out: &'a mut Vec<u8>, sequence: &'a mut u8) -> Self {
         let start = out.len();
         out.extend_from_slice(&[0; 4]);
-        Self { out, sequence, start, finished: false }
+        Self {
+            out,
+            sequence,
+            start,
+            finished: false,
+        }
     }
 
-    pub fn payload(&mut self) -> &mut Vec<u8> { self.out }
+    pub fn payload(&mut self) -> &mut Vec<u8> {
+        self.out
+    }
 
     pub fn finish(mut self) {
         let size = self.out.len() - self.start - 4;
@@ -62,7 +78,9 @@ impl<'a> Packet<'a> {
 
 impl Drop for Packet<'_> {
     fn drop(&mut self) {
-        if !self.finished { self.out.truncate(self.start); }
+        if !self.finished {
+            self.out.truncate(self.start);
+        }
     }
 }
 
@@ -84,8 +102,13 @@ mod tests {
         assert_eq!(out.len(), 8);
         assert_eq!(seq, 0);
         let mut lengths = Vec::new();
-        for n in [250, 251, 65536, 16777216] { length(&mut lengths, n); }
-        assert_eq!(lengths, [250, 252, 251, 0, 253, 0, 0, 1, 254, 0, 0, 0, 1, 0, 0, 0, 0]);
+        for n in [250, 251, 65536, 16777216] {
+            length(&mut lengths, n);
+        }
+        assert_eq!(
+            lengths,
+            [250, 252, 251, 0, 253, 0, 0, 1, 254, 0, 0, 0, 1, 0, 0, 0, 0]
+        );
     }
 
     #[test]

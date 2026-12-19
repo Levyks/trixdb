@@ -1,7 +1,5 @@
 [workspace]
 resolver = "3"
-# Patched third-party code built as an ordinary path dependency.
-exclude = ["vendor/opensrv-mysql"]
 members = [
     "crates/mysqlwire",
     "crates/trixdb-core",

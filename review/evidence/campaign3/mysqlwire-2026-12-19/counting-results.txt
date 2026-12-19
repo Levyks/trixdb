@@ -1,0 +1,48 @@
+implementation=baseline pattern=pk_point iters=1500 warmup=100
+allocs/request 81.0  bytes/request 16990
+verified checksum 000000002e3925cc
+[mysql pk_point] p50 150.3 us  p99 265.0 us  6488.7 req/s  (1500 requests)
+implementation=candidate pattern=pk_point iters=1500 warmup=100
+allocs/request 80.0  bytes/request 13631
+verified checksum 000000002e3925cc
+[mysql pk_point] p50 149.6 us  p99 254.6 us  6549.5 req/s  (1500 requests)
+implementation=baseline pattern=pk_point_text iters=1500 warmup=100
+allocs/request 81.0  bytes/request 15791
+verified checksum 000000002e3925cc
+[mysql pk_point_text] p50 153.8 us  p99 471.0 us  6134.4 req/s  (1500 requests)
+implementation=candidate pattern=pk_point_text iters=1500 warmup=100
+allocs/request 82.0  bytes/request 12537
+verified checksum 000000002e3925cc
+[mysql pk_point_text] p50 146.9 us  p99 363.1 us  6532.2 req/s  (1500 requests)
+implementation=baseline pattern=range_100 iters=500 warmup=100
+allocs/request 669.7  bytes/request 136190
+verified checksum 00000006d435b3a0
+[mysql range_100] p50 253.2 us  p99 361.6 us  3864.4 req/s  (500 requests)
+implementation=candidate pattern=range_100 iters=500 warmup=100
+allocs/request 668.7  bytes/request 132830
+verified checksum 00000006d435b3a0
+[mysql range_100] p50 263.0 us  p99 384.1 us  3733.2 req/s  (500 requests)
+implementation=baseline pattern=range_1000 iters=100 warmup=100
+allocs/request 5232.9  bytes/request 930297
+verified checksum 0000001893a76fdb
+[mysql range_1000] p50 1060.4 us  p99 1473.8 us  916.5 req/s  (100 requests)
+implementation=candidate pattern=range_1000 iters=100 warmup=100
+allocs/request 5231.9  bytes/request 926937
+verified checksum 0000001893a76fdb
+[mysql range_1000] p50 1085.7 us  p99 1423.8 us  916.9 req/s  (100 requests)
+implementation=baseline pattern=insert_commit iters=1500 warmup=100
+allocs/request 58.1  bytes/request 12642
+verified checksum 0000000000000640
+[mysql insert_commit] p50 122.5 us  p99 241.9 us  8010.1 req/s  (1500 requests)
+implementation=candidate pattern=insert_commit iters=1500 warmup=100
+allocs/request 58.1  bytes/request 9259
+verified checksum 0000000000000640
+[mysql insert_commit] p50 121.1 us  p99 200.6 us  8206.5 req/s  (1500 requests)
+implementation=baseline pattern=update_commit iters=1500 warmup=100
+allocs/request 77.0  bytes/request 14111
+verified checksum 0000000000000640
+[mysql update_commit] p50 130.3 us  p99 198.7 us  7647.4 req/s  (1500 requests)
+implementation=candidate pattern=update_commit iters=1500 warmup=100
+allocs/request 77.0  bytes/request 10727
+verified checksum 0000000000000640
+[mysql update_commit] p50 129.5 us  p99 197.6 us  7672.6 req/s  (1500 requests)

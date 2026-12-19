@@ -33,11 +33,13 @@ pub fn decode<'a>(
         let Some(header) = input.get(offset..offset + 4) else {
             return Ok(None);
         };
-        let len = usize::from(header[0])
-            | usize::from(header[1]) << 8
-            | usize::from(header[2]) << 16;
+        let len =
+            usize::from(header[0]) | usize::from(header[1]) << 8 | usize::from(header[2]) << 16;
         if header[3] != expected {
-            return Err(FrameError::Sequence { expected, actual: header[3] });
+            return Err(FrameError::Sequence {
+                expected,
+                actual: header[3],
+            });
         }
         total = total.checked_add(len).ok_or(FrameError::Limit)?;
         if total > limit {
@@ -50,7 +52,11 @@ pub fn decode<'a>(
         };
         expected = expected.wrapping_add(1);
         if offset == 0 && len < MAX_PAYLOAD {
-            return Ok(Some(Message { payload, consumed: end, next_sequence: expected }));
+            return Ok(Some(Message {
+                payload,
+                consumed: end,
+                next_sequence: expected,
+            }));
         }
         offset = end;
         if len < MAX_PAYLOAD {
@@ -64,7 +70,11 @@ pub fn decode<'a>(
                 scratch.extend_from_slice(&input[pos + 4..pos + 4 + n]);
                 pos += 4 + n;
             }
-            return Ok(Some(Message { payload: scratch, consumed: offset, next_sequence: expected }));
+            return Ok(Some(Message {
+                payload: scratch,
+                consumed: offset,
+                next_sequence: expected,
+            }));
         }
     }
 }
@@ -101,14 +111,26 @@ mod tests {
         assert_eq!(msg.payload, &[3, b'a', b'b']);
         assert_eq!(msg.next_sequence, 0);
         assert_eq!(msg.consumed, 7);
-        assert_eq!(decode(&input[7..], &mut scratch, 0, 3).unwrap().unwrap().payload, &[1]);
+        assert_eq!(
+            decode(&input[7..], &mut scratch, 0, 3)
+                .unwrap()
+                .unwrap()
+                .payload,
+            &[1]
+        );
     }
 
     #[test]
     fn rejects_header_before_body() {
         let mut scratch = Vec::new();
-        assert!(matches!(decode(&[4, 0, 0, 0], &mut scratch, 0, 3), Err(FrameError::Limit)));
-        assert!(matches!(decode(&[4, 0, 0, 2], &mut scratch, 0, 9), Err(FrameError::Sequence { .. })));
+        assert!(matches!(
+            decode(&[4, 0, 0, 0], &mut scratch, 0, 3),
+            Err(FrameError::Limit)
+        ));
+        assert!(matches!(
+            decode(&[4, 0, 0, 2], &mut scratch, 0, 9),
+            Err(FrameError::Sequence { .. })
+        ));
     }
 
     #[test]
@@ -117,24 +139,30 @@ mod tests {
         let mut bytes = Vec::new();
         let mut seq = 254;
         encode(&data, &mut seq, &mut bytes);
-        assert_eq!(&bytes[bytes.len()-4..], &[0, 0, 0, 255]);
+        assert_eq!(&bytes[bytes.len() - 4..], &[0, 0, 0, 255]);
         assert_eq!(seq, 0);
         let mut scratch = Vec::new();
-        assert!(decode(&bytes[..bytes.len()-4], &mut scratch, 254, MAX_PAYLOAD).unwrap().is_none());
-        let msg = decode(&bytes, &mut scratch, 254, MAX_PAYLOAD).unwrap().unwrap();
+        assert!(
+            decode(&bytes[..bytes.len() - 4], &mut scratch, 254, MAX_PAYLOAD)
+                .unwrap()
+                .is_none()
+        );
+        let msg = decode(&bytes, &mut scratch, 254, MAX_PAYLOAD)
+            .unwrap()
+            .unwrap();
         assert_eq!(msg.payload, data);
         assert_eq!(msg.next_sequence, 0);
     }
 }
 
-pub mod params;
-pub mod output;
-pub mod handshake;
 pub mod command;
+pub mod handshake;
+pub mod output;
+pub mod params;
 
 #[cfg(feature = "transport")]
 pub mod transport;
 
 #[cfg(feature = "tokio")]
-pub use tokio_util::compat::TokioAsyncReadCompatExt;
+pub use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 pub mod resultset;

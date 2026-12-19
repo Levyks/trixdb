@@ -15,7 +15,14 @@ pub struct Column<'a> {
 }
 
 pub fn column(out: &mut Vec<u8>, c: &Column<'_>) {
-    for field in [b"def".as_slice(), c.schema, c.table, c.original_table, c.name, c.original_name] {
+    for field in [
+        b"def".as_slice(),
+        c.schema,
+        c.table,
+        c.original_table,
+        c.name,
+        c.original_name,
+    ] {
         output::bytes(out, field);
     }
     out.push(0x0c);
@@ -46,7 +53,12 @@ impl<'a> BinaryRow<'a> {
         out.push(0);
         let bitmap = out.len();
         out.resize(bitmap + (width + 2).div_ceil(8), 0);
-        Self { out, bitmap, width, index: 0 }
+        Self {
+            out,
+            bitmap,
+            width,
+            index: 0,
+        }
     }
 
     pub fn null(&mut self) {
@@ -63,7 +75,9 @@ impl<'a> BinaryRow<'a> {
         self.index += 1;
     }
 
-    pub fn complete(self) -> bool { self.index == self.width }
+    pub fn complete(self) -> bool {
+        self.index == self.width
+    }
 }
 
 #[cfg(test)]
@@ -75,7 +89,9 @@ mod tests {
         let mut out = Vec::new();
         let mut row = BinaryRow::new(&mut out, 9);
         row.null();
-        for _ in 0..7 { row.value(|v| v.push(42)); }
+        for _ in 0..7 {
+            row.value(|v| v.push(42));
+        }
         row.null();
         assert!(row.complete());
         assert_eq!(out, [0, 4, 4, 42, 42, 42, 42, 42, 42, 42]);
@@ -84,10 +100,26 @@ mod tests {
     #[test]
     fn column_definition_golden() {
         let mut out = Vec::new();
-        column(&mut out, &Column {
-            schema: b"", table: b"", original_table: b"", name: b"x", original_name: b"",
-            collation: 63, length: 11, type_code: 3, flags: 1, decimals: 0,
-        });
-        assert_eq!(out, [3, b'd', b'e', b'f', 0, 0, 0, 1, b'x', 0, 12, 63, 0, 11, 0, 0, 0, 3, 1, 0, 0, 0, 0]);
+        column(
+            &mut out,
+            &Column {
+                schema: b"",
+                table: b"",
+                original_table: b"",
+                name: b"x",
+                original_name: b"",
+                collation: 63,
+                length: 11,
+                type_code: 3,
+                flags: 1,
+                decimals: 0,
+            },
+        );
+        assert_eq!(
+            out,
+            [
+                3, b'd', b'e', b'f', 0, 0, 0, 1, b'x', 0, 12, 63, 0, 11, 0, 0, 0, 3, 1, 0, 0, 0, 0
+            ]
+        );
     }
 }
