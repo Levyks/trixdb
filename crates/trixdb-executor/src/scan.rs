@@ -1812,6 +1812,18 @@ impl LazyScan {
         Ok(Some(accepted))
     }
 
+    /// Return the bounds a row refill took: the fixed one to its field, the
+    /// one that was the resume position to the spare buffer.
+    fn give_back_bounds(&mut self, start: Vec<u8>, end: Vec<u8>) {
+        if self.desc {
+            self.range_start = Some(start);
+            self.resume_spare = end;
+        } else {
+            self.range_end = end;
+            self.resume_spare = start;
+        }
+    }
+
     /// Keep one fetched base row slice in the chunk.
     fn buffer_row_slice(&mut self, key: &[u8], bytes: &[u8]) -> Result<(), DbError> {
         if bytes.len() > READ_AHEAD_BYTES {
@@ -1828,18 +1840,21 @@ impl LazyScan {
     /// (P3.1.3); a forward scan resumes just past the largest.
     fn refill_rows(&mut self) -> Result<(), DbError> {
         let partition = self.current_partition.expect("partition");
+        // The bounds are taken for the visit and given back after it, so a
+        // refill copies no key.
         let (start, end) = if self.desc {
             (
-                self.range_start.clone().expect("range start"),
+                self.range_start.take().expect("range start"),
                 self.resume.take().expect("resume position"),
             )
         } else {
             (
                 self.resume.take().expect("resume position"),
-                self.range_end.clone(),
+                std::mem::take(&mut self.range_end),
             )
         };
         if start >= end {
+            self.give_back_bounds(start, end);
             self.phase = ScanPhase::PartitionDone;
             return Ok(());
         }
@@ -1877,8 +1892,11 @@ impl LazyScan {
             self.read
                 .scan_visit(partition, &start, &end, &mut visitor)?;
         }
+        self.give_back_bounds(start, end);
         if stopped {
-            let mut next = last.clone();
+            let mut next = std::mem::take(&mut self.resume_spare);
+            next.clear();
+            next.extend_from_slice(&last);
             if !self.desc {
                 // Exclusive resume: key + zero byte skips exactly this key.
                 next.push(0);

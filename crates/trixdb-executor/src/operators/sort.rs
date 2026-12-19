@@ -574,6 +574,9 @@ impl SortExec {
         let mut rows: Vec<Row> = Vec::new();
         let mut bounded = false;
         let mut buf = RowBuf::with_capacity(self.schema.len());
+        // Rows cut from the kept set give their values to the rows that
+        // replace them, so their text is reused.
+        let mut spare: Vec<Vec<Value>> = Vec::new();
         while top > 0 && input.next_into(&mut buf)? {
             self.examined += 1;
             self.limits.poll_cancel(self.examined)?;
@@ -586,10 +589,14 @@ impl SortExec {
             self.limits
                 .charge_workspace(estimate_row_bytes(buf.as_row()), "sort")?;
             rows.push(buf.take_row());
+            if let Some(values) = spare.pop() {
+                *buf.values_mut() = values;
+            }
             if rows.len() >= batch {
                 self.sort_rows(&mut rows)?;
                 for dropped in rows.drain(top..) {
                     self.limits.release_workspace(estimate_row_bytes(&dropped));
+                    spare.push(dropped.values);
                 }
                 bounded = true;
             }
