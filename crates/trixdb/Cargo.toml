@@ -43,3 +43,7 @@ tns-smol = ["dep:trixdb-server-tns", "trixdb-server-tns/runtime-smol"]
 [[example]]
 name = "serve"
 required-features = ["tns"]
+
+[[example]]
+name = "crud_fixture"
+required-features = ["tns", "mysql"]

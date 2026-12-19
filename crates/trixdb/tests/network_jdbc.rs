@@ -242,3 +242,8 @@ async fn jdbc_thin_reads_partition_high_value_as_long() {
 async fn jdbc_thin_writes_temporary_and_streamed_lobs() {
     run_probe("LobWriteProbe", &[], &["TRIXDB"], "LOB_WRITE_OK").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jdbc_thin_calls_procedures_with_out_and_rollback() {
+    run_probe("CrudProcedureProbe", &[], &["TRIXDB"], "PROCEDURE_OK").await;
+}
