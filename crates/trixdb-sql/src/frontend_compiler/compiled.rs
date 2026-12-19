@@ -1271,17 +1271,22 @@ fn open_join(
             )
         }
         JoinStrategy::Indexed(spec) => {
+            // An outer join probes per row only when a key selects its driving
+            // rows: over a whole table, hashing the inner side once is cheaper,
+            // and without statistics the cost check below cannot tell.
+            let unselective_outer = spec.keep_unmatched && !keyed_outer(&left.plan);
             if let Some(general) = &spec.hashed
                 && !frame.is_describing()
-                && super::cost::estimate_outer(&join.left, ctx, frame).is_some_and(|outer| {
-                    super::cost::prefer_hash(
-                        &outer,
-                        spec.left_keys[0],
-                        &spec.table,
-                        spec.right_keys[0],
-                        ctx,
-                    )
-                })
+                && (unselective_outer
+                    || super::cost::estimate_outer(&join.left, ctx, frame).is_some_and(|outer| {
+                        super::cost::prefer_hash(
+                            &outer,
+                            spec.left_keys[0],
+                            &spec.table,
+                            spec.right_keys[0],
+                            ctx,
+                        )
+                    }))
             {
                 if let Some(instr) = execution_stats(ctx, frame) {
                     instr.stats.count(&instr.stats.cost_hash_joins, 1);
@@ -1311,6 +1316,20 @@ fn open_join(
         }
         JoinStrategy::General(general) => open_general(general, left, ctx, frame)?,
     })
+}
+
+/// Whether the rows driving `plan` are read through a key rather than a walk
+/// of a whole table.
+fn keyed_outer(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Scan(scan) => !matches!(scan.path, AccessPath::Full),
+        PhysicalPlan::Filter { input, .. } | PhysicalPlan::Project { input, .. } => keyed_outer(input),
+        PhysicalPlan::IndexedNestedLoop { left, .. }
+        | PhysicalPlan::LookupJoin { left, .. }
+        | PhysicalPlan::HashJoin { left, .. }
+        | PhysicalPlan::MergeJoin { left, .. } => keyed_outer(left),
+        _ => false,
+    }
 }
 
 fn open_general(

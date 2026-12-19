@@ -121,7 +121,13 @@ fn left_joins_through_index_match_hash_joins() {
             let expected = bag(hashed.execute(sql, &[]).unwrap());
             assert_eq!(got, expected, "{int_type}: {sql}");
             assert!(!got.is_empty(), "{sql} returned nothing");
-            assert!(lookups > 0, "{int_type}: {sql} did not probe the index");
+            // A key selects the driving customer: probe. A whole table drives:
+            // hash the inner side once.
+            if sql.contains("WHERE c.id =") {
+                assert!(lookups > 0, "{int_type}: {sql} did not probe the index");
+            } else if sql.starts_with("SELECT c.") {
+                assert_eq!(lookups, 0, "{int_type}: {sql} probed per row of a whole table");
+            }
         }
         // The anti-join shape keeps exactly the customers without orders.
         let missing = bag(indexed.execute(QUERIES[4], &[]).unwrap());
