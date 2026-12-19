@@ -154,6 +154,12 @@ pub fn bind_literal(value: Value, slot: &DataType) -> BoundExpr {
     typed_bind(value, declared)
 }
 
+/// Whether [`bind_literal`] makes `value` a plain literal for `slot`, with
+/// no conversion: the filled expression then evaluates to `value` itself.
+pub fn bind_is_plain(value: &Value, slot: &DataType) -> bool {
+    *slot == (DataType::Varchar { max_len: None }) || super::eval::literal_type(value) == *slot
+}
+
 /// Finish the operator that ends `out`, whose subtree starts at `start` and
 /// holds a value that was not there when it was compiled.
 fn settle(out: &mut Vec<ExprNode>, start: usize, env: Option<&Arc<Env>>) {
@@ -870,6 +876,20 @@ impl BoundExpr {
         Self {
             nodes: Arc::new(vec![ExprNode { op, size: 1 }]),
             env: None,
+        }
+    }
+
+    /// The bind an expression that is only a bind slot reads, and the type
+    /// it declares.
+    pub fn lone_bind_slot(&self) -> Option<(usize, &DataType)> {
+        match self.nodes.as_slice() {
+            [
+                ExprNode {
+                    op: Op::BindSlot { index, data_type },
+                    ..
+                },
+            ] => Some((*index, data_type)),
+            _ => None,
         }
     }
 

@@ -6,7 +6,7 @@ use std::cell::OnceCell;
 use trixdb_core::{DataType, DbError, Dialect, Value};
 use trixdb_ir::expr::{
     AggregateSpec, BoundExpr, ExprKind, HierarchyExtras, HierarchyPath, SlotValues, SortKey,
-    WindowFunc, WindowSpec, bind_literal, normalize_literal,
+    WindowFunc, WindowSpec, bind_is_plain, bind_literal, normalize_literal,
 };
 use trixdb_ir::{EvalCtx, RuntimeSlot, RuntimeSlotFrame};
 
@@ -95,6 +95,36 @@ impl<'a> Frame<'a> {
         expr.clone()
             .with_env(self.slots().env.clone())
             .fill_slots(&mut &*self)
+    }
+
+    /// The value of an expression that is only a bind needing no conversion,
+    /// read without building the filled expression; `None` for any other
+    /// expression. Evaluating [`Self::expr`] of it gives the same value.
+    pub fn bind_value(&self, expr: &BoundExpr) -> Result<Option<Value>, DbError> {
+        if self.completer.is_some() {
+            return Ok(None);
+        }
+        let Some((index, declared)) = expr.lone_bind_slot() else {
+            return Ok(None);
+        };
+        let value = self.bind_input(index)?;
+        Ok(bind_is_plain(&value, declared).then_some(value))
+    }
+
+    /// The bind at `index` as an expression receives it.
+    fn bind_input(&self, index: usize) -> Result<Value, DbError> {
+        let Some(value) = self.binds.get(index) else {
+            return Err(DbError::TypeMismatch(format!(
+                "bind requires value at index {index}, but only {} values were supplied",
+                self.binds.len()
+            )));
+        };
+        Ok(match value {
+            Value::Varchar(text) if text.is_empty() && self.config.empty_string_as_null() => {
+                Value::Null
+            }
+            other => other.clone(),
+        })
     }
 
     /// Whether [`Self::expr`] returns `expr` as it is.
@@ -196,19 +226,7 @@ impl<'a> Frame<'a> {
 
 impl SlotValues for &Frame<'_> {
     fn bind(&mut self, index: usize, declared: &DataType) -> Result<BoundExpr, DbError> {
-        let Some(value) = self.binds.get(index) else {
-            return Err(DbError::TypeMismatch(format!(
-                "bind requires value at index {index}, but only {} values were supplied",
-                self.binds.len()
-            )));
-        };
-        let value = match value {
-            Value::Varchar(text) if text.is_empty() && self.config.empty_string_as_null() => {
-                Value::Null
-            }
-            other => other.clone(),
-        };
-        Ok(bind_literal(value, declared))
+        Ok(bind_literal(self.bind_input(index)?, declared))
     }
 
     fn outer(&mut self, index: usize) -> Result<Value, DbError> {

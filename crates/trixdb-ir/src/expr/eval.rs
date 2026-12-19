@@ -281,27 +281,7 @@ impl<'a> ExprRef<'a> {
     pub fn data_type(self) -> DataType {
         match self.node() {
             ExprKind::SequenceRef { .. } => DataType::Int64,
-            ExprKind::Literal(value) => match value {
-                Value::Null => DataType::Varchar { max_len: None },
-                Value::Bool(_) => DataType::Bool,
-                Value::Int64(_) => DataType::Int64,
-                Value::Float64(_) => DataType::Float64,
-                Value::Decimal(_) => DataType::Decimal {
-                    precision: None,
-                    scale: None,
-                },
-                Value::Varchar(_) => DataType::Varchar { max_len: None },
-                Value::Timestamp(_) => DataType::timestamp(),
-                Value::TimestampTz { .. } => DataType::TimestampTz { precision: 6 },
-                Value::Time(_) => DataType::Time { precision: 6 },
-                Value::IntervalYm(_) => DataType::IntervalYm { precision: 9 },
-                Value::IntervalDs(_) => DataType::IntervalDs {
-                    day_precision: 9,
-                    fraction_precision: 6,
-                },
-                Value::Uuid(_) => DataType::Uuid,
-                Value::Bytes(_) => DataType::Bytes,
-            },
+            ExprKind::Literal(value) => literal_type(value),
             ExprKind::Column { data_type, .. }
             | ExprKind::BindSlot { data_type, .. }
             | ExprKind::Outer { data_type, .. }
@@ -441,6 +421,31 @@ impl BoundExpr {
 
     pub fn data_type(&self) -> DataType {
         self.as_ref().data_type()
+    }
+}
+
+/// The type of a literal holding `value`.
+pub fn literal_type(value: &Value) -> DataType {
+    match value {
+        Value::Null => DataType::Varchar { max_len: None },
+        Value::Bool(_) => DataType::Bool,
+        Value::Int64(_) => DataType::Int64,
+        Value::Float64(_) => DataType::Float64,
+        Value::Decimal(_) => DataType::Decimal {
+            precision: None,
+            scale: None,
+        },
+        Value::Varchar(_) => DataType::Varchar { max_len: None },
+        Value::Timestamp(_) => DataType::timestamp(),
+        Value::TimestampTz { .. } => DataType::TimestampTz { precision: 6 },
+        Value::Time(_) => DataType::Time { precision: 6 },
+        Value::IntervalYm(_) => DataType::IntervalYm { precision: 9 },
+        Value::IntervalDs(_) => DataType::IntervalDs {
+            day_precision: 9,
+            fraction_precision: 6,
+        },
+        Value::Uuid(_) => DataType::Uuid,
+        Value::Bytes(_) => DataType::Bytes,
     }
 }
 

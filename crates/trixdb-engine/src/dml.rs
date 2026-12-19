@@ -1045,6 +1045,23 @@ enum PendingRow {
     Cells(Vec<InputCell>),
 }
 
+/// One `VALUES` row for this execution. A row whose cells are all binds or
+/// `DEFAULT` is read straight into input cells; any other row is filled for
+/// evaluation in the row loop.
+fn pending_values(frame: &Frame<'_>, row: &[ValuesCell]) -> Result<PendingRow, DbError> {
+    let mut cells = Vec::with_capacity(row.len());
+    for cell in row {
+        cells.push(match cell {
+            ValuesCell::Default => InputCell::DefaultKeyword,
+            ValuesCell::Expr(expr) => match frame.bind_value(expr)? {
+                Some(value) => InputCell::Supplied(value),
+                None => return fill_cells(frame, row).map(PendingRow::Exprs),
+            },
+        });
+    }
+    Ok(PendingRow::Cells(cells))
+}
+
 /// Evaluate one row of cells against `source`, allocating the sequences they
 /// reference once, in first-use order.
 pub fn evaluate_cells(
@@ -1179,7 +1196,7 @@ pub fn insert_tracked(
         }
         BoundInsertInputs::Values { rows, captures } => (
             rows.iter()
-                .map(|row| fill_cells(&frame, row).map(PendingRow::Exprs))
+                .map(|row| pending_values(&frame, row))
                 .collect::<Result<_, _>>()?,
             captures.clone(),
         ),
