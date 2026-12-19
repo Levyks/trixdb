@@ -915,6 +915,19 @@ impl BoundExpr {
             return Ok(self.clone());
         }
         let nodes = self.nodes.as_slice();
+        // A lone slot, such as an inserted parameter, is its filled value.
+        if let [node] = nodes {
+            let mut filled = match &node.op {
+                Op::BindSlot { index, data_type } => values.bind(*index, data_type)?,
+                Op::Outer { index, .. } => Self::literal(values.outer(*index)?),
+                Op::RuntimeSlot { slot, .. } => Self::literal(values.runtime(slot)?),
+                _ => unreachable!("an expression with slots of one node is a slot"),
+            };
+            if filled.env.is_none() {
+                filled.env = self.env.clone();
+            }
+            return Ok(filled);
+        }
         #[cfg(feature = "test-support")]
         super::work::filled(nodes.len());
         let mut out: Vec<ExprNode> = Vec::with_capacity(nodes.len() + 4);

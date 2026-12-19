@@ -743,7 +743,7 @@ impl Session {
 
     /// Whose handle it is: this engine, compiled under this session context.
     pub(crate) fn validate_handle_identity(&self, stmt: &Prepared) -> Result<(), DbError> {
-        let bind = ContextFingerprint::from_config(&self.core.language).to_bind_key();
+        let bind = self.bind_key();
         stmt.check_identity(&self.engine, &bind)
             .inspect_err(|_| self.count_validation_failure())
     }
@@ -762,7 +762,7 @@ impl Session {
         } else {
             self.current_cut()
         };
-        let bind = ContextFingerprint::from_config(&self.core.language).to_bind_key();
+        let bind = self.bind_key();
         let validity = &stmt.inner.program.validity;
         if is_valid(&self.engine, validity, &bind, &cut) {
             return Ok(());

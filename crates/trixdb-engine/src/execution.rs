@@ -33,7 +33,7 @@ use trixdb_storage::{FrozenReadView, LockMode, LockWait, StatementFrameToken, Tr
 use crate::config::LanguageState;
 use crate::cursor::{CursorCancelGuard, QueryCursor};
 use crate::engine::{Engine, EngineInner};
-use crate::result::{ContextFingerprint, Execution, MutationResult, Outcome, SessionStatus};
+use crate::result::{Execution, MutationResult, Outcome, SessionStatus};
 use crate::rights::{RightsContext, as_plan_rights};
 use crate::schema::SchemaEnv;
 use crate::session::{CancelSlotGuard, Session, SessionTableLockEntry};
@@ -985,22 +985,23 @@ impl Session {
     ) -> Result<(Authorized, Arc<Program>), DbError> {
         let engine = &self.engine;
         let language = &self.core.language;
-        let bind = ContextFingerprint::from_config(language).to_bind_key();
+        let bind = self.bind_key();
+        let bind = &*bind;
         let stats = &self.core.instrumentation.stats;
         let cacheable = !self.core.instrumentation.controls.disable_cache;
         let known = match call.prepared {
-            Some(program) if is_valid(engine, &program.validity, &bind, cut) => {
+            Some(program) if is_valid(engine, &program.validity, bind, cut) => {
                 Some(Arc::clone(program))
             }
             Some(program) => {
                 stats.count(&stats.program_validation_failures, 1);
-                return Err(stale_error(&program.validity, &bind, cut));
+                return Err(stale_error(&program.validity, bind, cut));
             }
             None if cacheable => self
                 .statements
                 .borrow_mut()
                 .program(call.statement, |validity| {
-                    is_valid(engine, validity, &bind, cut)
+                    is_valid(engine, validity, bind, cut)
                 }),
             None => None,
         };

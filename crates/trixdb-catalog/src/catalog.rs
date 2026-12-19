@@ -1,5 +1,6 @@
 //! Persistent catalog metadata and its committed in-memory cache.
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -1304,6 +1305,52 @@ impl TableExtras {
     }
 }
 
+/// A `(schema, name)` map key looked up by borrowed parts. Catalog maps are
+/// keyed by owned name pairs; resolving a statement's names must not allocate
+/// two strings for every lookup.
+trait NameKey {
+    fn parts(&self) -> (&str, &str);
+}
+
+impl NameKey for (String, String) {
+    fn parts(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl NameKey for (&str, &str) {
+    fn parts(&self) -> (&str, &str) {
+        (self.0, self.1)
+    }
+}
+
+impl<'a> Borrow<dyn NameKey + 'a> for (String, String) {
+    fn borrow(&self) -> &(dyn NameKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn NameKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn NameKey + '_ {}
+
+impl PartialOrd for dyn NameKey + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Ordered as the owned pair orders: by schema, then name.
+impl Ord for dyn NameKey + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.parts().cmp(&other.parts())
+    }
+}
+
 /// One immutable committed catalog state (C3). Every reader that pins this
 /// Arc observes a single consistent cut — tables, views, sequences, partition
 /// membership and the destructive schema generation never skew against each
@@ -1517,20 +1564,18 @@ impl CatalogState {
     }
 
     pub fn table(&self, schema: &str, name: &str) -> Option<Arc<TableDef>> {
-        let key = (schema.to_string(), name.to_string());
+        let key: &dyn NameKey = &(schema, name);
         self.session_tables
-            .get(&key)
+            .get(key)
             .cloned()
-            .or_else(|| self.tables.get(&key).cloned())
+            .or_else(|| self.tables.get(key).cloned())
     }
 
     /// The persistent table `schema.name`, ignoring any session temporary
     /// table that shadows it. Used when a new definition checks the names it
     /// takes in the shared catalog.
     pub fn persistent_table(&self, schema: &str, name: &str) -> Option<Arc<TableDef>> {
-        self.tables
-            .get(&(schema.to_string(), name.to_string()))
-            .cloned()
+        self.tables.get(&(schema, name) as &dyn NameKey).cloned()
     }
 
     /// Find a table by its stable catalog identity. Physical program
@@ -1611,15 +1656,11 @@ impl CatalogState {
     }
 
     pub fn view(&self, schema: &str, name: &str) -> Option<Arc<ViewDef>> {
-        self.views
-            .get(&(schema.to_string(), name.to_string()))
-            .cloned()
+        self.views.get(&(schema, name) as &dyn NameKey).cloned()
     }
 
     pub fn sequence(&self, schema: &str, name: &str) -> Option<Arc<SequenceDef>> {
-        self.sequences
-            .get(&(schema.to_string(), name.to_string()))
-            .cloned()
+        self.sequences.get(&(schema, name) as &dyn NameKey).cloned()
     }
 
     pub fn tables(&self) -> impl Iterator<Item = &Arc<TableDef>> + '_ {
@@ -1698,9 +1739,7 @@ impl CatalogState {
 
     /// Exact synonym entry in `schema`, if present.
     pub fn synonym(&self, schema: &str, name: &str) -> Option<Arc<SynonymDef>> {
-        self.synonyms
-            .get(&(schema.to_string(), name.to_string()))
-            .cloned()
+        self.synonyms.get(&(schema, name) as &dyn NameKey).cloned()
     }
 
     /// A stored program unit of `kind`, if present.

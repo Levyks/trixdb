@@ -222,6 +222,25 @@ impl ContextFingerprint {
         )
     }
 
+    /// Whether `config` still has the settings this fingerprint was taken
+    /// from, compared in place.
+    pub fn matches(&self, config: &LanguageState) -> bool {
+        let mysql = config.variables.settings();
+        self.dialect == config.dialect
+            && self.schema == config.schema
+            && self.schema_selected == config.schema_selected
+            && self.empty_string_as_null == config.empty_string_as_null
+            && self.strict_vendor == config.strict_vendor
+            && self.release == config.release
+            && self.nls_date_format == config.date_format
+            && self.nls_timestamp_format == config.timestamp_format
+            && self.parameters == config.display_params
+            && self.time_zone_minutes == config.time_zone_minutes
+            && self.time_zone_region == config.time_zone_region
+            && self.routine_package == config.routine_package
+            && self.mysql == (mysql.modes, mysql.connection_collation)
+    }
+
     /// Build the fingerprint from explicit parser-free session fields.
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(

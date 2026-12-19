@@ -63,6 +63,11 @@ pub struct Session {
     pub(crate) txn_manager: TransactionManager,
     /// Statements parsed and compiled in this session.
     pub(crate) statements: RefCell<StatementCache>,
+    /// The binding key of the settings the last statement ran under, with the
+    /// fingerprint it was built from. Every execution checks its programs
+    /// against the key; building it allocates, comparing the fingerprint with
+    /// the live settings does not.
+    bind_key: RefCell<Option<(crate::result::ContextFingerprint, Arc<trixdb_ir::BindKey>)>>,
     /// The stored units running inside the current statement, innermost last.
     /// Empty outside stored code. The session's restrictions are not here:
     /// they are read from the session whenever rights are used.
@@ -1233,6 +1238,20 @@ impl SessionCore {
 
 /// Read access and settings.
 impl Session {
+    /// The binding key of this session's current settings.
+    pub(crate) fn bind_key(&self) -> Arc<trixdb_ir::BindKey> {
+        let mut cache = self.bind_key.borrow_mut();
+        if let Some((fingerprint, key)) = cache.as_ref()
+            && fingerprint.matches(&self.core.language)
+        {
+            return Arc::clone(key);
+        }
+        let fingerprint = crate::result::ContextFingerprint::from_config(&self.core.language);
+        let key = Arc::new(fingerprint.to_bind_key());
+        *cache = Some((fingerprint, Arc::clone(&key)));
+        key
+    }
+
     pub(crate) fn open(
         engine: &Engine,
         config: SessionConfig,
@@ -1262,6 +1281,7 @@ impl Session {
             core,
             txn_manager: TransactionManager::new(isolation, closed),
             statements: RefCell::default(),
+            bind_key: RefCell::default(),
             frames: Vec::new(),
             sequences: SequenceCurrval::new(),
             returning: None,
