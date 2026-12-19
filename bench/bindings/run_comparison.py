@@ -14,17 +14,24 @@ def main():
     p = argparse.ArgumentParser()
     for name in ("config", "output", "scratch"):
         p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--versions", nargs="+", default=["old", "new", "sqlite"])
+    p.add_argument("--workloads", nargs="+", choices=COUNTS, default=list(COUNTS))
+    p.add_argument("--trials", type=int, default=3)
     args = p.parse_args()
+    if args.trials < 1 or len(args.versions) < 2 or len(set(args.versions)) != len(args.versions):
+        p.error("expected positive trials and distinct versions")
     config = json.loads(args.config.read_text(encoding="utf-8"))
     args.scratch.mkdir(parents=True, exist_ok=True)
     checksums = {}
     with args.output.open("x", encoding="utf-8") as out:
-        for trial in range(3):
+        for trial in range(args.trials):
             for language in ("java", "csharp"):
                 for mode in ("memory", "file"):
-                    for workload, (warmup, iterations) in COUNTS.items():
-                        versions = ("old", "new", "sqlite")
-                        order = versions[trial:] + versions[:trial]
+                    for workload in args.workloads:
+                        warmup, iterations = COUNTS[workload]
+                        versions = args.versions
+                        offset = trial % len(versions)
+                        order = versions[offset:] + versions[:offset]
                         for version in order:
                             engine = "sqlite" if version == "sqlite" else "trixdb"
                             with tempfile.TemporaryDirectory(dir=args.scratch) as directory:
