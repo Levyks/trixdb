@@ -7,6 +7,7 @@ namespace TrixDB.SpecificationTests
     public sealed class TrixTestHelpers : RelationalTestHelpers
     {
         public static TrixTestHelpers Instance { get; } = new();
+        public override LoggingDefinitions LoggingDefinitions { get; } = new TrixDbLoggingDefinitions();
         public override IServiceCollection AddProviderServices(IServiceCollection services) => services.AddEntityFrameworkTrixDB();
         public override DbContextOptionsBuilder UseProviderOptions(DbContextOptionsBuilder builder) =>
             TrixTestStore.UseSingleQuery(builder.UseTrixDB($"Data Source=helpers_{Guid.NewGuid():N};Mode=Memory;Dialect={TrixTestStore.Dialect}"));

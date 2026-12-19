@@ -12,22 +12,29 @@ from uuid import uuid4
 parser = argparse.ArgumentParser()
 parser.add_argument("--native-path", required=True, type=Path)
 parser.add_argument("--results", required=True, type=Path)
+parser.add_argument("--extra", action="store_true", help="Run model builder, graph updates and field mapping fixtures")
 args = parser.parse_args()
 project = Path(__file__).resolve().parent
 native = args.native_path.resolve(strict=True)
-results = args.results.resolve() / ("nonquery-" + uuid4().hex)
+label = "extra" if args.extra else "nonquery"
+results = args.results.resolve() / (label + "-" + uuid4().hex)
 results.mkdir(parents=True)
 print(f"Results: {results}", flush=True)
-names = re.findall(r"public class (\w+TrixTest)\b", (project / "NonQuerySuites.cs").read_text(encoding="utf-8"))
-names += re.findall(r"public class (\w+TypeTest)\b", (project / "TypeSuites.g.cs").read_text(encoding="utf-8"))
+if args.extra:
+    names = ["TrixModelBuilderSuites", "TrixGenericModelBuilderSuites"]
+    for file in ("GraphUpdateSuites.cs", "FieldMappingSuites.cs"):
+        names += re.findall(r"public class (\w+TrixTest)\b", (project / file).read_text(encoding="utf-8"))
+else:
+    names = re.findall(r"public class (\w+TrixTest)\b", (project / "NonQuerySuites.cs").read_text(encoding="utf-8"))
+    names += re.findall(r"public class (\w+TypeTest)\b", (project / "TypeSuites.g.cs").read_text(encoding="utf-8"))
 assert names and len(names) == len(set(names))
 filter_expression = "|".join("FullyQualifiedName~" + name for name in names)
 subprocess.run(["dotnet", "build", str(project), "-p:NuGetAudit=false", f"-p:TrixDbNativePath={native}"], check=True)
 failed = False
 for dialect in ("MySql", "Oracle"):
     env = dict(os.environ, TRIXDB_SPEC_DIALECT=dialect)
-    trx = results / f"nonquery-{dialect}.trx"
-    with (results / f"nonquery-{dialect}.log").open("w", encoding="utf-8") as log:
+    trx = results / f"{label}-{dialect}.trx"
+    with (results / f"{label}-{dialect}.log").open("w", encoding="utf-8") as log:
         run = subprocess.run(["dotnet", "test", str(project), "--no-build", "--filter", filter_expression,
                               "--logger", f"trx;LogFileName={trx.name}", "--results-directory", str(results)],
                              env=env, stdout=log, stderr=subprocess.STDOUT)
