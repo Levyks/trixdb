@@ -659,3 +659,30 @@ fn lazy_dictionary_streaming_supports_early_close_on_large_catalog() {
 }
 
 use trixdb_sql::EngineExt as _;
+
+#[test]
+fn session_privileges_and_roles_follow_grants() {
+    let engine = Engine::in_memory().unwrap();
+    let mut admin = engine.session(SessionConfig {
+        schema: "SCOTT".into(),
+        ..SessionConfig::oracle()
+    });
+    for sql in [
+        "CREATE USER bob IDENTIFIED BY secret",
+        "GRANT CREATE SESSION TO bob",
+        "CREATE ROLE readers",
+        "GRANT CREATE TABLE TO readers",
+        "GRANT readers TO bob",
+    ] {
+        admin.execute(sql, &[]).unwrap();
+    }
+    let mut bob = crate::support::login_as(
+        &engine, "BOB", "secret",
+        SessionConfig { schema: "BOB".into(), ..SessionConfig::oracle() },
+    ).unwrap();
+    assert_eq!(rows(&mut bob, "SELECT PRIVILEGE FROM SESSION_PRIVS ORDER BY PRIVILEGE"),
+        vec![vec![Value::Varchar("CREATE SESSION".into())], vec![Value::Varchar("CREATE TABLE".into())]]);
+    assert_eq!(rows(&mut bob, "SELECT ROLE FROM SYS.SESSION_ROLES"),
+        vec![vec![Value::Varchar("READERS".into())]]);
+    assert!(rows(&mut bob, "SELECT PRIVILEGE FROM SESSION_PRIVS WHERE PRIVILEGE = 'CREATE USER'").is_empty());
+}
