@@ -1009,7 +1009,7 @@ pub fn acquire_dml_row_lock(
     let key_owned = key.to_vec();
     let wait = trixdb_storage::LockWait::Wait(txn.lock_wait());
     txn.lock_key(
-        (partition, key_owned.clone()),
+        (partition, std::sync::Arc::from(key_owned.as_slice())),
         trixdb_storage::LockMode::Exclusive,
         wait,
     )?;

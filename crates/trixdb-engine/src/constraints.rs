@@ -131,14 +131,18 @@ fn hold_parent_key(
     races: u8,
 ) -> Result<(), DbError> {
     let wait = LockWait::Wait(txn.lock_wait());
-    txn.lock_key((LOGICAL_LOCK, signal(b'F', parent, bytes)), mode, wait)?;
+    txn.lock_key(
+        (LOGICAL_LOCK, signal(b'F', parent, bytes).into()),
+        mode,
+        wait,
+    )?;
     if txn.signalled(&signal(races, parent, bytes)) {
         txn.mark_overtaken();
         return Err(DbError::SerializationConflict);
     }
     txn.context_mut()
         .conflict_keys
-        .push((SIGNAL_PUBLISH, signal(does, parent, bytes)));
+        .push((SIGNAL_PUBLISH, signal(does, parent, bytes).into()));
     Ok(())
 }
 

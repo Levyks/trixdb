@@ -24,7 +24,7 @@ use trixdb_executor::seqproj::SequenceCurrval;
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::mysql::Ty;
-use trixdb_storage::{ConflictKey, Transaction, WriteOp};
+use trixdb_storage::{Transaction, WriteOp};
 
 use crate::admission::AdmissionEvent;
 use crate::config::{LanguageState, SessionConfig};
@@ -256,7 +256,7 @@ pub struct SessionCore {
     pub cursor_registry: Arc<CursorRegistry>,
     pub instrumentation: Arc<PlanInstrumentation>,
     /// Rows this session holds in `ON COMMIT PRESERVE ROWS` temporary tables.
-    pub temp_rows: BTreeMap<ConflictKey, Vec<u8>>,
+    pub temp_rows: BTreeMap<RowKey, Vec<u8>>,
     /// Session-local temporary table definitions overlaid on every catalog cut.
     pub(crate) session_temporaries: Arc<std::sync::Mutex<SessionTempTables>>,
     /// Set while an anonymous block runs: the token all its statements share.
@@ -305,7 +305,9 @@ impl SessionCore {
 }
 
 /// Rows a session preserves in `ON COMMIT PRESERVE ROWS` temporary tables.
-pub type TempRows = BTreeMap<ConflictKey, Vec<u8>>;
+/// A stored row's partition and key, owned.
+pub type RowKey = (trixdb_core::PartitionId, Vec<u8>);
+pub type TempRows = BTreeMap<RowKey, Vec<u8>>;
 
 /// Clears the session cancellation slot on statement exit, matched by
 /// generation. Disarmed when a streaming cursor takes ownership instead.
@@ -561,8 +563,8 @@ impl SessionCore {
         for (table_id, scope) in tables {
             let start_key = table_id.to_be_bytes().to_vec();
             let end_key = (table_id + 1).to_be_bytes().to_vec();
-            let start: ConflictKey = (0, start_key.clone());
-            let end: ConflictKey = (0, end_key.clone());
+            let start: RowKey = (0, start_key.clone());
+            let end: RowKey = (0, end_key.clone());
             let context = txn.context_mut();
             let keys: Vec<Vec<u8>> = context
                 .write_buf
@@ -592,9 +594,10 @@ impl SessionCore {
                     overlay.remove(&0);
                 }
             }
-            context
-                .conflict_keys
-                .retain(|key| *key < start || *key >= end);
+            context.conflict_keys.retain(|(partition, key)| {
+                (*partition, &key[..]) < (start.0, &start.1[..])
+                    || (*partition, &key[..]) >= (end.0, &end.1[..])
+            });
         }
         preserved
     }

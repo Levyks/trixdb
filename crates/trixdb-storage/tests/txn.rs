@@ -117,13 +117,13 @@ fn coordinator_lock_only_keys_do_not_poison_same_batch() {
     let mut responses = Vec::new();
 
     let requests = [
-        (Vec::new(), vec![(0, b"x".to_vec())]),
+        (Vec::new(), vec![(0, b"x".to_vec().into())]),
         (
             vec![(0, vec![(b"x".to_vec(), WriteOp::Put(b"write".to_vec()))])],
             Vec::new(),
         ),
-        (Vec::new(), vec![(0, b"y".to_vec())]),
-        (Vec::new(), vec![(0, b"y".to_vec())]),
+        (Vec::new(), vec![(0, b"y".to_vec().into())]),
+        (Vec::new(), vec![(0, b"y".to_vec().into())]),
     ];
     for (writes, conflict_keys) in requests {
         let (reply, response) = mpsc::sync_channel(1);
@@ -175,7 +175,7 @@ fn coordinator_rejects_same_batch_write_then_lock_conflict() {
     tx.send(CommitRequest {
         snapshot_seq: 0,
         writes: Vec::new(),
-        conflict_keys: vec![(0, b"same".to_vec())],
+        conflict_keys: vec![(0, b"same".to_vec().into())],
         reply: reply2,
         lease: None,
         completion: None,
@@ -208,7 +208,7 @@ fn lock_only_commit_does_not_create_a_committed_write_version() {
     lock_only
         .context_mut()
         .conflict_keys
-        .push((0, b"x".to_vec()));
+        .push((0, b"x".to_vec().into()));
     writer.put(0, b"x".to_vec(), b"write".to_vec());
 
     lock_only.commit().unwrap();
@@ -225,7 +225,7 @@ fn committed_write_conflicts_with_lock_only_validation() {
     lock_only
         .context_mut()
         .conflict_keys
-        .push((0, b"x".to_vec()));
+        .push((0, b"x".to_vec().into()));
 
     writer.commit().unwrap();
     assert!(matches!(
@@ -345,7 +345,7 @@ fn stale_writer_conflicts_after_ten_thousand_commits() {
         let mut churn = storage.begin().unwrap();
         match round % 3 {
             0 => churn.put(0, b"target".to_vec(), round.to_string().into_bytes()),
-            1 => churn.delete(0, b"target".to_vec()),
+            1 => churn.delete(0, b"target".to_vec().into()),
             _ => churn.put(0, b"target".to_vec(), b"recreated".to_vec()),
         }
         churn.commit().unwrap();

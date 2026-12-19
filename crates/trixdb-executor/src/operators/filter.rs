@@ -830,7 +830,7 @@ impl LockRowsExec {
                 continue;
             };
             let acquired = self.runtime.lock_handle.lock_key(
-                (partition, key.clone()),
+                (partition, std::sync::Arc::from(key.as_slice())),
                 target.mode,
                 target.wait,
             )?;

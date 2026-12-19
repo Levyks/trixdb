@@ -42,9 +42,14 @@ pub enum LockWait {
 }
 
 /// Compound physical key used by the transaction/OCC layer.
-pub type ConflictKey = (PartitionId, Vec<u8>);
+/// A partition and key a transaction locks or writes. The key is shared:
+/// the lock table, the transaction's lock log and the commit history hold
+/// the same bytes.
+pub type ConflictKey = (PartitionId, Arc<[u8]>);
+/// A written key as the write buffer owns it, for undo.
+pub type UndoKey = (PartitionId, Vec<u8>);
 /// Undo payload for one savepoint: previous write-buffer state for a key.
-pub type SavepointUndo = (ConflictKey, Option<WriteOp>);
+pub type SavepointUndo = (UndoKey, Option<WriteOp>);
 
 /// Who created one savepoint frame. User frames are visible to SQL
 /// SAVEPOINT/ROLLBACK TO/RELEASE by name; statement frames are private to the
@@ -99,7 +104,7 @@ impl CommitWaiter {
 #[derive(Debug)]
 pub struct Savepoint {
     pub kind: SavepointKind,
-    pub undo: HashMap<ConflictKey, Option<WriteOp>>,
+    pub undo: HashMap<UndoKey, Option<WriteOp>>,
     pub conflict_len: usize,
     pub lock_log_len: usize,
 }
@@ -269,9 +274,10 @@ const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 const RELATION_LOCK: [u8; 2] = [0xFE, b'L'];
 
 fn relation_lock_key(id: u32) -> ConflictKey {
-    let mut key = RELATION_LOCK.to_vec();
-    key.extend_from_slice(&id.to_be_bytes());
-    (0, key)
+    let mut key = [0u8; 6];
+    key[..2].copy_from_slice(&RELATION_LOCK);
+    key[2..].copy_from_slice(&id.to_be_bytes());
+    (0, Arc::from(&key[..]))
 }
 
 fn locked_relation((partition, key): &ConflictKey) -> Option<u32> {
@@ -330,7 +336,7 @@ fn range_lock_key(partition: PartitionId, start: &[u8], end: &[u8]) -> ConflictK
     key.extend_from_slice(start);
     key.extend_from_slice(&(end.len() as u32).to_be_bytes());
     key.extend_from_slice(end);
-    (partition, key)
+    (partition, key.into())
 }
 
 fn relation_control_key(key: &[u8]) -> bool {
@@ -384,8 +390,8 @@ impl LockTableState {
                 for (exact_key, holders) in &self.keys {
                     if exact_key.0 == range.partition
                         && !relation_control_key(&exact_key.1)
-                        && exact_key.1.as_slice() >= range.start
-                        && exact_key.1.as_slice() < range.end
+                        && &exact_key.1[..] >= range.start
+                        && &exact_key.1[..] < range.end
                     {
                         Self::collect_blockers(&mut out, holders, txn_id, mode, skip_owner);
                     }
@@ -397,8 +403,8 @@ impl LockTableState {
                 }
                 for held in self.ranges.values() {
                     if held.partition == key.0
-                        && held.start.as_slice() <= key.1.as_slice()
-                        && key.1.as_slice() < held.end.as_slice()
+                        && held.start.as_slice() <= &key.1[..]
+                        && &key.1[..] < held.end.as_slice()
                     {
                         Self::collect_blockers(&mut out, &held.holders, txn_id, mode, skip_owner);
                     }
@@ -635,8 +641,8 @@ impl LockTable {
             }
             if guard.ranges.values().any(|held| {
                 held.partition == key.0
-                    && held.start.as_slice() <= key.1.as_slice()
-                    && key.1.as_slice() < held.end.as_slice()
+                    && held.start.as_slice() <= &key.1[..]
+                    && &key.1[..] < held.end.as_slice()
                     && held.holders.keys().any(|&h| h != txn_id)
             }) {
                 return false;
@@ -857,10 +863,10 @@ pub const SIGNAL_PUBLISH: PartitionId = PartitionId::MAX;
 pub const LOGICAL_LOCK: PartitionId = PartitionId::MAX - 1;
 
 fn key_has_conflict(
-    committed_writers: &HashMap<(PartitionId, Vec<u8>), u64>,
-    batch_written: &HashSet<(PartitionId, Vec<u8>)>,
+    committed_writers: &HashMap<ConflictKey, u64>,
+    batch_written: &HashSet<ConflictKey>,
     snapshot_seq: u64,
-    key: &(PartitionId, Vec<u8>),
+    key: &ConflictKey,
 ) -> bool {
     batch_written.contains(key)
         || committed_writers
@@ -1028,7 +1034,7 @@ impl CoordinatorState {
                 write_keys.reserve(ops.len());
                 for (key, _) in ops {
                     bump(&CM_PAYLOAD_BYTES_CLONED, key.len() as u64);
-                    write_keys.push((*pid, key.clone()));
+                    write_keys.push((*pid, Arc::<[u8]>::from(key.as_slice())));
                 }
             }
             let has_write_conflict = write_keys.iter().any(|key| {
@@ -2223,7 +2229,7 @@ impl Transaction {
                     .undo
                     .iter()
                     .filter(|(_, prior)| prior.is_none())
-                    .map(|(key, _)| key.clone())
+                    .map(|((partition, key), _)| (*partition, Arc::from(key.as_slice())))
                     .collect()
             })
     }
@@ -2869,7 +2875,7 @@ mod tests {
     #[test]
     fn gc_reclaims_entries_older_than_every_lease() {
         let mut state = coordinator_state();
-        let key: ConflictKey = (0, b"k".to_vec());
+        let key: ConflictKey = (0, b"k".to_vec().into());
         state.committed_writers.insert(key.clone(), 3);
         state.write_history.push_back((3, vec![key.clone()]));
         // No leases: cutoff is the published sequence, entries at or below it
@@ -2887,7 +2893,7 @@ mod tests {
     #[test]
     fn gc_never_deletes_a_newer_overwrite() {
         let mut state = coordinator_state();
-        let key: ConflictKey = (0, b"k".to_vec());
+        let key: ConflictKey = (0, b"k".to_vec().into());
         // Key written at seq 3, overwritten at seq 5. The seq-3 FIFO entry
         // must not remove the map entry because it names the newer writer.
         state.committed_writers.insert(key.clone(), 5);
@@ -2905,7 +2911,7 @@ mod tests {
     #[test]
     fn gc_retains_history_pinned_by_open_lease() {
         let mut state = coordinator_state();
-        let key: ConflictKey = (0, b"k".to_vec());
+        let key: ConflictKey = (0, b"k".to_vec().into());
         state.committed_writers.insert(key.clone(), 4);
         state.write_history.push_back((4, vec![key.clone()]));
         {
@@ -2987,7 +2993,7 @@ mod tests {
         let mut txn = storage.begin().unwrap();
         txn.put(0, b"a".to_vec(), b"new".to_vec());
         txn.put(0, b"b".to_vec(), b"shadow".to_vec());
-        txn.delete(0, b"c".to_vec());
+        txn.delete(0, b"c".to_vec().into());
         assert_eq!(txn.get(0, b"a").unwrap(), Some(b"new".to_vec()));
         assert_eq!(txn.get(0, b"b").unwrap(), Some(b"shadow".to_vec()));
         let rows = txn.scan(0, b"a", b"z").unwrap();
@@ -3007,7 +3013,7 @@ mod tests {
         setup.put(0, b"x".to_vec(), b"old".to_vec());
         setup.commit().unwrap();
         let mut txn = storage.begin().unwrap();
-        txn.delete(0, b"x".to_vec());
+        txn.delete(0, b"x".to_vec().into());
         assert_eq!(txn.get(0, b"x").unwrap(), None);
         assert!(txn.scan(0, b"a", b"z").unwrap().is_empty());
     }
@@ -3151,7 +3157,7 @@ mod tests {
         writer
             .context_mut()
             .conflict_keys
-            .push((SIGNAL_PUBLISH, b"fk".to_vec()));
+            .push((SIGNAL_PUBLISH, b"fk".to_vec().into()));
         assert!(!before.signalled(b"fk"));
         writer.commit().unwrap();
         assert!(before.signalled(b"fk"));
@@ -3176,15 +3182,15 @@ mod tests {
     #[test]
     fn row_locks_handle_nowait_skip_deadlock_savepoint_and_signals() {
         let storage = storage();
-        let k1 = (1u64, b"r1".to_vec());
-        let k2 = (1u64, b"r2".to_vec());
+        let k1 = (1u64, b"r1".to_vec().into());
+        let k2 = (1u64, b"r2".to_vec().into());
 
         // Signal keys never enter or block in the lock table.
         let mut t1 = storage.begin().unwrap();
         let mut t2 = storage.begin().unwrap();
         assert!(
             t1.lock_key(
-                (SIGNAL_PUBLISH, b"fk".to_vec()),
+                (SIGNAL_PUBLISH, b"fk".to_vec().into()),
                 LockMode::Exclusive,
                 LockWait::NoWait
             )
@@ -3192,7 +3198,7 @@ mod tests {
         );
         assert!(
             t2.lock_key(
-                (SIGNAL_PUBLISH, b"fk".to_vec()),
+                (SIGNAL_PUBLISH, b"fk".to_vec().into()),
                 LockMode::Exclusive,
                 LockWait::NoWait
             )
@@ -3234,11 +3240,15 @@ mod tests {
         let b2 = barrier.clone();
         let h1 = std::thread::spawn(move || {
             let mut tx = s1.begin().unwrap();
-            tx.lock_key((1, b"a".to_vec()), LockMode::Exclusive, LockWait::NoWait)
-                .unwrap();
+            tx.lock_key(
+                (1, b"a".to_vec().into()),
+                LockMode::Exclusive,
+                LockWait::NoWait,
+            )
+            .unwrap();
             barrier.wait();
             let res = tx.lock_key(
-                (1, b"b".to_vec()),
+                (1, b"b".to_vec().into()),
                 LockMode::Exclusive,
                 LockWait::Wait(std::time::Duration::from_secs(2)),
             );
@@ -3247,11 +3257,15 @@ mod tests {
         });
         let h2 = std::thread::spawn(move || {
             let mut tx = s2.begin().unwrap();
-            tx.lock_key((1, b"b".to_vec()), LockMode::Exclusive, LockWait::NoWait)
-                .unwrap();
+            tx.lock_key(
+                (1, b"b".to_vec().into()),
+                LockMode::Exclusive,
+                LockWait::NoWait,
+            )
+            .unwrap();
             b2.wait();
             let res = tx.lock_key(
-                (1, b"a".to_vec()),
+                (1, b"a".to_vec().into()),
                 LockMode::Exclusive,
                 LockWait::Wait(std::time::Duration::from_secs(2)),
             );
@@ -3274,7 +3288,11 @@ mod tests {
         let mut locker = storage.begin().unwrap();
         assert!(
             locker
-                .lock_key((1, b"k".to_vec()), LockMode::Exclusive, LockWait::NoWait)
+                .lock_key(
+                    (1, b"k".to_vec().into()),
+                    LockMode::Exclusive,
+                    LockWait::NoWait
+                )
                 .unwrap()
         );
 

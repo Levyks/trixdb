@@ -3074,7 +3074,9 @@ fn next_sequence_value_adjusted(
         // snapshot must conflict the allocation rather than let it publish
         // state for a definition that no longer exists. The conflict key is
         // lock-only — it never creates a version of its own.
-        txn.context_mut().conflict_keys.push((0, catalog_key));
+        txn.context_mut()
+            .conflict_keys
+            .push((0, catalog_key.into()));
         let next = advance_sequence_value(read_sequence_state(txn, sequence.id)?, sequence)?;
         let next = adjust(next).ok_or_else(|| DbError::Sequence {
             name: sequence.name.clone(),
