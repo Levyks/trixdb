@@ -88,8 +88,13 @@ struct ScanSelectionMode {
     below_hierarchy: bool,
 }
 
-fn normalize_derived_column_name(name: &str, _dialect: Dialect) -> String {
-    name.to_uppercase()
+fn normalize_derived_column_name(name: &str, dialect: Dialect) -> String {
+    // Oracle names are already canonical, including exact quoted spelling.
+    // MySQL wildcard headings may retain declaration spelling.
+    match dialect {
+        Dialect::Oracle => name.to_string(),
+        Dialect::MySql => name.to_uppercase(),
+    }
 }
 
 fn bind_preserving(
