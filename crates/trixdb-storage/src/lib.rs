@@ -41,8 +41,8 @@ pub use single_file::SingleFileRedbKv;
 pub use txn::{
     CommitCompletion, CommitMetrics, CommitRequest, CommitWaiter, ConflictKey, FrozenReadView,
     LeaseRegistry, LockMode, LockWait, PartitionWriteOverlay, Publication, Savepoint,
-    SavepointKind, SavepointUndo, SequenceNumber, StatementFrameToken, Storage, Transaction,
-    TxnContext, TxnLockHandle, commit_metrics, live_commit_coordinators, reset_commit_metrics,
+    SavepointKind, SequenceNumber, StatementFrameToken, Storage, Transaction, TxnContext,
+    TxnLockHandle, commit_metrics, live_commit_coordinators, reset_commit_metrics,
     run_commit_coordinator,
 };
 pub use txn::{LOGICAL_LOCK, SIGNAL_PUBLISH};

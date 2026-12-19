@@ -46,10 +46,10 @@ pub enum LockWait {
 /// the lock table, the transaction's lock log and the commit history hold
 /// the same bytes.
 pub type ConflictKey = (PartitionId, Arc<[u8]>);
-/// A written key as the write buffer owns it, for undo.
-pub type UndoKey = (PartitionId, Vec<u8>);
-/// Undo payload for one savepoint: previous write-buffer state for a key.
-pub type SavepointUndo = (UndoKey, Option<WriteOp>);
+/// Undo records of one savepoint frame: by partition and key, the write
+/// buffer's entry before the frame first wrote the key. Keys are shared, so
+/// the statement's new keys reach the lock table without a copy.
+pub type UndoLog = HashMap<PartitionId, HashMap<Arc<[u8]>, Option<WriteOp>>>;
 
 /// Who created one savepoint frame. User frames are visible to SQL
 /// SAVEPOINT/ROLLBACK TO/RELEASE by name; statement frames are private to the
@@ -104,7 +104,7 @@ impl CommitWaiter {
 #[derive(Debug)]
 pub struct Savepoint {
     pub kind: SavepointKind,
-    pub undo: HashMap<UndoKey, Option<WriteOp>>,
+    pub undo: UndoLog,
     pub conflict_len: usize,
     pub lock_log_len: usize,
 }
@@ -262,6 +262,9 @@ pub struct TxnContext {
     relations: Vec<(u32, LockMode)>,
     overtaken: bool,
 }
+
+/// The most keys a recycled statement undo table may have room for.
+const SPARE_UNDO_KEYS: usize = 1024;
 
 /// How long a writer waits for an explicit table lock to go away.
 pub const DEFAULT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1906,6 +1909,7 @@ impl Storage {
                 },
                 branch_base: None,
                 branch_dirty: false,
+                spare_undo: UndoLog::new(),
                 submit: match &self.inner.strategy {
                     CommitStrategy::Group { commit_tx, .. } => {
                         CommitSubmit::Group(commit_tx.clone())
@@ -2126,6 +2130,9 @@ pub struct Transaction {
     branch_base: Option<Arc<PartitionWriteOverlay>>,
     /// Whether a branch has written since it was forked.
     branch_dirty: bool,
+    /// The undo tables of the last statement frame that ended without a
+    /// parent, emptied, for the next statement frame.
+    spare_undo: UndoLog,
     submit: CommitSubmit,
     lease: Option<WriterLease>,
     lock_table: SharedLockTable,
@@ -2175,6 +2182,7 @@ impl Transaction {
             },
             branch_base: Some(Arc::clone(&self.ctx.write_buf)),
             branch_dirty: false,
+            spare_undo: UndoLog::new(),
             submit: self.submit.clone(),
             lease: None,
             lock_table: self.lock_table.clone(),
@@ -2291,7 +2299,13 @@ impl Transaction {
             .unwrap_or_else(|e| e.into_inner());
         let new_seq = guard.seq;
         let captured = capture();
-        let new_snapshot = storage.inner.kv.snapshot()?;
+        // Nothing was published since the snapshot held was taken, so it is
+        // already the committed state at this cut: a partition created since
+        // is empty, and one is dropped only after a commit moved the cut.
+        let new_snapshot = match &self.ctx.snapshot {
+            Some(held) if self.ctx.snapshot_seq == new_seq => Arc::clone(held),
+            _ => storage.inner.kv.snapshot()?,
+        };
         // Checks already recorded (foreign keys, catalog) were made against an
         // older cut and must still be validated from there: the lease stays
         // at that cut, and commit reads it back.
@@ -2316,8 +2330,11 @@ impl Transaction {
                 frame
                     .undo
                     .iter()
-                    .filter(|(_, prior)| prior.is_none())
-                    .map(|((partition, key), _)| (*partition, Arc::from(key.as_slice())))
+                    .flat_map(|(partition, undo)| {
+                        undo.iter()
+                            .filter(|(_, prior)| prior.is_none())
+                            .map(|(key, _)| (*partition, Arc::clone(key)))
+                    })
                     .collect()
             })
     }
@@ -2610,8 +2627,8 @@ impl Transaction {
         let Some(frame) = self.ctx.savepoints.last_mut() else {
             return;
         };
-        let compound = (partition, key.to_vec());
-        if frame.undo.contains_key(&compound) {
+        let undo = frame.undo.entry(partition).or_default();
+        if undo.contains_key(key) {
             return;
         }
         let prior = self
@@ -2620,7 +2637,7 @@ impl Transaction {
             .get(&partition)
             .and_then(|part| part.get(key))
             .cloned();
-        frame.undo.insert(compound, prior);
+        undo.insert(Arc::from(key), prior);
     }
 
     pub fn savepoint(&mut self, name: impl Into<String>) {
@@ -2636,16 +2653,21 @@ impl Transaction {
             self.ctx.conflict_keys.truncate(frame.conflict_len);
             self.restore_locks_to(frame.lock_log_len);
             let overlay = Arc::make_mut(&mut self.ctx.write_buf);
-            for ((partition, key), prior) in frame.undo {
-                match prior {
-                    Some(op) => {
-                        overlay.entry(partition).or_default().insert(key, op);
-                    }
-                    None => {
-                        if let Some(part) = overlay.get_mut(&partition) {
-                            part.remove(&key);
-                            if part.is_empty() {
-                                overlay.remove(&partition);
+            for (partition, undo) in frame.undo {
+                for (key, prior) in undo {
+                    match prior {
+                        Some(op) => {
+                            overlay
+                                .entry(partition)
+                                .or_default()
+                                .insert(key.to_vec(), op);
+                        }
+                        None => {
+                            if let Some(part) = overlay.get_mut(&partition) {
+                                part.remove(&*key);
+                                if part.is_empty() {
+                                    overlay.remove(&partition);
+                                }
                             }
                         }
                     }
@@ -2657,14 +2679,31 @@ impl Transaction {
     /// Absorb released frame undo into the parent frame, keeping the oldest
     /// record for every key. Without a parent the undo can be dropped: no
     /// earlier frame exists that could still roll back to it.
-    fn merge_frames_down(&mut self, frames: Vec<Savepoint>) {
-        if let Some(parent) = self.ctx.savepoints.last_mut() {
+    fn merge_frames_down(&mut self, frames: impl IntoIterator<Item = Savepoint>) {
+        let Some(parent) = self.ctx.savepoints.last_mut() else {
             for frame in frames {
-                for (compound, prior) in frame.undo {
-                    parent.undo.entry(compound).or_insert(prior);
+                self.recycle_undo(frame.undo);
+            }
+            return;
+        };
+        for frame in frames {
+            for (partition, undo) in frame.undo {
+                let parent = parent.undo.entry(partition).or_default();
+                for (key, prior) in undo {
+                    parent.entry(key).or_insert(prior);
                 }
             }
         }
+    }
+
+    /// Keep a spent frame's undo tables, emptied, for the next statement
+    /// frame. A table a very large statement grew is let go.
+    fn recycle_undo(&mut self, mut undo: UndoLog) {
+        undo.retain(|_, keys| {
+            keys.clear();
+            keys.capacity() <= SPARE_UNDO_KEYS
+        });
+        self.spare_undo = undo;
     }
 
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
@@ -2711,9 +2750,9 @@ impl Transaction {
     pub fn push_statement_frame(&mut self) -> StatementFrameToken {
         let conflict_len = self.ctx.conflict_keys.len();
         let lock_log_len = self.ctx.lock_log.len();
-        self.ctx
-            .savepoints
-            .push(Savepoint::statement(conflict_len, lock_log_len));
+        let mut frame = Savepoint::statement(conflict_len, lock_log_len);
+        frame.undo = std::mem::take(&mut self.spare_undo);
+        self.ctx.savepoints.push(frame);
         StatementFrameToken {
             depth: self.ctx.savepoints.len(),
             conflict_len,
@@ -2754,7 +2793,7 @@ impl Transaction {
     pub fn commit_statement_frame(&mut self, token: StatementFrameToken) -> Result<(), DbError> {
         self.validate_statement_frame(token)?;
         let frame = self.ctx.savepoints.pop().expect("depth validated");
-        self.merge_frames_down(vec![frame]);
+        self.merge_frames_down(std::iter::once(frame));
         Ok(())
     }
 
