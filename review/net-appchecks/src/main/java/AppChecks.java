@@ -43,7 +43,17 @@ public class AppChecks {
                 }
             } else {
             Flyway first=Flyway.configure().dataSource(url,user,password).locations("filesystem:"+dir).load();
-            require(first.migrate().migrationsExecuted==1,"initial migration");
+            boolean baseline=args.length>2 && args[2].equals("baseline");
+            if (baseline) {
+                try(Connection c=DriverManager.getConnection(url,user,password); Statement st=c.createStatement()) {
+                    for(String sql:Files.readString(dir.resolve("V1__initial.sql")).split(";")) {
+                        if(!sql.isBlank()) st.execute(sql);
+                    }
+                }
+                require(first.baseline().successfullyBaselined,"baseline marker");
+            } else {
+                require(first.migrate().migrationsExecuted==1,"initial migration");
+            }
             Files.writeString(dir.resolve("V2__upgrade.sql"),
                 "ALTER TABLE app_customer ADD tier "+vc+"(20);\nUPDATE app_customer SET tier='standard' WHERE id=1;\n");
             Flyway next=Flyway.configure().dataSource(url,user,password).locations("filesystem:"+dir).load();
