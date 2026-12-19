@@ -521,13 +521,28 @@ impl StatementSource for SqlStatement {
             Command::Query(program) => program.retained_bytes(),
             _ => 1024,
         };
+        let objects = names::object_versions(&relations, &sequences, config, input.catalog);
+        // A view's definition is not in the statement, so a write naming one
+        // is taken to call whatever the view may.
+        let may_call_mysql_routine = matches!(command, Command::Mutation(_))
+            && config.dialect() == trixdb_core::Dialect::MySql
+            && (objects
+                .iter()
+                .any(|object| object.kind == trixdb_ir::ObjectKind::View)
+                || crate::routine::mentions_mysql_function(
+                    &self.parsed.statement,
+                    input.catalog,
+                    config.dialect(),
+                    config.schema(),
+                    config.routine_package(),
+                ));
         Ok(Program {
             validity: Validity {
                 engine_id: input.engine_id,
                 bind: ContextFingerprint::of(config)
                     .to_bind_key_with_types(input.layout.declared.clone()),
                 catalog_generation: input.catalog.generation(),
-                objects: names::object_versions(&relations, &sequences, config, input.catalog),
+                objects,
             },
             parameter_types: crate::parameters::types(
                 &self.parsed,
@@ -545,6 +560,7 @@ impl StatementSource for SqlStatement {
             notes: input.notes.take(),
             command,
             compiled: Default::default(),
+            may_call_mysql_routine,
         })
     }
 

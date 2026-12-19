@@ -12,7 +12,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, SelectItem,
-    SetExpr, Value as AstValue, VisitMut, VisitorMut, visit_expressions,
+    SetExpr, Value as AstValue, Visit, VisitMut, VisitorMut, visit_expressions,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -72,8 +72,8 @@ pub fn mentions_stored_function(
 
 /// Whether `query` calls a stored function written in MySQL, one that may
 /// change data while the query runs.
-pub fn mentions_mysql_function(
-    query: &Query,
+pub fn mentions_mysql_function<V: Visit>(
+    node: &V,
     catalog: &CatalogState,
     dialect: Dialect,
     schema: &str,
@@ -82,7 +82,7 @@ pub fn mentions_mysql_function(
     if dialect != Dialect::MySql {
         return false;
     }
-    visit_expressions(query, |expr| match function_name(expr, Dialect::MySql) {
+    visit_expressions(node, |expr| match function_name(expr, Dialect::MySql) {
         Some(parts) => match function_target(catalog, schema, package, &parts)
             .and_then(|name| resolve_function(catalog, schema, &name))
         {

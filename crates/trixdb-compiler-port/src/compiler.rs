@@ -79,6 +79,9 @@ pub struct Program {
     pub notes: Vec<crate::diagnostics::Condition>,
     /// What the engine derives from the command and keeps with it.
     pub compiled: CompiledSlot,
+    /// A write that may call a MySQL stored function, directly or through a
+    /// view; the engine then forks the branch such a function writes in.
+    pub may_call_mysql_routine: bool,
 }
 
 /// A column default bound for one statement.

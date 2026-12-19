@@ -194,11 +194,10 @@ impl StatementEnv<'_> {
             Command::Mutation(mutation) => self.mutate(
                 txn,
                 mutation,
-                &program.compiled,
+                program,
                 BindInputs::new(binds, layout),
                 sequences,
                 effect,
-                &program.validity,
             ),
             Command::Schema(command) => {
                 let receipt = crate::schema::execute(txn, &self.schema_env(), command)?;
@@ -435,20 +434,25 @@ impl StatementEnv<'_> {
         &self,
         txn: &mut Transaction,
         mutation: &Mutation,
-        compiled: &CompiledSlot,
+        program: &Program,
         inputs: BindInputs<'_>,
         sequences: &mut SequenceCurrval,
         effect: &mut Effect,
-        validity: &Validity,
     ) -> Result<Output, DbError> {
-        let routing = (self.config.dialect == trixdb_core::Dialect::MySql).then(|| {
-            Arc::new(crate::triggers::StatementFunctionService::new(
-                self,
-                txn,
-                validity,
-                sequences.series,
-            ))
-        });
+        // The branch shares the transaction's writes, so the statement's
+        // first write copies them all: it is forked only when a function may
+        // write in it.
+        let routing = (self.config.dialect == trixdb_core::Dialect::MySql
+            && program.may_call_mysql_routine)
+            .then(|| {
+                Arc::new(crate::triggers::StatementFunctionService::new(
+                    self,
+                    txn,
+                    &program.validity,
+                    sequences.series,
+                ))
+            });
+        let compiled = &program.compiled;
         let routine_host: Option<Arc<dyn trixdb_compiler_port::QueryRoutineHost>> = routing
             .as_ref()
             .map(|service| Arc::clone(service) as Arc<dyn trixdb_compiler_port::QueryRoutineHost>);
