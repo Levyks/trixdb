@@ -5,8 +5,8 @@ use std::cell::OnceCell;
 
 use trixdb_core::{DataType, DbError, Dialect, Value};
 use trixdb_ir::expr::{
-    AggregateSpec, BoundExpr, ExprKind, HierarchyExtras, HierarchyPath, SlotValues, SortKey,
-    WindowFunc, WindowSpec, bind_is_plain, bind_literal, normalize_literal,
+    AggregateSpec, BoundExpr, ExprKind, Filled, HierarchyExtras, HierarchyPath, SlotValues,
+    SortKey, WindowFunc, WindowSpec, bind_is_plain, bind_literal, normalize_literal,
 };
 use trixdb_ir::{EvalCtx, RuntimeSlot, RuntimeSlotFrame};
 
@@ -227,6 +227,15 @@ impl<'a> Frame<'a> {
 impl SlotValues for &Frame<'_> {
     fn bind(&mut self, index: usize, declared: &DataType) -> Result<BoundExpr, DbError> {
         Ok(bind_literal(self.bind_input(index)?, declared))
+    }
+
+    fn bind_filled(&mut self, index: usize, declared: &DataType) -> Result<Filled, DbError> {
+        let value = self.bind_input(index)?;
+        Ok(if bind_is_plain(&value, declared) {
+            Filled::Value(value)
+        } else {
+            Filled::Expr(bind_literal(value, declared))
+        })
     }
 
     fn outer(&mut self, index: usize) -> Result<Value, DbError> {

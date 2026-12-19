@@ -141,11 +141,25 @@ pub trait SlotValues {
     /// unsized text type when the caller declared none.
     fn bind(&mut self, index: usize, declared: &DataType) -> Result<BoundExpr, DbError>;
 
+    /// The bind at `index` as [`Self::bind`] fills it in: its value alone
+    /// when that is a plain literal, which then needs no expression of its
+    /// own.
+    fn bind_filled(&mut self, index: usize, declared: &DataType) -> Result<Filled, DbError> {
+        self.bind(index, declared).map(Filled::Expr)
+    }
+
     /// A column of the enclosing block's row.
     fn outer(&mut self, index: usize) -> Result<Value, DbError>;
 
     /// A session value, as captured for the statement.
     fn runtime(&mut self, slot: &crate::RuntimeSlot) -> Result<Value, DbError>;
+}
+
+/// A filled bind slot.
+pub enum Filled {
+    /// A plain literal of this value.
+    Value(Value),
+    Expr(BoundExpr),
 }
 
 /// A bind under the type its slot carries. Only a declared slot has one.
@@ -1030,15 +1044,22 @@ impl BoundExpr {
         // `out`, and whether a slot was filled in it.
         let mut placed: Vec<(u32, u32, bool)> = Vec::with_capacity(nodes.len());
         for (at, node) in nodes.iter().enumerate() {
+            // A filled value is one literal node, pushed as it is.
             let filled = match &node.op {
-                Op::BindSlot { index, data_type } => Some(values.bind(*index, data_type)?),
-                Op::Outer { index, .. } => Some(Self::literal(values.outer(*index)?)),
-                Op::RuntimeSlot { slot, .. } => Some(Self::literal(values.runtime(slot)?)),
+                Op::BindSlot { index, data_type } => Some(values.bind_filled(*index, data_type)?),
+                Op::Outer { index, .. } => Some(Filled::Value(values.outer(*index)?)),
+                Op::RuntimeSlot { slot, .. } => Some(Filled::Value(values.runtime(slot)?)),
                 _ => None,
             };
             if let Some(filled) = filled {
                 let start = out.len();
-                out.extend(filled.into_nodes());
+                match filled {
+                    Filled::Value(value) => out.push(ExprNode {
+                        op: Op::Literal(value),
+                        size: 1,
+                    }),
+                    Filled::Expr(expr) => out.extend(expr.into_nodes()),
+                }
                 placed.push((start as u32, out.len() as u32 - 1, true));
                 continue;
             }
