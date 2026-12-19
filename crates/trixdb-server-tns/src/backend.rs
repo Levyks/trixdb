@@ -529,17 +529,16 @@ impl<R: AsyncRuntime> Drop for TrixdbBackend<R> {
 pub(crate) fn alter_session_setting(oracle_sql: &str) -> Option<String> {
     let normalized =
         trixdb_core::sqltext::skip_leading_comments(oracle_sql.trim_end().trim_end_matches(';'));
-    let upper = normalized.to_ascii_uppercase();
-    let mut words = upper.split_whitespace();
-    if words.next() != Some("ALTER")
-        || words.next() != Some("SESSION")
-        || words.next() != Some("SET")
+    let mut leading = normalized.split_whitespace();
+    if !["ALTER", "SESSION", "SET"]
+        .iter()
+        .all(|keyword| leading.next().is_some_and(|word| word.eq_ignore_ascii_case(keyword)))
     {
         return None;
     }
-    words
+    leading
         .next()
-        .map(|word| word.split('=').next().unwrap_or(word).to_string())
+        .map(|word| word.split('=').next().unwrap_or(word).to_ascii_uppercase())
 }
 
 #[cfg(test)]
