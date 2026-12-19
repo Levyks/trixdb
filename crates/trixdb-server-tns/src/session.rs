@@ -440,6 +440,13 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
     }
 }
 
+/// Whether `TRIXDB_LOG_SQL` asks for statement logging. Read once: looking
+/// the variable up allocates on some platforms, and this runs per statement.
+fn log_sql() -> bool {
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOG.get_or_init(|| std::env::var_os("TRIXDB_LOG_SQL").is_some())
+}
+
 /// Literal shapes whose analysis a connection keeps.
 const SHAPES: usize = 64;
 
@@ -538,7 +545,7 @@ impl<R: AsyncRuntime> TrixdbBackend<R> {
 #[async_trait::async_trait]
 impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
     async fn execute(&self, request: Request<'_>) -> Result<Reply> {
-        if std::env::var_os("TRIXDB_LOG_SQL").is_some() {
+        if log_sql() {
             eprintln!("TRIXDB_SQL: {}", request.statement.sql.replace('\n', "\\n"));
         }
         if let Some(setting) = crate::backend::alter_session_setting(request.statement.sql.trim()) {

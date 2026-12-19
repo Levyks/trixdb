@@ -33,14 +33,14 @@ TNS, server allocations per request (dhat, final tree; clients excluded):
 
 | Request | Before round 3 | After |
 |---|---:|---:|
-| Prepared point read | 888 (with client) | 42 |
-| Point read as literal SQL text | | 72 |
-| 100-row range read | ~16 per row | 152 |
-| 1,000-row range read (11 round trips) | | 282 |
-| Insert and commit | 876 (with client) | 120 |
-| Update and commit | | 113 |
+| Prepared point read | 888 (with client) | 37 |
+| Point read as literal SQL text | | 67 |
+| 100-row range read | ~16 per row | 144 |
+| 1,000-row range read (11 round trips) | | 247 |
+| Insert and commit | 876 (with client) | 110 |
+| Update and commit | | 103 |
 
-The 1,000-row read costs about 13 allocations more per 100 rows than the
+The 1,000-row read costs about 11 allocations more per 100 rows than the
 100-row read: one fetch round trip each, nothing per row.
 
 Embedded, Oracle prepared statements, allocations per execution (round 2 → round 3):
