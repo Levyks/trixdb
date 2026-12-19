@@ -14,6 +14,7 @@ parser.add_argument('--output', required=True, type=Path)
 parser.add_argument('--dialect', required=True, choices=['MySql', 'Oracle'])
 parser.add_argument('--timeout', type=int, default=300)
 parser.add_argument('--workers', type=int, default=1)
+parser.add_argument('--test-assembly', type=Path)
 parser.add_argument('--resume', action='store_true')
 args = parser.parse_args()
 project = Path(__file__).resolve().parent.parent / 'TrixDB.EntityFrameworkCore.SpecificationTests'
@@ -38,6 +39,10 @@ def run(name):
     cmd = ['dotnet', 'test', str(project), '--no-build', '--no-restore', '--nologo',
            '--filter', 'FullyQualifiedName~' + name + '.', '--logger', 'trx;LogFileName=' + trx.name,
            '--results-directory', str(out.resolve())]
+    if args.test_assembly:
+        cmd = ['dotnet', 'vstest', str(args.test_assembly.resolve()),
+               '/TestCaseFilter:FullyQualifiedName~' + name + '.',
+               '/Logger:trx;LogFileName=' + trx.name, '/ResultsDirectory:' + str(out.resolve())]
     start = time.monotonic()
     with Path(str(stem) + '.log').open('w', encoding='utf-8') as log:
         proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT,

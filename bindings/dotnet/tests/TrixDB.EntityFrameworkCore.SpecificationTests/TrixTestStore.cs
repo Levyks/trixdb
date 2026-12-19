@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using TrixDB;
 using TrixDB.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 
 namespace TrixDB.SpecificationTests;
 
@@ -32,8 +33,16 @@ public sealed class TrixTestStore : RelationalTestStore
     private TrixTestStore(string name, bool shared, TrixDbDataSource source)
         : base(name, shared, source.CreateConnection()) => this.source = source;
 
+    public static DbContextOptionsBuilder UseSingleQuery(DbContextOptionsBuilder builder)
+    {
+        var extension = builder.Options.FindExtension<TrixDbOptionsExtension>()!;
+        ((IDbContextOptionsBuilderInfrastructure)builder).AddOrUpdateExtension(
+            (TrixDbOptionsExtension)extension.WithUseQuerySplittingBehavior(QuerySplittingBehavior.SingleQuery));
+        return builder;
+    }
+
     public override DbContextOptionsBuilder AddProviderOptions(DbContextOptionsBuilder builder)
-        => builder.UseTrixDB((TrixDbConnection)Connection);
+        => UseSingleQuery(builder.UseTrixDB((TrixDbConnection)Connection));
 
     protected override async Task InitializeAsync(Func<DbContext> createContext, Func<DbContext, Task>? seed, Func<DbContext, Task>? clean)
     {
@@ -42,6 +51,38 @@ public sealed class TrixTestStore : RelationalTestStore
         if (seed != null) await seed(context);
     }
 
-    public override Task CleanAsync(DbContext context)
-        => throw new NotSupportedException("This provider owns the database through its data source.");
+    public override async Task CleanAsync(DbContext context)
+    {
+        // Every store is owned by this test process. Drop dependents before their
+        // principals so cleanup exercises the same FK rules as normal commands.
+        var connection = (TrixDbConnection)context.Database.GetDbConnection();
+        bool opened = connection.State != System.Data.ConnectionState.Open;
+        if (opened) await connection.OpenAsync();
+        try
+        {
+            var tables = connection.GetSchema("Tables").Rows.Cast<System.Data.DataRow>()
+                .Select(r => (Schema: Convert.ToString(r["TABLE_SCHEMA"])!, Name: Convert.ToString(r["TABLE_NAME"])!))
+                .Where(t => !string.IsNullOrEmpty(t.Name)).ToHashSet();
+            var references = connection.GetSchema("ForeignKeys").Rows.Cast<System.Data.DataRow>()
+                .Where(r => r["REFERENCED_TABLE_NAME"] is not DBNull)
+                .Select(r => (Child: (Convert.ToString(r["TABLE_SCHEMA"])!, Convert.ToString(r["TABLE_NAME"])!),
+                    Parent: (Convert.ToString(r["REFERENCED_TABLE_SCHEMA"])!, Convert.ToString(r["REFERENCED_TABLE_NAME"])!)))
+                .Where(r => r.Child != r.Parent).Distinct().ToArray();
+            var sql = context.GetService<ISqlGenerationHelper>();
+            while (tables.Count != 0)
+            {
+                var removable = tables.Where(t => !references.Any(r => r.Parent == t && tables.Contains(r.Child))).ToArray();
+                if (removable.Length == 0) throw new InvalidOperationException("Cannot clean cyclic table references.");
+                foreach (var table in removable)
+                {
+                    using var command = connection.CreateCommand();
+                    command.CommandText = "DROP TABLE " + (table.Schema.Equals("DEFAULT", StringComparison.OrdinalIgnoreCase)
+                        ? sql.DelimitIdentifier(table.Name) : sql.DelimitIdentifier(table.Name, table.Schema));
+                    await command.ExecuteNonQueryAsync();
+                    tables.Remove(table);
+                }
+            }
+        }
+        finally { if (opened) await connection.CloseAsync(); }
+    }
 }
