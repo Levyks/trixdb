@@ -511,7 +511,10 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
                     }
                 }
             } else {
-                let mut hash_table: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+                // Groups sharing a hash are chained through `next` from the
+                // table's head, so a new group allocates no bucket of its own.
+                let mut hash_table: FxHashMap<u64, usize> = FxHashMap::default();
+                let mut next: Vec<Option<usize>> = Vec::new();
                 let (mut key_values, mut coerced, mut positions) =
                     self.group_pool.pop().unwrap_or_default();
                 for (position, row) in self.chunk_rows.iter().enumerate() {
@@ -530,14 +533,21 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
                         &mut coerced,
                     )?;
                     let hash = hash_key_row(&coerced, &self.key_domains);
-                    let bucket = hash_table.entry(hash).or_default();
-                    let existing = bucket.iter().copied().find(|group_index| {
-                        key_rows_equal(&coerced, &ordered[*group_index].1, &self.key_domains)
-                    });
+                    let head = hash_table.get(&hash).copied();
+                    let mut existing = None;
+                    let mut candidate = head;
+                    while let Some(group_index) = candidate {
+                        if key_rows_equal(&coerced, &ordered[group_index].1, &self.key_domains) {
+                            existing = Some(group_index);
+                            break;
+                        }
+                        candidate = next[group_index];
+                    }
                     match existing {
                         Some(group_index) => ordered[group_index].2.push(position),
                         None => {
-                            bucket.push(ordered.len());
+                            hash_table.insert(hash, ordered.len());
+                            next.push(head);
                             positions.clear();
                             positions.push(position);
                             ordered.push((key_values, coerced, positions));
