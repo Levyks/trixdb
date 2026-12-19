@@ -631,15 +631,32 @@ fn load(session: &mut Session, dialect: Dialect, seed: u64) -> Result<BTreeMap<S
 }
 
 /// Drain a result and fold every value into an order-sensitive checksum.
+/// Text and bytes are folded a word at a time, so reading a large value costs
+/// the harness little beside the engine; other values fold their `Debug` form.
 fn consume(outcome: Outcome) -> Result<(u64, u64)> {
+    fn fold(hash: &mut u64, tag: u8, bytes: &[u8]) {
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        *hash = (*hash ^ u64::from(tag)).wrapping_mul(PRIME);
+        let (words, tail) = bytes.as_chunks::<8>();
+        for word in words {
+            *hash = (*hash ^ u64::from_le_bytes(*word)).wrapping_mul(PRIME);
+        }
+        for byte in tail {
+            *hash = (*hash ^ u64::from(*byte)).wrapping_mul(PRIME);
+        }
+    }
     let mut rows = 0u64;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     if let Outcome::Rows(mut cursor) = outcome {
         while let Some(row) = cursor.next_row()? {
             rows += 1;
             for value in &row.values {
-                for byte in format!("{value:?}").bytes() {
-                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+                match value {
+                    Value::Null => fold(&mut hash, 0, &[]),
+                    Value::Varchar(text) => fold(&mut hash, 1, text.as_bytes()),
+                    Value::Bytes(bytes) => fold(&mut hash, 2, bytes),
+                    Value::Int64(number) => fold(&mut hash, 3, &number.to_le_bytes()),
+                    other => fold(&mut hash, 4, format!("{other:?}").as_bytes()),
                 }
             }
         }
