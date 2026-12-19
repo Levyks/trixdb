@@ -10,6 +10,13 @@ pub const VIRTUAL_RELATIONS: &[&str] = &[
     "DUAL",
     "SESSION_PRIVS",
     "SESSION_ROLES",
+    "ALL_MVIEW_LOGS",
+    "ALL_DIMENSIONS",
+    "ALL_QUEUE_TABLES",
+    "ALL_DB_LINKS",
+    "ALL_CONTEXT",
+    "ALL_CREDENTIALS",
+
     "USER_TABLES",
     "ALL_TABLES",
     "DBA_TABLES",

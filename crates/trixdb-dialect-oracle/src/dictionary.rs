@@ -27,6 +27,13 @@ enum VirtualTable {
     Dual,
     SessionPrivs,
     SessionRoles,
+    AllMviewLogs,
+    AllDimensions,
+    AllQueueTables,
+    AllDbLinks,
+    AllContext,
+    AllCredentials,
+
     UserTables,
     AllTables,
     DbaTables,
@@ -161,6 +168,13 @@ fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "DUAL" => Some(VirtualTable::Dual),
         "SESSION_PRIVS" => Some(VirtualTable::SessionPrivs),
         "SESSION_ROLES" => Some(VirtualTable::SessionRoles),
+        "ALL_MVIEW_LOGS" => Some(VirtualTable::AllMviewLogs),
+        "ALL_DIMENSIONS" => Some(VirtualTable::AllDimensions),
+        "ALL_QUEUE_TABLES" => Some(VirtualTable::AllQueueTables),
+        "ALL_DB_LINKS" => Some(VirtualTable::AllDbLinks),
+        "ALL_CONTEXT" => Some(VirtualTable::AllContext),
+        "ALL_CREDENTIALS" => Some(VirtualTable::AllCredentials),
+
         "USER_TABLES" => Some(VirtualTable::UserTables),
         "ALL_TABLES" => Some(VirtualTable::AllTables),
         "DBA_TABLES" => Some(VirtualTable::DbaTables),
@@ -433,6 +447,13 @@ fn oracle_view_name(table: VirtualTable) -> &'static str {
         VirtualTable::Dual => "DUAL",
         VirtualTable::SessionPrivs => "SESSION_PRIVS",
         VirtualTable::SessionRoles => "SESSION_ROLES",
+        VirtualTable::AllMviewLogs => "ALL_MVIEW_LOGS",
+        VirtualTable::AllDimensions => "ALL_DIMENSIONS",
+        VirtualTable::AllQueueTables => "ALL_QUEUE_TABLES",
+        VirtualTable::AllDbLinks => "ALL_DB_LINKS",
+        VirtualTable::AllContext => "ALL_CONTEXT",
+        VirtualTable::AllCredentials => "ALL_CREDENTIALS",
+
         VirtualTable::UserTables => "USER_TABLES",
         VirtualTable::AllTables => "ALL_TABLES",
         VirtualTable::DbaTables => "DBA_TABLES",
@@ -644,6 +665,75 @@ fn virtual_schema_raw(table: VirtualTable) -> Vec<ColumnMeta> {
         VirtualTable::Dual => vec![meta("DUMMY", varchar())],
         VirtualTable::SessionPrivs => vec![meta("PRIVILEGE", varchar())],
         VirtualTable::SessionRoles => vec![meta("ROLE", varchar())],
+        VirtualTable::AllMviewLogs => vec![
+            meta("LOG_OWNER", varchar()),
+            meta("MASTER", varchar()),
+            meta("LOG_TABLE", varchar()),
+            meta("LOG_TRIGGER", varchar()),
+            meta("ROWIDS", varchar()),
+            meta("PRIMARY_KEY", varchar()),
+            meta("OBJECT_ID", varchar()),
+            meta("FILTER_COLUMNS", varchar()),
+            meta("SEQUENCE", varchar()),
+            meta("INCLUDE_NEW_VALUES", varchar()),
+            meta("PURGE_ASYNCHRONOUS", varchar()),
+            meta("PURGE_DEFERRED", varchar()),
+            meta("PURGE_START", DataType::Date),
+            meta("PURGE_INTERVAL", varchar()),
+            meta("LAST_PURGE_DATE", DataType::Date),
+            meta("LAST_PURGE_STATUS", DataType::Int64),
+            meta("NUM_ROWS_PURGED", DataType::Int64),
+            meta("COMMIT_SCN_BASED", varchar()),
+            meta("STAGING_LOG", varchar()),
+        ],
+        VirtualTable::AllDimensions => vec![
+            meta("OWNER", varchar()),
+            meta("DIMENSION_NAME", varchar()),
+            meta("INVALID", varchar()),
+            meta("COMPILE_STATE", varchar()),
+            meta("REVISION", DataType::Int64),
+        ],
+        VirtualTable::AllQueueTables => vec![
+            meta("OWNER", varchar()),
+            meta("QUEUE_TABLE", varchar()),
+            meta("TYPE", varchar()),
+            meta("OBJECT_TYPE", varchar()),
+            meta("SORT_ORDER", varchar()),
+            meta("RECIPIENTS", varchar()),
+            meta("MESSAGE_GROUPING", varchar()),
+            meta("REPLICATION_MODE", varchar()),
+            meta("COMPATIBLE", varchar()),
+            meta("PRIMARY_INSTANCE", DataType::Int64),
+            meta("SECONDARY_INSTANCE", DataType::Int64),
+            meta("OWNER_INSTANCE", DataType::Int64),
+            meta("USER_COMMENT", varchar()),
+            meta("SECURE", varchar()),
+        ],
+        VirtualTable::AllDbLinks => vec![
+            meta("OWNER", varchar()),
+            meta("DB_LINK", varchar()),
+            meta("USERNAME", varchar()),
+            meta("HOST", varchar()),
+            meta("CREATED", DataType::Date),
+            meta("HIDDEN", varchar()),
+            meta("SHARD_INTERNAL", varchar()),
+            meta("VALID", varchar()),
+            meta("INTRA_CDB", varchar()),
+        ],
+        VirtualTable::AllContext => vec![
+            meta("NAMESPACE", varchar()),
+            meta("SCHEMA", varchar()),
+            meta("PACKAGE", varchar()),
+        ],
+        VirtualTable::AllCredentials => vec![
+            meta("OWNER", varchar()),
+            meta("CREDENTIAL_NAME", varchar()),
+            meta("USERNAME", varchar()),
+            meta("WINDOWS_DOMAIN", varchar()),
+            meta("COMMENTS", varchar()),
+            meta("ENABLED", varchar()),
+        ],
+
         VirtualTable::NlsSessionParameters => {
             vec![meta("PARAMETER", varchar()), meta("VALUE", varchar())]
         }
@@ -2345,6 +2435,12 @@ impl OracleCursor {
             VirtualTable::Dual
             | VirtualTable::SessionPrivs
             | VirtualTable::SessionRoles
+            | VirtualTable::AllMviewLogs
+            | VirtualTable::AllDimensions
+            | VirtualTable::AllQueueTables
+            | VirtualTable::AllDbLinks
+            | VirtualTable::AllContext
+            | VirtualTable::AllCredentials
             | VirtualTable::Version
             | VirtualTable::VSession
             | VirtualTable::VDatabase
