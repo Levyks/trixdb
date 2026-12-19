@@ -1,0 +1,31 @@
+{
+  "sdk": "11.0.100-preview.6.26359.118",
+  "targetFramework": "net10.0",
+  "builds": {
+    "spec-json-bin": {
+      "TrixDB.EntityFrameworkCore.SpecificationTests.dll": "96b69fe52b1f1c4305758fa44858118b30e6958fbca0a5f6cc88a80ea43eab9c",
+      "TrixDB.EntityFrameworkCore.dll": "c4dd903ca410ecbd516707b50b93c4167b54fa7c37eebac2d702c3ad2d374c1a",
+      "TrixDB.dll": "419c62ec3ffe81821f84bf8f5c1218653545b91869a1e50671e724a93b3775ed",
+      "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
+    },
+    "spec-proxy-fixed-bin": {
+      "TrixDB.EntityFrameworkCore.SpecificationTests.dll": "7bd1b1eac764d1faff6c64bc75c14c085b0d1d33a621e1fc71599256e9aa187c",
+      "TrixDB.EntityFrameworkCore.dll": "73e76817ed2f302a4d8a1cdfd934026c637abbee4bf7c517c2d8a0e891b96667",
+      "TrixDB.dll": "7e72df6adddfc780c8c616d81dc93a6d87036814d36966384b2b4ae59840cafe",
+      "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
+    },
+    "spec-clean-bin": {
+      "TrixDB.EntityFrameworkCore.SpecificationTests.dll": "977ecfc7c2695582f86e78e0b7752b80ead72f528dedebf3446692277e599cd6",
+      "TrixDB.EntityFrameworkCore.dll": "d024460c338a2b2a868d06a7c65b2bd4e4a564b5594a43ff3bf776bb1bc8c28e",
+      "TrixDB.dll": "e5dc4918a6e70bb3a6b54eaebc5949b17b7da1e5c39ec9d4fede8fa32685eecc",
+      "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
+    },
+    "spec-all-bin": {
+      "TrixDB.EntityFrameworkCore.SpecificationTests.dll": "4c18a2e57ef3fc90a08548751ac449780579a1620ef1595e75efb38ea0e688e8",
+      "TrixDB.EntityFrameworkCore.dll": "2cc92dbea832c542ad34668270a6231350a335700079f21a8c7c8266f7dba402",
+      "TrixDB.dll": "592265dbb2404085c4dd39b60e2904d03d62c417f056fa5c288bc37ef1e3dc3a",
+      "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
+    }
+  },
+  "note": "Each test ledger identifies its source run in QUALIFICATION.md. Historical graph/field and model runs record the native hash in README.md."
+}

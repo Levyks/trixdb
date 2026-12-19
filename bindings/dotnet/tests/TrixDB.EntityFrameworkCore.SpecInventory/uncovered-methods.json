@@ -1,0 +1,791 @@
+{
+  "version": "10.0.4",
+  "groups": [
+    {
+      "type": "Microsoft.EntityFrameworkCore.ApiConsistencyTestBase`1",
+      "methods": [
+        "Async_methods_should_have_overload_with_cancellation_token_and_end_with_async_suffix",
+        "Builders_have_matching_methods",
+        "Convention_builder_methods_have_matching_returns",
+        "Convention_builder_types_have_expected_methods",
+        "Convention_metadata_methods_have_expected_shape",
+        "Convention_metadata_types_have_expected_methods",
+        "Convention_metadata_types_have_matching_methods",
+        "Exceptions_are_valid",
+        "Fluent_api_methods_should_not_return_void",
+        "Generic_fluent_api_methods_should_return_generic_types",
+        "Metadata_types_have_expected_structure",
+        "Mutable_metadata_methods_have_expected_shape",
+        "Mutable_metadata_types_have_matching_methods",
+        "Private_classes_should_be_sealed",
+        "Public_api_bool_parameters_should_not_be_prefixed",
+        "Public_inheritable_apis_should_be_virtual",
+        "Readonly_metadata_methods_have_expected_name",
+        "Runtime_metadata_types_have_matching_methods",
+        "Service_implementations_should_use_dependencies_parameter_object"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.BadDataJsonDeserializationTestBase",
+      "methods": [
+        "Throws_for_bad_collection_of_nullable_long_JSON_values",
+        "Throws_for_bad_collection_of_sbyte_JSON_values",
+        "Throws_for_bad_nullable_long_JSON_values",
+        "Throws_for_bad_point_as_GeoJson",
+        "Throws_for_bad_sbyte_JSON_values"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.ComplianceTestBase",
+      "methods": [
+        "All_test_bases_must_be_implemented"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.ConferencePlannerTestBase`1",
+      "methods": [
+        "AttendeesController_AddSession",
+        "AttendeesController_AddSession_bad_attendee",
+        "AttendeesController_AddSession_bad_session",
+        "AttendeesController_Get",
+        "AttendeesController_GetSessions",
+        "AttendeesController_Post_with_existing_attendee",
+        "AttendeesController_Post_with_new_attendee",
+        "AttendeesController_RemoveSession",
+        "AttendeesController_RemoveSession_bad_attendee",
+        "AttendeesController_RemoveSession_bad_session",
+        "SearchController_Search",
+        "SessionsController_Delete",
+        "SessionsController_Delete_with_bad_ID",
+        "SessionsController_Get",
+        "SessionsController_Get_with_bad_ID",
+        "SessionsController_Get_with_ID",
+        "SessionsController_Post",
+        "SessionsController_Put",
+        "SessionsController_Put_with_bad_ID",
+        "SpeakersController_GetSpeaker_with_bad_ID",
+        "SpeakersController_GetSpeaker_with_ID",
+        "SpeakersController_GetSpeakers"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.DataBindingTestBase`1",
+      "methods": [
+        "Adding_entity_to_context_is_reflected_in_local_binding_list",
+        "Adding_entity_to_context_is_reflected_in_local_view",
+        "Adding_entity_to_local_binding_list_that_is_Deleted_in_the_state_manager_makes_entity_Added",
+        "Adding_entity_to_local_view_that_is_already_in_the_state_manager_and_not_Deleted_is_noop",
+        "Adding_entity_to_local_view_that_is_Deleted_in_the_state_manager_makes_entity_Added",
+        "Adding_entity_to_state_manager_of_different_type_than_local_keyless_type_has_no_effect_on_local_binding_list",
+        "Adding_entity_to_state_manager_of_different_type_than_local_keyless_type_has_no_effect_on_local_view",
+        "Adding_entity_to_state_manager_of_subtype_still_shows_up_in_local_binding_list",
+        "Adding_entity_to_state_manager_of_subtype_still_shows_up_in_local_view",
+        "Attaching_entity_to_context_is_reflected_in_local_view",
+        "DbSet_Local_calls_DetectChanges",
+        "DbSet_Local_contains_Unchanged_Modified_and_Added_entities_but_not_Deleted_entities",
+        "DbSet_Local_is_cached_on_the_set",
+        "DbSet_Local_ToBindingList_contains_Unchanged_Modified_and_Added_entities_but_not_Deleted_entities",
+        "DbSet_Local_ToBindingList_is_cached_on_the_set",
+        "Entities_added_to_local_binding_list_are_added_to_state_manager",
+        "Entities_added_to_local_view_are_added_to_state_manager",
+        "Entities_and_owned_children_added_to_local_view_are_added_to_state_manager",
+        "Entities_deleted_from_context_are_removed_from_local_binding_list",
+        "Entities_deleted_from_context_are_removed_from_local_view",
+        "Entities_detached_from_context_are_removed_from_local_binding_list",
+        "Entities_detached_from_context_are_removed_from_local_view",
+        "Entities_materialized_into_context_are_reflected_in_local_binding_list",
+        "Entities_materialized_into_context_are_reflected_in_local_view",
+        "Entities_removed_from_the_local_binding_list_are_marked_deleted_in_the_state_manager",
+        "Entities_removed_from_the_local_view_are_marked_deleted_in_the_state_manager",
+        "Entities_with_state_changed_from_deleted_to_added_are_added_to_local_view",
+        "Entities_with_state_changed_from_deleted_to_unchanged_are_added_to_local_view",
+        "Entities_with_state_changed_to_deleted_are_removed_from_local_view",
+        "Entities_with_state_changed_to_detached_are_removed_from_local_view",
+        "Entity_added_to_context_is_added_to_navigation_property_binding_list",
+        "Entity_added_to_navigation_property_binding_list_is_added_to_context_after_DetectChanges",
+        "Entity_removed_from_navigation_property_binding_list_is_removed_from_nav_property_but_not_marked_Deleted",
+        "Load_executes_query_on_keyless_entity_type",
+        "LocalView_is_initialized_with_entities_from_the_context",
+        "Remove_detached_entity_from_LocalView",
+        "Sets_containing_instances_of_subtypes_can_still_be_sorted",
+        "Sets_of_subtypes_can_still_be_sorted"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.LoggingRelationalTestBase`2",
+      "methods": [
+        "ForeignKeyPropertiesMappedToUnrelatedTables_throws_by_default",
+        "IndexPropertiesBothMappedAndNotMappedToTable_throws_by_default",
+        "Logs_context_initialization_command_timeout",
+        "Logs_context_initialization_max_batch_size",
+        "Logs_context_initialization_migrations_assembly",
+        "Logs_context_initialization_migrations_history_table",
+        "Logs_context_initialization_migrations_history_table_schema",
+        "Logs_context_initialization_relational_nulls",
+        "UnnamedIndexPropertiesMappedToNonOverlappingTables_throws_by_default"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.ManyToManyFieldsLoadTestBase`1",
+      "methods": [
+        "Attached_collections_are_not_marked_as_loaded",
+        "Load_collection",
+        "Load_collection_already_loaded",
+        "Load_collection_already_loaded_untyped",
+        "Load_collection_composite_key",
+        "Load_collection_for_detached_throws",
+        "Load_collection_not_found_untyped",
+        "Load_collection_untyped",
+        "Load_collection_using_Query",
+        "Load_collection_using_Query_already_loaded",
+        "Load_collection_using_Query_already_loaded_untyped",
+        "Load_collection_using_Query_composite_key",
+        "Load_collection_using_Query_not_found_untyped",
+        "Load_collection_using_Query_untyped",
+        "Load_collection_using_Query_with_filtered_Include",
+        "Load_collection_using_Query_with_filtered_Include_and_projection",
+        "Load_collection_using_Query_with_Include",
+        "Load_collection_using_Query_with_Include_for_inverse",
+        "Load_collection_using_Query_with_Include_for_same_collection",
+        "Load_collection_using_Query_with_join",
+        "Query_collection_for_detached_throws",
+        "Query_with_filtered_Include_marks_only_left_as_loaded",
+        "Query_with_Include_marks_only_left_as_loaded"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Migrations.MigrationsInfrastructureTestBase`1",
+      "methods": [
+        "Can_apply_all_migrations",
+        "Can_apply_all_migrations_async",
+        "Can_apply_one_migration",
+        "Can_apply_one_migration_in_parallel",
+        "Can_apply_one_migration_in_parallel_async",
+        "Can_apply_range_of_migrations",
+        "Can_apply_second_migration_in_parallel",
+        "Can_apply_second_migration_in_parallel_async",
+        "Can_apply_two_migrations_in_transaction",
+        "Can_apply_two_migrations_in_transaction_async",
+        "Can_diff_against_2_1_ASP_NET_Identity_model",
+        "Can_diff_against_2_2_ASP_NET_Identity_model",
+        "Can_diff_against_2_2_model",
+        "Can_diff_against_3_0_ASP_NET_Identity_model",
+        "Can_generate_idempotent_up_and_down_scripts",
+        "Can_generate_idempotent_up_and_down_scripts_noTransactions",
+        "Can_generate_migration_from_initial_database_to_initial",
+        "Can_generate_no_migration_script",
+        "Can_generate_one_up_and_down_script",
+        "Can_generate_up_and_down_script_using_names",
+        "Can_generate_up_and_down_scripts",
+        "Can_generate_up_and_down_scripts_noTransactions",
+        "Can_get_active_provider",
+        "Can_revert_all_migrations",
+        "Can_revert_one_migrations"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Migrations.MigrationsSqlGeneratorTestBase",
+      "methods": [
+        "AddColumnOperation_with_fixed_length_no_model",
+        "AddColumnOperation_with_maxLength_no_model",
+        "AddColumnOperation_with_maxLength_overridden",
+        "AddColumnOperation_with_precision_and_scale_no_model",
+        "AddColumnOperation_with_precision_and_scale_overridden",
+        "AddColumnOperation_with_unicode_no_model",
+        "AddColumnOperation_with_unicode_overridden",
+        "AddColumnOperation_without_column_type",
+        "AddForeignKeyOperation_without_principal_columns",
+        "All_tests_must_be_overriden",
+        "AlterColumnOperation_without_column_type",
+        "DefaultValue_with_line_breaks",
+        "DefaultValue_with_line_breaks_2",
+        "DeleteDataOperation_all_args",
+        "DeleteDataOperation_all_args_composite",
+        "DeleteDataOperation_required_args",
+        "DeleteDataOperation_required_args_composite",
+        "DeleteDataOperation_throws_for_missing_column_types",
+        "DeleteDataOperation_throws_for_types_count_mismatch",
+        "DeleteDataOperation_throws_for_values_count_mismatch",
+        "InsertDataOperation_all_args_spatial",
+        "InsertDataOperation_required_args",
+        "InsertDataOperation_required_args_composite",
+        "InsertDataOperation_required_args_multiple_rows",
+        "InsertDataOperation_throws_for_missing_column_types",
+        "InsertDataOperation_throws_for_missing_entity_type",
+        "InsertDataOperation_throws_for_missing_property",
+        "InsertDataOperation_throws_for_types_count_mismatch",
+        "InsertDataOperation_throws_for_unsupported_column_types",
+        "InsertDataOperation_throws_for_values_count_mismatch",
+        "RenameTableOperation",
+        "RenameTableOperation_legacy",
+        "Sequence_restart_operation",
+        "SqlOperation",
+        "UpdateDataOperation_all_args",
+        "UpdateDataOperation_all_args_composite",
+        "UpdateDataOperation_all_args_composite_multi",
+        "UpdateDataOperation_all_args_multi",
+        "UpdateDataOperation_required_args",
+        "UpdateDataOperation_required_args_composite",
+        "UpdateDataOperation_required_args_composite_multi",
+        "UpdateDataOperation_required_args_multi",
+        "UpdateDataOperation_required_args_multiple_rows",
+        "UpdateDataOperation_throws_for_key_types_count_mismatch",
+        "UpdateDataOperation_throws_for_key_values_count_mismatch",
+        "UpdateDataOperation_throws_for_missing_column_types",
+        "UpdateDataOperation_throws_for_row_count_mismatch",
+        "UpdateDataOperation_throws_for_types_count_mismatch",
+        "UpdateDataOperation_throws_for_values_count_mismatch"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.MonsterFixupTestBase`1",
+      "methods": [
+        "Can_build_monster_model_and_seed_data_using_all_navigations",
+        "Can_build_monster_model_and_seed_data_using_dependent_navigations",
+        "Can_build_monster_model_and_seed_data_using_FKs",
+        "Can_build_monster_model_and_seed_data_using_navigations_with_deferred_add",
+        "Can_build_monster_model_and_seed_data_using_principal_navigations",
+        "Composite_fixup_happens_when_FKs_change_test",
+        "Fixup_with_binary_keys_happens_when_FKs_or_navigations_change_test",
+        "One_to_many_fixup_happens_when_collection_changes",
+        "One_to_many_fixup_happens_when_FKs_change_test",
+        "One_to_many_fixup_happens_when_reference_changes",
+        "One_to_one_fixup_happens_when_FKs_change_test",
+        "One_to_one_fixup_happens_when_reference_change_test"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.MusicStoreTestBase`1",
+      "methods": [
+        "AddressAndPayment_RedirectToCompleteWhenSuccessful",
+        "AddressAndPayment_ReturnsOrderIfInvalidPromoCode",
+        "Browse_ReturnsViewWithGenre",
+        "Can_add_items_to_cart",
+        "Cart_has_items_once_they_have_been_added",
+        "Cart_is_empty_when_no_items_have_been_added",
+        "CartSummaryComponent_returns_items",
+        "Complete_ReturnsErrorIfInvalidOrder",
+        "Complete_ReturnsOrderIdIfValid",
+        "Custom_projection_FirstOrDefault_works",
+        "Details_ReturnsAlbumDetail",
+        "GenreMenuComponent_Returns_NineGenres",
+        "Index_CreatesViewWithGenres",
+        "Index_GetsSixTopAlbums",
+        "Music_store_project_to_mapped_entity",
+        "RemoveFromCart_removes_items_from_cart"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.OverzealousInitializationTestBase`1",
+      "methods": [
+        "Fixup_ignores_eagerly_initialized_reference_navs"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.AdHocQuerySplittingQueryTestBase",
+      "methods": [
+        "Can_configure_SingleQuery_at_context_level",
+        "Can_configure_SplitQuery_at_context_level",
+        "Can_query_with_nav_collection_in_projection_with_split_query_in_parallel_async",
+        "Can_query_with_nav_collection_in_projection_with_split_query_in_parallel_sync",
+        "NoTracking_split_query_creates_only_required_instances",
+        "NoTrackingWithIdentityResolution_split_query_basic",
+        "NoTrackingWithIdentityResolution_split_query_complex",
+        "SplitQuery_disposes_inner_data_readers",
+        "Unconfigured_query_splitting_behavior_throws_a_warning",
+        "Using_AsSingleQuery_without_context_configuration_does_not_throw_warning"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.Associations.AssociationsBulkUpdateTestBase`1",
+      "methods": [
+        "Delete_entity_with_associations",
+        "Delete_optional_associate",
+        "Delete_required_associate",
+        "Update_associate_to_another_associate",
+        "Update_associate_to_inline",
+        "Update_associate_to_inline_with_lambda",
+        "Update_associate_to_null",
+        "Update_associate_to_null_parameter",
+        "Update_associate_to_null_with_lambda",
+        "Update_associate_to_parameter",
+        "Update_associate_with_null_required_property",
+        "Update_collection_referencing_the_original_collection",
+        "Update_collection_to_parameter",
+        "Update_inside_primitive_collection",
+        "Update_inside_structural_collection",
+        "Update_multiple_projected_associates_via_anonymous_type",
+        "Update_multiple_properties_inside_associates_and_on_entity_type",
+        "Update_multiple_properties_inside_same_associate",
+        "Update_nested_associate_to_another_nested_associate",
+        "Update_nested_associate_to_inline_with_lambda",
+        "Update_nested_associate_to_parameter",
+        "Update_nested_collection_to_another_nested_collection",
+        "Update_nested_collection_to_inline_with_lambda",
+        "Update_nested_collection_to_parameter",
+        "Update_primitive_collection_to_another_collection",
+        "Update_primitive_collection_to_constant",
+        "Update_primitive_collection_to_parameter",
+        "Update_property_inside_associate",
+        "Update_property_inside_associate_with_special_chars",
+        "Update_property_inside_nested_associate",
+        "Update_property_on_projected_associate",
+        "Update_property_on_projected_associate_with_OrderBy_Skip",
+        "Update_required_nested_associate_to_null"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.Associations.ComplexTableSplitting.ComplexTableSplittingMiscellaneousRelationalTestBase`1",
+      "methods": [
+        "FromSql_on_root"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.Associations.Navigations.NavigationsMiscellaneousRelationalTestBase`1",
+      "methods": [
+        "FromSql_on_root"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.Associations.OwnedJson.OwnedJsonBulkUpdateRelationalTestBase`1",
+      "methods": [
+        "Delete_association",
+        "Update_association",
+        "Update_property_inside_association"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.Associations.OwnedNavigations.OwnedNavigationsMiscellaneousRelationalTestBase`1",
+      "methods": [
+        "FromSql_on_root"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.Associations.OwnedTableSplitting.OwnedTableSplittingMiscellaneousRelationalTestBase`1",
+      "methods": [
+        "FromSql_on_root"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.FiltersInheritanceQueryTestBase`1",
+      "methods": [
+        "Can_use_derived_set",
+        "Can_use_IgnoreQueryFilters_and_GetDatabaseValues",
+        "Can_use_is_kiwi",
+        "Can_use_is_kiwi_in_projection",
+        "Can_use_is_kiwi_with_other_predicate",
+        "Can_use_of_type_animal",
+        "Can_use_of_type_bird",
+        "Can_use_of_type_bird_first",
+        "Can_use_of_type_bird_predicate",
+        "Can_use_of_type_bird_with_projection",
+        "Can_use_of_type_kiwi"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.FromSqlSprocQueryTestBase`1",
+      "methods": [
+        "From_sql_queryable_select_and_stored_procedure",
+        "From_sql_queryable_select_and_stored_procedure_on_client",
+        "From_sql_queryable_stored_procedure",
+        "From_sql_queryable_stored_procedure_and_select",
+        "From_sql_queryable_stored_procedure_and_select_on_client",
+        "From_sql_queryable_stored_procedure_composed",
+        "From_sql_queryable_stored_procedure_composed_on_client",
+        "From_sql_queryable_stored_procedure_min",
+        "From_sql_queryable_stored_procedure_min_on_client",
+        "From_sql_queryable_stored_procedure_projection",
+        "From_sql_queryable_stored_procedure_re_projection",
+        "From_sql_queryable_stored_procedure_re_projection_on_client",
+        "From_sql_queryable_stored_procedure_take",
+        "From_sql_queryable_stored_procedure_take_on_client",
+        "From_sql_queryable_stored_procedure_with_caller_info_tag",
+        "From_sql_queryable_stored_procedure_with_caller_info_tag_and_other_tags",
+        "From_sql_queryable_stored_procedure_with_include_throws",
+        "From_sql_queryable_stored_procedure_with_parameter",
+        "From_sql_queryable_stored_procedure_with_parameter_composed",
+        "From_sql_queryable_stored_procedure_with_parameter_composed_on_client",
+        "From_sql_queryable_stored_procedure_with_tag",
+        "From_sql_queryable_stored_procedure_with_tags",
+        "From_sql_queryable_with_multiple_stored_procedures",
+        "From_sql_queryable_with_multiple_stored_procedures_on_client"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.MappingQueryTestBase`1",
+      "methods": [
+        "All_customers",
+        "All_employees",
+        "All_orders",
+        "Project_nullable_enum"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.NorthwindEFPropertyIncludeQueryTestBase`1",
+      "methods": [
+        "Include_non_existing_navigation"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.SpatialQueryTestBase`1",
+      "methods": [
+        "Area",
+        "AsBinary",
+        "AsBinary_with_null_check",
+        "AsText",
+        "Boundary",
+        "Buffer",
+        "Buffer_quadrantSegments",
+        "Centroid",
+        "Combine_aggregate",
+        "Contains",
+        "ConvexHull",
+        "ConvexHull_aggregate",
+        "CoveredBy",
+        "Covers",
+        "Crosses",
+        "Difference",
+        "Dimension",
+        "Disjoint_with_cast_to_nullable",
+        "Disjoint_with_null_check",
+        "Distance_constant",
+        "Distance_constant_lhs",
+        "Distance_constant_srid_4326",
+        "Distance_geometry",
+        "Distance_on_converted_geometry_type",
+        "Distance_on_converted_geometry_type_constant",
+        "Distance_on_converted_geometry_type_constant_lhs",
+        "Distance_on_converted_geometry_type_lhs",
+        "Distance_with_cast_to_nullable",
+        "Distance_with_null_check",
+        "EndPoint",
+        "Envelope",
+        "EnvelopeCombine_aggregate",
+        "EqualsTopologically",
+        "ExteriorRing",
+        "GeometryType",
+        "GetGeometryN",
+        "GetGeometryN_with_null_argument",
+        "GetInteriorRingN",
+        "GetPointN",
+        "ICurve_IsClosed",
+        "IGeometryCollection_Count",
+        "IMultiCurve_IsClosed",
+        "InteriorPoint",
+        "Intersection",
+        "Intersects",
+        "Intersects_equal_to_null",
+        "Intersects_not_equal_to_null",
+        "IsEmpty",
+        "IsEmpty_equal_to_null",
+        "IsEmpty_not_equal_to_null",
+        "IsRing",
+        "IsSimple",
+        "IsValid",
+        "IsWithinDistance",
+        "Item",
+        "Length",
+        "LineString_Count",
+        "M",
+        "Normalized",
+        "NumGeometries",
+        "NumInteriorRings",
+        "NumPoints",
+        "OgcGeometryType",
+        "Overlaps",
+        "PointOnSurface",
+        "Relate",
+        "Reverse",
+        "SimpleSelect",
+        "SRID",
+        "SRID_geometry",
+        "StartPoint",
+        "SymmetricDifference",
+        "ToBinary",
+        "ToText",
+        "Touches",
+        "Union",
+        "Union_aggregate",
+        "Union_void",
+        "WithConversion",
+        "Within",
+        "X",
+        "XY_with_collection_join",
+        "Y",
+        "Z"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.SqlExecutorTestBase`1",
+      "methods": [
+        "Executes_stored_procedure",
+        "Executes_stored_procedure_with_generated_parameter",
+        "Executes_stored_procedure_with_parameter",
+        "Query_with_dbParameter_with_name",
+        "Query_with_DbParameters_interpolated",
+        "Query_with_DbParameters_interpolated_2",
+        "Query_with_dbParameters_mixed",
+        "Query_with_parameters",
+        "Query_with_parameters_custom_converter",
+        "Query_with_parameters_interpolated",
+        "Query_with_parameters_interpolated_2",
+        "Query_with_positional_dbParameter_with_name",
+        "Query_with_positional_dbParameter_without_name",
+        "Throws_on_concurrent_command"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.TPCInheritanceQueryTestBase`1",
+      "methods": [
+        "Using_from_sql_throws"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.Translations.Operators.LogicalOperatorTranslationsTestBase`1",
+      "methods": [
+        "And",
+        "And_with_bool_property",
+        "Not",
+        "Not_with_bool_property",
+        "Or",
+        "Or_with_bool_property"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.Translations.Operators.MiscellaneousOperatorTranslationsTestBase`1",
+      "methods": [
+        "Coalesce",
+        "Conditional"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Query.UdfDbFunctionTestBase`1",
+      "methods": [
+        "Compare_function_with_null_propagation_to_null",
+        "Compare_function_without_null_propagation_to_null",
+        "Compare_functions_returning_int_that_take_nullable_param_which_propagates_null",
+        "Compare_non_nullable_function_to_null_gets_optimized",
+        "DbSet_mapped_to_function",
+        "Nullable_navigation_property_access_preserves_schema_for_sql_function",
+        "QF_Anonymous_Collection_No_IQueryable_In_Projection_Throws",
+        "QF_Anonymous_Collection_No_PK_Throws",
+        "QF_Correlated_Func_Call_With_Navigation",
+        "QF_Correlated_Nested_Func_Call",
+        "QF_Correlated_Select_In_Anonymous",
+        "QF_CrossApply_Correlated_Select_Anonymous",
+        "QF_CrossApply_Correlated_Select_QF_Type",
+        "QF_CrossApply_Correlated_Select_Result",
+        "QF_CrossJoin_Not_Correlated",
+        "QF_CrossJoin_Parameter",
+        "QF_Join",
+        "QF_LeftJoin_Select_Anonymous",
+        "QF_LeftJoin_Select_Result",
+        "QF_Nested",
+        "QF_OuterApply_Correlated_Select_Anonymous",
+        "QF_OuterApply_Correlated_Select_Entity",
+        "QF_OuterApply_Correlated_Select_QF",
+        "QF_Select_Correlated_Direct_With_Function_Query_Parameter_Correlated_In_Anonymous",
+        "QF_Select_Correlated_Subquery_In_Anonymous",
+        "QF_Select_Correlated_Subquery_In_Anonymous_MultipleCollections",
+        "QF_Select_Correlated_Subquery_In_Anonymous_Nested",
+        "QF_Select_Correlated_Subquery_In_Anonymous_Nested_With_QF",
+        "QF_Select_Direct_In_Anonymous",
+        "QF_Select_Direct_In_Anonymous_distinct",
+        "QF_Select_NonCorrelated_Subquery_In_Anonymous",
+        "QF_Select_NonCorrelated_Subquery_In_Anonymous_Parameter",
+        "QF_Stand_Alone",
+        "QF_Stand_Alone_Parameter",
+        "Scalar_Function_Anonymous_Type_Select_Correlated_Instance",
+        "Scalar_Function_Anonymous_Type_Select_Correlated_Static",
+        "Scalar_Function_Anonymous_Type_Select_Nested_Instance",
+        "Scalar_Function_Anonymous_Type_Select_Nested_Static",
+        "Scalar_Function_Anonymous_Type_Select_Not_Correlated_Instance",
+        "Scalar_Function_Anonymous_Type_Select_Not_Correlated_Static",
+        "Scalar_Function_Anonymous_Type_Select_Parameter_Instance",
+        "Scalar_Function_Anonymous_Type_Select_Parameter_Static",
+        "Scalar_Function_ClientEval_Method_As_Translateable_Method_Parameter_Instance",
+        "Scalar_Function_ClientEval_Method_As_Translateable_Method_Parameter_Static",
+        "Scalar_Function_Constant_Parameter_Instance",
+        "Scalar_Function_Constant_Parameter_Static",
+        "Scalar_Function_Extension_Method_Instance",
+        "Scalar_Function_Extension_Method_Static",
+        "Scalar_Function_Let_Correlated_Instance",
+        "Scalar_Function_Let_Correlated_Static",
+        "Scalar_Function_Let_Nested_Instance",
+        "Scalar_Function_Let_Nested_Static",
+        "Scalar_Function_Let_Not_Correlated_Instance",
+        "Scalar_Function_Let_Not_Correlated_Static",
+        "Scalar_Function_Let_Not_Parameter_Instance",
+        "Scalar_Function_Let_Not_Parameter_Static",
+        "Scalar_Function_Non_Static",
+        "Scalar_Function_SqlFragment_Static",
+        "Scalar_Function_Where_Correlated_Instance",
+        "Scalar_Function_Where_Correlated_Static",
+        "Scalar_Function_Where_Nested_Instance",
+        "Scalar_Function_Where_Nested_Static",
+        "Scalar_Function_Where_Not_Correlated_Instance",
+        "Scalar_Function_Where_Not_Correlated_Static",
+        "Scalar_Function_Where_Parameter_Instance",
+        "Scalar_Function_Where_Parameter_Static",
+        "Scalar_Function_with_InExpression_translation",
+        "Scalar_Function_with_nested_InExpression_translation",
+        "Scalar_Function_with_nullable_value_return_type_throws",
+        "Scalar_Function_With_Translator_Translates_Instance",
+        "Scalar_Function_With_Translator_Translates_Static",
+        "Scalar_Nested_Function_BCL_Client_Instance",
+        "Scalar_Nested_Function_BCL_Client_Static",
+        "Scalar_Nested_Function_BCL_Client_UDF_Instance",
+        "Scalar_Nested_Function_BCL_Client_UDF_Static",
+        "Scalar_Nested_Function_BCL_UDF_Client_Instance",
+        "Scalar_Nested_Function_BCL_UDF_Client_Static",
+        "Scalar_Nested_Function_BCL_UDF_Instance",
+        "Scalar_Nested_Function_BCL_UDF_Static",
+        "Scalar_Nested_Function_Client_BCL_Instance",
+        "Scalar_Nested_Function_Client_BCL_Static",
+        "Scalar_Nested_Function_Client_BCL_UDF_Instance",
+        "Scalar_Nested_Function_Client_BCL_UDF_Static",
+        "Scalar_Nested_Function_Client_UDF_BCL_Instance",
+        "Scalar_Nested_Function_Client_UDF_BCL_Static",
+        "Scalar_Nested_Function_Client_UDF_Instance",
+        "Scalar_Nested_Function_Client_UDF_Static",
+        "Scalar_Nested_Function_UDF_BCL_Client_Instance",
+        "Scalar_Nested_Function_UDF_BCL_Client_Static",
+        "Scalar_Nested_Function_UDF_BCL_Instance",
+        "Scalar_Nested_Function_UDF_BCL_Static",
+        "Scalar_Nested_Function_UDF_Client_BCL_Instance",
+        "Scalar_Nested_Function_UDF_Client_BCL_Static",
+        "Scalar_Nested_Function_UDF_Client_Instance",
+        "Scalar_Nested_Function_UDF_Client_Static",
+        "Scalar_Nested_Function_Unwind_Client_Eval_OrderBy_Instance",
+        "Scalar_Nested_Function_Unwind_Client_Eval_OrderBy_Static",
+        "Scalar_Nested_Function_Unwind_Client_Eval_Select_Instance",
+        "Scalar_Nested_Function_Unwind_Client_Eval_Select_Static",
+        "Scalar_Nested_Function_Unwind_Client_Eval_Where_Instance",
+        "Scalar_Nested_Function_Unwind_Client_Eval_Where_Static",
+        "TVF_backing_entity_type_mapped_to_view",
+        "TVF_with_argument_being_a_subquery_with_navigation_in_projection_groupby_aggregate",
+        "TVF_with_navigation_in_projection_groupby_aggregate",
+        "Udf_with_argument_being_comparison_of_nullable_columns",
+        "Udf_with_argument_being_comparison_to_null_parameter"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.QueryExpressionInterceptionTestBase",
+      "methods": [
+        "Intercept_query_passively",
+        "Intercept_query_with_multiple_interceptors",
+        "Intercept_to_change_query_expression",
+        "Interceptor_does_not_leak_across_contexts"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.RelationalComplianceTestBase",
+      "methods": [
+        "All_query_test_fixtures_must_implement_ITestSqlLoggerFactory"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.SaveChangesInterceptionTestBase",
+      "methods": [
+        "Intercept_SaveChanges_failed",
+        "Intercept_SaveChanges_passively",
+        "Intercept_SaveChanges_to_change_result",
+        "Intercept_SaveChanges_to_suppress_save",
+        "Intercept_SaveChanges_with_multiple_interceptors",
+        "Intercept_to_suppress_concurrency_exception"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Scaffolding.CompiledModelRelationalTestBase",
+      "methods": [
+        "BigModel_with_JSON_columns",
+        "CheckConstraints",
+        "Custom_function_parameter_type_mapping",
+        "Custom_function_type_mapping",
+        "DbFunctions",
+        "Dynamic_schema",
+        "Sequences",
+        "Throws_for_custom_function_translation",
+        "Tpc_Sprocs",
+        "Triggers"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Scaffolding.CompiledModelTestBase",
+      "methods": [
+        "BigModel",
+        "ComplexTypes",
+        "No_NativeAOT",
+        "SimpleModel"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.SerializationTestBase`1",
+      "methods": [
+        "Can_round_trip_through_JSON"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.SpatialTestBase`1",
+      "methods": [
+        "Can_roundtrip_Z_and_M",
+        "Mutation_of_tracked_values_does_not_mutate_values_in_store",
+        "Translators_handle_static_members",
+        "Values_are_copied_into_change_tracker",
+        "Values_arent_compared_by_reference"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Update.StoredProcedureUpdateTestBase",
+      "methods": [
+        "Delete",
+        "Delete_and_insert",
+        "Input_or_output_parameter_with_input",
+        "Input_or_output_parameter_with_output",
+        "Insert_twice_with_output_parameter",
+        "Insert_with_output_parameter",
+        "Insert_with_output_parameter_and_result_column",
+        "Insert_with_result_column",
+        "Insert_with_two_result_columns",
+        "Non_sproc_followed_by_sproc_commands_in_the_same_batch",
+        "Original_and_current_value_on_non_concurrency_token",
+        "Rows_affected_parameter",
+        "Rows_affected_parameter_and_concurrency_failure",
+        "Rows_affected_result_column",
+        "Rows_affected_result_column_and_concurrency_failure",
+        "Rows_affected_return_value",
+        "Rows_affected_return_value_and_concurrency_failure",
+        "Store_generated_concurrency_token_as_in_out_parameter",
+        "Store_generated_concurrency_token_as_two_parameters",
+        "Tpc",
+        "Tph",
+        "Tpt",
+        "Tpt_mixed_sproc_and_non_sproc",
+        "Update",
+        "Update_partial",
+        "Update_with_output_parameter_and_rows_affected_result_column",
+        "Update_with_output_parameter_and_rows_affected_result_column_concurrency_failure",
+        "User_managed_concurrency_token"
+      ]
+    },
+    {
+      "type": "Microsoft.EntityFrameworkCore.Update.UpdateSqlGeneratorTestBase",
+      "methods": [
+        "AppendDeleteOperation_creates_full_delete_command_text",
+        "AppendDeleteOperation_creates_full_delete_command_text_with_concurrency_check",
+        "AppendInsertOperation_appends_insert_and_select_rowcount_if_no_store_generated_columns_exist_or_conditions_exist",
+        "AppendInsertOperation_for_all_store_generated_columns",
+        "AppendInsertOperation_for_only_identity",
+        "AppendInsertOperation_for_only_single_identity_columns",
+        "AppendInsertOperation_for_store_generated_columns_but_no_identity",
+        "AppendInsertOperation_insert_if_store_generated_columns_exist",
+        "AppendUpdateOperation_appends_where_for_concurrency_token",
+        "AppendUpdateOperation_for_computed_property",
+        "AppendUpdateOperation_if_store_generated_columns_dont_exist",
+        "AppendUpdateOperation_if_store_generated_columns_exist",
+        "GenerateNextSequenceValueOperation_correctly_handles_schemas",
+        "GenerateNextSequenceValueOperation_returns_statement_with_sanitized_sequence"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "dialect": "MySql",
+  "assemblySha256": "4c18a2e57ef3fc90a08548751ac449780579a1620ef1595e75efb38ea0e688e8",
+  "nativeSha256": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431",
+  "outcomes": {
+    "Passed": 363,
+    "Failed": 48
+  },
+  "suiteStatuses": {
+    "Microsoft.EntityFrameworkCore.FindTrixTest+ViaContext": "completed",
+    "Microsoft.EntityFrameworkCore.FindTrixTest+ViaNonGeneric": "completed",
+    "Microsoft.EntityFrameworkCore.FindTrixTest+ViaSet": "completed"
+  },
+  "incompleteMethods": [],
+  "ledgerSha256": "f5388382f8fe6cccf29cb2783f285288d4ed51e032a306b61c7d588e36276671"
+}

@@ -1,0 +1,21 @@
+{
+  "dialect": "MySql",
+  "assemblySha256": "977ecfc7c2695582f86e78e0b7752b80ead72f528dedebf3446692277e599cd6",
+  "nativeSha256": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431",
+  "outcomes": {
+    "Passed": 634,
+    "Failed": 311,
+    "NotExecuted": 5
+  },
+  "suiteStatuses": {
+    "Microsoft.EntityFrameworkCore.JsonTypesTrixTest": "completed",
+    "Microsoft.EntityFrameworkCore.Query.AdHocMiscellaneousQueryTrixTest": "completed",
+    "Microsoft.EntityFrameworkCore.Query.AdHocPrecompiledQueryTrixTest": "completed",
+    "Microsoft.EntityFrameworkCore.Query.PrecompiledQueryTrixTest": "completed",
+    "Microsoft.EntityFrameworkCore.Query.PrecompiledSqlPregenerationQueryTrixTest": "completed",
+    "Microsoft.EntityFrameworkCore.Update.ComplexCollectionJsonUpdateTrixTest": "completed",
+    "Microsoft.EntityFrameworkCore.Update.JsonUpdateTrixTest": "completed"
+  },
+  "incompleteMethods": [],
+  "ledgerSha256": "a3ceb8f0f2112e0c821a8299f537b584ff9c508bde08ccabad9274d2a8beeeb2"
+}

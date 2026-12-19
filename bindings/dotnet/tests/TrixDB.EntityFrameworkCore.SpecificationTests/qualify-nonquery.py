@@ -27,8 +27,11 @@ if args.extra:
 else:
     names = re.findall(r"public class (\w+TrixTest)\b", (project / "NonQuerySuites.cs").read_text(encoding="utf-8"))
     names += re.findall(r"public class (\w+TypeTest)\b", (project / "TypeSuites.g.cs").read_text(encoding="utf-8"))
+    # The Northwind bulk fixture needs method-level time limits.
+    names = [name for name in names if not name.startswith("Northwind")]
 assert names and len(names) == len(set(names))
-filter_expression = "|".join("FullyQualifiedName~" + name for name in names)
+filter_expression = "|".join(
+    "FullyQualifiedName~." + name + ("+" if name.endswith("Suites") else ".") for name in names)
 subprocess.run(["dotnet", "build", str(project), "-p:NuGetAudit=false", f"-p:TrixDbNativePath={native}"], check=True)
 failed = False
 for dialect in ("MySql", "Oracle"):

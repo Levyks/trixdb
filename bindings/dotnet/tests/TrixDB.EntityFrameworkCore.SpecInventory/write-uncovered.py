@@ -52,9 +52,9 @@ for group in inventory['uncoveredMethods']:
     name = group['type']
     matches = [(key, reason) for key, reason in reasons.items() if key in name]
     reason = max(matches, key=lambda p: len(p[0]))[1] if matches else 'No concrete provider fixture binds these methods.'
-    rows.append(f"| `{name}` | {len(group['methods'])} | {reason} |")
+    rows.append(f"| ``{name}`` | {len(group['methods'])} | {reason} |")
 print('# Unwired EF Core 10.0.4 specification methods\n')
 print(f"{inventory['uniqueUpstreamTestMethods'] - inventory['coveredUniqueTestMethods']} distinct method definitions lack a concrete provider binding. These are not test-case counts. Inherited methods may occur in several suites. The reasons below describe the missing harness or capability, not an upstream exemption.\n")
 print('| Declaring type | Methods | Missing coverage |\n|---|---:|---|')
 print('\n'.join(rows))
-print('\nThe inventory command in README.md lists the individual method names. These methods have not been executed through a bound fixture and cannot count as passes.')
+print('\nThe inventory command in README.md lists the individual method names. `uncovered-methods.json` records the names for this snapshot. These methods have not been executed through a bound fixture and cannot count as passes.')

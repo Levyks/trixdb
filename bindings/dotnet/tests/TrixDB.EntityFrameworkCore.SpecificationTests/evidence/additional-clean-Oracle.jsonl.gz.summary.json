@@ -1,0 +1,18 @@
+{
+  "dialect": "Oracle",
+  "assemblySha256": "4c18a2e57ef3fc90a08548751ac449780579a1620ef1595e75efb38ea0e688e8",
+  "nativeSha256": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431",
+  "outcomes": {
+    "Passed": 243,
+    "Failed": 236,
+    "NotExecuted": 3
+  },
+  "suiteStatuses": {
+    "Microsoft.EntityFrameworkCore.Query.AdHocJsonQueryTrixTest": "completed",
+    "Microsoft.EntityFrameworkCore.Query.NonSharedPrimitiveCollectionsQueryTrixTest": "completed",
+    "Microsoft.EntityFrameworkCore.Query.OwnedQueryTrixTest": "completed",
+    "Microsoft.EntityFrameworkCore.Query.PrimitiveCollectionsQueryTrixTest": "completed"
+  },
+  "incompleteMethods": [],
+  "ledgerSha256": "5fc08ec28cadd0af04a8eaf5f77c18efbcb0955909bde9e872c89fcb33cee2ed"
+}

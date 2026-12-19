@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--shards', required=True, type=Path)
-parser.add_argument('--methods', type=Path, help='One completed method-run directory')
+parser.add_argument('--methods', type=Path, action='append', default=[], help='Method-run directory, repeat for retries')
 parser.add_argument('--inventory', required=True, type=Path)
 parser.add_argument('--assembly', required=True, type=Path)
 parser.add_argument('--dialect', required=True, choices=['MySql', 'Oracle'])
@@ -31,25 +31,30 @@ for suite in sorted(expected):
             paths.append((suite, trx))
     else:
         statuses[suite] = 'missing'
-if args.methods:
-    manifest = json.loads((args.methods / 'manifest.json').read_text(encoding='utf-8'))
+method_expected, method_done = set(), set()
+for method_dir in args.methods:
+    manifest = json.loads((method_dir / 'manifest.json').read_text(encoding='utf-8'))
     suites = {m.rsplit('.', 1)[0] for m in manifest['methods']}
     for suite in suites:
-        if statuses.get(suite) != 'missing':
+        if statuses.get(suite) not in ('missing', 'method-run', 'incomplete-method-run'):
             raise RuntimeError('Class and method results overlap: ' + suite)
         statuses[suite] = 'method-run'
-    for record in sorted(args.methods.glob('*/result.json')):
+    method_expected.update(manifest['methods'])
+    for record in sorted(method_dir.glob('*/result.json')):
         item = json.loads(record.read_text(encoding='utf-8'))
         # A timed-out parent is superseded by its two child groups.
         if item['status'] == 'timeout' and (record.parent.parent / (record.parent.name + 'a')).exists():
             continue
         if item['status'] != 'completed':
-            for method in item['methods']:
-                statuses[method.rsplit('.', 1)[0]] = 'incomplete-method-run'
             continue
+        if method_done.intersection(item['methods']):
+            raise RuntimeError('Overlapping completed method groups')
+        method_done.update(item['methods'])
         trx = record.parent / 'result.trx'
         if trx.exists():
-            paths.append(('method-group/' + record.parent.name, trx))
+            paths.append(('method-group/' + method_dir.name + '/' + record.parent.name, trx))
+for method in method_expected - method_done:
+    statuses[method.rsplit('.', 1)[0]] = 'incomplete-method-run'
 
 rows = []
 for suite, path in paths:
@@ -75,6 +80,7 @@ with args.output.open('xb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', mtime=
 summary = dict(dialect=args.dialect, assemblySha256=hashlib.sha256(args.assembly.read_bytes()).hexdigest(),
     nativeSha256=hashlib.sha256((args.assembly.parent / 'trixdb_ffi.dll').read_bytes()).hexdigest(),
     outcomes=dict(collections.Counter(r['outcome'] for r in rows)), suiteStatuses=statuses,
+    incompleteMethods=sorted(method_expected - method_done),
     ledgerSha256=hashlib.sha256(args.output.read_bytes()).hexdigest())
 args.output.with_suffix(args.output.suffix + '.summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
 print(summary['outcomes'], dict(collections.Counter(statuses.values())))

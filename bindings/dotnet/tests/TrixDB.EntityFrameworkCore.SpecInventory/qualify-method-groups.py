@@ -19,6 +19,7 @@ parser.add_argument('--dialect', choices=['MySql', 'Oracle'], required=True)
 parser.add_argument('--group-size', type=int, default=24)
 parser.add_argument('--timeout', type=int, default=90)
 parser.add_argument('--workers', type=int, default=2)
+parser.add_argument('--remaining-from', type=Path, help='Prior run directory; retry only methods without completed results')
 args = parser.parse_args()
 assembly = args.test_assembly.resolve(strict=True)
 out = args.output.resolve() / ('methods-' + uuid.uuid4().hex)
@@ -33,6 +34,13 @@ for suite in args.suite:
     if not found:
         raise RuntimeError('No discovered methods for ' + suite)
     methods.extend(found)
+if args.remaining_from:
+    completed = set()
+    for record in args.remaining_from.glob('*/result.json'):
+        item = json.loads(record.read_text(encoding='utf-8'))
+        if item['status'] == 'completed':
+            completed.update(item['methods'])
+    methods = [method for method in methods if method not in completed]
 manifest = dict(assembly=str(assembly), assemblySha256=hashlib.sha256(assembly.read_bytes()).hexdigest(),
     nativeSha256=hashlib.sha256(native.read_bytes()).hexdigest(), dialect=args.dialect,
     methods=methods, timeout=args.timeout, groupSize=args.group_size)
@@ -74,7 +82,7 @@ def run_group(item):
     (directory / 'result.json').write_text(json.dumps(record), encoding='utf-8')
     if status == 'timeout' and len(group) > 1:
         mid = len(group) // 2
-        return [run_group((label + 'a', group[:mid])), run_group((label + 'b', group[mid:]))]
+        return run_group((label + 'a', group[:mid])) + run_group((label + 'b', group[mid:]))
     return [record]
 
 groups = [(str(i // args.group_size), methods[i:i + args.group_size])

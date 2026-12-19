@@ -1,0 +1,17 @@
+{
+  "dialect": "MySql",
+  "assemblySha256": "7bd1b1eac764d1faff6c64bc75c14c085b0d1d33a621e1fc71599256e9aa187c",
+  "nativeSha256": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431",
+  "outcomes": {
+    "Passed": 2092,
+    "Failed": 154
+  },
+  "suiteStatuses": {
+    "Microsoft.EntityFrameworkCore.LazyLoadProxyTrixTest": "completed",
+    "Microsoft.EntityFrameworkCore.ProxyGraphChangeTrackingAndLazyLoadingTrixTest": "completed",
+    "Microsoft.EntityFrameworkCore.ProxyGraphChangeTrackingTrixTest": "completed",
+    "Microsoft.EntityFrameworkCore.ProxyGraphLazyLoadingTrixTest": "completed"
+  },
+  "incompleteMethods": [],
+  "ledgerSha256": "1425414ea8f9c09c04f31995c9ab993e43ff001730173a5a85c50aa81f0c5f6d"
+}
