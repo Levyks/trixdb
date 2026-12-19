@@ -104,6 +104,7 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
             nullable("ENGINE", varchar()),
             nullable("TABLE_ROWS", int()),
             meta("CREATE_TIME", DataType::timestamp()),
+            meta("TABLE_COMMENT", varchar()),
         ],
         IsTable::Columns => vec![
             meta("TABLE_CATALOG", varchar()),
@@ -1009,6 +1010,7 @@ impl MysqlCursor {
                             v("InnoDB"),
                             rows,
                             created,
+                            v(catalog.table_comment(&table.schema, &table.name).unwrap_or("")),
                         ]));
                     }
                     self.phase = 1;
@@ -1024,6 +1026,7 @@ impl MysqlCursor {
                     Value::Null,
                     Value::Null,
                     Value::Null,
+                    v("VIEW"),
                 ]))
             }
             IsTable::Views => {

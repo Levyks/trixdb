@@ -30,6 +30,29 @@ fn varchar(value: &Value) -> &str {
 }
 
 #[test]
+fn mysql_table_comments_are_visible_in_information_schema() {
+    let engine = Engine::in_memory().unwrap();
+    let mut mysql = engine.session(SessionConfig::mysql());
+    for sql in [
+        "CREATE TABLE commented(id INT) COMMENT='migration history'",
+        "CREATE TABLE plain(id INT)",
+        "CREATE VIEW visible AS SELECT id FROM plain",
+    ] {
+        mysql.execute(sql, &[]).unwrap();
+    }
+    mysql.commit().unwrap();
+    let result = rows(
+        &mut mysql,
+        "SELECT TABLE_NAME, TABLE_COMMENT FROM information_schema.TABLES \
+         WHERE TABLE_NAME IN ('commented', 'plain', 'visible') ORDER BY TABLE_NAME",
+    );
+    assert_eq!(result.len(), 3);
+    assert_eq!(varchar(&result[0][1]), "migration history");
+    assert_eq!(varchar(&result[1][1]), "");
+    assert_eq!(varchar(&result[2][1]), "VIEW");
+}
+
+#[test]
 fn information_schema_reports_mysql_created_objects_with_declared_spelling() {
     let engine = Engine::in_memory().unwrap();
     let mut mysql = engine.session(SessionConfig::mysql());
