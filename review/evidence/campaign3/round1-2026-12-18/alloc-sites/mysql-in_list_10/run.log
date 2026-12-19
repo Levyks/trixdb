@@ -1,0 +1,7 @@
+[Mysql] loaded in 20.6s
+[Mysql Prepared] in_list_10                 p50    234700 ns  p99    867500 ns  allocs/op       NaN
+dhat: Total:     10,046,251 bytes in 110,762 blocks
+dhat: At t-gmax: 363,409 bytes in 3,527 blocks
+dhat: At t-end:  247,623 bytes in 2,767 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\mysql-in_list_10\run.json

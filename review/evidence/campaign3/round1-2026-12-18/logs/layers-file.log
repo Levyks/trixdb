@@ -1,0 +1,200 @@
+grid point size=10k
+grid point projection=2of12
+grid point projection=3of64
+grid point projection=all12
+grid point projection=all64
+grid point projection=surv0
+grid point projection=surv1
+grid point projection=surv10
+grid point projection=surv50
+grid point projection=surv100
+grid point numeric=signed
+grid point numeric=unsigned
+grid point numeric=dec_int
+grid point numeric=dec_frac
+grid point numeric=text
+grid point numeric=time
+grid point numeric=mixed_widths
+grid point writes=rows1
+grid point writes=rows10
+grid point writes=rows100
+grid point writes=idx0
+grid point writes=idx2
+grid point writes=idx8
+grid point writes=unique
+grid point writes=fk
+grid point writes=trigger_unrelated
+grid point writes=trigger_active
+grid point partition=p1_touch1
+  pt: table created, loading 100 rows over 1 partitions
+  pt: loaded
+grid point partition=p10_touch1
+  pt: table created, loading 100 rows over 10 partitions
+  pt: loaded
+grid point partition=p10_touch2
+  pt: table created, loading 100 rows over 10 partitions
+  pt: loaded
+grid point partition=p10_touchmany
+  pt: table created, loading 100 rows over 10 partitions
+  pt: loaded
+grid point partition=p100_touch1
+  pt: table created, loading 1000 rows over 100 partitions
+  pt: loaded
+grid point partition=p100_touch2
+  pt: table created, loading 1000 rows over 100 partitions
+  pt: loaded
+grid point partition=p100_touchmany
+  pt: table created, loading 1000 rows over 100 partitions
+  pt: loaded
+grid point partition=retention_concurrent
+  pt: table created, loading 10000 rows over 20 partitions
+  pt: loaded
+grid point concurrency=workers1
+grid point concurrency=workers2
+grid point concurrency=workers4
+grid point concurrency=workers8
+grid point concurrency=workers16
+grid point concurrency=hot_key
+grid point concurrency=skew
+grid point concurrency=long_cursor
+grid point concurrency=commit_bursts
+grid point environment=warm
+grid point environment=cold_start
+grid point client=embedded_owned
+grid point client=embedded_borrowed
+grid point client=tns
+grid point client=slow_reader
+grid point client=disconnected_reader
+layer        workload                           variant        ops     p50_ns     p99_ns      ops/s     checksum
+Redb         pk_read                            Close          200        700       1100    1176471           ok
+Redb         pk_read                            EndToEnd       200        900       1000    1042753           ok
+OrderedKv    pk_read                            Close          200        900       1500     950570           ok
+OrderedKv    pk_read                            EndToEnd       200       1800       2100     601685           ok
+Transaction  pk_read                            Close          200        500        600    1904762           ok
+Transaction  pk_read                            EndToEnd       200       1200       1300     809061           ok
+RowStore     pk_read                            Close          200       1200       1400     799361           ok
+RowStore     pk_read                            EndToEnd       200       2100       3900     428449           ok
+Physical     pk_read                            Close          200      22300      26900      44385           ok
+Physical     pk_read                            EndToEnd       200      50000      60000      19661           ok
+Session      pk_read                            Close          200       3600       4300     267989           ok
+Session      pk_read                            EndToEnd       200       2600       4700     356570           ok
+Wire         pk_read                            Close          200     238500     348200       4061           ok
+Wire         pk_read                            EndToEnd       200    8018200    8981900        125           ok
+RowStore     scan_w12_p3_s10                    Close           40    5131700    6132200        190           ok
+Physical     scan_w12_p3_s10                    Close           40    1845800    1896400        531           ok
+Session      scan_w12_p3_s10                    Close           40    1847700    1889500        532           ok
+Wire         scan_w12_p3_s10                    Close           40    4876900    5632600        201           ok
+RowStore     scan_w12_p2_s10                    Close           40    4285600    4609600        230           ok
+Physical     scan_w12_p2_s10                    Close           40    1763500    1872400        555           ok
+Session      scan_w12_p2_s10                    Close           40    1759400    2256400        559           ok
+Wire         scan_w12_p2_s10                    Close           40    4450000    4890200        222           ok
+RowStore     scan_w64_p3_s10                    Close           40   11211000   12017600         88           ok
+Physical     scan_w64_p3_s10                    Close           40    4415900    4959200        224           ok
+Session      scan_w64_p3_s10                    Close           40    4672500    5192200        213           ok
+Wire         scan_w64_p3_s10                    Close           40    8607400   10409200        115           ok
+RowStore     scan_w12_p12_s10                   Close           40    5950900    6339600        165           ok
+Physical     scan_w12_p12_s10                   Close           40    2134700    2713500        450           ok
+Session      scan_w12_p12_s10                   Close           40    2129500    2236100        453           ok
+Wire         scan_w12_p12_s10                   Close           40    8472800   10197000        117           ok
+RowStore     scan_w64_p64_s10                   Close           40   28312200   29678900         35           ok
+Physical     scan_w64_p64_s10                   Close           40    7373500    7954100        128           ok
+Session      scan_w64_p64_s10                   Close           40    7517000    8391900        125           ok
+Wire         scan_w64_p64_s10                   Close           40   34233800   36779600         29           ok
+RowStore     scan_w12_p3_s0                     Close           40    4010900    5069400        242           ok
+Physical     scan_w12_p3_s0                     Close           40    1537400    1564700        649           ok
+Session      scan_w12_p3_s0                     Close           40    1490300    1915600        663           ok
+Wire         scan_w12_p3_s0                     Close           40    1977100    2421800        500           ok
+RowStore     scan_w12_p3_s1                     Close           40    3861300    4843000        253           ok
+Physical     scan_w12_p3_s1                     Close           40    1573900    1621500        632           ok
+Session      scan_w12_p3_s1                     Close           40    1538400    1585200        647           ok
+Wire         scan_w12_p3_s1                     Close           40    2354500    4053600        408           ok
+RowStore     scan_w12_p3_s10                    Close           40    3948900    4599200        246           ok
+Physical     scan_w12_p3_s10                    Close           40    1854200    1911400        529           ok
+Session      scan_w12_p3_s10                    Close           40    1857400    1910200        530           ok
+Wire         scan_w12_p3_s10                    Close           40    5033600    7313100        190           ok
+RowStore     scan_w12_p3_s50                    Close           40    4571600    5491200        208           ok
+Physical     scan_w12_p3_s50                    Close           40    2866700    3024400        330           ok
+Session      scan_w12_p3_s50                    Close           40    3067100    3187000        310           ok
+Wire         scan_w12_p3_s50                    Close           40   16328800   17651400         60           ok
+RowStore     scan_w12_p3_s100                   Close           40    4957400    6363000        186           ok
+Physical     scan_w12_p3_s100                   Close           40    4103300    4247500        226           ok
+Session      scan_w12_p3_s100                   Close           40    4645500    5535800        198           ok
+Wire         scan_w12_p3_s100                   Close           40   30134900   33115400         32           ok
+RowStore     scan_g07_num_c_signed              Close           40    3196000    3711100        300           ok
+Physical     scan_g07_num_c_signed              Close           40    2232400    2313900        435           ok
+Session      scan_g07_num_c_signed              Close           40    2400300    2484700        405           ok
+Session      scan_g07_numu_c_unsigned           Close           40    1692900    1736200        480           ok
+RowStore     scan_g07_num_c_dec_int             Close           40    3195100    3701100        301           ok
+Physical     scan_g07_num_c_dec_int             Close           40    2206500    2513700        438           ok
+Session      scan_g07_num_c_dec_int             Close           40    2440400    2858400        392           ok
+RowStore     scan_g07_num_c_dec_frac            Close           40    4495300    5289400        182           ok
+Physical     scan_g07_num_c_dec_frac            Close           40    2506000    2685100        284           ok
+Session      scan_g07_num_c_dec_frac            Close           40    2830600    2965500        260           ok
+RowStore     scan_g07_num_c_text                Close           40    3883600    4915100        243           ok
+Physical     scan_g07_num_c_text                Close           40    2514600    2603900        376           ok
+Session      scan_g07_num_c_text                Close           40    2821300    3029100        337           ok
+RowStore     scan_g07_num_c_time                Close           40    3246900    4037000        294           ok
+Physical     scan_g07_num_c_time                Close           40    2207400    2713700        436           ok
+Session      scan_g07_num_c_time                Close           40    2422700    3117900        399           ok
+RowStore     scan_g07_num_c_w16+c_w32+c_signed  Close           40    3403700    3830300        281           ok
+Physical     scan_g07_num_c_w16+c_w32+c_signed  Close           40    2409800    2640800        398           ok
+Session      scan_g07_num_c_w16+c_w32+c_signed  Close           40    2700100    2827400        357           ok
+Redb         write_chain                        Close          200     859500    1114500       1096           ok
+OrderedKv    write_chain                        Close          200     858900    1235100       1018           ok
+Transaction  write_chain                        Close          200     962600    7976300        898           ok
+RowStore     write_chain                        Close          200     963200    1219000       1033           ok
+Session      write_chain                        Close          200     973800    1649800        967           ok
+Session      write_chain                        EndToEnd       200     963900    1209100       1011           ok
+Wire         write_chain                        Close          200    1312600    1594000        748           ok
+Wire         write_chain                        EndToEnd       200    9179100   10064800        109           ok
+Redb         write_chain                        Close          200    1450700    1873600        697           ok
+OrderedKv    write_chain                        Close          200    1458700    1851500        700           ok
+Transaction  write_chain                        Close          200    1469900    2162400        655           ok
+RowStore     write_chain                        Close          200    1572600    2029500        631           ok
+Session      write_chain                        Close          200    1678800    2269100        587           ok
+Session      write_chain                        EndToEnd       200    1727900    2595500        551           ok
+Wire         write_chain                        Close          200    3904900    4907500        254           ok
+Wire         write_chain                        EndToEnd       200   11815900   12991100         85           ok
+Redb         write_chain                        Close          200    3278200    7449800        290           ok
+OrderedKv    write_chain                        Close          200    3293300    7328600        292           ok
+Transaction  write_chain                        Close          200    3713300    8140800        263           ok
+RowStore     write_chain                        Close          200    4337800    8767000        223           ok
+Session      write_chain                        Close          200    4929600    8491100        202           ok
+Session      write_chain                        EndToEnd       200    5544000    8927800        178           ok
+Wire         write_chain                        Close          200   24095500   28027000         41           ok
+Wire         write_chain                        EndToEnd       200   29828600   34310500         33           ok
+Session      write_variant                      Close          200    1222300    2004700        765           ok
+Session      write_variant                      Close          200    7478700   11973600        131           ok
+Session      write_variant                      Close          200   24213200   33615100         41           ok
+Session      write_variant                      Close          200    2742200    3414000        360           ok
+Session      write_variant                      Close          200    1512400    2555700        639           ok
+Session      write_variant                      Close          200    1226100    2095800        743           ok
+Session      write_variant                      Close          200    2915700    4070400        328           ok
+Session      partition_scan_p1_touch1           Close           40      40500      47600      23546           ok
+Session      partition_scan_p10_touch1          Close           40      20500      44900      44613           ok
+Session      partition_scan_p10_touch2          Close           40      25700      33000      37854           ok
+Session      partition_scan_p10_touchmany       Close           40      48500      56200      19826           ok
+Session      partition_scan_p100_touch1         Close           40      81000      97400      12221           ok
+Session      partition_scan_p100_touch2         Close           40      84200      92500      11749           ok
+Session      partition_scan_p100_touchmany      Close           40     378100     418400       2552           ok
+Session      partition_scan_with_retention      Close           80     581400     666400       3248           ok
+Session      concurrency_disjoint               Close          200    1057000    1223900        936           ok
+Session      concurrency_disjoint               Close          400    2098000    3181500       1106           ok
+Session      concurrency_disjoint               Close          800    2859500    3923500       1547           ok
+Session      concurrency_disjoint               Close         1600    2870200    3333400       3027           ok
+Session      concurrency_disjoint               Close         3200    2121200    2846100       7327           ok
+Session      concurrency_hot_key                Close          800    1212000   23849600        898           ok
+Session      concurrency_skew                   Close          800    2285700    3885900       1588           ok
+Session      concurrency_long_cursor            Close          800        100        300       1921           ok
+Session      concurrency_commit_bursts          Close          800    9142900   14267000        412           ok
+Session      pk_read                            Close          200       3200       5600     248540           ok
+Session      pk_read                            Close          200       5600      24200     159134           ok
+Session      pk_read                            Close          200       2900       5600     258164           ok
+Session      scan_w12_p3_s10                    Close           40    1854600    2266200        525           ok
+Physical     scan_w12_p3_s10                    Close           40    1858100    2240700        526           ok
+Session      scan_w12_p3_s10                    Close           40    1858600    1927700        528           ok
+Wire         pk_read                            Close          200     238500     405800       3945           ok
+Wire         pk_read                            EndToEnd       200    7996500    8694600        126           ok
+Session      slow_reader                        Close           60    9156200   10534200        216           ok
+Wire         disconnected_reader                EndToEnd        30   17563300   18671000         57           ok
+wrote and re-validated C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\layers\layers-file-grid.json (131 samples, 62 unavailable records)

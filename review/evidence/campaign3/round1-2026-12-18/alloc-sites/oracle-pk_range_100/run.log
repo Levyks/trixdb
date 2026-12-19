@@ -1,0 +1,7 @@
+[Oracle] loaded in 1.6s
+[Oracle Prepared] pk_range_100               p50    327600 ns  p99    364900 ns  allocs/op       NaN
+dhat: Total:     14,447,926 bytes in 92,245 blocks
+dhat: At t-gmax: 113,273 bytes in 992 blocks
+dhat: At t-end:  35,391 bytes in 197 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\oracle-pk_range_100\run.json

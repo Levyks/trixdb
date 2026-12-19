@@ -1,0 +1,7 @@
+[Mysql] loaded in 19.9s
+[Mysql Prepared] pk_range_100               p50    337000 ns  p99    359900 ns  allocs/op       NaN
+dhat: Total:     9,817,717 bytes in 78,114 blocks
+dhat: At t-gmax: 132,241 bytes in 1,466 blocks
+dhat: At t-end:  64,618 bytes in 671 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\mysql-pk_range_100\run.json

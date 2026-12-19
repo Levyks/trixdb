@@ -1,0 +1,7 @@
+[Mysql] loaded in 19.9s
+[Mysql Prepared] left_join_3                p50    447500 ns  p99    849000 ns  allocs/op       NaN
+dhat: Total:     8,737,161 bytes in 111,892 blocks
+dhat: At t-gmax: 204,516 bytes in 2,642 blocks
+dhat: At t-end:  129,538 bytes in 1,789 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\mysql-left_join_3\run.json

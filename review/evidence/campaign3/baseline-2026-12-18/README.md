@@ -4,6 +4,10 @@ The first Campaign 3 measurement: no engine code was changed. The goal is a broa
 TrixDB spends time and memory across the query shapes applications send, so a reviewer can choose what to
 investigate first. Every number here comes from files in this directory; the commands that produced them are below.
 
+> **Later rounds:** [round 1](../round1-2026-12-18/README.md) fixed the leads below and reran everything. It also
+> found that the prepared-write slowdown and retained memory reported here came from the background janitor's guard
+> sweep, which copied the whole database every minute, not from prepared statements.
+
 **Start with [`summary/`](summary/)**, then the observations at the end of this file. Raw data stays beside it.
 
 ## What was measured

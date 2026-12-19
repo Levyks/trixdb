@@ -1,0 +1,7 @@
+[Oracle] loaded in 1.6s
+[Oracle Prepared] in_list_10                 p50    307400 ns  p99    340400 ns  allocs/op       NaN
+dhat: Total:     8,035,705 bytes in 74,860 blocks
+dhat: At t-gmax: 152,122 bytes in 923 blocks
+dhat: At t-end:  41,699 bytes in 199 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\oracle-in_list_10\run.json

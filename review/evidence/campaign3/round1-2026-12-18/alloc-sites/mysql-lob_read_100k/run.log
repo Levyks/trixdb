@@ -1,0 +1,7 @@
+[Mysql] loaded in 20.1s
+[Mysql Prepared] lob_read_100k              p50     71800 ns  p99     87400 ns  allocs/op       NaN
+dhat: Total:     23,396,038 bytes in 13,994 blocks
+dhat: At t-gmax: 177,114 bytes in 978 blocks
+dhat: At t-end:  44,008 bytes in 303 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\mysql-lob_read_100k\run.json

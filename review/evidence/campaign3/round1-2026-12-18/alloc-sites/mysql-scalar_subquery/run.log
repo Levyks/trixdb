@@ -1,0 +1,7 @@
+[Mysql] loaded in 22.6s
+[Mysql Prepared] scalar_subquery            p50   2567900 ns  p99   2870000 ns  allocs/op       NaN
+dhat: Total:     38,569,794 bytes in 566,210 blocks
+dhat: At t-gmax: 414,734 bytes in 3,102 blocks
+dhat: At t-end:  346,284 bytes in 2,298 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\mysql-scalar_subquery\run.json

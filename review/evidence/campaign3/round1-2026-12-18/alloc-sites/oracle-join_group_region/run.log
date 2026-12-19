@@ -1,0 +1,7 @@
+[Oracle] loaded in 1.5s
+[Oracle Prepared] join_group_region          p50 874305500 ns  p99 899794800 ns  allocs/op       NaN
+dhat: Total:     2,351,233,358 bytes in 40,332,296 blocks
+dhat: At t-gmax: 334,583 bytes in 2,985 blocks
+dhat: At t-end:  57,066 bytes in 378 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\oracle-join_group_region\run.json

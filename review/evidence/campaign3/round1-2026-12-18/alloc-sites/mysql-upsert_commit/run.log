@@ -1,0 +1,7 @@
+[Mysql] loaded in 20.0s
+[Mysql Prepared] upsert_commit              p50    123500 ns  p99    136700 ns  allocs/op       NaN
+dhat: Total:     2,288,919 bytes in 29,076 blocks
+dhat: At t-gmax: 110,784 bytes in 1,420 blocks
+dhat: At t-end:  28,693 bytes in 269 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\mysql-upsert_commit\run.json

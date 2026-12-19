@@ -1,0 +1,7 @@
+[Oracle] loaded in 1.5s
+[Oracle Prepared] left_join_3                p50    583700 ns  p99   1063000 ns  allocs/op       NaN
+dhat: Total:     9,865,025 bytes in 116,088 blocks
+dhat: At t-gmax: 142,758 bytes in 1,453 blocks
+dhat: At t-end:  64,795 bytes in 587 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\oracle-left_join_3\run.json

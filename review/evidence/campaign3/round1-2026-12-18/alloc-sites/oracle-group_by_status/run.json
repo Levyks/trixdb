@@ -1,0 +1,253 @@
+{
+  "schema_version": 1,
+  "kind": "trixdb.campaign3.query-patterns",
+  "backend": "memory",
+  "seed": 6075999490727354406,
+  "iters": 200,
+  "warmup": 20,
+  "allocator": "system",
+  "profile": "release",
+  "source": {
+    "revision": "7dfd333315d151e740dd8a88b2eb90662df8ce04",
+    "dirty": "false",
+    "dirty_diff_sha256": "",
+    "overlay": null
+  },
+  "harness": {
+    "revision": "7dfd333315d151e740dd8a88b2eb90662df8ce04",
+    "dirty": "false",
+    "diff_sha256": ""
+  },
+  "tnswire": {
+    "present": true,
+    "revision": "6e1d006f2f61eab4342df97ba197e996672ff05f",
+    "dirty": "false",
+    "patch_sha256": ""
+  },
+  "host": {
+    "os": "windows",
+    "arch": "x86_64",
+    "family": "windows",
+    "cpu_model": {
+      "value": "AMD Ryzen 7 8700F 8-Core Processor",
+      "unavailable": null
+    },
+    "logical_cpus": {
+      "value": 16,
+      "unavailable": null
+    },
+    "ram_bytes": {
+      "value": 33951571968,
+      "unavailable": null
+    },
+    "os_version": {
+      "value": "Microsoft Windows 11 Home",
+      "unavailable": null
+    },
+    "os_build": {
+      "value": "10.0.26300 build 26300",
+      "unavailable": null
+    },
+    "machine_model": {
+      "value": "MAXSUN MS-Terminator B850M PRO",
+      "unavailable": null
+    },
+    "filesystem": {
+      "value": "NTFS Fixed",
+      "unavailable": null
+    },
+    "device": {
+      "value": "PNY CS900 1TB SSD",
+      "unavailable": null
+    },
+    "power_policy": {
+      "value": "GUID do Esquema de Energia: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Alto desempenho)",
+      "unavailable": null
+    },
+    "available_ram_bytes": {
+      "value": 19482161152,
+      "unavailable": null
+    },
+    "background": {
+      "cpu_load_percent": "0.0",
+      "process_count": "343",
+      "timing_window": "unavailable: TRIXDB_TIMING_WINDOW was not set for this run"
+    }
+  },
+  "timer_overhead_ns": 61,
+  "datasets": {
+    "oracle": {
+      "counters": 1000,
+      "customers": 10000,
+      "docs": 100,
+      "order_lines": 100000,
+      "orders": 50000
+    }
+  },
+  "load_seconds": {
+    "oracle": 1.5681148999999999
+  },
+  "samples": [
+    {
+      "dialect": "oracle",
+      "mode": "prepared",
+      "pattern": "group_by_status",
+      "family": "aggregate",
+      "description": "GROUP BY over 50k orders into 5 groups",
+      "sql": [
+        "SELECT status, COUNT(*), SUM(amount), MAX(amount) FROM orders GROUP BY status ORDER BY status"
+      ],
+      "statements_per_op": 1,
+      "iters": 97,
+      "warmup": 20,
+      "rows_per_op": 5.0,
+      "checksum": "03a0b257d141045f",
+      "latency": {
+        "count": 97,
+        "min_ns": 205520700,
+        "p50_ns": 207323700,
+        "p95_ns": 210029800,
+        "p99_ns": 211774000,
+        "max_ns": 211774000,
+        "mean_ns": 207597529.8969072,
+        "buckets_log2": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          97
+        ],
+        "raw_ns": [
+          207042700,
+          209809900,
+          205850300,
+          206447300,
+          207155700,
+          207549000,
+          209937800,
+          206743800,
+          206219600,
+          207252300,
+          206442800,
+          209575600,
+          208808700,
+          206409300,
+          207872200,
+          205834300,
+          206144500,
+          208038800,
+          208290300,
+          206361300,
+          207038500,
+          209015900,
+          207004200,
+          207059800,
+          208175100,
+          207157100,
+          209373000,
+          209555600,
+          208378200,
+          208350400,
+          207543600,
+          205520700,
+          207970500,
+          207209300,
+          206848300,
+          208660700,
+          211774000,
+          208185400,
+          206262300,
+          207323700,
+          208918600,
+          207941300,
+          207836400,
+          207094000,
+          207196900,
+          208579700,
+          208691200,
+          207367400,
+          207813800,
+          207028900,
+          208069100,
+          206980200,
+          206333200,
+          207195200,
+          210874800,
+          206740100,
+          206774900,
+          208238400,
+          207140000,
+          207938000,
+          206872700,
+          210909500,
+          208943700,
+          207592100,
+          205824900,
+          207001000,
+          207574900,
+          205906300,
+          205856500,
+          207375800,
+          207220000,
+          208793000,
+          208305500,
+          205845300,
+          205873400,
+          206228800,
+          210854800,
+          206342000,
+          207222200,
+          206248500,
+          208295900,
+          208320200,
+          206575100,
+          206723900,
+          210029800,
+          206169100,
+          207547900,
+          208049400,
+          208882400,
+          207513400,
+          206344600,
+          206662700,
+          208386300,
+          207132500,
+          207493600,
+          207181700,
+          207916400
+        ],
+        "raw_truncated": false
+      },
+      "ops_per_sec": 4.817007664211778,
+      "allocs_per_op": null,
+      "bytes_per_op": null,
+      "high_water_bytes": null,
+      "retained_bytes": null,
+      "alloc_threads": [],
+      "error": null
+    }
+  ]
+}

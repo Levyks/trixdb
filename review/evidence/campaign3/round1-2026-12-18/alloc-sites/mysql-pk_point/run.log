@@ -1,0 +1,7 @@
+[Mysql] loaded in 19.9s
+[Mysql Prepared] pk_point                   p50     57600 ns  p99     78800 ns  allocs/op       NaN
+dhat: Total:     973,930 bytes in 15,280 blocks
+dhat: At t-gmax: 90,669 bytes in 1,149 blocks
+dhat: At t-end:  53,614 bytes in 479 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\mysql-pk_point\run.json

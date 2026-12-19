@@ -1,0 +1,7 @@
+[Oracle] loaded in 1.6s
+[Oracle Prepared] secondary_eq               p50     70900 ns  p99    101600 ns  allocs/op       NaN
+dhat: Total:     1,236,718 bytes in 16,329 blocks
+dhat: At t-gmax: 73,354 bytes in 902 blocks
+dhat: At t-end:  33,865 bytes in 186 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\oracle-secondary_eq\run.json

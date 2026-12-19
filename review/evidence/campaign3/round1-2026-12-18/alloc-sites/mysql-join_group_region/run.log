@@ -1,0 +1,7 @@
+[Mysql] loaded in 19.9s
+[Mysql Prepared] join_group_region          p50 885319000 ns  p99 912099800 ns  allocs/op       NaN
+dhat: Total:     2,325,979,077 bytes in 40,333,919 blocks
+dhat: At t-gmax: 284,097 bytes in 2,725 blocks
+dhat: At t-end:  48,250 bytes in 347 blocks
+dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
+wrote C:\Users\Levyks\dev\libs\trixdb\review\evidence\campaign3\round1-2026-12-18\alloc-sites\mysql-join_group_region\run.json
