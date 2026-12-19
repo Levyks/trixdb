@@ -39,6 +39,7 @@ enum IsTable {
     Partitions,
     CharacterSets,
     Collations,
+    Keywords,
     SessionVariables,
     GlobalVariables,
     SetupActors,
@@ -58,6 +59,7 @@ fn relation_for_name(name: &str) -> Option<IsTable> {
         "PARTITIONS" => Some(IsTable::Partitions),
         "CHARACTER_SETS" => Some(IsTable::CharacterSets),
         "COLLATIONS" => Some(IsTable::Collations),
+        "KEYWORDS" => Some(IsTable::Keywords),
         "SESSION_VARIABLES" => Some(IsTable::SessionVariables),
         "GLOBAL_VARIABLES" => Some(IsTable::GlobalVariables),
         "SETUP_ACTORS" => Some(IsTable::SetupActors),
@@ -200,6 +202,7 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
             nullable("PARTITION_EXPRESSION", varchar()),
             nullable("PARTITION_DESCRIPTION", varchar()),
         ],
+        IsTable::Keywords => vec![meta("WORD", varchar()), meta("RESERVED", int())],
         IsTable::CharacterSets => vec![
             meta("CHARACTER_SET_NAME", varchar()),
             meta("DEFAULT_COLLATE_NAME", varchar()),
@@ -872,6 +875,14 @@ impl MysqlCursor {
             IsTable::Views => {
                 views = visible_views(catalog, host);
             }
+            IsTable::Keywords => {
+                static_rows = crate::keywords::KEYWORDS
+                    .iter()
+                    .map(|&(word, reserved)| {
+                        Row::new(vec![v(word), Value::Int64(i64::from(reserved))])
+                    })
+                    .collect();
+            }
             IsTable::CharacterSets => {
                 static_rows = CharsetId::all()
                     .filter(|charset| charset.is_supported())
@@ -980,6 +991,7 @@ impl MysqlCursor {
             IsTable::Schemata
             | IsTable::Partitions
             | IsTable::CharacterSets
+            | IsTable::Keywords
             | IsTable::Collations
             | IsTable::SessionVariables
             | IsTable::GlobalVariables

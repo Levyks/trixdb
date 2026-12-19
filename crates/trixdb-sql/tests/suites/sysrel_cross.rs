@@ -53,6 +53,24 @@ fn mysql_table_comments_are_visible_in_information_schema() {
 }
 
 #[test]
+fn mysql_keywords_report_reserved_and_nonreserved_words() {
+    let engine = Engine::in_memory().unwrap();
+    let mut mysql = engine.session(SessionConfig::mysql());
+    let result = rows(
+        &mut mysql,
+        "SELECT WORD, RESERVED FROM information_schema.KEYWORDS \
+         WHERE WORD IN ('SELECT', 'ACTION', 'WINDOW', 'NOT_A_MYSQL_KEYWORD') ORDER BY WORD",
+    );
+    assert_eq!(result.len(), 3);
+    assert_eq!(varchar(&result[0][0]), "ACTION");
+    assert_eq!(result[0][1], Value::Int64(0));
+    assert_eq!(varchar(&result[1][0]), "SELECT");
+    assert_eq!(result[1][1], Value::Int64(1));
+    assert_eq!(varchar(&result[2][0]), "WINDOW");
+    assert_eq!(result[2][1], Value::Int64(1));
+}
+
+#[test]
 fn information_schema_reports_mysql_created_objects_with_declared_spelling() {
     let engine = Engine::in_memory().unwrap();
     let mut mysql = engine.session(SessionConfig::mysql());

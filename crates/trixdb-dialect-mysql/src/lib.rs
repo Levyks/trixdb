@@ -11,6 +11,7 @@ pub mod expression;
 pub mod functions;
 pub mod grammar;
 pub mod headings;
+mod keywords;
 pub mod lexical;
 pub mod mysql_type;
 pub mod naming;

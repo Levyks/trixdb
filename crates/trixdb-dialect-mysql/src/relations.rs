@@ -17,6 +17,7 @@ pub const VIRTUAL_RELATIONS: &[&str] = &[
     "PARTITIONS",
     "CHARACTER_SETS",
     "COLLATIONS",
+    "KEYWORDS",
     "ROUTINES",
     "PARAMETERS",
     "TRIGGERS",
