@@ -115,8 +115,9 @@ public sealed class TrixDbCommand : DbCommand
         }
         return result;
     }
+    private static readonly KeyRequest IdentityKeys = new KeyRequest.Identity();
     private KeyRequest Keys() => GeneratedKeyColumns is { Length: > 0 } names
-        ? new KeyRequest.Named(names) : new KeyRequest.Identity();
+        ? new KeyRequest.Named(names) : IdentityKeys;
     internal sealed class ExecutionScope : IDisposable
     {
         private readonly TrixDbCommand command;
@@ -214,13 +215,19 @@ public sealed class TrixDbCommand : DbCommand
         using var executionOwner = execution;
         var summary = execution.Summary();
         UpdateReceipt(summary);
-        using var cursor = execution.TakeCursor();
+        // Only row-producing executions own a cursor that needs to be released.
+        if (summary.Kind == OutcomeKind.Rows)
+        {
+            using var cursor = execution.TakeCursor();
+        }
         return summary.Mutation is { } mutation ? checked((int)mutation.Affected) : -1;
     }
     private void UpdateReceipt(ExecutionSummary summary)
     {
-        GeneratedKeys = summary.Mutation?.Keys.Rows.Select(r => r.Values.Select(Values.Decode).Cast<object?>().ToArray()).ToArray()
-            ?? Array.Empty<object?[]>();
+        var rows = summary.Mutation?.Keys.Rows;
+        GeneratedKeys = rows is { Length: > 0 }
+            ? rows.Select(r => r.Values.Select(Values.Decode).Cast<object?>().ToArray()).ToArray()
+            : Array.Empty<object?[]>();
     }
     protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => ExecuteReaderCore(behavior, default);
     private DbDataReader ExecuteReaderCore(CommandBehavior behavior, CancellationToken cancellationToken)
