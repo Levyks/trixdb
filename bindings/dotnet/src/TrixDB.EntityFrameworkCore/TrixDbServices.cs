@@ -57,6 +57,12 @@ public sealed class TrixDbRelationalConnection(RelationalConnectionDependencies 
         ownedSource?.Dispose();
         ownedSource = null;
     }
+    public override async ValueTask DisposeAsync()
+    {
+        await base.DisposeAsync().ConfigureAwait(false);
+        if (ownedSource != null) await ownedSource.DisposeAsync().ConfigureAwait(false);
+        ownedSource = null;
+    }
 }
 
 

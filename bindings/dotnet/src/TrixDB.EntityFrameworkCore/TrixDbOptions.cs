@@ -72,7 +72,7 @@ public sealed class TrixDbOptionsExtension : RelationalOptionsExtension
     public TrixDbOptionsExtension WithSource(TrixDbDataSource source, TrixDbDialect dialect)
     {
         if (source.Dialect != dialect) throw new ArgumentException("The EF dialect must match the data source dialect.", nameof(dialect));
-        var clone = (TrixDbOptionsExtension)Clone();
+        var clone = (TrixDbOptionsExtension)WithConnection(null);
         clone.Source = source;
         clone.SourceConnectionString = null;
         clone.Dialect = dialect;
@@ -80,7 +80,7 @@ public sealed class TrixDbOptionsExtension : RelationalOptionsExtension
     }
     public TrixDbOptionsExtension WithString(string connectionString, TrixDbDialect dialect)
     {
-        var clone = (TrixDbOptionsExtension)Clone();
+        var clone = (TrixDbOptionsExtension)WithConnection(null);
         clone.Source = null;
         clone.SourceConnectionString = connectionString;
         clone.Dialect = dialect;
