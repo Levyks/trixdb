@@ -16,13 +16,12 @@ use trixdb_storage::{FrozenReadView, Storage};
 /// Built corpora by (table, index).
 type CorpusCache = Mutex<HashMap<(u32, u32), Arc<FulltextCorpus>>>;
 
-#[derive(Clone)]
 pub(crate) struct SqlFulltextSource {
     storage: Option<Storage>,
     catalog: Arc<CatalogState>,
     frozen: Arc<FrozenReadView>,
     cancel: Cancel,
-    cache: Arc<CorpusCache>,
+    cache: CorpusCache,
 }
 
 impl std::fmt::Debug for SqlFulltextSource {
@@ -45,7 +44,7 @@ impl SqlFulltextSource {
             catalog,
             frozen,
             cancel,
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache: Mutex::new(HashMap::new()),
         }
     }
 }

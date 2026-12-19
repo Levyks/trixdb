@@ -776,6 +776,7 @@ impl Env {
         zone: Zone,
         clock: i64,
         diagnostics: Arc<Diagnostics>,
+        variables: Arc<UserVariables>,
     ) -> Self {
         Self {
             settings,
@@ -785,7 +786,7 @@ impl Env {
             diagnostics,
             strict_write: AtomicBool::new(false),
             row: AtomicU64::new(1),
-            variables: Arc::default(),
+            variables,
             seeded: Mutex::default(),
             fulltext: OnceLock::new(),
         }
@@ -793,8 +794,10 @@ impl Env {
 
     /// Give this statement's expressions access to the rows of FULLTEXT
     /// indexes through the statement snapshot. Idempotent for one execution.
-    pub fn install_fulltext_source(&self, source: Arc<dyn FulltextSource>) {
-        let _ = self.fulltext.set(source);
+    pub fn install_fulltext_source(&self, source: impl FnOnce() -> Arc<dyn FulltextSource>) {
+        if self.fulltext.get().is_none() {
+            let _ = self.fulltext.set(source());
+        }
     }
 
     pub fn fulltext_source(&self) -> Option<&Arc<dyn FulltextSource>> {
@@ -807,6 +810,7 @@ impl Env {
             Arc::clone(&self.settings),
             self.zone.clone(),
             self.clock,
+            Arc::default(),
             Arc::default(),
         )
     }
@@ -821,6 +825,7 @@ impl Env {
                 Zone::Offset(0),
                 0,
                 Arc::new(Diagnostics::default()),
+                Arc::default(),
             )
         })
     }
@@ -920,7 +925,13 @@ mod tests {
     #[test]
     fn a_strict_write_turns_a_lossy_conversion_into_an_error() {
         let diagnostics = Arc::new(Diagnostics::default());
-        let env = Env::new(Arc::default(), Zone::Offset(0), 0, Arc::clone(&diagnostics));
+        let env = Env::new(
+            Arc::default(),
+            Zone::Offset(0),
+            0,
+            Arc::clone(&diagnostics),
+            Arc::default(),
+        );
         env.warn(1292, "kept").unwrap();
         env.set_strict_write(true);
         assert!(env.warn(1292, "raised").is_err());

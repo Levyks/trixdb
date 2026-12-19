@@ -159,6 +159,7 @@ pub fn lower<H: LowerHost + ?Sized>(
         trixdb_ir::mysql::Zone::Offset(0),
         0,
         Default::default(),
+        Default::default(),
     );
     let ty = aggregate_type(kind, &of, &settings);
     // Arguments arrive in the form the running state works on.

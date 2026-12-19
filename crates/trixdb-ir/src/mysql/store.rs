@@ -970,7 +970,13 @@ mod tests {
         strict: bool,
     ) -> (Result<Value>, u64) {
         let diagnostics = Arc::new(Diagnostics::default());
-        let env = Env::new(Arc::default(), Zone::Offset(0), 0, Arc::clone(&diagnostics));
+        let env = Env::new(
+            Arc::default(),
+            Zone::Offset(0),
+            0,
+            Arc::clone(&diagnostics),
+            Arc::default(),
+        );
         env.set_strict_write(strict);
         let target = Target {
             name: "c",

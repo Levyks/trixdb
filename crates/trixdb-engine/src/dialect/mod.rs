@@ -194,7 +194,13 @@ impl BindConfig for CreationBinding {
                     None => Zone::Offset(minutes),
                 };
                 let settings = Arc::clone(self.variables.settings());
-                Arc::new(Env::new(settings, zone, clock_micros, Arc::default()))
+                Arc::new(Env::new(
+                    settings,
+                    zone,
+                    clock_micros,
+                    Arc::default(),
+                    Arc::default(),
+                ))
             }),
         }
     }

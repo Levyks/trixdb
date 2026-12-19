@@ -384,6 +384,19 @@ impl Variables {
         }
     }
 
+    /// [`Self::read`] of a variable the engine names itself, in lowercase and
+    /// without a scope, so the name is not copied to look it up.
+    pub fn read_lowercase(&self, bare: &str) -> Result<Value> {
+        let variable = TABLE
+            .binary_search_by(|variable| variable.name.cmp(bare))
+            .map(|at| &TABLE[at])
+            .map_err(|_| unknown(bare))?;
+        Ok(match variable.scope {
+            Scope::Global => self.globals.get(variable),
+            _ => self.session_value(variable),
+        })
+    }
+
     /// The value of `name`, which may carry a scope before a dot.
     pub fn read(&self, name: &str) -> Result<Value> {
         let lower = name.to_ascii_lowercase();

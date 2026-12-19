@@ -158,20 +158,14 @@ impl SqlQuery {
     /// The plan for the types of this execution's values, compiled on first
     /// sight of those types.
     fn typed_plan(&self, ctx: &QueryContext<'_>) -> Result<Arc<TypedPlan>, DbError> {
+        if let Some(plan) = self.cached_typed_plan(ctx.binds) {
+            return Ok(plan);
+        }
         let signature: Vec<_> = ctx
             .binds
             .iter()
             .map(trixdb_ir::mysql::Ty::of_value)
             .collect();
-        {
-            let mut plans = self.typed.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some(found) = plans.iter().position(|(types, _)| *types == signature) {
-                let entry = plans.remove(found);
-                let plan = Arc::clone(&entry.1);
-                plans.insert(0, entry);
-                return Ok(plan);
-            }
-        }
         let read = ReadContext::of_query(ctx);
         let layout = BindLayout {
             value_typed: true,
@@ -196,6 +190,26 @@ impl SqlQuery {
         plans.insert(0, (signature, Arc::clone(&plan)));
         plans.truncate(TYPED_PLANS);
         Ok(plan)
+    }
+}
+
+impl SqlQuery {
+    /// The plan already compiled for the types of `binds`, made the most
+    /// recently used.
+    fn cached_typed_plan(&self, binds: &[Value]) -> Option<Arc<TypedPlan>> {
+        let mut plans = self.typed.lock().unwrap_or_else(|error| error.into_inner());
+        let found = plans.iter().position(|(types, _)| {
+            types.len() == binds.len()
+                && types
+                    .iter()
+                    .zip(binds)
+                    .all(|(ty, value)| *ty == trixdb_ir::mysql::Ty::of_value(value))
+        })?;
+        if found != 0 {
+            let entry = plans.remove(found);
+            plans.insert(0, entry);
+        }
+        Some(Arc::clone(&plans[0].1))
     }
 }
 
@@ -270,15 +284,22 @@ impl QueryPort for SqlQuery {
     }
 
     fn open_snapshot(&self, read: &SnapshotRead<'_>) -> Result<Option<QueryOutput>, DbError> {
-        if self.replan_with_binds {
-            return Ok(None);
-        }
-        let Some(direct) = &self.direct else {
-            return Ok(None);
+        // A plan by bind types answers from the snapshot once those types
+        // were compiled; the first execution of them compiles in a
+        // transaction.
+        let typed;
+        let direct = if self.replan_with_binds {
+            typed = self.cached_typed_plan(read.binds);
+            match typed.as_ref().and_then(|typed| typed.direct.as_ref()) {
+                Some(direct) => direct,
+                None => return Ok(None),
+            }
+        } else {
+            match &self.direct {
+                Some(direct) if values_fit_declared(&self.declared, read.binds) => direct,
+                _ => return Ok(None),
+            }
         };
-        if !values_fit_declared(&self.declared, read.binds) {
-            return Ok(None);
-        }
         let output = direct::execute_snapshot(
             direct,
             read.snapshot,

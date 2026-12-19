@@ -427,14 +427,13 @@ impl LanguageState {
             Some(region) => Zone::Region(region.clone()),
             None => Zone::Offset(self.time_zone_minutes),
         };
-        let mut env = Env::new(
+        Arc::new(Env::new(
             Arc::clone(self.variables.settings()),
             zone,
             clock,
             Arc::clone(&self.diagnostics),
-        );
-        env.variables = Arc::clone(&self.user_variables);
-        Arc::new(env)
+            Arc::clone(&self.user_variables),
+        ))
     }
 
     /// Start a diagnostics area for a new statement.
@@ -521,7 +520,7 @@ impl LanguageState {
         if !self.semantics().explicit_transactions {
             return None;
         }
-        match self.system_variable("INNODB_LOCK_WAIT_TIMEOUT") {
+        match self.variables.read_lowercase("innodb_lock_wait_timeout") {
             Ok(Value::Int64(seconds)) => u64::try_from(seconds)
                 .ok()
                 .map(std::time::Duration::from_secs),
