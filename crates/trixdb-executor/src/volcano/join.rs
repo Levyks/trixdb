@@ -623,12 +623,10 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
                     let position = self.active_positions[self.active_pos_index];
                     self.active_pos_index += 1;
                     let left = &self.chunk_rows[position];
-                    let right = &self.right.values;
-                    let values = out.values_mut();
-                    values.clear();
-                    values.reserve(left.values.len() + right.len());
-                    values.extend_from_slice(&left.values);
-                    values.extend_from_slice(right);
+                    trixdb_core::assign_values(
+                        out.values_mut(),
+                        &[&left.values, &self.right.values],
+                    );
                     if self.residual_matches(out.as_row())? {
                         self.matched[position] = true;
                         return Ok(true);

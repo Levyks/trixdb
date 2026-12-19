@@ -649,6 +649,8 @@ pub struct LazyScan {
     range_start: Option<Vec<u8>>,
     /// Range end of the current partition scan.
     range_end: Vec<u8>,
+    /// The resume buffer while no resume position is set, kept for reuse.
+    resume_spare: Vec<u8>,
     phase: ScanPhase,
     point_done: bool,
 }
@@ -1341,6 +1343,7 @@ impl LazyScan {
             resume: None,
             range_start: None,
             range_end: Vec::new(),
+            resume_spare: Vec::new(),
             phase: ScanPhase::PartitionDone,
             point_done: false,
         }
@@ -1495,13 +1498,17 @@ impl LazyScan {
                 self.phase = ScanPhase::Rows;
             }
             KeyAccess::IndexRange { start, end, .. } => {
+                let mut resume = std::mem::take(&mut self.resume_spare);
+                resume.clear();
                 if self.desc {
-                    self.resume = Some(end.clone());
+                    resume.extend_from_slice(end);
                     self.range_start = Some(start.clone());
                 } else {
-                    self.resume = Some(start.clone());
+                    resume.extend_from_slice(start);
                 }
-                self.range_end = end.clone();
+                self.resume = Some(resume);
+                self.range_end.clear();
+                self.range_end.extend_from_slice(end);
                 self.phase = ScanPhase::IndexEntries;
             }
         }
@@ -1515,11 +1522,7 @@ impl LazyScan {
     /// The scan must be fully consumed (chunks empty, iteration done); the
     /// indexed nested loop exhausts every probe before advancing groups,
     /// so this is a state reset, never a truncation.
-    pub(crate) fn reset_index_range(
-        &mut self,
-        start: Vec<u8>,
-        end: Vec<u8>,
-    ) -> Result<(), DbError> {
+    pub(crate) fn reset_index_range(&mut self, start: &[u8], end: &[u8]) -> Result<(), DbError> {
         let KeyAccess::IndexRange {
             start: access_start,
             end: access_end,
@@ -1534,9 +1537,9 @@ impl LazyScan {
         // writing the new bounds into the existing allocations keeps the
         // per-probe reset allocation-free (J2).
         access_start.clear();
-        access_start.extend_from_slice(&start);
+        access_start.extend_from_slice(start);
         access_end.clear();
-        access_end.extend_from_slice(&end);
+        access_end.extend_from_slice(end);
         self.restart();
         Ok(())
     }
@@ -1575,8 +1578,10 @@ impl LazyScan {
         self.index_spans.clear();
         self.index_range_done = false;
         self.covering_rows.clear();
-        self.resume = None;
-        self.range_end = Vec::new();
+        if let Some(resume) = self.resume.take() {
+            self.resume_spare = resume;
+        }
+        self.range_end.clear();
         self.range_start = None;
         self.point_done = false;
         // PartitionDone restarts iteration: the next pull opens the first
@@ -1968,7 +1973,8 @@ impl LazyScan {
                 let outcome = self.probe_index_entry(&index_key, &mut row_key);
                 // Record resume progress by the consumed index key. A reverse
                 // scan resumes from the key itself, its exclusive upper bound.
-                let resume = self.resume.get_or_insert_with(Vec::new);
+                let spare = &mut self.resume_spare;
+                let resume = self.resume.get_or_insert_with(|| std::mem::take(spare));
                 resume.clear();
                 resume.extend_from_slice(&index_key);
                 if !self.desc {
@@ -2039,8 +2045,12 @@ impl LazyScan {
             } else {
                 self.read.scan_visit(partition, &start, &end, &mut visitor)
             };
-            if !self.desc {
+            // The bound taken from `resume` goes back for reuse.
+            if self.desc {
+                self.resume_spare = end;
+            } else {
                 self.range_end = end;
+                self.resume_spare = start;
             }
             let found = !spans.is_empty();
             self.index_arena = arena;

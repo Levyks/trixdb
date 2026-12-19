@@ -192,7 +192,7 @@ fn declared_number_binds_keep_the_direct_path() {
         .unwrap();
     s.execute("INSERT INTO db_t VALUES (8, 'x', 2)", &[])
         .unwrap();
-    let mut run = |s: &mut trixdb_sql::Session, sql: &str, value: Value| {
+    let run = |s: &mut trixdb_sql::Session, sql: &str, value: Value| {
         let params = [BoundParam::value(value).with_data_type(DataType::number())];
         let before = s.plan_stats();
         let execution = s

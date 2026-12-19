@@ -317,7 +317,7 @@ impl DataType {
 pub const DEFAULT_TIMESTAMP_PRECISION: u8 = 6;
 
 /// Canonical SQL value representation.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Value {
     Null,
     Bool(bool),
@@ -341,6 +341,57 @@ pub enum Value {
     /// Signed microseconds.
     IntervalDs(i64),
     Uuid([u8; 16]),
+}
+
+impl Clone for Value {
+    fn clone(&self) -> Self {
+        match self {
+            Value::Null => Value::Null,
+            Value::Bool(v) => Value::Bool(*v),
+            Value::Int64(v) => Value::Int64(*v),
+            Value::Float64(v) => Value::Float64(*v),
+            Value::Decimal(v) => Value::Decimal(v.clone()),
+            Value::Varchar(v) => Value::Varchar(v.clone()),
+            Value::Timestamp(v) => Value::Timestamp(*v),
+            Value::Bytes(v) => Value::Bytes(v.clone()),
+            Value::TimestampTz {
+                utc_micros,
+                offset_minutes,
+            } => Value::TimestampTz {
+                utc_micros: *utc_micros,
+                offset_minutes: *offset_minutes,
+            },
+            Value::Time(v) => Value::Time(*v),
+            Value::IntervalYm(v) => Value::IntervalYm(*v),
+            Value::IntervalDs(v) => Value::IntervalDs(*v),
+            Value::Uuid(v) => Value::Uuid(*v),
+        }
+    }
+
+    /// Text and bytes are copied into the buffer the value already has, so
+    /// a row reassigned for each output reuses its allocations.
+    fn clone_from(&mut self, source: &Self) {
+        match (self, source) {
+            (Value::Varchar(dst), Value::Varchar(src)) => dst.clone_from(src),
+            (Value::Bytes(dst), Value::Bytes(src)) => dst.clone_from(src),
+            (dst, src) => *dst = src.clone(),
+        }
+    }
+}
+
+/// Make `dst` the values of `parts`, one after another, reusing the text and
+/// byte buffers of the values it holds (see [`Value`]'s `clone_from`).
+pub fn assign_values(dst: &mut Vec<Value>, parts: &[&[Value]]) {
+    let len = parts.iter().map(|part| part.len()).sum();
+    dst.truncate(len);
+    let mut at = 0;
+    for value in parts.iter().flat_map(|part| part.iter()) {
+        match dst.get_mut(at) {
+            Some(slot) => slot.clone_from(value),
+            None => dst.push(value.clone()),
+        }
+        at += 1;
+    }
 }
 
 impl Value {

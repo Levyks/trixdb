@@ -42,6 +42,9 @@ pub struct ScanInlAccess {
     spare_probe: Option<Box<ScanProbe>>,
     /// A probe's primary key values, reused.
     key_scratch: Vec<Value>,
+    /// An index probe's range bounds, reused.
+    start_scratch: Vec<u8>,
+    end_scratch: Vec<u8>,
     count_keys: Vec<u8>,
 }
 
@@ -122,6 +125,8 @@ impl ScanInlAccess {
             instr,
             spare_probe: None,
             key_scratch: Vec::new(),
+            start_scratch: Vec::new(),
+            end_scratch: Vec::new(),
             count_keys: Vec::new(),
         })
     }
@@ -194,19 +199,26 @@ impl ScanInlAccess {
                     let Some(value) = column.probe_key(&key_values[probe.position]) else {
                         continue;
                     };
-                    let mut start = probe.prefix.clone();
-                    start.extend_from_slice(&key_codec::encode_key_component(
+                    // The bounds are built in buffers this access keeps.
+                    let start = &mut self.start_scratch;
+                    start.clear();
+                    start.extend_from_slice(&probe.prefix);
+                    key_codec::encode_key_component_into(
                         &value,
                         probe.index.columns[0].desc,
-                    ));
-                    let end = key_codec::prefix_successor(&start)
-                        .unwrap_or_else(|| key_codec::row_prefix_end(self.table.id));
+                        start,
+                    );
+                    let end = &mut self.end_scratch;
+                    if !key_codec::prefix_successor_into(start, end) {
+                        *end = key_codec::row_prefix_end(self.table.id);
+                    }
                     // The exhausted scan of this index resets to the new
                     // range in place: no construction, no allocation.
                     if let Some(mut scan) = spare.take_if(|scan| scan.walks_index(probe.index.id)) {
                         scan.reset_index_range(start, end)?;
                         return Ok(scan);
                     }
+                    let (start, end) = (start.clone(), end.clone());
                     let access = KeyAccess::IndexRange {
                         index: probe.index.clone(),
                         start,

@@ -44,7 +44,7 @@ pub use txn_state::{
 };
 pub use types::{
     ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, GeometryShape, Row, TextKind, TextType,
-    Value,
+    Value, assign_values,
 };
 
 pub use number::{MAX_DIGITS, MAX_PRECISION, Number, NumberError, RoundingStrategy, Wide};
