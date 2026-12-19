@@ -11,6 +11,9 @@ public sealed class TrixDbSqlGenerationHelper(
     RelationalSqlGenerationHelperDependencies dependencies, TrixDbSingletonOptions options)
     : RelationalSqlGenerationHelper(dependencies)
 {
+    public override string GenerateParameterNamePlaceholder(string name) => options.Dialect == TrixDbDialect.Oracle ? ":" + name : "?";
+    public override void GenerateParameterNamePlaceholder(System.Text.StringBuilder builder, string name)
+        => builder.Append(GenerateParameterNamePlaceholder(name));
     public override string DelimitIdentifier(string identifier)
     {
         var quote = options.Dialect == TrixDbDialect.MySql ? "`" : "\"";
@@ -33,6 +36,7 @@ public sealed class TrixDbQuerySqlGeneratorFactory(
 public sealed class TrixDbQuerySqlGenerator(QuerySqlGeneratorDependencies dependencies, TrixDbSingletonOptions options)
     : QuerySqlGenerator(dependencies)
 {
+    protected override string AliasSeparator => options.Dialect == TrixDbDialect.Oracle ? " " : " AS ";
     protected override void GenerateLimitOffset(SelectExpression selectExpression)
     {
         if (options.Dialect == TrixDbDialect.Oracle)
@@ -63,7 +67,24 @@ public sealed class TrixDbQuerySqlGenerator(QuerySqlGeneratorDependencies depend
         }
     }
 
+    protected override Expression VisitSqlBinary(SqlBinaryExpression expression)
+    {
+        if (options.Dialect == TrixDbDialect.MySql && expression.OperatorType == ExpressionType.Add && expression.Type == typeof(string))
+        {
+            Sql.Append("CONCAT(");
+            Visit(expression.Left);
+            Sql.Append(", ");
+            Visit(expression.Right);
+            Sql.Append(")");
+            return expression;
+        }
+        return base.VisitSqlBinary(expression);
+    }
     protected override string GetOperator(SqlBinaryExpression binaryExpression)
         => binaryExpression.OperatorType == ExpressionType.Add && binaryExpression.Type == typeof(string)
             ? " || " : base.GetOperator(binaryExpression);
 }
+
+
+
+

@@ -102,19 +102,22 @@ public sealed class TrixDbCommand : DbCommand
     }
     private KeyRequest Keys() => GeneratedKeyColumns is { Length: > 0 } names
         ? new KeyRequest.Named(names) : new KeyRequest.Identity();
-    private TrixExecution Run()
+    private TrixExecution Run(CancellationToken cancellationToken = default)
     {
         var session = Session();
         if (parameters.Count > 0) Prepare();
         var args = parameters.Count > 0 ? Bind() : Array.Empty<FfiParam>();
+        cancellationToken.ThrowIfCancellationRequested();
         var token = TrixNative.NewCancelToken();
         lock (cancelGate)
         {
             if (active is not null) { token.Dispose(); throw new InvalidOperationException("Command is already executing."); }
             active = token;
         }
+        using var registration = cancellationToken.Register(() => { lock (cancelGate) { if (ReferenceEquals(active, token)) token.Cancel(); } });
         using var timer = timeout > 0 ? new Timer(_ => { lock (cancelGate) { if (ReferenceEquals(active, token)) token.Cancel(); } }, null, TimeSpan.FromSeconds(timeout), Timeout.InfiniteTimeSpan) : null;
         try { return parameters.Count == 0 ? session.ExecuteWithCancel(token, text, args, Keys()) : session.ExecutePreparedWithCancel(token, prepared!, args, Keys()); }
+        catch (TrixErrorException) when (cancellationToken.IsCancellationRequested) { throw new OperationCanceledException(cancellationToken); }
         catch (TrixErrorException e) { throw TrixDbException.From(e); }
         finally
         {
@@ -122,9 +125,10 @@ public sealed class TrixDbCommand : DbCommand
         }
     }
     public override void Cancel() { lock (cancelGate) active?.Cancel(); }
-    public override int ExecuteNonQuery()
+    public override int ExecuteNonQuery() => ExecuteNonQueryCore(default);
+    private int ExecuteNonQueryCore(CancellationToken cancellationToken)
     {
-        using var execution = Run();
+        using var execution = Run(cancellationToken);
         var summary = execution.Summary();
         UpdateReceipt(summary);
         using var cursor = execution.TakeCursor();
@@ -135,7 +139,8 @@ public sealed class TrixDbCommand : DbCommand
         GeneratedKeys = summary.Mutation?.Keys.Rows.Select(r => r.Values.Select(Values.Decode).Cast<object?>().ToArray()).ToArray()
             ?? Array.Empty<object?[]>();
     }
-    protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
+    protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => ExecuteReaderCore(behavior, default);
+    private DbDataReader ExecuteReaderCore(CommandBehavior behavior, CancellationToken cancellationToken)
     {
         if ((behavior & ~(CommandBehavior.CloseConnection | CommandBehavior.SequentialAccess | CommandBehavior.SingleResult |
                           CommandBehavior.SingleRow | CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo)) != 0)
@@ -145,7 +150,7 @@ public sealed class TrixDbCommand : DbCommand
             Prepare();
             return new TrixDbDataReader(description.Columns, null, behavior, connection!, -1);
         }
-        using var execution = Run();
+        using var execution = Run(cancellationToken);
         var summary = execution.Summary();
         UpdateReceipt(summary);
         var cursor = execution.TakeCursor();
@@ -158,8 +163,21 @@ public sealed class TrixDbCommand : DbCommand
         using var reader = ExecuteReader(CommandBehavior.SingleRow);
         return reader.Read() && reader.FieldCount > 0 ? reader.GetValue(0) : null;
     }
+    public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) =>
+        Task.Run(() => ExecuteNonQueryCore(cancellationToken), CancellationToken.None);
+    protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken) =>
+        Task.Run(() => ExecuteReaderCore(behavior, cancellationToken), CancellationToken.None);
+    public override async Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
+    {
+        using var reader = await ExecuteReaderCoreAsync(cancellationToken).ConfigureAwait(false);
+        return reader.Read() && reader.FieldCount > 0 ? reader.GetValue(0) : null;
+    }
+    private Task<DbDataReader> ExecuteReaderCoreAsync(CancellationToken cancellationToken) =>
+        ExecuteDbDataReaderAsync(CommandBehavior.SingleRow, cancellationToken);
     protected override void Dispose(bool disposing) { if (disposing) ClearPrepared(); base.Dispose(disposing); }
 }
+
+
 
 
 

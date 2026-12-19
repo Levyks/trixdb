@@ -143,6 +143,7 @@ public sealed partial class TrixDbConnection : DbConnection
     public TrixDbConnection(string connectionString) => this.connectionString = connectionString;
     internal TrixDbConnection(string connectionString, TrixDbDataSource owner) : this(connectionString) => this.owner = owner;
     public TrixDbDialect Dialect => Options.Dialect;
+    public object DatabaseIdentity => lease?.Entry ?? throw new InvalidOperationException("Connection is closed.");
     [AllowNull]
     public override string ConnectionString
     {
@@ -213,6 +214,7 @@ public sealed partial class TrixDbConnection : DbConnection
             ? IsolationLevel.ReadCommitted : isolationLevel);
     }
 }
+
 
 
 
