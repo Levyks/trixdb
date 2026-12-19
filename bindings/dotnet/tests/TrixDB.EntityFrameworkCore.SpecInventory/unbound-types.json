@@ -3,13 +3,6 @@
   "note": "No concrete provider fixture inherits this type. Methods can be covered through other types.",
   "types": [
     {
-      "type": "Microsoft.EntityFrameworkCore.LoggingRelationalTestBase`2",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 9,
-      "inheritedTestMethods": 13
-    },
-    {
       "type": "Microsoft.EntityFrameworkCore.Migrations.MigrationsInfrastructureTestBase`1",
       "abstractType": true,
       "generic": true,
@@ -22,34 +15,6 @@
       "generic": false,
       "declaredTestMethods": 49,
       "inheritedTestMethods": 49
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.AdHocQuerySplittingQueryTestBase",
-      "abstractType": true,
-      "generic": false,
-      "declaredTestMethods": 10,
-      "inheritedTestMethods": 10
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.Associations.ComplexJson.ComplexJsonBulkUpdateRelationalTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 5,
-      "inheritedTestMethods": 33
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.Associations.ComplexTableSplitting.ComplexTableSplittingBulkUpdateRelationalTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 9,
-      "inheritedTestMethods": 33
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.Associations.ComplexTableSplitting.ComplexTableSplittingMiscellaneousRelationalTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 1,
-      "inheritedTestMethods": 7
     },
     {
       "type": "Microsoft.EntityFrameworkCore.Query.Associations.ComplexTableSplitting.ComplexTableSplittingPrimitiveCollectionRelationalTestBase`1",
@@ -66,25 +31,11 @@
       "inheritedTestMethods": 16
     },
     {
-      "type": "Microsoft.EntityFrameworkCore.Query.Associations.Navigations.NavigationsMiscellaneousRelationalTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 1,
-      "inheritedTestMethods": 4
-    },
-    {
       "type": "Microsoft.EntityFrameworkCore.Query.Associations.Navigations.NavigationsStructuralEqualityRelationalTestBase`1",
       "abstractType": true,
       "generic": true,
       "declaredTestMethods": 3,
       "inheritedTestMethods": 15
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.Associations.OwnedJson.OwnedJsonBulkUpdateRelationalTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 3,
-      "inheritedTestMethods": 3
     },
     {
       "type": "Microsoft.EntityFrameworkCore.Query.Associations.OwnedJson.OwnedJsonStructuralEqualityRelationalTestBase`1",
@@ -99,13 +50,6 @@
       "generic": true,
       "declaredTestMethods": 2,
       "inheritedTestMethods": 14
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.Associations.OwnedNavigations.OwnedNavigationsMiscellaneousRelationalTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 1,
-      "inheritedTestMethods": 4
     },
     {
       "type": "Microsoft.EntityFrameworkCore.Query.Associations.OwnedNavigations.OwnedNavigationsPrimitiveCollectionRelationalTestBase`1",
@@ -136,13 +80,6 @@
       "inheritedTestMethods": 15
     },
     {
-      "type": "Microsoft.EntityFrameworkCore.Query.Associations.OwnedTableSplitting.OwnedTableSplittingMiscellaneousRelationalTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 1,
-      "inheritedTestMethods": 4
-    },
-    {
       "type": "Microsoft.EntityFrameworkCore.Query.Associations.OwnedTableSplitting.OwnedTableSplittingPrimitiveCollectionRelationalTestBase`1",
       "abstractType": true,
       "generic": true,
@@ -171,13 +108,6 @@
       "inheritedTestMethods": 24
     },
     {
-      "type": "Microsoft.EntityFrameworkCore.Query.MappingQueryTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 4,
-      "inheritedTestMethods": 4
-    },
-    {
       "type": "Microsoft.EntityFrameworkCore.Query.SpatialQueryRelationalTestBase`1",
       "abstractType": true,
       "generic": true,
@@ -192,20 +122,6 @@
       "inheritedTestMethods": 14
     },
     {
-      "type": "Microsoft.EntityFrameworkCore.Query.TPCFiltersInheritanceQueryTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 0,
-      "inheritedTestMethods": 11
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.TPCInheritanceQueryTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 6,
-      "inheritedTestMethods": 53
-    },
-    {
       "type": "Microsoft.EntityFrameworkCore.Query.TPCRelationshipsQueryTestBase`1",
       "abstractType": true,
       "generic": true,
@@ -213,32 +129,11 @@
       "inheritedTestMethods": 70
     },
     {
-      "type": "Microsoft.EntityFrameworkCore.Query.TPTFiltersInheritanceQueryTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 0,
-      "inheritedTestMethods": 11
-    },
-    {
       "type": "Microsoft.EntityFrameworkCore.Query.UdfDbFunctionTestBase`1",
       "abstractType": true,
       "generic": true,
       "declaredTestMethods": 106,
       "inheritedTestMethods": 106
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.RelationalComplianceTestBase",
-      "abstractType": true,
-      "generic": false,
-      "declaredTestMethods": 1,
-      "inheritedTestMethods": 2
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Scaffolding.CompiledModelRelationalTestBase",
-      "abstractType": true,
-      "generic": false,
-      "declaredTestMethods": 11,
-      "inheritedTestMethods": 14
     },
     {
       "type": "Microsoft.EntityFrameworkCore.Update.StoredProcedureUpdateTestBase",
@@ -253,90 +148,6 @@
       "generic": false,
       "declaredTestMethods": 14,
       "inheritedTestMethods": 14
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.ApiConsistencyTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 19,
-      "inheritedTestMethods": 19
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.BadDataJsonDeserializationTestBase",
-      "abstractType": true,
-      "generic": false,
-      "declaredTestMethods": 5,
-      "inheritedTestMethods": 5
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.ComplianceTestBase",
-      "abstractType": true,
-      "generic": false,
-      "declaredTestMethods": 1,
-      "inheritedTestMethods": 1
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.ConferencePlannerTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 22,
-      "inheritedTestMethods": 22
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.DataBindingTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 38,
-      "inheritedTestMethods": 38
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.ManyToManyFieldsLoadTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 23,
-      "inheritedTestMethods": 23
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.MonsterFixupTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 12,
-      "inheritedTestMethods": 12
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.MusicStoreTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 16,
-      "inheritedTestMethods": 16
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.OverzealousInitializationTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 1,
-      "inheritedTestMethods": 1
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.Associations.AssociationsBulkUpdateTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 33,
-      "inheritedTestMethods": 33
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.Associations.ComplexProperties.ComplexPropertiesBulkUpdateTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 0,
-      "inheritedTestMethods": 33
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.Associations.Navigations.NavigationsMiscellaneousTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 0,
-      "inheritedTestMethods": 3
     },
     {
       "type": "Microsoft.EntityFrameworkCore.Query.Associations.Navigations.NavigationsStructuralEqualityTestBase`1",
@@ -360,67 +171,11 @@
       "inheritedTestMethods": 15
     },
     {
-      "type": "Microsoft.EntityFrameworkCore.Query.FiltersInheritanceQueryTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 11,
-      "inheritedTestMethods": 11
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.NorthwindEFPropertyIncludeQueryTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 7,
-      "inheritedTestMethods": 119
-    },
-    {
       "type": "Microsoft.EntityFrameworkCore.Query.SpatialQueryTestBase`1",
       "abstractType": true,
       "generic": true,
       "declaredTestMethods": 84,
       "inheritedTestMethods": 84
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.Translations.Operators.LogicalOperatorTranslationsTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 6,
-      "inheritedTestMethods": 6
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Query.Translations.Operators.MiscellaneousOperatorTranslationsTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 2,
-      "inheritedTestMethods": 2
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.QueryExpressionInterceptionTestBase",
-      "abstractType": true,
-      "generic": false,
-      "declaredTestMethods": 4,
-      "inheritedTestMethods": 4
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.SaveChangesInterceptionTestBase",
-      "abstractType": true,
-      "generic": false,
-      "declaredTestMethods": 6,
-      "inheritedTestMethods": 6
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.Scaffolding.CompiledModelTestBase",
-      "abstractType": true,
-      "generic": false,
-      "declaredTestMethods": 4,
-      "inheritedTestMethods": 4
-    },
-    {
-      "type": "Microsoft.EntityFrameworkCore.SerializationTestBase`1",
-      "abstractType": true,
-      "generic": true,
-      "declaredTestMethods": 1,
-      "inheritedTestMethods": 1
     },
     {
       "type": "Microsoft.EntityFrameworkCore.SpatialTestBase`1",

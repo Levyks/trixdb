@@ -12,7 +12,7 @@ def read(name):
 
 for dialect in ('MySql', 'Oracle'):
     groups = {}
-    for group in ('clean-json-tooling', 'query', 'additional-clean', 'proxy', 'nonquery-clean', 'find', 'model', 'remaining'):
+    for group in ('clean-json-tooling', 'query', 'additional-clean', 'proxy', 'nonquery-clean', 'find', 'model', 'remaining', 'more-model-interception', 'more-association', 'more-compliance', 'more-mapping', 'more-bad-json', 'more-relational', 'more-compiled', 'more-logging'):
         groups[group] = read(group + '-' + dialect)
     # The historical extra run also contains model-builder cases, superseded
     # by the corrected model ledger. Keep only the graph and field cases.

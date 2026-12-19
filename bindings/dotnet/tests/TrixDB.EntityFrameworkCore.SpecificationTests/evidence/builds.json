@@ -25,6 +25,54 @@
       "TrixDB.EntityFrameworkCore.dll": "2cc92dbea832c542ad34668270a6231350a335700079f21a8c7c8266f7dba402",
       "TrixDB.dll": "592265dbb2404085c4dd39b60e2904d03d62c417f056fa5c288bc37ef1e3dc3a",
       "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
+    },
+    "spec-more-bin": {
+      "TrixDB.EntityFrameworkCore.SpecificationTests.dll": "9b3dbaff92ec3b7fb69e407d0aca00880c8ead74dccfec5ab6b9b1592e358f3f",
+      "TrixDB.EntityFrameworkCore.dll": "a5d92cd1a0386d09be5956c9e22a8fee0a58ae94d50a208c4494406bd0d02d82",
+      "TrixDB.dll": "41606b0c441ac5be1267f399339114680619cdcf784bbf68f99175b70c59a35e",
+      "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
+    },
+    "spec-assoc-bin": {
+      "TrixDB.EntityFrameworkCore.SpecificationTests.dll": "0e3a3ff0e8221148c5e05491825000345df66ca6ae65d38cac718a2427127cdc",
+      "TrixDB.EntityFrameworkCore.dll": "a5d92cd1a0386d09be5956c9e22a8fee0a58ae94d50a208c4494406bd0d02d82",
+      "TrixDB.dll": "41606b0c441ac5be1267f399339114680619cdcf784bbf68f99175b70c59a35e",
+      "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
+    },
+    "spec-compliance-bin": {
+      "TrixDB.EntityFrameworkCore.SpecificationTests.dll": "8182287eb582b004bf81f923e296c18801aeee46569641cd9379fb49e72f4010",
+      "TrixDB.EntityFrameworkCore.dll": "a5d92cd1a0386d09be5956c9e22a8fee0a58ae94d50a208c4494406bd0d02d82",
+      "TrixDB.dll": "41606b0c441ac5be1267f399339114680619cdcf784bbf68f99175b70c59a35e",
+      "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
+    },
+    "spec-extra-final-bin": {
+      "TrixDB.EntityFrameworkCore.SpecificationTests.dll": "25dd6b6f49aaea0bf75d9eb5fb883be67d75a80fdcc13aea3eea825a5e3cf507",
+      "TrixDB.EntityFrameworkCore.dll": "a5d92cd1a0386d09be5956c9e22a8fee0a58ae94d50a208c4494406bd0d02d82",
+      "TrixDB.dll": "41606b0c441ac5be1267f399339114680619cdcf784bbf68f99175b70c59a35e",
+      "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
+    },
+    "spec-last-bin": {
+      "TrixDB.EntityFrameworkCore.SpecificationTests.dll": "d9c103e0b4cb29bbf7cd5011160aca1e554e7a0a61e326ac348019596b76db43",
+      "TrixDB.EntityFrameworkCore.dll": "a5d92cd1a0386d09be5956c9e22a8fee0a58ae94d50a208c4494406bd0d02d82",
+      "TrixDB.dll": "41606b0c441ac5be1267f399339114680619cdcf784bbf68f99175b70c59a35e",
+      "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
+    },
+    "spec-rel-bin": {
+      "TrixDB.EntityFrameworkCore.SpecificationTests.dll": "f4ea4b4768294f432968dcada0c4df8f909a2727ce501104d4ce53e7d1673364",
+      "TrixDB.EntityFrameworkCore.dll": "a5d92cd1a0386d09be5956c9e22a8fee0a58ae94d50a208c4494406bd0d02d82",
+      "TrixDB.dll": "41606b0c441ac5be1267f399339114680619cdcf784bbf68f99175b70c59a35e",
+      "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
+    },
+    "spec-final-bin": {
+      "TrixDB.EntityFrameworkCore.SpecificationTests.dll": "da9e688ba2c4a13ec96af02afba90c39034434892a588adfbcd7d3cc5c0f7cdb",
+      "TrixDB.EntityFrameworkCore.dll": "a5d92cd1a0386d09be5956c9e22a8fee0a58ae94d50a208c4494406bd0d02d82",
+      "TrixDB.dll": "41606b0c441ac5be1267f399339114680619cdcf784bbf68f99175b70c59a35e",
+      "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
+    },
+    "spec-log-bin": {
+      "TrixDB.EntityFrameworkCore.SpecificationTests.dll": "8fbfb435afa836cf77143d0e809d8d8acfe2ec5149f76b6c722e88bc75b27807",
+      "TrixDB.EntityFrameworkCore.dll": "a5d92cd1a0386d09be5956c9e22a8fee0a58ae94d50a208c4494406bd0d02d82",
+      "TrixDB.dll": "41606b0c441ac5be1267f399339114680619cdcf784bbf68f99175b70c59a35e",
+      "trixdb_ffi.dll": "f2cf4c9748b1e89af50244916316bb3a8f39a893507f6134b37a1657e7edd431"
     }
   },
   "note": "Each test ledger identifies its source run in QUALIFICATION.md. Historical graph/field and model runs record the native hash in README.md."

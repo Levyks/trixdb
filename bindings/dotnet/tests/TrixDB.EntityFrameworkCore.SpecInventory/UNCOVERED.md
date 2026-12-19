@@ -1,46 +1,17 @@
 # Unwired EF Core 10.0.4 specification methods
 
-596 distinct method definitions lack a concrete provider binding. These are not test-case counts. Inherited methods may occur in several suites. The reasons below describe the missing harness or capability, not an upstream exemption.
+349 distinct method definitions lack a concrete provider binding. These are not test-case counts. Inherited methods may occur in several suites. The reasons below describe the missing harness or capability, not an upstream exemption.
 
 | Declaring type | Methods | Missing coverage |
 |---|---:|---|
-| ``Microsoft.EntityFrameworkCore.ApiConsistencyTestBase`1`` | 19 | No provider-specific API consistency fixture and assembly selection. |
-| ``Microsoft.EntityFrameworkCore.BadDataJsonDeserializationTestBase`` | 5 | No malformed JSON deserialization fixture. |
-| ``Microsoft.EntityFrameworkCore.ComplianceTestBase`` | 1 | No provider compliance fixture and declared exemptions. |
-| ``Microsoft.EntityFrameworkCore.ConferencePlannerTestBase`1`` | 22 | No ConferencePlanner store fixture. |
-| ``Microsoft.EntityFrameworkCore.DataBindingTestBase`1`` | 38 | No data-binding fixture for the provider. |
-| ``Microsoft.EntityFrameworkCore.LoggingRelationalTestBase`2`` | 9 | No logging fixture with expected event baselines. |
-| ``Microsoft.EntityFrameworkCore.ManyToManyFieldsLoadTestBase`1`` | 23 | No many-to-many loading fixture and seed data. |
-| ``Microsoft.EntityFrameworkCore.Migrations.MigrationsInfrastructureTestBase`1`` | 25 | No dedicated migrations infrastructure fixture. |
-| ``Microsoft.EntityFrameworkCore.Migrations.MigrationsSqlGeneratorTestBase`` | 49 | No SQL generator test fixture with dialect-specific expectations. |
-| ``Microsoft.EntityFrameworkCore.MonsterFixupTestBase`1`` | 12 | No MonsterFixup store fixture. |
-| ``Microsoft.EntityFrameworkCore.MusicStoreTestBase`1`` | 16 | No MusicStore store fixture. |
-| ``Microsoft.EntityFrameworkCore.OverzealousInitializationTestBase`1`` | 1 | No initialization regression fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.AdHocQuerySplittingQueryTestBase`` | 10 | No query splitting ad hoc fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.Associations.AssociationsBulkUpdateTestBase`1`` | 33 | No association bulk update fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.Associations.ComplexTableSplitting.ComplexTableSplittingMiscellaneousRelationalTestBase`1`` | 1 | No dedicated association miscellaneous fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.Associations.Navigations.NavigationsMiscellaneousRelationalTestBase`1`` | 1 | No dedicated association miscellaneous fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.Associations.OwnedJson.OwnedJsonBulkUpdateRelationalTestBase`1`` | 3 | No owned JSON bulk update fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.Associations.OwnedNavigations.OwnedNavigationsMiscellaneousRelationalTestBase`1`` | 1 | No dedicated association miscellaneous fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.Associations.OwnedTableSplitting.OwnedTableSplittingMiscellaneousRelationalTestBase`1`` | 1 | No dedicated association miscellaneous fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.FiltersInheritanceQueryTestBase`1`` | 11 | No inheritance filter query fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.FromSqlSprocQueryTestBase`1`` | 24 | No stored procedure query fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.MappingQueryTestBase`1`` | 4 | No mapping query fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.NorthwindEFPropertyIncludeQueryTestBase`1`` | 1 | No EF property include fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.SpatialQueryTestBase`1`` | 84 | No spatial type mapping or spatial test fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.SqlExecutorTestBase`1`` | 14 | No SQL executor fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.TPCInheritanceQueryTestBase`1`` | 1 | No TPC inheritance query fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.Translations.Operators.LogicalOperatorTranslationsTestBase`1`` | 6 | No standalone operator translation fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.Translations.Operators.MiscellaneousOperatorTranslationsTestBase`1`` | 2 | No standalone operator translation fixture. |
-| ``Microsoft.EntityFrameworkCore.Query.UdfDbFunctionTestBase`1`` | 106 | No database function fixture and registration. |
-| ``Microsoft.EntityFrameworkCore.QueryExpressionInterceptionTestBase`` | 4 | No query expression interception fixture. |
-| ``Microsoft.EntityFrameworkCore.RelationalComplianceTestBase`` | 1 | No provider compliance fixture and declared exemptions. |
-| ``Microsoft.EntityFrameworkCore.SaveChangesInterceptionTestBase`` | 6 | No SaveChanges interception fixture. |
-| ``Microsoft.EntityFrameworkCore.Scaffolding.CompiledModelRelationalTestBase`` | 10 | No compiled model scaffolding fixture. |
-| ``Microsoft.EntityFrameworkCore.Scaffolding.CompiledModelTestBase`` | 4 | No compiled model scaffolding fixture. |
-| ``Microsoft.EntityFrameworkCore.SerializationTestBase`1`` | 1 | No serialization fixture. |
-| ``Microsoft.EntityFrameworkCore.SpatialTestBase`1`` | 5 | No spatial type mapping or spatial test fixture. |
-| ``Microsoft.EntityFrameworkCore.Update.StoredProcedureUpdateTestBase`` | 28 | No stored procedure update mapping or fixture. |
-| ``Microsoft.EntityFrameworkCore.Update.UpdateSqlGeneratorTestBase`` | 14 | No update SQL generator fixture with dialect-specific expectations. |
+| ``Microsoft.EntityFrameworkCore.Migrations.MigrationsInfrastructureTestBase`1`` | 25 | Four abstract historical-model diff tests require the EF 2.1/2.2/3.0 Identity snapshots and provider-specific snapshot models. The fixture also requires ExecuteSqlAsync. The SQLite reference supplies its own snapshots and SQL script assertions. |
+| ``Microsoft.EntityFrameworkCore.Migrations.MigrationsSqlGeneratorTestBase`` | 49 | The upstream base explicitly requires overriding every virtual SQL test and supplying a geometry collection store type. No independently verified TrixDB SQL baselines exist for those operations. |
+| ``Microsoft.EntityFrameworkCore.Query.FromSqlSprocQueryTestBase`1`` | 24 | Requires concrete stored-procedure names, arguments and seeded Northwind procedures. The TrixDB provider has no stored-procedure mapping or verified procedure fixture. |
+| ``Microsoft.EntityFrameworkCore.Query.SpatialQueryTestBase`1`` | 84 | Requires spatial model mappings and geometry operations for NetTopologySuite types. The TrixDB EF provider does not register spatial type mappings. |
+| ``Microsoft.EntityFrameworkCore.Query.SqlExecutorTestBase`1`` | 14 | Requires provider procedure SQL names and a DbParameter factory for the Northwind procedure scenarios. No verified TrixDB procedure fixture exists. |
+| ``Microsoft.EntityFrameworkCore.Query.UdfDbFunctionTestBase`1`` | 106 | Requires the fixture to create and map database functions used by the test model, including scalar and table-valued functions. No TrixDB function DDL and execution fixture has been established; the SQLite compliance suite also excludes this base. |
+| ``Microsoft.EntityFrameworkCore.SpatialTestBase`1`` | 5 | Requires NetTopologySuite geometry mappings and change-tracking comparers. The TrixDB EF provider does not register these mappings. |
+| ``Microsoft.EntityFrameworkCore.Update.StoredProcedureUpdateTestBase`` | 28 | All 28 tests are abstract and require provider-specific procedure creation SQL and concurrency-token configuration. The TrixDB update provider has no stored-procedure command mapping. |
+| ``Microsoft.EntityFrameworkCore.Update.UpdateSqlGeneratorTestBase`` | 14 | The base requires provider-specific SQL verification methods, a SQL generator and a rows-affected contract. Independently verified TrixDB SQL expectations have not been established for these cases. |
 
 The inventory command in README.md lists the individual method names. `uncovered-methods.json` records the names for this snapshot. These methods have not been executed through a bound fixture and cannot count as passes.

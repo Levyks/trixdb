@@ -15,3 +15,7 @@ The graph and field rows from `extra` remain selected. The Northwind bulk
 ledger has a different format with one record per method and dialect.
 Its retry ledger preserves timeouts. Full TRX files are needed for complete
 diagnostics.
+
+The `more-*` ledgers cover additional model, interception, association,
+compliance, mapping, malformed JSON, relational, compiled-model and logging
+fixtures. Each was run for both dialects against the same native DLL.
