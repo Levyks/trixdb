@@ -37,8 +37,8 @@ TNS, server allocations per request (dhat, final tree; clients excluded):
 | Point read as literal SQL text | | 63 |
 | 100-row range read | ~16 per row | 101 |
 | 1,000-row range read (11 round trips) | | 204 |
-| Insert and commit | 876 (with client) | 90 |
-| Update and commit | | 87 |
+| Insert and commit | 876 (with client) | 89 |
+| Update and commit | | 86 |
 
 The 1,000-row read costs about 11 allocations more per 100 rows than the
 100-row read: one fetch round trip each, nothing per row.
@@ -55,12 +55,12 @@ round 3), Oracle then MySQL:
 | DISTINCT | 20,984 → 194 | 20,684 → 197 |
 | Top-N sort | 2,571 → 242 | 2,114 → 247 |
 | Correlated scalar subquery | 2,760 → 1,109 | 2,435 → 1,561 |
-| Insert and commit | 108 → 40 | 126 → 42 |
-| 100 inserts in one transaction | 7,789 → 2,266 | 26,135 → 2,468 |
-| Update over an index range | 498 → 309 | 528 → 334 |
+| Insert and commit | 108 → 38 | 126 → 40 |
+| 100 inserts in one transaction | 7,789 → 2,066 | 26,135 → 2,268 |
+| Update over an index range | 498 → 294 | 528 → 318 |
 | Upsert and commit | 231 → 175 | 105 → 47 |
 
-All 104 measured patterns allocate less than in round 2; the median is 0.55×
+All 104 measured patterns allocate less than in round 2; the median is 0.54×
 round 2's.
 
 ## What changed
