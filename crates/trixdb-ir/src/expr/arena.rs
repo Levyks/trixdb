@@ -223,6 +223,66 @@ impl Op {
     }
 
     /// Visit the child offsets in evaluation order.
+    /// The child offsets in the order [`Self::for_each_child`] visits them.
+    fn each_child(&self, mut f: impl FnMut(u32)) {
+        match self {
+            Self::Literal(_)
+            | Self::BindSlot { .. }
+            | Self::Outer { .. }
+            | Self::RuntimeSlot { .. }
+            | Self::SequenceRef { .. }
+            | Self::Column { .. }
+            | Self::ScalarSubquery { .. }
+            | Self::ScalarSubqueryEval { .. }
+            | Self::Aggregate(_)
+            | Self::AggregateRef(_) => {}
+            Self::Unary { expr, .. }
+            | Self::IsNull { expr, .. }
+            | Self::IsBool { expr, .. }
+            | Self::Cast { expr, .. } => f(*expr),
+            Self::InSubquery { expr, list, .. } => {
+                f(*expr);
+                f(*list);
+            }
+            Self::Binary { left, right, .. } => {
+                f(*left);
+                f(*right);
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => {
+                f(*expr);
+                f(*low);
+                f(*high);
+            }
+            Self::InList { expr, list, .. } => {
+                f(*expr);
+                list.iter().copied().for_each(f);
+            }
+            Self::Like { expr, pattern, .. } => {
+                f(*expr);
+                f(*pattern);
+            }
+            Self::Scalar { args, .. } => args.iter().copied().for_each(f),
+            Self::Case {
+                operand,
+                conditions,
+                else_result,
+            } => {
+                if let Some(operand) = operand {
+                    f(*operand);
+                }
+                for (condition, result) in conditions.iter() {
+                    f(*condition);
+                    f(*result);
+                }
+                if let Some(else_result) = else_result {
+                    f(*else_result);
+                }
+            }
+        }
+    }
+
     fn for_each_child(&mut self, mut f: impl FnMut(&mut u32)) {
         match self {
             Self::Literal(_)
@@ -603,6 +663,21 @@ impl<'a> ExprRef<'a> {
     fn child(self, offset: u32) -> ExprRef<'a> {
         let end = self.0.len() - offset as usize;
         ExprRef(&self.0[end - self.0[end - 1].size as usize..end], self.1)
+    }
+
+    /// Visit the children in order without copying them, stopping at the
+    /// first error.
+    pub fn try_for_each_child<E>(
+        self,
+        mut f: impl FnMut(ExprRef<'a>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut result = Ok(());
+        self.0[self.0.len() - 1].op.each_child(|offset| {
+            if result.is_ok() {
+                result = f(self.child(offset));
+            }
+        });
+        result
     }
 
     /// Copy this subtree into its own arena.

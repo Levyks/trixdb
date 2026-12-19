@@ -62,6 +62,10 @@ impl Kind {
 }
 
 pub(crate) fn kind(expr: &BoundExpr) -> Kind {
+    kind_of(expr.as_ref())
+}
+
+fn kind_of(expr: ExprRef<'_>) -> Kind {
     match expr.node() {
         ExprKind::Literal(Value::Null) => return Kind::Unknown,
         ExprKind::BindSlot { data_type, .. }
@@ -497,9 +501,183 @@ pub fn complete_runtime(config: &dyn BindConfig, expr: BoundExpr) -> Result<Boun
 }
 
 fn complete_tree<H: LowerHost + ?Sized>(host: &H, expr: BoundExpr) -> Result<BoundExpr, DbError> {
+    // Most executions bind values their slots already expect: nothing then
+    // converts, and finding that out copies nothing.
+    if completes_unchanged(expr.as_ref()) {
+        // Every debug build checks the shortcut against the conversion it
+        // skips.
+        #[cfg(debug_assertions)]
+        {
+            let full = rebuild_completed(host, &expr);
+            assert!(
+                full.as_ref().is_ok_and(|full| *full == expr),
+                "completion skipped a change: {full:?}"
+            );
+        }
+        return Ok(expr);
+    }
+    rebuild_completed(host, &expr)
+}
+
+fn rebuild_completed<H: LowerHost + ?Sized>(
+    host: &H,
+    expr: &BoundExpr,
+) -> Result<BoundExpr, DbError> {
     let rebuilt =
-        trixdb_ir::expr::map_bound_children(&expr, |child| complete_tree(host, child.to_expr()))?;
+        trixdb_ir::expr::map_bound_children(expr, |child| complete_tree(host, child.to_expr()))?;
     complete(host, rebuilt)
+}
+
+/// Whether [`complete_tree`] would return `expr` as it is. Each test mirrors
+/// the conversion it stands for, and answers no for anything that converts or
+/// raises, which the rebuilding path then does.
+fn completes_unchanged(expr: ExprRef<'_>) -> bool {
+    expr.try_for_each_child(|child| completes_unchanged(child).then_some(()).ok_or(()))
+        .is_ok()
+        && node_unchanged(expr)
+}
+
+/// [`complete`] of this node leaves it as it is.
+fn node_unchanged(expr: ExprRef<'_>) -> bool {
+    match expr.node() {
+        ExprKind::Binary { left, op, right } => match op {
+            op if op.is_comparison() => compares_unchanged(left, right),
+            BinaryOp::StringConcat => text_unchanged(left) && text_unchanged(right),
+            // Mixed interval families raise.
+            BinaryOp::Plus | BinaryOp::Minus
+                if matches!(
+                    (kind_of(left), kind_of(right)),
+                    (Kind::YearMonth, Kind::DaySecond) | (Kind::DaySecond, Kind::YearMonth)
+                ) =>
+            {
+                false
+            }
+            BinaryOp::Plus
+            | BinaryOp::Minus
+            | BinaryOp::Multiply
+            | BinaryOp::Divide
+            | BinaryOp::Modulo => arithmetic_unchanged(left) && arithmetic_unchanged(right),
+            _ => true,
+        },
+        ExprKind::Between {
+            expr: value,
+            low,
+            high,
+            ..
+        } => compares_unchanged(value, low) && compares_unchanged(value, high),
+        ExprKind::InList {
+            expr: value, list, ..
+        } => list.iter().all(|item| compares_unchanged(value, item)),
+        ExprKind::Like {
+            expr: value,
+            pattern,
+            ..
+        } => text_unchanged(value) && text_unchanged(pattern),
+        ExprKind::Case {
+            conditions,
+            else_result,
+            ..
+        } => one_family(
+            conditions
+                .iter()
+                .map(|(_, result)| result)
+                .chain(else_result),
+        ),
+        ExprKind::Scalar { func, args } => match func {
+            ScalarFunc::Nvl => {
+                let wanted = kind_of(args.at(0));
+                matches!(wanted, Kind::Unknown | Kind::Other) || kind_unchanged(args.at(1), wanted)
+            }
+            ScalarFunc::Coalesce | ScalarFunc::NullIf => one_family(args.iter()),
+            ScalarFunc::Greatest(_) | ScalarFunc::Least(_) => {
+                let wanted = kind_of(args.at(0));
+                matches!(wanted, Kind::Unknown | Kind::Other)
+                    || args.iter().all(|arg| kind_unchanged(arg, wanted))
+            }
+            _ => true,
+        },
+        ExprKind::Unary {
+            op: trixdb_ir::UnaryOp::Minus,
+            expr: operand,
+        } => !matches!(
+            kind_of(operand),
+            Kind::Text
+                | Kind::YearMonth
+                | Kind::DaySecond
+                | Kind::Date
+                | Kind::Timestamp
+                | Kind::Zoned
+        ),
+        _ => true,
+    }
+}
+
+/// [`compared`] leaves both sides as they are.
+fn compares_unchanged(left: ExprRef<'_>, right: ExprRef<'_>) -> bool {
+    let (a, b) = (kind_of(left), kind_of(right));
+    if a == Kind::Text && b == Kind::Text {
+        return !pads(left, right) && !pads(right, left);
+    }
+    if a.is_datetime() && b.is_datetime() {
+        return !casts_constant(left) && !casts_constant(right);
+    }
+    a.compares_with(b) || a == Kind::Other || b == Kind::Other
+}
+
+/// [`padded`] may respell `literal`.
+fn pads(column: ExprRef<'_>, literal: ExprRef<'_>) -> bool {
+    matches!(
+        (column.node(), literal.node()),
+        (
+            ExprKind::Column {
+                data_type: DataType::Text(declared),
+                ..
+            },
+            ExprKind::Literal(Value::Varchar(_)),
+        ) if declared.is_fixed()
+    )
+}
+
+/// [`constant`] unwraps `expr`.
+fn casts_constant(expr: ExprRef<'_>) -> bool {
+    matches!(
+        expr.node(),
+        ExprKind::Cast { expr: inner, data_type }
+            if data_type.is_temporal()
+                && matches!(
+                    inner.node(),
+                    ExprKind::Literal(Value::Timestamp(_) | Value::TimestampTz { .. })
+                )
+    )
+}
+
+/// [`to_text`] leaves `expr` as it is.
+fn text_unchanged(expr: ExprRef<'_>) -> bool {
+    matches!(kind_of(expr), Kind::Unknown | Kind::Text | Kind::Other)
+}
+
+/// [`arithmetic_operand`] leaves `expr` as it is and raises nothing.
+fn arithmetic_unchanged(expr: ExprRef<'_>) -> bool {
+    !matches!(kind_of(expr), Kind::Raw | Kind::Text)
+}
+
+/// [`to_kind`] leaves `expr` as it is.
+fn kind_unchanged(expr: ExprRef<'_>, wanted: Kind) -> bool {
+    if wanted == Kind::Text {
+        return text_unchanged(expr);
+    }
+    kind_of(expr) != Kind::Text || matches!(wanted, Kind::Unknown | Kind::Other)
+}
+
+/// [`same_family`] accepts these results.
+fn one_family<'a>(results: impl Iterator<Item = ExprRef<'a>>) -> bool {
+    let mut kinds = results
+        .map(kind_of)
+        .filter(|kind| !matches!(kind, Kind::Unknown | Kind::Other));
+    let Some(first) = kinds.next() else {
+        return true;
+    };
+    kinds.all(|kind| first.compares_with(kind))
 }
 
 /// Session settings read while completing an expression at execution time.
