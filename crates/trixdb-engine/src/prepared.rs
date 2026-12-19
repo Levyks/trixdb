@@ -675,7 +675,17 @@ impl Session {
             self.begin_request();
             self.txn_manager.repair_pending_statement()?;
             self.validate_handle(stmt)?;
+            // Specializations are session-local and share the bounded typed SQL cache.
+            // Validate both the original handle and the cached program before reuse.
+            if let Some(typed) = self.typed_handle(stmt.sql(), params) {
+                match self.validate_handle(&typed) {
+                    Ok(()) => return self.execute_prepared(&typed, &values),
+                    Err(DbError::StaleStatement(_)) => self.forget_typed_handle(stmt.sql(), params),
+                    Err(error) => return Err(error),
+                }
+            }
             let typed = self.compile_handle(&stmt.inner.statement, declared_types(params))?;
+            self.keep_typed_handle(stmt.sql(), declared_types(params), &typed);
             return self.execute_prepared(&typed, &values);
         }
         self.execute_prepared(stmt, &values)
