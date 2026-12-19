@@ -508,11 +508,13 @@ use trixdb_sql::EngineExt as _;
 fn ordered_correlated_scalar_plans_do_not_grow_with_outer_rows() {
     for oracle in [true, false] {
         let engine = Engine::in_memory().unwrap();
-        let mut session = engine.session(if oracle {
+        let mut config = if oracle {
             SessionConfig::oracle()
         } else {
             SessionConfig::mysql()
-        });
+        };
+        config.autocommit = false;
+        let mut session = engine.session(config);
         for sql in [
             "CREATE TABLE a(id INTEGER PRIMARY KEY)",
             "CREATE TABLE b(id INTEGER PRIMARY KEY, aid INTEGER, n INTEGER)",
@@ -545,7 +547,7 @@ fn ordered_correlated_scalar_plans_do_not_grow_with_outer_rows() {
             assert_eq!(actual, expected, "{sql}");
             let stats = session.plan_stats();
             assert_eq!(stats.subquery_fallback_plans, 0, "{sql}: {stats:?}");
-            assert!(stats.program_opens >= upper as u64, "{sql}: {stats:?}");
+            assert_eq!(stats.program_opens, upper as u64 + 1, "{sql}: {stats:?}");
             lowering_counts.push(stats.plan_lowerings);
         }
         assert!(lowering_counts[1] <= lowering_counts[0], "{sql}: {lowering_counts:?}");
@@ -556,11 +558,13 @@ fn ordered_correlated_scalar_plans_do_not_grow_with_outer_rows() {
 fn correlated_exists_rebinds_and_observes_transaction_changes() {
     for oracle in [true, false] {
         let engine = Engine::in_memory().unwrap();
-        let mut session = engine.session(if oracle {
+        let mut config = if oracle {
             SessionConfig::oracle()
         } else {
             SessionConfig::mysql()
-        });
+        };
+        config.autocommit = false;
+        let mut session = engine.session(config);
         for sql in [
             "CREATE TABLE a(id INTEGER PRIMARY KEY)",
             "CREATE TABLE b(id INTEGER PRIMARY KEY, aid INTEGER, n INTEGER)",
@@ -596,11 +600,13 @@ fn correlated_exists_rebinds_and_observes_transaction_changes() {
 fn correlated_scalar_rechecks_cardinality_after_data_changes() {
     for oracle in [true, false] {
         let engine = Engine::in_memory().unwrap();
-        let mut session = engine.session(if oracle {
+        let mut config = if oracle {
             SessionConfig::oracle()
         } else {
             SessionConfig::mysql()
-        });
+        };
+        config.autocommit = false;
+        let mut session = engine.session(config);
         for sql in [
             "CREATE TABLE a(id INTEGER PRIMARY KEY)",
             "CREATE TABLE b(id INTEGER PRIMARY KEY, aid INTEGER, n INTEGER)",
