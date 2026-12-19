@@ -135,16 +135,22 @@ public final class Main {
         if (workload.equals("point")) {
             s.setInt(1, id(i, N));
             long sum = 0;
-            try (ResultSet r = s.executeQuery()) { while (r.next()) sum += r.getInt(1); }
+            int count = 0;
+            try (ResultSet r = s.executeQuery()) {
+                while (r.next()) { sum += r.getInt(1); count++; }
+            }
+            if (count != 1) throw new SQLException("Point row count " + count);
             return sum;
         }
         if (workload.equals("range100")) {
             int lo = id(i, 9901);
             s.setInt(1, lo); s.setInt(2, lo + 100);
             long sum = 0;
+            int count = 0;
             try (ResultSet r = s.executeQuery()) {
-                while (r.next()) sum += (long) r.getInt(1) + r.getInt(2);
+                while (r.next()) { sum += (long) r.getInt(1) + r.getInt(2); count++; }
             }
+            if (count != 100) throw new SQLException("Range row count " + count);
             return sum;
         }
         int count = workload.equals("batch100") ? 100 : 1;
@@ -184,4 +190,5 @@ public final class Main {
         }
     }
 }
+
 
