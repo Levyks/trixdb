@@ -29,7 +29,12 @@ public sealed class TrixDbTypeMappingSource(
         if (mapping == null && type == null && store != null)
         {
             var name = store.Split('(')[0].Trim().ToUpperInvariant();
-            mapping = name switch
+            var precision = info.Precision;
+            var scale = info.Scale;
+            if (name == "NUMBER" && precision is > 0 && (scale ?? 0) == 0)
+                mapping = precision <= 10 ? new IntTypeMapping(store, DbType.Int32)
+                    : precision <= 19 ? new LongTypeMapping(store, DbType.Int64) : new DecimalTypeMapping(store, DbType.Decimal);
+            mapping ??= name switch
             {
                 "VARCHAR" or "VARCHAR2" or "CHAR" or "TEXT" or "CLOB" => new StringTypeMapping(store, DbType.String),
                 "INT" or "INTEGER" => new IntTypeMapping(store, DbType.Int32),

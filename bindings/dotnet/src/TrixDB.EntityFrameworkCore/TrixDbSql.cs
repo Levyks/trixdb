@@ -32,6 +32,16 @@ public sealed class TrixDbQuerySqlGeneratorFactory(
 public sealed class TrixDbQuerySqlGenerator(QuerySqlGeneratorDependencies dependencies, TrixDbSingletonOptions options)
     : QuerySqlGenerator(dependencies)
 {
+    private int parameterOrdinal;
+    protected override Expression VisitSqlParameter(SqlParameterExpression parameter)
+    {
+        if (options.Dialect != TrixDbDialect.MySql) return base.VisitSqlParameter(parameter);
+        // MySQL placeholders are positional. Register each occurrence in SQL order,
+        // including repeated references to the same EF query parameter.
+        Sql.AddParameter(parameter.InvariantName, "p" + parameterOrdinal++, parameter.TypeMapping!, parameter.IsNullable);
+        Sql.Append("?");
+        return parameter;
+    }
     protected override string AliasSeparator => options.Dialect == TrixDbDialect.Oracle ? " " : " AS ";
     protected override void GenerateLimitOffset(SelectExpression selectExpression)
     {

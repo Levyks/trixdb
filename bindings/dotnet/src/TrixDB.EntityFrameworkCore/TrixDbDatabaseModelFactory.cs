@@ -32,23 +32,32 @@ public sealed class TrixDbDatabaseModelFactory : DatabaseModelFactory
                 if (tableRows.Columns.Contains("TABLE_TYPE") && S(r["TABLE_TYPE"]) != "BASE TABLE") continue;
                 var schema = S(r["TABLE_SCHEMA"]);
                 var name = S(r["TABLE_NAME"]);
-                if (options.Schemas.Any() && !options.Schemas.Contains(schema)) continue;
+                if (options.Schemas.Any() && !options.Schemas.Contains(schema, StringComparer.OrdinalIgnoreCase)) continue;
+                if (!options.Schemas.Any() && !schema.Equals("DEFAULT", StringComparison.OrdinalIgnoreCase)) continue;
                 if (options.Tables.Any() && !options.Tables.Contains(name) && !options.Tables.Contains(schema + "." + name)) continue;
-                var table = new DatabaseTable { Database = result, Name = name, Schema = trix.Dialect == TrixDbDialect.Oracle ? schema : null };
+                var table = new DatabaseTable { Database = result, Name = name, Schema = trix.Dialect == TrixDbDialect.Oracle && !schema.Equals("DEFAULT", StringComparison.OrdinalIgnoreCase) ? schema : null };
                 tables[(schema, name)] = table;
                 result.Tables.Add(table);
             }
             var columnRows = trix.GetSchema("Columns");
-            foreach (DataRow r in columnRows.Rows)
+            foreach (DataRow r in columnRows.Rows.Cast<DataRow>().OrderBy(r => Convert.ToInt64(r["ORDINAL_POSITION"])))
             {
                 if (!tables.TryGetValue((S(r["TABLE_SCHEMA"]), S(r["TABLE_NAME"])), out var t)) continue;
                 bool generated = columnRows.Columns.Contains("IS_IDENTITY") && S(r["IS_IDENTITY"]) == "YES"
                     || columnRows.Columns.Contains("EXTRA") && S(r["EXTRA"]).Contains("auto_increment", StringComparison.OrdinalIgnoreCase);
+                string storeType = S(r["DATA_TYPE"]);
+                if (trix.Dialect == TrixDbDialect.Oracle)
+                {
+                    if (storeType == "NUMBER" && r["DATA_PRECISION"] is not DBNull)
+                        storeType += $"({S(r["DATA_PRECISION"])}{(r["DATA_SCALE"] is not DBNull ? "," + S(r["DATA_SCALE"]) : "")})";
+                    else if (storeType is "VARCHAR2" or "CHAR" or "NVARCHAR2" or "NCHAR" && r["CHAR_LENGTH"] is not DBNull)
+                        storeType += $"({S(r["CHAR_LENGTH"])})";
+                }
                 t.Columns.Add(new DatabaseColumn
                 {
-                    Table = t, Name = S(r["COLUMN_NAME"]), StoreType = S(r["DATA_TYPE"]),
+                    Table = t, Name = S(r["COLUMN_NAME"]), StoreType = storeType,
                     IsNullable = S(r["IS_NULLABLE"]) is "YES" or "Y",
-                    DefaultValueSql = r["COLUMN_DEFAULT"] is DBNull ? null : S(r["COLUMN_DEFAULT"]),
+                    DefaultValueSql = generated || r["COLUMN_DEFAULT"] is DBNull ? null : S(r["COLUMN_DEFAULT"]),
                     ValueGenerated = generated ? ValueGenerated.OnAdd : null
                 });
             }
