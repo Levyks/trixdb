@@ -38,6 +38,7 @@ TNS, server allocations per request:
 | Insert and commit | 876 (with client) | about 121 |
 | Update and commit | | about 114 |
 | Point read as literal SQL text | | about 74 |
+| 1,000-row fetch (11 round trips) | | 262 total, about 24 per round trip |
 
 Embedded, Oracle prepared statements, allocations per execution (round 2 → round 3):
 point read 24 → 14; 100-row range 391 → 224; join with grouping over 10k
@@ -123,6 +124,13 @@ New regressions:
 - NUMBER decoding and the SQL rejection checks.
 
 Not verified, or open:
+- Over TNS, a `fetch_more` after an execute that already returned the whole
+  result (exactly one full first batch), followed by re-running the cached
+  statement, makes oracle-rs fail with "early eof". The pre-round baseline
+  fails the same way. oracle-rs never surfaces the "more rows" flag, so it
+  fetches past the end; drivers that read the flag may never take this path.
+- `c4_sweep::sweep_reclaims_across_reopen` is timing-sensitive under
+  full-suite load too.
 - `c4_sweep::manual_partition_drop_leaves_debt_that_sweep_reclaims` failed
   once under full-suite load and passed in six reruns: it is timing-sensitive.
 - A NUMBER-declared bind compared with a VARCHAR2 column is refused at prepare
