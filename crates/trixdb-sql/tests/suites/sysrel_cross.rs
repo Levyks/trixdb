@@ -91,7 +91,15 @@ fn mysql_named_locks_belong_to_connections() {
     drop(b);
     assert_eq!(scalar(&mut a, "SELECT IS_FREE_LOCK('flyway')"), Value::Int64(1));
     assert_eq!(scalar(&mut a, "SELECT RELEASE_LOCK('flyway')"), Value::Null);
-    assert!(a.execute("SELECT GET_LOCK('', 0)", &[]).is_err());
+    match a.execute("SELECT GET_LOCK('', 0)", &[]) {
+        Err(_) => {}
+        Ok(execution) => {
+            let Outcome::Rows(mut cursor) = execution.outcome else {
+                panic!("expected a query result");
+            };
+            assert!(cursor.next_row().is_err());
+        }
+    }
 }
 
 #[test]
