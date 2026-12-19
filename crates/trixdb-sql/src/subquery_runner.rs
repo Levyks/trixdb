@@ -185,10 +185,16 @@ impl SubqueryRunner for AstSubqueryRunner {
             *txn_guard = Some(self.runtime.storage.begin()?);
         }
         let txn = txn_guard.as_ref().unwrap();
-        let outer_values = std::sync::Arc::new(
-            spec.outer_scope
-                .outer_values(&row.values, &self.runtime.enclosing),
-        );
+        // Direct probes borrow the outer row when it already contains the
+        // complete scope. Nested scopes and general plans need owned values.
+        let width = spec.outer_scope.nearest_width();
+        let outer_values = match row.values.get(..width) {
+            Some(values) if self.runtime.enclosing.is_empty() => std::borrow::Cow::Borrowed(values),
+            _ => std::borrow::Cow::Owned(
+                spec.outer_scope
+                    .outer_values(&row.values, &self.runtime.enclosing),
+            ),
+        };
         if let Some(simple) = &spec.simple_plan
             && simple.catalog_generation == self.runtime.catalog.generation()
             && let Some((_, rows)) = crate::frontend_compiler::direct::execute_with_outer(
@@ -198,7 +204,7 @@ impl SubqueryRunner for AstSubqueryRunner {
                 &self.runtime.catalog,
                 self.runtime.config.as_ref(),
                 &self.runtime.binds,
-                Some(&outer_values),
+                Some(outer_values.as_ref()),
                 if spec.first_row_only {
                     Some(1)
                 } else {
@@ -224,7 +230,10 @@ impl SubqueryRunner for AstSubqueryRunner {
             };
         }
         let ctx = ReadContext {
-            subquery_outer: Some((std::sync::Arc::clone(&spec.outer_scope), Some(outer_values))),
+            subquery_outer: Some((
+                std::sync::Arc::clone(&spec.outer_scope),
+                Some(Arc::new(outer_values.into_owned())),
+            )),
             ..self.runtime.read(txn)
         };
         let planned = spec.open(&ctx)?;

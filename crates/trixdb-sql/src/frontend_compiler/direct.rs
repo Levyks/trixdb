@@ -101,6 +101,7 @@ enum PointTarget {
 enum Projection {
     Column { source_idx: usize },
     Literal(Value),
+    Expression(BoundExpr),
     CountStar,
 }
 
@@ -182,6 +183,40 @@ fn uniquely_bounded_by_equality(table: &TableDef, predicate: &[Conjunct]) -> boo
                     .collect::<Vec<_>>(),
             )
     })
+}
+
+/// Only row-local, side-effect-free expression nodes can run in the direct
+/// subquery projection. Mark every column the expression needs to decode.
+fn direct_projection_columns(expr: ExprRef<'_>, needed: &mut [bool]) -> Option<()> {
+    match expr.node() {
+        ExprKind::Column { index, .. } => *needed.get_mut(*index)? = true,
+        ExprKind::Literal(_) => {}
+        ExprKind::Unary { expr, .. } => direct_projection_columns(expr, needed)?,
+        ExprKind::Binary { left, right, .. } => {
+            direct_projection_columns(left, needed)?;
+            direct_projection_columns(right, needed)?;
+        }
+        ExprKind::Scalar {
+            func: trixdb_ir::expr::ScalarFunc::MySql(call),
+            args,
+        } if matches!(
+            call.func,
+            trixdb_ir::mysql::Func::Add
+                | trixdb_ir::mysql::Func::Sub
+                | trixdb_ir::mysql::Func::Mul
+                | trixdb_ir::mysql::Func::Div
+                | trixdb_ir::mysql::Func::IntDiv
+                | trixdb_ir::mysql::Func::Mod
+                | trixdb_ir::mysql::Func::Neg
+        ) =>
+        {
+            for arg in args {
+                direct_projection_columns(arg, needed)?;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 impl DirectPlan {
@@ -298,6 +333,11 @@ impl DirectPlan {
                         ExprKind::Literal(value) if subquery => {
                             projection.push(Projection::Literal(value.clone()));
                         }
+                        _ if subquery && logical.order_by.is_none() => {
+                            direct_projection_columns(expr.as_ref(), &mut needed_columns)?;
+                            direct_projection_columns(expr.as_ref(), &mut proj_needed_columns)?;
+                            projection.push(Projection::Expression(expr.clone()));
+                        }
                         _ => return None,
                     }
                 }
@@ -309,6 +349,7 @@ impl DirectPlan {
         let mut seen_columns = std::collections::BTreeSet::new();
         let projection_unique = projection.iter().all(|item| match item {
             Projection::Column { source_idx } => seen_columns.insert(*source_idx),
+            Projection::Expression(_) => false,
             _ => true,
         });
 
@@ -1039,6 +1080,9 @@ pub(crate) fn execute_with_outer(
                         values.push(std::mem::replace(value, Value::Null));
                     }
                     Projection::Literal(lit) => values.push(lit.clone()),
+                    Projection::Expression(expr) => {
+                        values.push(expr.eval(&Row::new(source.clone()))?)
+                    }
                     Projection::CountStar => unreachable!("handled above"),
                 }
             }
@@ -1055,6 +1099,9 @@ pub(crate) fn execute_with_outer(
                         values.push(value.clone());
                     }
                     Projection::Literal(lit) => values.push(lit.clone()),
+                    Projection::Expression(expr) => {
+                        values.push(expr.eval(&Row::new(source.clone()))?)
+                    }
                     Projection::CountStar => unreachable!("handled above"),
                 }
             }
@@ -1357,6 +1404,7 @@ fn project_row_into(
             }
             Projection::Column { source_idx } => slot.clone_from(&row_vals[*source_idx]),
             Projection::Literal(lit) => slot.clone_from(lit),
+            Projection::Expression(expr) => *slot = expr.eval(&Row::new(row_vals.to_vec()))?,
             Projection::CountStar => {
                 return Err(DbError::Internal(
                     "unexpected COUNT(*) in row projection".into(),

@@ -343,6 +343,36 @@ fn patterns() -> Vec<Pattern> {
         }
     );
     pat!(
+        "scalar_correlated_projection",
+        "subquery",
+        "20 orders each with a correlated customer expression",
+        |_, r, _| {
+            let lo = 1 + r.below(ORDERS - 20);
+            vec![step(
+                "SELECT o.id, (SELECT c.id + 1 FROM customers c WHERE c.id = o.customer_id) FROM orders o WHERE o.id BETWEEN ? AND ?",
+                vec![int(lo), int(lo + 19)],
+            )]
+        }
+    );
+    pat!(
+        "correlated_first_order",
+        "subquery",
+        "20 customers each with the first order amount",
+        |d, r, _| {
+            let lo = 1 + r.below(CUSTOMERS - 20);
+            let limit = match d {
+                Dialect::Oracle => "FETCH FIRST 1 ROW ONLY",
+                Dialect::Mysql => "LIMIT 1",
+            };
+            vec![step(
+                format!(
+                    "SELECT c.id, (SELECT o.amount FROM orders o WHERE o.customer_id = c.id ORDER BY o.id {limit}) FROM customers c WHERE c.id BETWEEN ? AND ?"
+                ),
+                vec![int(lo), int(lo + 19)],
+            )]
+        }
+    );
+    pat!(
         "lob_read_100k",
         "lob",
         "read one ~100 KB text document",

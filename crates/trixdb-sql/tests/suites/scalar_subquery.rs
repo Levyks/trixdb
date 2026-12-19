@@ -330,3 +330,143 @@ fn correlated_fast_path_matches_unindexed_and_covers_nulls_composite_binds() {
 }
 
 use trixdb_sql::EngineExt as _;
+
+#[test]
+fn prepared_correlated_lookup_rebinds_each_execution() {
+    let mut session = fixture();
+    let stmt = session.prepare("SELECT i.id, (SELECT k.label FROM kinds k WHERE k.name = i.kind) FROM items i WHERE i.id > ? ORDER BY i.id").unwrap();
+    for (key, expected) in [(0, 3), (1, 2)] {
+        let outcome = session
+            .execute_prepared(&stmt, &[Value::Int64(key)])
+            .unwrap()
+            .outcome;
+        let Outcome::Rows(cursor) = outcome else {
+            panic!("expected rows")
+        };
+        let rows = cursor.into_rows().unwrap();
+        assert_eq!(rows.len(), expected);
+        for row in rows {
+            let label = match row.values[0] {
+                Value::Int64(1) => Value::Varchar("first-kind".into()),
+                Value::Int64(2) => Value::Varchar("second-kind".into()),
+                Value::Int64(3) => Value::Null,
+                ref other => panic!("unexpected id {other:?}"),
+            };
+            assert_eq!(row.values[1], label);
+        }
+    }
+    session
+        .execute(
+            "UPDATE kinds SET label = 'changed' WHERE name = 'alpha'",
+            &[],
+        )
+        .unwrap();
+    let Outcome::Rows(cursor) = session
+        .execute_prepared(&stmt, &[Value::Int64(0)])
+        .unwrap()
+        .outcome
+    else {
+        panic!("expected rows")
+    };
+    assert_eq!(
+        cursor.into_rows().unwrap()[0].values[1],
+        Value::Varchar("changed".into())
+    );
+    session.rollback().unwrap();
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn correlated_expression_projection_matches_general_execution() {
+    use trixdb_sql::controls::PlanControls;
+    let engine = Engine::in_memory().unwrap();
+    for config in [SessionConfig::oracle(), SessionConfig::mysql()] {
+        let mut direct = engine.session(config.clone());
+        direct
+            .execute(
+                "CREATE TABLE outer_expr (id INTEGER PRIMARY KEY, k INTEGER)",
+                &[],
+            )
+            .unwrap();
+        direct
+            .execute(
+                "CREATE TABLE inner_expr (id INTEGER PRIMARY KEY, v INTEGER)",
+                &[],
+            )
+            .unwrap();
+        for sql in [
+            "INSERT INTO outer_expr VALUES (1, 10)",
+            "INSERT INTO outer_expr VALUES (2, 20)",
+            "INSERT INTO outer_expr VALUES (3, 30)",
+            "INSERT INTO outer_expr VALUES (4, NULL)",
+            "INSERT INTO inner_expr VALUES (10, 5)",
+            "INSERT INTO inner_expr VALUES (20, NULL)",
+        ] {
+            direct.execute(sql, &[]).unwrap();
+        }
+        direct.commit().unwrap();
+        let mut general = engine.session(config);
+        general.set_plan_controls(PlanControls {
+            force_base_scan: true,
+            ..Default::default()
+        });
+        let sql = "SELECT o.id, (SELECT i.v + 1 FROM inner_expr i WHERE i.id = o.k) FROM outer_expr o ORDER BY o.id";
+        let expected = vec![
+            vec![Value::Int64(1), Value::Int64(6)],
+            vec![Value::Int64(2), Value::Null],
+            vec![Value::Int64(3), Value::Null],
+            vec![Value::Int64(4), Value::Null],
+        ];
+        assert_eq!(rows(&mut direct, sql), expected);
+        assert_eq!(rows(&mut general, sql), expected);
+        direct
+            .execute("INSERT INTO inner_expr VALUES (11, 5)", &[])
+            .unwrap();
+        direct
+            .execute("INSERT INTO outer_expr VALUES (5, 10)", &[])
+            .unwrap();
+        direct.commit().unwrap();
+        let joined =
+            "SELECT o.id, i.v FROM outer_expr o JOIN inner_expr i ON i.id = o.k ORDER BY o.id";
+        let expected_join = vec![
+            vec![Value::Int64(1), Value::Int64(5)],
+            vec![Value::Int64(2), Value::Null],
+            vec![Value::Int64(5), Value::Int64(5)],
+        ];
+        assert_eq!(rows(&mut direct, joined), expected_join);
+        assert_eq!(rows(&mut general, joined), expected_join);
+        let failing = "SELECT (SELECT i.v + 1 FROM inner_expr i WHERE i.v = 5) FROM outer_expr o WHERE o.id = 1";
+        for session in [&mut direct, &mut general] {
+            let error = match session.execute(failing, &[]) {
+                Err(error) => error,
+                Ok(execution) => {
+                    let Outcome::Rows(cursor) = execution.outcome else {
+                        panic!("expected rows")
+                    };
+                    cursor.into_rows().unwrap_err()
+                }
+            };
+            assert!(matches!(
+                error,
+                trixdb_core::DbError::SingleRowSubqueryMultiRow
+            ));
+        }
+        let division = "SELECT o.id, (SELECT i.v / 0 FROM inner_expr i WHERE i.id = o.k) FROM outer_expr o ORDER BY o.id";
+        let evaluate = |session: &mut trixdb_sql::Session| {
+            session
+                .execute(division, &[])
+                .and_then(|execution| {
+                    let Outcome::Rows(cursor) = execution.outcome else {
+                        panic!("expected rows")
+                    };
+                    cursor
+                        .into_rows()
+                        .map(|rows| rows.into_iter().map(|row| row.values).collect::<Vec<_>>())
+                })
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(evaluate(&mut direct), evaluate(&mut general));
+        direct.execute("DROP TABLE outer_expr", &[]).unwrap();
+        direct.execute("DROP TABLE inner_expr", &[]).unwrap();
+    }
+}

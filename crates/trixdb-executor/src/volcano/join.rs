@@ -2213,10 +2213,62 @@ struct LookupProbeState<E: VolcanoExpr, P: UniqueLookup> {
     /// Outer column supplying each key column of the probe, in key order.
     left_keys: Vec<usize>,
     residual: Option<E>,
-    cache: FxHashMap<Vec<u8>, Option<Box<[Value]>>>,
-    cache_bytes: u64,
+    cache: LookupCache,
     key: Vec<u8>,
     inner: Vec<Value>,
+}
+
+/// Lookup results share buffers so distinct keys do not each allocate a key
+/// and a row vector. Hash collisions are resolved by comparing encoded keys.
+#[derive(Default)]
+struct LookupCache {
+    heads: FxHashMap<u64, usize>,
+    entries: Vec<LookupEntry>,
+    keys: Vec<u8>,
+    values: Vec<Value>,
+    bytes: u64,
+}
+
+struct LookupEntry {
+    key: std::ops::Range<usize>,
+    row: Option<std::ops::Range<usize>>,
+    next: Option<usize>,
+}
+
+impl LookupCache {
+    fn hash(&self, key: &[u8]) -> u64 {
+        use std::hash::BuildHasher;
+        self.heads.hasher().hash_one(key)
+    }
+
+    fn get(&self, hash: u64, key: &[u8]) -> Option<Option<&[Value]>> {
+        let mut entry = self.heads.get(&hash).copied();
+        while let Some(index) = entry {
+            let item = &self.entries[index];
+            if &self.keys[item.key.clone()] == key {
+                return Some(item.row.as_ref().map(|range| &self.values[range.clone()]));
+            }
+            entry = item.next;
+        }
+        None
+    }
+
+    fn insert(&mut self, hash: u64, key: &[u8], row: Option<&mut Vec<Value>>) {
+        let start = self.keys.len();
+        self.keys.extend_from_slice(key);
+        let key_range = start..self.keys.len();
+        let row_range = row.map(|row| {
+            let start = self.values.len();
+            self.values.append(row);
+            start..self.values.len()
+        });
+        let next = self.heads.insert(hash, self.entries.len());
+        self.entries.push(LookupEntry {
+            key: key_range,
+            row: row_range,
+            next,
+        });
+    }
 }
 
 /// Bytes of probed inner rows one join keeps.
@@ -2279,7 +2331,8 @@ impl<E: VolcanoExpr, P: UniqueLookup> LookupProbeState<E, P> {
             }
         };
 
-        if let Some(cached) = self.cache.get(&self.key) {
+        let hash = self.cache.hash(&self.key);
+        if let Some(cached) = self.cache.get(hash, &self.key) {
             return match cached {
                 Some(row) => check_and_append(self.residual.as_ref(), values, row),
                 None => Ok(false),
@@ -2291,13 +2344,13 @@ impl<E: VolcanoExpr, P: UniqueLookup> LookupProbeState<E, P> {
         } else {
             false
         };
-        if self.cache_bytes < cache_limit {
-            let row = found.then(|| Row::new(std::mem::take(&mut self.inner)));
-            self.cache_bytes += self.key.len() as u64 + row.as_ref().map_or(8, estimate_row_bytes);
-            self.cache.insert(
-                self.key.clone(),
-                row.map(|row| row.values.into_boxed_slice()),
-            );
+        if self.cache.bytes < cache_limit {
+            let mut row = Row::new(std::mem::take(&mut self.inner));
+            self.cache.bytes +=
+                self.key.len() as u64 + if found { estimate_row_bytes(&row) } else { 8 };
+            self.cache
+                .insert(hash, &self.key, found.then_some(&mut row.values));
+            self.inner = row.values;
         }
         Ok(accepted)
     }
@@ -2319,8 +2372,7 @@ impl<E: VolcanoExpr, P: UniqueLookup> LookupJoinExec<E, P> {
                 probe,
                 left_keys,
                 residual,
-                cache: FxHashMap::default(),
-                cache_bytes: 0,
+                cache: LookupCache::default(),
                 key: Vec::new(),
                 inner: Vec::new(),
             },
@@ -2392,5 +2444,32 @@ impl<E: VolcanoExpr, P: UniqueLookup> Executor for LookupJoinExec<E, P> {
         });
         self.examined = examined;
         res
+    }
+}
+
+#[cfg(test)]
+mod lookup_cache_tests {
+    use super::LookupCache;
+    use trixdb_core::Value;
+
+    #[test]
+    fn colliding_keys_and_missing_rows_remain_distinct() {
+        let mut cache = LookupCache::default();
+        let mut first = vec![Value::Int64(7)];
+        cache.insert(1, b"first", Some(&mut first));
+        assert!(first.is_empty());
+        cache.insert(1, b"absent", None);
+        let mut second = vec![Value::Int64(9)];
+        cache.insert(1, b"second", Some(&mut second));
+        assert_eq!(
+            cache.get(1, b"first"),
+            Some(Some([Value::Int64(7)].as_slice()))
+        );
+        assert_eq!(cache.get(1, b"absent"), Some(None));
+        assert_eq!(
+            cache.get(1, b"second"),
+            Some(Some([Value::Int64(9)].as_slice()))
+        );
+        assert_eq!(cache.get(1, b"other"), None);
     }
 }
