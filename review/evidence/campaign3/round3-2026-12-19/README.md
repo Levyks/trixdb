@@ -115,6 +115,7 @@ round 2's.
     without copies.
   - A read-committed statement keeps its snapshot when nothing was published
     since it was taken.
+  - The memory tree stores a key and its value in one shared allocation.
   - A MySQL write forks the stored-function branch only when it may call a
     stored function. Forking it for every write copied the transaction's
     whole write buffer per statement, so a long transaction grew
@@ -184,10 +185,9 @@ Not verified, or open:
 
 ## What remains, and why it is structural
 
-- **Commits:** the memory tree holds each written key and value in its own
-  shared allocation, and the undo log keeps one shared key per written key.
-  Storing an entry's key and value in one allocation would halve the tree's
-  share.
+- **Commits:** the memory tree stores each written pair in one allocation
+  and the undo log keeps one shared key per written key; both are the data
+  itself.
 - **Expression rebuilds:** an expression is an arena of nodes. Any rewrite
   at execution time (a conversion that does apply, a MERGE's source
   expressions, a correlated subquery's filled predicates) builds each
