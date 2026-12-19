@@ -38,6 +38,10 @@ const PATTERNS: &[(&str, &str)] = &[
     ("pk_point", "one row by primary key, prepared"),
     ("pk_point_text", "one row by primary key, literal text"),
     ("range_100", "100 rows by primary-key range, prepared"),
+    (
+        "range_1000",
+        "1000 rows by primary-key range, prepared: against range_100, the per-row cost",
+    ),
     ("insert_commit", "insert one row and commit"),
     ("update_commit", "update one row by key and commit"),
 ];
@@ -195,6 +199,14 @@ async fn tns(db: &Database, args: &Args) -> Result<Vec<u64>> {
                 ],
                 false,
             ),
+            "range_1000" => (
+                "SELECT id, name, v FROM items WHERE id BETWEEN :1 AND :2".into(),
+                vec![
+                    V::Integer(key.min(ROWS - 1000)),
+                    V::Integer(key.min(ROWS - 1000) + 999),
+                ],
+                false,
+            ),
             "insert_commit" => {
                 next_id += 1;
                 (
@@ -222,11 +234,28 @@ async fn tns(db: &Database, args: &Args) -> Result<Vec<u64>> {
                 .map_err(|e| anyhow!("{sql}: {e}"))?;
             conn.commit().await.map_err(|e| anyhow!("{e}"))?;
         } else {
-            let result = conn
+            let mut result = conn
                 .query(&sql, &binds)
                 .await
                 .map_err(|e| anyhow!("{sql}: {e}"))?;
-            std::hint::black_box(result.rows.len());
+            // Every row is read, as an application reads a result. oracle-rs
+            // does not surface the continuation flag of an execute, so a full
+            // first batch is followed by fetches until an empty one.
+            let mut rows = result.rows.len();
+            let (cursor_id, columns) = (result.cursor_id, std::mem::take(&mut result.columns));
+            let mut last = rows;
+            while last == 100 {
+                result = conn
+                    .fetch_more(cursor_id, &columns, 100)
+                    .await
+                    .map_err(|e| anyhow!("{sql}: {e}"))?;
+                last = result.rows.len();
+                rows += last;
+            }
+            if i == 0 && std::env::var_os("WIRE_PATTERNS_ROWS").is_some() {
+                eprintln!("rows: {rows}");
+            }
+            std::hint::black_box(rows);
         }
         Ok(())
     };
@@ -284,12 +313,13 @@ async fn mysql(db: &Database, args: &Args) -> Result<Vec<u64>> {
                     .await?;
                 std::hint::black_box(rows.len());
             }
-            "range_100" => {
-                let low = key.min(ROWS - 100);
+            "range_100" | "range_1000" => {
+                let span = if pattern == "range_100" { 100 } else { 1000 };
+                let low = key.min(ROWS - span);
                 let rows: Vec<(i64, String, i64)> = conn
                     .exec(
                         "SELECT id, name, v FROM items WHERE id BETWEEN ? AND ?",
-                        (low, low + 99),
+                        (low, low + span - 1),
                     )
                     .await?;
                 std::hint::black_box(rows.len());

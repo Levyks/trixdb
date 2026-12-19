@@ -130,6 +130,8 @@ enum CursorSource {
         /// held purely for its Drop side effect.
         #[allow(dead_code)]
         cancel: Option<CursorCancelGuard>,
+        /// The row buffer fetches pull into, kept between fetches.
+        buf: trixdb_executor::operators::RowBuf,
     },
 }
 
@@ -248,6 +250,7 @@ impl QueryCursor {
                 exec,
                 pending: None,
                 cancel,
+                buf: trixdb_executor::operators::RowBuf::with_capacity(0),
             },
             pending_error: None,
             owner: None,
@@ -455,7 +458,9 @@ impl QueryCursor {
                     eof = true;
                 }
             }
-            CursorSource::Streaming { exec, pending, .. } => {
+            CursorSource::Streaming {
+                exec, pending, buf, ..
+            } => {
                 if let Some(mut row) = pending.take() {
                     let row_bytes = row_size(&row.values);
                     if row_bytes > limits.hard_value_cap_bytes {
@@ -473,9 +478,8 @@ impl QueryCursor {
                     admitted += 1;
                     visit(&mut row.values)?;
                 }
-                let mut buf = trixdb_executor::operators::RowBuf::with_capacity(self.schema.len());
                 while admitted < max_rows {
-                    match exec.next_into(&mut buf) {
+                    match exec.next_into(buf) {
                         Ok(false) => {
                             eof = true;
                             break;
