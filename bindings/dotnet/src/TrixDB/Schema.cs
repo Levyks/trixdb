@@ -31,6 +31,7 @@ public sealed partial class TrixDbConnection
         if (restrictionValues?.Any(x => x is not null) == true)
             throw new NotSupportedException("Schema restrictions are not yet supported.");
         bool oracle = Dialect == TrixDbDialect.Oracle;
+        if (collection is "PrimaryKeys" or "ForeignKeys") return KeyMetadata(collection, oracle);
         string sql = (collection, oracle) switch
         {
             ("Tables", true) => "SELECT OWNER, TABLE_NAME FROM ALL_TABLES",
@@ -75,4 +76,5 @@ public sealed partial class TrixDbConnection
         return table;
     }
 }
+
 

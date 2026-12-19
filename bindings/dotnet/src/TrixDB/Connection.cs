@@ -39,6 +39,17 @@ internal static class DatabaseRegistry
         }
     }
 
+    internal static (string Key, Entry Entry) RegisterFork(TrixDatabase database, string name)
+    {
+        lock (Gate)
+        {
+            string key = "memory:" + name;
+            if (Entries.ContainsKey(key)) throw new InvalidOperationException("Database name already exists.");
+            var entry = new Entry(database) { References = 1 };
+            Entries.Add(key, entry);
+            return (key, entry);
+        }
+    }
     internal static void Release((string Key, Entry Entry) lease)
     {
         lock (Gate)
@@ -66,6 +77,21 @@ public sealed class TrixDbDataSource : DbDataSource
         Dialect = options.Dialect;
         lease = DatabaseRegistry.Acquire(options);
     }
+    internal TrixDbDataSource(string value, (string Key, DatabaseRegistry.Entry Entry) owned)
+    {
+        connectionString = value;
+        Dialect = new TrixDbConnectionStringBuilder(value).Dialect;
+        lease = owned;
+    }
+    public TrixDbTemplate CaptureTemplate()
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            try { return new TrixDbTemplate(lease.Entry.Database.MemoryTemplate(), Dialect); }
+            catch (TrixErrorException e) { throw TrixDbException.From(e); }
+        }
+    }
     public static TrixDbDataSource Create(string connectionString) => new(connectionString);
     public TrixDbDialect Dialect { get; }
     [AllowNull]
@@ -75,7 +101,15 @@ public sealed class TrixDbDataSource : DbDataSource
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            return new TrixDbConnection(connectionString);
+            return new TrixDbConnection(connectionString, this);
+        }
+    }
+    internal (string Key, DatabaseRegistry.Entry Entry) AcquireConnection()
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return DatabaseRegistry.Acquire(new TrixDbConnectionStringBuilder(connectionString));
         }
     }
     public new TrixDbConnection OpenConnection()
@@ -99,6 +133,7 @@ public sealed class TrixDbDataSource : DbDataSource
 public sealed partial class TrixDbConnection : DbConnection
 {
     private string connectionString;
+    private readonly TrixDbDataSource? owner;
     private TrixDbConnectionStringBuilder Options => new(connectionString);
     private (string Key, DatabaseRegistry.Entry Entry)? lease;
     internal TrixSession? Session { get; private set; }
@@ -106,6 +141,7 @@ public sealed partial class TrixDbConnection : DbConnection
     private ConnectionState state;
     public TrixDbConnection() : this("") { }
     public TrixDbConnection(string connectionString) => this.connectionString = connectionString;
+    internal TrixDbConnection(string connectionString, TrixDbDataSource owner) : this(connectionString) => this.owner = owner;
     public TrixDbDialect Dialect => Options.Dialect;
     [AllowNull]
     public override string ConnectionString
@@ -113,6 +149,7 @@ public sealed partial class TrixDbConnection : DbConnection
         get => connectionString;
         set
         {
+            if (owner is not null) throw new InvalidOperationException("Connection settings belong to the data source.");
             if (state != ConnectionState.Closed) throw new InvalidOperationException("Connection is open.");
             connectionString = value ?? "";
         }
@@ -126,7 +163,7 @@ public sealed partial class TrixDbConnection : DbConnection
     {
         if (state != ConnectionState.Closed) throw new InvalidOperationException("Connection is already open.");
         var options = Options;
-        var acquired = DatabaseRegistry.Acquire(options);
+        var acquired = owner?.AcquireConnection() ?? DatabaseRegistry.Acquire(options);
         try
         {
             Session = acquired.Entry.Database.Connect(new SessionOptions(
@@ -176,6 +213,9 @@ public sealed partial class TrixDbConnection : DbConnection
             ? IsolationLevel.ReadCommitted : isolationLevel);
     }
 }
+
+
+
 
 
 

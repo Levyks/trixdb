@@ -11,6 +11,7 @@ public sealed class TrixDbCommand : DbCommand
     private TrixDbConnection? connection;
     private TrixDbTransaction? transaction;
     private TrixPrepared? prepared;
+    private TrixSession? preparedSession;
     private StatementDescription description;
     private readonly TrixDbParameterCollection parameters = new();
     private readonly object cancelGate = new();
@@ -57,7 +58,7 @@ public sealed class TrixDbCommand : DbCommand
     protected override DbParameter CreateDbParameter() => new TrixDbParameter();
     public string[]? GeneratedKeyColumns { get; set; }
     public IReadOnlyList<object?[]> GeneratedKeys { get; private set; } = Array.Empty<object?[]>();
-    private void ClearPrepared() { prepared?.Dispose(); prepared = null; }
+    private void ClearPrepared() { prepared?.Dispose(); prepared = null; preparedSession = null; }
     private TrixSession Session()
     {
         var c = connection ?? throw new InvalidOperationException("Connection is required.");
@@ -70,10 +71,12 @@ public sealed class TrixDbCommand : DbCommand
     public override void Prepare()
     {
         var session = Session();
-        if (prepared is not null) return;
+        if (prepared is not null && ReferenceEquals(preparedSession, session)) return;
+        ClearPrepared();
         try
         {
             prepared = session.Prepare(text);
+            preparedSession = session;
             description = prepared.Describe();
         }
         catch (TrixErrorException e) { ClearPrepared(); throw TrixDbException.From(e); }
@@ -110,7 +113,7 @@ public sealed class TrixDbCommand : DbCommand
             if (active is not null) { token.Dispose(); throw new InvalidOperationException("Command is already executing."); }
             active = token;
         }
-        using var timer = timeout > 0 ? new Timer(_ => Cancel(), null, TimeSpan.FromSeconds(timeout), Timeout.InfiniteTimeSpan) : null;
+        using var timer = timeout > 0 ? new Timer(_ => { lock (cancelGate) { if (ReferenceEquals(active, token)) token.Cancel(); } }, null, TimeSpan.FromSeconds(timeout), Timeout.InfiniteTimeSpan) : null;
         try { return parameters.Count == 0 ? session.ExecuteWithCancel(token, text, args, Keys()) : session.ExecutePreparedWithCancel(token, prepared!, args, Keys()); }
         catch (TrixErrorException e) { throw TrixDbException.From(e); }
         finally
@@ -157,6 +160,7 @@ public sealed class TrixDbCommand : DbCommand
     }
     protected override void Dispose(bool disposing) { if (disposing) ClearPrepared(); base.Dispose(disposing); }
 }
+
 
 
 

@@ -59,6 +59,10 @@ static void Run(TrixDbDialect dialect, string cs)
         Check(reader.Read() && reader.GetInt32(0) == 1 && reader.GetString(1) == "alpha", "rollback");
         Check(!reader.Read(), "commit");
     }
+    Sql(connection, "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER, FOREIGN KEY (parent_id) REFERENCES sample(id))");
+    var foreignKeys = connection.GetSchema("ForeignKeys");
+    Check(foreignKeys.Rows.Cast<DataRow>().Any(r => string.Equals(Convert.ToString(r["TABLE_NAME"]), "child", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(Convert.ToString(r["REFERENCED_TABLE_NAME"]), "sample", StringComparison.OrdinalIgnoreCase)), "foreign key metadata");
     foreach (string collection in new[] { "Tables", "Columns", "PrimaryKeys" })
     {
         var schema = connection.GetSchema(collection);
@@ -87,7 +91,18 @@ foreach (var dialect in new[] { TrixDbDialect.MySql, TrixDbDialect.Oracle })
         Check(Convert.ToInt32(Scalar(connection, "SELECT COUNT(*) FROM sample")) == 1, "reopen");
     }
     finally { Directory.Delete(dir, recursive: true); }
+    using (var seed = TrixDbDataSource.Create($"Data Source={Guid.NewGuid():N};Mode=Memory;Dialect={dialect}"))
+    {
+        using (var connection = seed.OpenConnection()) Sql(connection, "CREATE TABLE seed_table (id INTEGER PRIMARY KEY)");
+        using var template = seed.CaptureTemplate();
+        using var fork = template.Fork();
+        using var child = fork.OpenConnection();
+        Sql(child, "INSERT INTO seed_table VALUES (1)");
+        using var original = seed.OpenConnection();
+        Check(Convert.ToInt32(Scalar(original, "SELECT COUNT(*) FROM seed_table")) == 0, "template isolation");
+    }
     Console.WriteLine($"{dialect} passed");
 }
+
 
 
