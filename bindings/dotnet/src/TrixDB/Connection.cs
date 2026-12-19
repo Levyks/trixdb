@@ -1,0 +1,174 @@
+using System.Data;
+using System.Data.Common;
+using TrixDB.Native;
+
+namespace TrixDB;
+
+internal static class DatabaseRegistry
+{
+    internal sealed class Entry(TrixDatabase database)
+    {
+        internal readonly TrixDatabase Database = database;
+        internal int References;
+    }
+    private static readonly object Gate = new();
+    private static readonly Dictionary<string, Entry> Entries = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+    internal static (string Key, Entry Entry) Acquire(TrixDbConnectionStringBuilder options)
+    {
+        options.Validate();
+        bool memory = options.Mode.Equals("Memory", StringComparison.OrdinalIgnoreCase);
+        string name = memory ? options.DataSource : Path.GetFullPath(options.DataSource);
+        string key = (memory ? "memory:" : "file:") + name;
+        lock (Gate)
+        {
+            if (!Entries.TryGetValue(key, out var entry))
+            {
+                try
+                {
+                    entry = new Entry(memory ? TrixNative.OpenInMemory() : TrixNative.OpenFile(name));
+                }
+                catch (TrixErrorException e) { throw TrixDbException.From(e); }
+                Entries.Add(key, entry);
+            }
+            entry.References++;
+            return (key, entry);
+        }
+    }
+
+    internal static void Release((string Key, Entry Entry) lease)
+    {
+        lock (Gate)
+        {
+            if (--lease.Entry.References != 0) return;
+            Entries.Remove(lease.Key);
+            try { lease.Entry.Database.CloseChecked(); }
+            catch (TrixErrorException e) { throw TrixDbException.From(e); }
+            finally { lease.Entry.Database.Dispose(); }
+        }
+    }
+}
+
+public sealed class TrixDbDataSource : DbDataSource
+{
+    private readonly string connectionString;
+    private readonly (string Key, DatabaseRegistry.Entry Entry) lease;
+    private bool disposed;
+    private readonly object gate = new();
+    private TrixDbDataSource(string value)
+    {
+        var options = new TrixDbConnectionStringBuilder(value);
+        options.Validate();
+        connectionString = options.ConnectionString;
+        Dialect = options.Dialect;
+        lease = DatabaseRegistry.Acquire(options);
+    }
+    public static TrixDbDataSource Create(string connectionString) => new(connectionString);
+    public TrixDbDialect Dialect { get; }
+    public override string ConnectionString => connectionString;
+    public new TrixDbConnection CreateConnection()
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return new TrixDbConnection(connectionString);
+        }
+    }
+    public new TrixDbConnection OpenConnection()
+    {
+        var connection = CreateConnection();
+        try { connection.Open(); return connection; }
+        catch { connection.Dispose(); throw; }
+    }
+    protected override DbConnection CreateDbConnection() => CreateConnection();
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            lock (gate)
+            {
+                if (!disposed) { disposed = true; DatabaseRegistry.Release(lease); }
+            }
+        base.Dispose(disposing);
+    }
+}
+
+public sealed class TrixDbConnection : DbConnection
+{
+    private string connectionString;
+    private TrixDbConnectionStringBuilder Options => new(connectionString);
+    private (string Key, DatabaseRegistry.Entry Entry)? lease;
+    internal TrixSession? Session { get; private set; }
+    internal TrixDbTransaction? Transaction { get; set; }
+    private ConnectionState state;
+    public TrixDbConnection() : this("") { }
+    public TrixDbConnection(string connectionString) => this.connectionString = connectionString;
+    public TrixDbDialect Dialect => Options.Dialect;
+    public override string ConnectionString
+    {
+        get => connectionString;
+        set
+        {
+            if (state != ConnectionState.Closed) throw new InvalidOperationException("Connection is open.");
+            connectionString = value ?? "";
+        }
+    }
+    public override string Database => Options.DataSource;
+    public override string DataSource => Options.DataSource;
+    public override string ServerVersion => TrixNative.TrixdbEngineVersion();
+    public override ConnectionState State => state;
+    public override void ChangeDatabase(string databaseName) => throw new NotSupportedException();
+    public override void Open()
+    {
+        if (state != ConnectionState.Closed) throw new InvalidOperationException("Connection is already open.");
+        var options = Options;
+        var acquired = DatabaseRegistry.Acquire(options);
+        try
+        {
+            Session = acquired.Entry.Database.Connect(new SessionOptions(
+                Dialect == TrixDbDialect.Oracle ? SqlDialect.Oracle : SqlDialect.MySql,
+                null, null, true, false, null, null, false));
+            lease = acquired;
+            state = ConnectionState.Open;
+            OnStateChange(new StateChangeEventArgs(ConnectionState.Closed, state));
+        }
+        catch (TrixErrorException e) { DatabaseRegistry.Release(acquired); throw TrixDbException.From(e); }
+        catch { DatabaseRegistry.Release(acquired); throw; }
+    }
+    internal TrixSession RequireSession() => Session ?? throw new InvalidOperationException("Connection is closed.");
+    public override void Close()
+    {
+        if (Session is null) return;
+        var session = Session;
+        var oldLease = lease;
+        Session = null;
+        lease = null;
+        Transaction?.Invalidate();
+        Transaction = null;
+        try
+        {
+            if (session.InTransaction()) session.Rollback();
+            session.Release();
+        }
+        catch (TrixErrorException e) { throw TrixDbException.From(e); }
+        finally
+        {
+            session.Dispose();
+            state = ConnectionState.Closed;
+            if (oldLease is { } l) DatabaseRegistry.Release(l);
+            OnStateChange(new StateChangeEventArgs(ConnectionState.Open, state));
+        }
+    }
+    protected override void Dispose(bool disposing) { if (disposing) Close(); base.Dispose(disposing); }
+    protected override DbCommand CreateDbCommand() => new TrixDbCommand { Connection = this };
+    protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel)
+    {
+        if (Transaction is not null) throw new InvalidOperationException("Transaction already active.");
+        if (isolationLevel is not (IsolationLevel.Unspecified or IsolationLevel.ReadCommitted))
+            throw new NotSupportedException("Only the engine's default isolation is supported.");
+        try { RequireSession().SetAutocommit(false); }
+        catch (TrixErrorException e) { throw TrixDbException.From(e); }
+        return Transaction = new TrixDbTransaction(this, isolationLevel == IsolationLevel.Unspecified
+            ? IsolationLevel.ReadCommitted : isolationLevel);
+    }
+}

@@ -1,0 +1,157 @@
+using System.Data;
+using System.Data.Common;
+using TrixDB.Native;
+
+namespace TrixDB;
+
+public sealed class TrixDbCommand : DbCommand
+{
+    private string text = "";
+    private TrixDbConnection? connection;
+    private TrixDbTransaction? transaction;
+    private TrixPrepared? prepared;
+    private StatementDescription description;
+    private readonly TrixDbParameterCollection parameters = new();
+    private readonly object cancelGate = new();
+    private TrixCancelToken? active;
+    private int timeout;
+    private CommandType type = CommandType.Text;
+    public override string CommandText
+    {
+        get => text;
+        set { if (text != value) { ClearPrepared(); text = value ?? ""; } }
+    }
+    public override int CommandTimeout
+    {
+        get => timeout;
+        set { ArgumentOutOfRangeException.ThrowIfNegative(value); timeout = value; }
+    }
+    public override CommandType CommandType
+    {
+        get => type;
+        set { if (value != CommandType.Text) throw new NotSupportedException("Only SQL text is supported."); type = value; }
+    }
+    public override bool DesignTimeVisible { get; set; } = true;
+    public override UpdateRowSource UpdatedRowSource { get; set; } = UpdateRowSource.None;
+    protected override DbConnection? DbConnection
+    {
+        get => connection;
+        set
+        {
+            if (value is not null and not TrixDbConnection) throw new ArgumentException("Expected TrixDbConnection.");
+            if (connection != value) { ClearPrepared(); connection = (TrixDbConnection?)value; transaction = null; }
+        }
+    }
+    protected override DbTransaction? DbTransaction
+    {
+        get => transaction;
+        set
+        {
+            if (value is not null and not TrixDbTransaction) throw new ArgumentException("Expected TrixDbTransaction.");
+            transaction = (TrixDbTransaction?)value;
+        }
+    }
+    protected override DbParameterCollection DbParameterCollection => parameters;
+    protected override DbParameter CreateDbParameter() => new TrixDbParameter();
+    public string[]? GeneratedKeyColumns { get; set; }
+    public IReadOnlyList<object?[]> GeneratedKeys { get; private set; } = Array.Empty<object?[]>();
+    private void ClearPrepared() { prepared?.Dispose(); prepared = null; }
+    private TrixSession Session()
+    {
+        var c = connection ?? throw new InvalidOperationException("Connection is required.");
+        if (transaction is not null && c.Transaction != transaction)
+            throw new InvalidOperationException("Transaction is no longer active.");
+        if (c.Transaction is not null && transaction != c.Transaction)
+            throw new InvalidOperationException("Assign the active transaction to the command.");
+        return c.RequireSession();
+    }
+    public override void Prepare()
+    {
+        var session = Session();
+        if (prepared is not null) return;
+        try
+        {
+            prepared = session.Prepare(text);
+            description = prepared.Describe();
+        }
+        catch (TrixErrorException e) { ClearPrepared(); throw TrixDbException.From(e); }
+    }
+    private FfiParam[] Bind()
+    {
+        var layout = description.Parameters;
+        if (parameters.Count != layout.Length) throw new ArgumentException("Parameter count does not match the statement.");
+        var result = new FfiParam[layout.Length];
+        for (int i = 0; i < layout.Length; i++)
+        {
+            var meta = layout[i];
+            int index = meta.Kind switch
+            {
+                BindKindTag.Named => parameters.IndexOf(meta.Name ?? ""),
+                BindKindTag.Numbered => checked((int)(meta.NumberedPosition ?? 0) - 1),
+                _ => i
+            };
+            if (index < 0 || index >= parameters.Count) throw new ArgumentException($"Missing parameter {meta.Name ?? i.ToString()}.");
+            result[i] = Values.Encode((TrixDbParameter)parameters[index]);
+        }
+        return result;
+    }
+    private KeyRequest Keys() => GeneratedKeyColumns is { Length: > 0 } names
+        ? new KeyRequest.Named(names) : new KeyRequest.Identity();
+    private TrixExecution Run()
+    {
+        var session = Session();
+        Prepare();
+        var args = Bind();
+        var token = TrixNative.NewCancelToken();
+        lock (cancelGate)
+        {
+            if (active is not null) { token.Dispose(); throw new InvalidOperationException("Command is already executing."); }
+            active = token;
+        }
+        using var timer = timeout > 0 ? new Timer(_ => Cancel(), null, TimeSpan.FromSeconds(timeout), Timeout.InfiniteTimeSpan) : null;
+        try { return session.ExecutePreparedWithCancel(token, prepared!, args, Keys()); }
+        catch (TrixErrorException e) { throw TrixDbException.From(e); }
+        finally
+        {
+            lock (cancelGate) { active = null; token.Dispose(); }
+        }
+    }
+    public override void Cancel() { lock (cancelGate) active?.Cancel(); }
+    public override int ExecuteNonQuery()
+    {
+        using var execution = Run();
+        var summary = execution.Summary();
+        UpdateReceipt(summary);
+        using var cursor = execution.TakeCursor();
+        return summary.Mutation is { } mutation ? checked((int)mutation.Affected) : -1;
+    }
+    private void UpdateReceipt(ExecutionSummary summary)
+    {
+        GeneratedKeys = summary.Mutation?.Keys.Rows.Select(r => r.Values.Select(Values.Decode).Cast<object?>().ToArray()).ToArray()
+            ?? Array.Empty<object?[]>();
+    }
+    protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
+    {
+        if ((behavior & ~(CommandBehavior.CloseConnection | CommandBehavior.SequentialAccess | CommandBehavior.SingleResult |
+                          CommandBehavior.SingleRow | CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo)) != 0)
+            throw new NotSupportedException("Unsupported reader behavior.");
+        if (behavior.HasFlag(CommandBehavior.SchemaOnly))
+        {
+            Prepare();
+            return new TrixDbDataReader(description.Columns, null, behavior, connection!, -1);
+        }
+        using var execution = Run();
+        var summary = execution.Summary();
+        UpdateReceipt(summary);
+        var cursor = execution.TakeCursor();
+        try { return new TrixDbDataReader(cursor?.Columns() ?? [], cursor, behavior, connection!,
+            summary.Mutation is { } m ? checked((int)m.Affected) : -1); }
+        catch { cursor?.Dispose(); throw; }
+    }
+    public override object? ExecuteScalar()
+    {
+        using var reader = ExecuteReader(CommandBehavior.SingleRow);
+        return reader.Read() && reader.FieldCount > 0 ? reader.GetValue(0) : null;
+    }
+    protected override void Dispose(bool disposing) { if (disposing) ClearPrepared(); base.Dispose(disposing); }
+}
