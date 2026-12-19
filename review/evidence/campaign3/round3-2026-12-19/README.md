@@ -33,22 +33,35 @@ TNS, server allocations per request (dhat, final tree; clients excluded):
 
 | Request | Before round 3 | After |
 |---|---:|---:|
-| Prepared point read | 888 (with client) | 37 |
-| Point read as literal SQL text | | 67 |
-| 100-row range read | ~16 per row | 144 |
-| 1,000-row range read (11 round trips) | | 247 |
-| Insert and commit | 876 (with client) | 110 |
-| Update and commit | | 103 |
+| Prepared point read | 888 (with client) | 33 |
+| Point read as literal SQL text | | 63 |
+| 100-row range read | ~16 per row | 101 |
+| 1,000-row range read (11 round trips) | | 204 |
+| Insert and commit | 876 (with client) | 90 |
+| Update and commit | | 87 |
 
 The 1,000-row read costs about 11 allocations more per 100 rows than the
 100-row read: one fetch round trip each, nothing per row.
 
-Embedded, Oracle prepared statements, allocations per execution (round 2 → round 3):
-point read 24 → 14; 100-row range 391 → 224; join with grouping over 10k
-customers 341,561 → 12,422; DISTINCT 20,984 → 199; top-N sort 2,571 → 247;
-correlated scalar subquery 2,760 → 1,654; insert and commit 108 → 77; update over
-an index range 498 → 380; 100-row insert batch 7,789 → 5,476.
-Across all 104 measured patterns, the median round 3 count is 0.84× round 2's.
+Embedded, prepared statements, allocations per execution (round 2 → end of
+round 3), Oracle then MySQL:
+
+| Pattern | Oracle | MySQL |
+|---|---:|---:|
+| Point read | 24 → 9 | 38 → 9 |
+| IN list of 10 keys | 287 → 80 | 413 → 359 |
+| 100-row key range | 391 → 180 | 315 → 210 |
+| Join and GROUP BY over 10k customers | 341,561 → 12,417 | 331,309 → 2,457 |
+| DISTINCT | 20,984 → 194 | 20,684 → 197 |
+| Top-N sort | 2,571 → 242 | 2,114 → 247 |
+| Correlated scalar subquery | 2,760 → 1,109 | 2,435 → 1,561 |
+| Insert and commit | 108 → 40 | 126 → 42 |
+| 100 inserts in one transaction | 7,789 → 2,266 | 26,135 → 2,468 |
+| Update over an index range | 498 → 309 | 528 → 334 |
+| Upsert and commit | 231 → 175 | 105 → 47 |
+
+All 104 measured patterns allocate less than in round 2; the median is 0.55×
+round 2's.
 
 ## What changed
 
@@ -91,8 +104,31 @@ Across all 104 measured patterns, the median round 3 count is 0.84× round 2's.
   - Lock and conflict keys are shared `Arc<[u8]>`, so the lock table, lock
     log, commit validation and history hold one copy.
   - Released lock-table containers are reused.
+- **Writes and commits.**
+  - INSERT bind cells become input values without building an expression;
+    supplied values move into the row, and the row buffers are kept from row
+    to row.
+  - The commit coordinator keeps its per-batch lists and the conflict-key
+    lists of published requests and collected history.
+  - The statement undo log is keyed by shared keys and its tables are reused
+    by the next statement, and the statement's new keys reach the lock table
+    without copies.
+  - A read-committed statement keeps its snapshot when nothing was published
+    since it was taken.
+  - A MySQL write forks the stored-function branch only when it may call a
+    stored function. Forking it for every write copied the transaction's
+    whole write buffer per statement, so a long transaction grew
+    quadratically.
+- **Binds and completion.**
+  - Bind, outer and session slots fill in as literal nodes, and a key that is
+    one bind is read as its value.
+  - Oracle's runtime completion returns the expression as it is when no
+    conversion applies, checked by a borrowed pass that mirrors it. Debug
+    builds run the full completion beside it and assert that they agree.
+  - A MySQL query planned by bind types reads the committed snapshot once the
+    plan for those types is cached, as Oracle's point reads do.
 - **Statements.**
-  - An idle cancel flag is reused.
+  - The cancel flag of the last statement and the retry flag are reused.
   - The PL/SQL block check doesn't copy the text.
   - Oracle's text and token rewrite passes return their input when nothing
     applies.
@@ -137,25 +173,30 @@ Not verified, or open:
 - `both_listeners` reopened its database right after an immediate listener
   stop, which can return while an engine worker still holds the file. It now
   shuts down with a grace period that waits for the workers.
-- `c4_sweep::sweep_reclaims_across_reopen` is timing-sensitive under
-  full-suite load too.
+- `c4_sweep::sweep_reclaims_across_reopen` failed once under the full
+  workspace run, with a serialization conflict on the commit after an insert
+  that created an interval partition. It passed eight targeted runs and four
+  full integration runs, so the cause is not found: it is open.
 - `c4_sweep::manual_partition_drop_leaves_debt_that_sweep_reclaims` failed
   once under full-suite load and passed in six reruns: it is timing-sensitive.
-- A NUMBER-declared bind compared with a VARCHAR2 column is refused at prepare
-  time, where Oracle converts the column. This predates the round.
 - TrixDB now requires tnswire at `trixdb-v2` past `6e1d006`; the CI pin needs
   updating when both are pushed.
 
 ## What remains, and why it is structural
 
-- **Commits:** what remains is the work itself: the tree's copies of each
-  key and value, the undo and history records, and per-commit containers.
-- **INSERT ... VALUES:** builds literal expressions and four intermediate
-  vectors per row. Bind cells could go straight to values.
-- **Correlated subqueries:** re-open their compiled plan per outer row. Scans
-  and ROWNUM now share their schema and the outer scope is shared, but the
-  other operators still copy theirs, and Oracle completes the filled
-  expressions again on each open.
+- **Commits:** the memory tree holds each written key and value in its own
+  shared allocation, and the undo log keeps one shared key per written key.
+  Storing an entry's key and value in one allocation would halve the tree's
+  share.
+- **Expression rebuilds:** an expression is an arena of nodes. Any rewrite
+  at execution time (a conversion that does apply, a MERGE's source
+  expressions, a correlated subquery's filled predicates) builds each
+  rewritten child as its own arena. MERGE spends most of its 175 there.
+- **Correlated subqueries:** re-open their compiled plan per outer row.
+- **Joins:** a hash join's build side takes about one allocation per build
+  row (the 12,417 of the 10k-customer join).
+- **MySQL statements planned by bind types:** re-bind through the frontend
+  for each new type signature; an IN list costs 359 against Oracle's 80.
 - **Statements sent as literal text:** a simple statement is analysed and
   cached by its literal shape, both in the engine and on the TNS connection;
   a complex one is still parsed per distinct text.
@@ -164,15 +205,17 @@ Not verified, or open:
 
 ## Where the floor is
 
-A prepared point read over TNS makes 44 server allocations. Each is one
-object a request needs in this design:
+A prepared point read over TNS makes 33 server allocations, and an embedded
+one 9. Each is one object a request needs in this design:
 - the request packet and bind values;
 - the response buffer;
 - the typed cursor;
 - the result row and its batch;
 - the blocking-task spawn;
-- the snapshot;
-- the cancel claim.
+- the snapshot.
+
+The cancel claim, the statement's cancel and retry flags, its undo tables and
+the coordinator's lists are reused between requests.
 
 No path allocates per row or per value, and no statement repeats work a
 connection or session already did. Reducing further would mean pooling those

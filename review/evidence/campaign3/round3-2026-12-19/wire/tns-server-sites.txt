@@ -1,70 +1,168 @@
 == tns pk_point
-server 44.0 allocs/request, client 50.0
-      2.0  trixdb_core::cancel::Cancel::new @cancel.rs:73:0  @backend.rs:145:0
-      2.0  tnswire::wire::encode_oracle_number_i64_into @wire.rs:4651:0  @convert.rs:360:0
-      2.0  trixdb_storage::key_codec::row_key_into @key_codec.rs:159:0  @encode.rs:237:0
-      1.0  trixdb_storage::key_codec::decode_v2_projected_in_place @key_codec.rs:844:0  @key_codec.rs:788:0
-      1.0  trixdb_storage::txn::Transaction::commit_statement_frame @txn.rs:2663:0  @execution.rs:1623:0
-      1.0  trixdb_server_tns::session::impl$5::next_batch::async_block$0 @session.rs:349:0  @server.rs:1066:0
-      1.0  trixdb_sql::frontend_compiler::direct::try_execute_direct_point @direct.rs:1593:0  @direct.rs:1464:0
-      1.0  trixdb_sql::frontend_compiler::direct::project_row_vals @direct.rs:1280:0  @direct.rs:1649:0
-      1.0  trixdb_sql::frontend_compiler::direct::try_execute_direct_point @direct.rs:1649:0  @direct.rs:1464:0
-      1.0  event_listener::Event @lib.rs:310:0  @contract.rs:71:0
-      1.0  trixdb_server_tns::session::TypedCursor @session.rs:292:0  @session.rs:171:0
-      1.0  trixdb_server_tns::session::impl$5::next_batch @session.rs:326:0  @server.rs:1065:0
+server 33.0 allocs/request, client 51.0
+      2.0  trixdb_storage::key_codec::row_key_into @key_codec.rs:159:0 <- trixdb_rowstore::encode::row_key_for_pk_values @encode.rs:237:0
+      1.0  trixdb_server_tns::session::impl$5::finish<trixdb_server_tns::guard::GuardedRuntime<tnswir @session.rs:418:0 <- tnswire::server::impl$12::finish::async_fn$0 @server.rs:1043:0
+      1.0  trixdb_server_tns::session::build_typed_reply<trixdb_server_tns::guard::GuardedRuntime<tns @session.rs:171:0 <- trixdb_server_tns::session::impl$6::execute::async_block$0::closure$4 @session.rs:693:0
+      1.0  tnswire::wire::read_bind_row @wire.rs:1249:0 <- tnswire::wire::parse_execute_strict @wire.rs:1463:0
+      1.0  trixdb_core::cancel::Cancel::new @cancel.rs:73:0 <- trixdb_server_tns::backend::CancelClaims::begin @backend.rs:156:0
+      1.0  tnswire::buffer::WriteBuffer::new @buffer.rs:326:0 <- tnswire::wire::build_query_response_inner @wire.rs:3214:0
+      1.0  tnswire::buffer::ReadBuffer::read_bytes_with_length @buffer.rs:288:0 <- tnswire::wire::read_bind_row @wire.rs:1251:0
+      1.0  trixdb_sql::frontend_compiler::direct::try_execute_direct_point @direct.rs:1598:0 <- trixdb_sql::frontend_compiler::direct::execute_txn @direct.rs:1469:0
+      1.0  trixdb_server_tns::session::TypedCursor<trixdb_server_tns::guard::GuardedRuntime<tnswire:: @session.rs:292:0 <- trixdb_server_tns::session::build_typed_reply<trixdb_server_tns::guard::GuardedRuntime<tns @session.rs:171:0
+      1.0  trixdb_server_tns::session::impl$5::next_batch<trixdb_server_tns::guard::GuardedRuntime<tn @session.rs:326:0 <- tnswire::server::impl$12::pull_capped::async_fn$0 @server.rs:1072:0
+      1.0  trixdb_server_tns::session::impl$6::execute<trixdb_server_tns::guard::GuardedRuntime<tnswi @session.rs:547:0 <- tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:2255:0
+      1.0  trixdb_sql::frontend_compiler::direct::try_execute_direct_point @direct.rs:1654:0 <- trixdb_sql::frontend_compiler::direct::execute_txn @direct.rs:1469:0
+      1.0  trixdb_storage::key_codec::PostcardValueCursor::value @key_codec.rs:1319:0 <- trixdb_storage::key_codec::decode_v2_column @key_codec.rs:797:0
+      1.0  trixdb_server_tns::session::impl$6::execute::async_block$0<trixdb_server_tns::guard::Guard @session.rs:668:0 <- futures_util::future::future::fuse::impl$3::poll @fuse.rs:85:0
+      1.0  tnswire::wire::decode_oracle_number @wire.rs:2645:0 <- tnswire::wire::decode_bind_value<tnswire::wire::BindType> @wire.rs:2488:0
+      1.0  trixdb_storage::key_codec::decode_v2_projected_in_place @key_codec.rs:844:0 <- trixdb_storage::key_codec::RawV2Row::decode_into @key_codec.rs:788:0
+      1.0  tnswire::buffer::WriteBuffer::freeze @buffer.rs:349:0 <- tnswire::wire::build_query_response_inner @wire.rs:3316:0
+      1.0  tnswire::tns::impl$3::read_packet::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tns @tns.rs:473:0 <- tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:1727:0
+      1.0  tnswire::rows::RowBatch::with_capacity @rows.rs:25:0 <- trixdb_server_tns::session::impl$5::next_batch::async_block$0::closure$0 @session.rs:366:0
+      1.0  tnswire::rows::RowBatch::with_capacity @rows.rs:26:0 <- trixdb_server_tns::session::impl$5::next_batch::async_block$0::closure$0 @session.rs:366:0
+      1.0  event_listener::Event<tuple$<> >::listen<tuple$<> > @lib.rs:310:0 <- tnswire::contract::impl$1::cancelled::async_fn$0 @contract.rs:71:0
+      1.0  trixdb_server_tns::session::TypedCursor<trixdb_server_tns::guard::GuardedRuntime<tnswire:: @session.rs:290:0 <- trixdb_server_tns::session::build_typed_reply<trixdb_server_tns::guard::GuardedRuntime<tns @session.rs:171:0
+      1.0  tnswire::wire::parse_execute_strict @wire.rs:1388:0 <- tnswire::wire::parse_execute_request @wire.rs:1267:0
+      1.0  trixdb_sql::frontend_compiler::direct::project_row_vals @direct.rs:1280:0 <- trixdb_sql::frontend_compiler::direct::try_execute_direct_point @direct.rs:1654:0
+      1.0  trixdb_engine::result::Description::admit @prepared.rs:311:0 <- trixdb_engine::session::Session::execute_prepared_bound @prepared.rs:665:0
+
 == tns pk_point_text
-server 323.9 allocs/request, client 40.0
-     56.0  sqlparser::tokenizer::impl$31::clone @tokenizer.rs:455:0  @tokenizer.rs:62:0
-     24.0  sqlparser::parser::impl$6::parse_prefix::closure$0 @mod.rs:64:0  @mod.rs:5074:0
-     14.0  sqlparser::tokenizer::Tokenizer::tokenize_identifier_or_keyword @tokenizer.rs:1046:0  @tokenizer.rs:1860:0
-     12.0  sqlparser::tokenizer::peeking_take_while @tokenizer.rs:2413:0  @tokenizer.rs:2057:0
-      8.0  sqlparser::parser::Parser::parse_expr_prefix_by_unreserved_word @mod.rs:1698:0  @mod.rs:1808:0
-      8.0  sqlparser::tokenizer::impl$31::clone @tokenizer.rs:461:0  @mod.rs:1802:0
-      8.0  sqlparser::parser::Parser::parse_object_name_inner @mod.rs:13198:0  @mod.rs:12723:0
-      8.0  trixdb_sql::normalize::literals @normalize.rs:205:0  @compiler.rs:55:0
-      8.0  sqlparser::tokenizer::Tokenizer::tokenize_with_location_into_buf @tokenizer.rs:956:0  @tokenizer.rs:946:0
-      6.0  trixdb_frontend_support::shape::split_lock_lists @shape.rs:117:0  @shape.rs:94:0
-      6.0  sqlparser::parser::Parser::parse_select_item @mod.rs:18528:0  @mod.rs:4833:0
-      6.0  trixdb_dialect_oracle::statement::rewrite_quantified_lists @statement.rs:285:0  @statement.rs:489:0
+server 63.1 allocs/request, client 41.0
+      3.0  trixdb_core::types::impl$41::clone @types.rs:501:0 <- trixdb_server_tns::session::Described::new @session.rs:119:0
+      3.0  trixdb_server_tns::session::restore_bind_names @session.rs:47:0 <- trixdb_server_tns::session::Described::new @session.rs:120:0
+      3.0  trixdb_core::types::impl$41::clone @types.rs:501:0 <- trixdb_server_tns::session::Described::new @session.rs:125:0
+      2.0  trixdb_server_tns::convert::column_meta @convert.rs:101:0 <- trixdb_server_tns::session::Described::new @session.rs:122:0
+      2.0  trixdb_sql::normalize::literals @normalize.rs:183:0 <- trixdb_sql::compiler::impl$0::normalize @compiler.rs:55:0
+      2.0  trixdb_sql::normalize::literals @normalize.rs:22:0 <- trixdb_sql::compiler::impl$0::normalize @compiler.rs:55:0
+      2.0  trixdb_sql::normalize::literals @normalize.rs:38:0 <- trixdb_sql::compiler::impl$0::normalize @compiler.rs:55:0
+      2.0  trixdb_storage::key_codec::row_key_into @key_codec.rs:159:0 <- trixdb_rowstore::encode::row_key_for_pk_values @encode.rs:237:0
+      2.0  tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:2136:0 <- futures_util::future::future::fuse::impl$3::poll<enum2$<tnswire::server::run_connection::a @fuse.rs:85:0
+      2.0  trixdb_server_tns::convert::column_meta @convert.rs:101:0 <- trixdb_server_tns::convert::ColumnEncoder::new @convert.rs:276:0
+      1.0  tnswire::server::FifoCache<alloc::string::String,alloc::sync::Arc<tnswire::contract::State @server.rs:990:0 <- tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:2220:0
+      1.0  trixdb_server_tns::session::impl$5::finish<trixdb_server_tns::guard::GuardedRuntime<tnswir @session.rs:418:0 <- tnswire::server::impl$12::finish::async_fn$0 @server.rs:1043:0
+      1.0  tnswire::bind::BindLayout::render_with<trixdb_server_tns::session::impl$4::route::closure_ @bind.rs:314:0 <- trixdb_server_tns::session::impl$6::execute::async_block$0<trixdb_server_tns::guard::Guard @session.rs:601:0
+      1.0  trixdb_server_tns::session::build_typed_reply<trixdb_server_tns::guard::GuardedRuntime<tns @session.rs:171:0 <- trixdb_server_tns::session::impl$6::execute::async_block$0::closure$4 @session.rs:693:0
+      1.0  trixdb_server_tns::convert::column_meta @convert.rs:130:0 <- trixdb_server_tns::session::Described::new @session.rs:122:0
+      1.0  trixdb_core::cancel::Cancel::new @cancel.rs:73:0 <- trixdb_server_tns::backend::CancelClaims::begin @backend.rs:156:0
+      1.0  tnswire::buffer::WriteBuffer::new @buffer.rs:326:0 <- tnswire::wire::build_query_response_inner @wire.rs:3214:0
+      1.0  trixdb_server_tns::session::TypedCursor<trixdb_server_tns::guard::GuardedRuntime<tnswire:: @session.rs:292:0 <- trixdb_server_tns::session::build_typed_reply<trixdb_server_tns::guard::GuardedRuntime<tns @session.rs:171:0
+      1.0  trixdb_server_tns::session::impl$5::next_batch<trixdb_server_tns::guard::GuardedRuntime<tn @session.rs:326:0 <- tnswire::server::impl$12::pull_capped::async_fn$0 @server.rs:1072:0
+      1.0  tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:2220:0 <- futures_util::future::future::fuse::impl$3::poll<enum2$<tnswire::server::run_connection::a @fuse.rs:85:0
+      1.0  trixdb_server_tns::session::impl$6::execute<trixdb_server_tns::guard::GuardedRuntime<tnswi @session.rs:547:0 <- tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:2255:0
+      1.0  trixdb_server_tns::session::Described::reuse @session.rs:145:0 <- trixdb_server_tns::session::build_typed_reply<trixdb_server_tns::guard::GuardedRuntime<tns @session.rs:169:0
+      1.0  tnswire::contract::Statement::new<alloc::string::String> @contract.rs:94:0 <- tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:2217:0
+      1.0  trixdb_engine::session::Session::resolve_text @session.rs:1735:0 <- trixdb_engine::session::Session::execute @session.rs:1759:0
+      1.0  trixdb_sql::frontend_compiler::direct::try_execute_direct_point @direct.rs:1654:0 <- trixdb_sql::frontend_compiler::direct::execute_txn @direct.rs:1469:0
+
 == tns range_100
-server 174.7 allocs/request, client 1344.0
-     11.0  trixdb_ir::expr::arena::BoundExpr::leaf @arena.rs:871:0  @arena.rs:840:0
-      9.0  tnswire::wire::encode_oracle_number_i64_into @wire.rs:4651:0  @convert.rs:360:0
-      8.0  trixdb_ir::expr::arena::BoundExpr::leaf @arena.rs:871:0  @arena.rs:1012:0
-      8.0  tnswire::rows::RowBatch::push_with @rows.rs:60:0  @convert.rs:359:0
-      7.7  trixdb_executor::scan::RawChunk::push @scan.rs:691:0  @scan.rs:1880:0
-      7.0  trixdb_ir::expr::arena::ExprRef::to_expr @arena.rs:605:0  @typing.rs:502:0
-      6.0  trixdb_ir::expr::arena::ExprRef::to_expr @arena.rs:605:0  @typing.rs:501:0
-      6.0  tnswire::rows::RowBatch::end_row @rows.rs:72:0  @session.rs:386:0
-      5.0  trixdb_executor::scan::RawChunk::push @scan.rs:693:0  @scan.rs:1880:0
-      4.0  trixdb_sql::frontend_compiler::compiled::open_clauses @compiled.rs:341:0  @compiled.rs:281:0
-      4.0  trixdb_sql::frontend_compiler::compiled::open_scan @compiled.rs:1047:0  @compiled.rs:433:0
-      4.0  trixdb_sql::frontend_compiler::compiled::open_node @compiled.rs:601:0  @compiled.rs:338:0
+server 100.7 allocs/request, client 1363.0
+      7.7  trixdb_executor::scan::RawChunk::push @scan.rs:691:0 <- trixdb_executor::scan::impl$3::refill_rows::closure$0 @scan.rs:1896:0
+      5.0  trixdb_executor::scan::RawChunk::push @scan.rs:693:0 <- trixdb_executor::scan::impl$3::refill_rows::closure$0 @scan.rs:1896:0
+      4.0  trixdb_sql::frontend_compiler::compiled::open_node @compiled.rs:604:0 <- trixdb_sql::frontend_compiler::compiled::open_clauses @compiled.rs:341:0
+      4.0  trixdb_sql::frontend_compiler::compiled::open_clauses @compiled.rs:344:0 <- trixdb_sql::frontend_compiler::compiled::open_query @compiled.rs:284:0
+      3.0  trixdb_core::types::impl$41::clone @types.rs:501:0 <- trixdb_engine::execution::StatementEnv::finish_query @execution.rs:424:0
+      2.0  trixdb_storage::key_codec::PostcardValueCursor::value @key_codec.rs:1319:0 <- trixdb_storage::key_codec::decode_v2_column @key_codec.rs:797:0
+      2.0  tnswire::buffer::ReadBuffer::read_bytes_with_length @buffer.rs:288:0 <- tnswire::wire::read_bind_row @wire.rs:1251:0
+      2.0  trixdb_server_tns::session::impl$5::next_batch<trixdb_server_tns::guard::GuardedRuntime<tn @session.rs:326:0 <- tnswire::server::impl$12::pull_capped::async_fn$0 @server.rs:1072:0
+      2.0  trixdb_storage::key_codec::encode_key_component_into @key_codec.rs:104:0 <- trixdb_storage::key_codec::encode_key_component @key_codec.rs:60:0
+      2.0  tnswire::wire::decode_oracle_number @wire.rs:2645:0 <- tnswire::wire::decode_bind_value<tnswire::wire::BindType> @wire.rs:2488:0
+      2.0  trixdb_executor::operators::filter::ProjectExec::compute_direct_projection @filter.rs:139:0 <- trixdb_executor::operators::filter::ProjectExec::new @filter.rs:90:0
+      2.0  tnswire::tns::impl$3::read_packet::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tns @tns.rs:473:0 <- tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:1727:0
+      2.0  trixdb_server_tns::guard::TnsGuard::follow_fetch_tail @guard.rs:623:0 <- trixdb_server_tns::guard::TnsGuard::feed @guard.rs:604:0
+      2.0  tnswire::rows::RowBatch::with_capacity @rows.rs:27:0 <- trixdb_server_tns::session::impl$5::next_batch::async_block$0::closure$0 @session.rs:366:0
+      2.0  trixdb_executor::scan::LazyScan::begin_partition @scan.rs:1506:0 <- trixdb_executor::scan::LazyScan::next_row_into @scan.rs:1430:0
+      2.0  trixdb_executor::scan::encode_access @scan.rs:173:0 <- trixdb_executor::scan::LazyScan::new @scan.rs:1263:0
+      2.0  tnswire::runtime::tokio_adapter::impl$9::spawn_blocking @runtime.rs:289:0 <- trixdb_server_tns::guard::impl$3::spawn_blocking @guard.rs:116:0
+      2.0  tnswire::rows::RowBatch::with_capacity @rows.rs:25:0 <- trixdb_server_tns::session::impl$5::next_batch::async_block$0::closure$0 @session.rs:366:0
+      2.0  tnswire::rows::RowBatch::with_capacity @rows.rs:26:0 <- trixdb_server_tns::session::impl$5::next_batch::async_block$0::closure$0 @session.rs:366:0
+      2.0  trixdb_storage::key_codec::row_prefix @key_codec.rs:188:0 <- trixdb_executor::scan::encode_access @scan.rs:170:0
+      2.0  trixdb_server_tns::guard::TnsGuard::complete_packet @guard.rs:709:0 <- trixdb_server_tns::guard::TnsGuard::feed @guard.rs:603:0
+      1.0  trixdb_executor::scan::impl$3::refill_rows::closure$0 @scan.rs:1901:0 <- trixdb_storage::kv::impl$3::visit::closure$0 @kv.rs:330:0
+      1.0  trixdb_core::cancel::Cancel::new @cancel.rs:73:0 <- trixdb_server_tns::backend::CancelClaims::begin @backend.rs:156:0
+      1.0  tnswire::buffer::WriteBuffer::new @buffer.rs:326:0 <- tnswire::wire::build_query_response_inner @wire.rs:3214:0
+      1.0  trixdb_storage::key_codec::encode_composite_key @key_codec.rs:124:0 <- trixdb_executor::scan::encode_access @scan.rs:171:0
+
+== tns range_1000
+server 203.9 allocs/request, client 13260.7
+     20.0  trixdb_server_tns::guard::TnsGuard::follow_fetch_tail @guard.rs:623:0 <- trixdb_server_tns::guard::TnsGuard::feed @guard.rs:604:0
+     11.0  trixdb_server_tns::session::impl$5::next_batch<trixdb_server_tns::guard::GuardedRuntime<tn @session.rs:326:0 <- tnswire::server::impl$12::pull_capped::async_fn$0 @server.rs:1072:0
+     11.0  tnswire::tns::impl$3::read_packet::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tns @tns.rs:473:0 <- tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:1727:0
+     11.0  tnswire::rows::RowBatch::with_capacity @rows.rs:27:0 <- trixdb_server_tns::session::impl$5::next_batch::async_block$0::closure$0 @session.rs:366:0
+     11.0  tnswire::runtime::tokio_adapter::impl$9::spawn_blocking @runtime.rs:289:0 <- trixdb_server_tns::guard::impl$3::spawn_blocking @guard.rs:116:0
+     11.0  tnswire::rows::RowBatch::with_capacity @rows.rs:25:0 <- trixdb_server_tns::session::impl$5::next_batch::async_block$0::closure$0 @session.rs:366:0
+     11.0  tnswire::rows::RowBatch::with_capacity @rows.rs:26:0 <- trixdb_server_tns::session::impl$5::next_batch::async_block$0::closure$0 @session.rs:366:0
+     11.0  trixdb_server_tns::guard::TnsGuard::complete_packet @guard.rs:709:0 <- trixdb_server_tns::guard::TnsGuard::feed @guard.rs:603:0
+     10.0  tnswire::buffer::WriteBuffer::new @buffer.rs:326:0 <- tnswire::wire::build_fetch_response @wire.rs:3414:0
+     10.0  tnswire::buffer::WriteBuffer::freeze @buffer.rs:349:0 <- tnswire::wire::build_fetch_response @wire.rs:3446:0
+      9.6  trixdb_executor::scan::RawChunk::push @scan.rs:691:0 <- trixdb_executor::scan::impl$3::refill_rows::closure$0 @scan.rs:1896:0
+      7.0  trixdb_executor::scan::RawChunk::push @scan.rs:693:0 <- trixdb_executor::scan::impl$3::refill_rows::closure$0 @scan.rs:1896:0
+      4.0  trixdb_sql::frontend_compiler::compiled::open_node @compiled.rs:604:0 <- trixdb_sql::frontend_compiler::compiled::open_clauses @compiled.rs:341:0
+      4.0  trixdb_sql::frontend_compiler::compiled::open_clauses @compiled.rs:344:0 <- trixdb_sql::frontend_compiler::compiled::open_query @compiled.rs:284:0
+      3.0  trixdb_core::types::impl$41::clone @types.rs:501:0 <- trixdb_engine::execution::StatementEnv::finish_query @execution.rs:424:0
+      2.2  trixdb_storage::key_codec::PostcardValueCursor::value @key_codec.rs:1319:0 <- trixdb_storage::key_codec::decode_v2_column @key_codec.rs:797:0
+      2.0  tnswire::buffer::ReadBuffer::read_bytes_with_length @buffer.rs:288:0 <- tnswire::wire::read_bind_row @wire.rs:1251:0
+      2.0  trixdb_storage::key_codec::encode_key_component_into @key_codec.rs:104:0 <- trixdb_storage::key_codec::encode_key_component @key_codec.rs:60:0
+      2.0  tnswire::wire::decode_oracle_number @wire.rs:2645:0 <- tnswire::wire::decode_bind_value<tnswire::wire::BindType> @wire.rs:2488:0
+      2.0  trixdb_executor::operators::filter::ProjectExec::compute_direct_projection @filter.rs:139:0 <- trixdb_executor::operators::filter::ProjectExec::new @filter.rs:90:0
+      2.0  trixdb_executor::scan::LazyScan::begin_partition @scan.rs:1506:0 <- trixdb_executor::scan::LazyScan::next_row_into @scan.rs:1430:0
+      2.0  trixdb_executor::scan::encode_access @scan.rs:173:0 <- trixdb_executor::scan::LazyScan::new @scan.rs:1263:0
+      2.0  trixdb_storage::key_codec::row_prefix @key_codec.rs:188:0 <- trixdb_executor::scan::encode_access @scan.rs:170:0
+      1.0  trixdb_executor::scan::impl$3::refill_rows::closure$0 @scan.rs:1901:0 <- trixdb_storage::kv::impl$3::visit::closure$0 @kv.rs:330:0
+      1.0  trixdb_core::cancel::Cancel::new @cancel.rs:73:0 <- trixdb_server_tns::backend::CancelClaims::begin @backend.rs:156:0
+
 == tns insert_commit
-server 135.1 allocs/request, client 198.0
-      8.0  trixdb_ir::expr::arena::BoundExpr::leaf @arena.rs:871:0  @arena.rs:1012:0
-      5.0  tnswire::server::handle_connection::async_fn$0 @server.rs:2132:0  @fuse.rs:85:0
-      3.0  tnswire::buffer::ReadBuffer::read_bytes_with_length @buffer.rs:293:0  @wire.rs:1251:0
-      2.0  trixdb_storage::txn::LockTable::acquire_impl @txn.rs:558:0  @txn.rs:457:0
-      2.0  event_listener::Event @lib.rs:310:0  @contract.rs:71:0
-      2.0  trixdb_core::cancel::Cancel::new @cancel.rs:73:0  @backend.rs:145:0
-      2.0  trixdb_server_tns::guard::TnsGuard::complete_packet @guard.rs:648:0  @guard.rs:0:0
-      2.0  enum2$ @mod.rs:158:0  @session.rs:599:0
-      2.0  trixdb_server_tns::session::impl$6::execute::async_block$0 @session.rs:496:0  @fuse.rs:85:0
-      2.0  trixdb_storage::kv::impl$4::apply_batch @kv.rs:399:0  @txn.rs:1113:0
-      2.0  trixdb_storage::txn::CoordinatorState::process_batch_with_txns @txn.rs:1055:0  @txn.rs:2753:0
-      2.0  trixdb_storage::txn::CoordinatorState::process_batch_with_txns @txn.rs:1163:0  @txn.rs:2753:0
+server 90.1 allocs/request, client 198.0
+      8.0  trixdb_ir::expr::arena::BoundExpr::leaf @arena.rs:966:0 <- trixdb_ir::expr::arena::BoundExpr::literal @arena.rs:1128:0
+      5.0  tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:2136:0 <- futures_util::future::future::fuse::impl$3::poll<enum2$<tnswire::server::run_connection::a @fuse.rs:85:0
+      3.0  tnswire::buffer::ReadBuffer::read_bytes_with_length @buffer.rs:288:0 <- tnswire::wire::read_bind_row @wire.rs:1251:0
+      2.0  trixdb_ir::expr::arena::BoundExpr::assemble @arena.rs:955:0 <- trixdb_ir::expr::arena::BoundExpr::cast<trixdb_ir::expr::arena::BoundExpr> @arena.rs:1276:0
+      2.0  trixdb_ir::expr::arena::BoundExpr::assemble @arena.rs:939:0 <- trixdb_ir::expr::arena::BoundExpr::cast<trixdb_ir::expr::arena::BoundExpr> @arena.rs:1276:0
+      2.0  tnswire::buffer::WriteBuffer::freeze @buffer.rs:349:0 <- tnswire::wire::build_dml_response @wire.rs:3704:0
+      2.0  tnswire::buffer::WriteBuffer::new @buffer.rs:326:0 <- tnswire::wire::build_dml_response @wire.rs:3701:0
+      2.0  tnswire::wire::decode_oracle_number @wire.rs:2645:0 <- tnswire::wire::decode_bind_value<tnswire::wire::BindType> @wire.rs:2488:0
+      2.0  tnswire::tns::impl$3::read_packet::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tns @tns.rs:473:0 <- tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:1727:0
+      2.0  trixdb_storage::txn::Transaction::submit_commit @txn.rs:2873:0 <- trixdb_engine::session::SessionCore::commit_outcome @session.rs:1015:0
+      2.0  trixdb_storage::txn::Transaction::record_undo @txn.rs:2640:0 <- trixdb_storage::txn::Transaction::put @txn.rs:2605:0
+      2.0  trixdb_storage::kv::impl$4::apply_batch @kv.rs:399:0 <- trixdb_storage::txn::CoordinatorState::process_batch_in @txn.rs:1204:0
+      2.0  tnswire::buffer::ReadBuffer::read_bytes_with_length @buffer.rs:288:0 <- tnswire::wire::parse_execute_strict @wire.rs:1360:0
+      2.0  enum2$<tokio::runtime::scheduler::Handle>::spawn @mod.rs:158:0 <- trixdb_server_tns::session::impl$6::execute::async_block$0<trixdb_server_tns::guard::Guard @session.rs:655:0
+      2.0  trixdb_ir::expr::eval::child_exprs<trixdb_ir::expr::arena::ExprRef> @eval.rs:593:0 <- trixdb_ir::expr::eval::contains_sequence_ref<ref$<trixdb_ir::expr::arena::BoundExpr> > @eval.rs:673:0
+      2.0  trixdb_server_tns::session::impl$6::execute<trixdb_server_tns::guard::GuardedRuntime<tnswi @session.rs:547:0 <- tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:2255:0
+      2.0  trixdb_server_tns::session::impl$6::execute::async_block$0<trixdb_server_tns::guard::Guard @session.rs:668:0 <- futures_util::future::future::fuse::impl$3::poll @fuse.rs:85:0
+      2.0  event_listener::Event<tuple$<> >::listen<tuple$<> > @lib.rs:310:0 <- tnswire::contract::impl$1::cancelled::async_fn$0 @contract.rs:71:0
+      2.0  trixdb_core::cancel::Cancel::new @cancel.rs:73:0 <- trixdb_server_tns::backend::CancelClaims::begin @backend.rs:156:0
+      2.0  trixdb_engine::execution::StatementEnv::dispatch @execution.rs:194:0 <- trixdb_engine::session::Session::run_compiled @execution.rs:1436:0
+      2.0  trixdb_server_tns::guard::TnsGuard::complete_packet @guard.rs:709:0 <- trixdb_server_tns::guard::TnsGuard::feed @guard.rs:603:0
+      1.0  trixdb_engine::dml::evaluate_cells @dml.rs:1113:0 <- trixdb_engine::dml::insert_tracked @dml.rs:1301:0
+      1.0  trixdb_storage::txn::Transaction::note_relation @txn.rs:2442:0 <- trixdb_storage::txn::Transaction::lock_relation @txn.rs:2413:0
+      1.0  trixdb_storage::txn::Transaction::submit_commit @txn.rs:2833:0 <- trixdb_engine::session::SessionCore::commit_outcome @session.rs:1015:0
+      1.0  trixdb_engine::dml::acquire_dml_row_lock @dml.rs:1026:0 <- trixdb_engine::dml::insert_row_effects_parts @dml.rs:242:0
+
 == tns update_commit
-server 128.0 allocs/request, client 162.0
-      5.0  tnswire::server::handle_connection::async_fn$0 @server.rs:2132:0  @fuse.rs:85:0
-      4.0  trixdb_ir::expr::arena::BoundExpr::leaf @arena.rs:871:0  @arena.rs:1012:0
-      2.0  event_listener::Event @lib.rs:310:0  @contract.rs:71:0
-      2.0  trixdb_core::cancel::Cancel::new @cancel.rs:73:0  @backend.rs:145:0
-      2.0  trixdb_server_tns::guard::TnsGuard::complete_packet @guard.rs:648:0  @guard.rs:0:0
-      2.0  enum2$ @mod.rs:158:0  @session.rs:599:0
-      2.0  trixdb_server_tns::session::impl$6::execute::async_block$0 @session.rs:496:0  @fuse.rs:85:0
-      2.0  trixdb_engine::dml::update_tracked @dml.rs:1842:0  @execution.rs:194:0
-      2.0  trixdb_storage::kv::impl$4::apply_batch @kv.rs:399:0  @txn.rs:1113:0
-      2.0  trixdb_storage::txn::CoordinatorState::process_batch_with_txns @txn.rs:1055:0  @txn.rs:2753:0
-      2.0  trixdb_storage::txn::CoordinatorState::process_batch_with_txns @txn.rs:1163:0  @txn.rs:2753:0
-      2.0  tnswire::tns::impl$3::emit_one_packet::async_fn$0 @tns.rs:631:0  @tns.rs:601:0
+server 87.0 allocs/request, client 162.0
+      5.0  tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:2136:0 <- futures_util::future::future::fuse::impl$3::poll<enum2$<tnswire::server::run_connection::a @fuse.rs:85:0
+      2.0  tnswire::buffer::WriteBuffer::freeze @buffer.rs:349:0 <- tnswire::wire::build_dml_response @wire.rs:3704:0
+      2.0  tnswire::buffer::WriteBuffer::new @buffer.rs:326:0 <- tnswire::wire::build_dml_response @wire.rs:3701:0
+      2.0  tnswire::tns::impl$3::read_packet::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tns @tns.rs:473:0 <- tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:1727:0
+      2.0  trixdb_storage::txn::Transaction::submit_commit @txn.rs:2873:0 <- trixdb_engine::session::SessionCore::commit_outcome @session.rs:1015:0
+      2.0  trixdb_storage::kv::impl$4::apply_batch @kv.rs:399:0 <- trixdb_storage::txn::CoordinatorState::process_batch_in @txn.rs:1204:0
+      2.0  trixdb_storage::txn::Transaction::record_undo @txn.rs:2640:0 <- trixdb_storage::txn::Transaction::put @txn.rs:2605:0
+      2.0  tnswire::buffer::ReadBuffer::read_bytes_with_length @buffer.rs:288:0 <- tnswire::wire::parse_execute_strict @wire.rs:1360:0
+      2.0  enum2$<tokio::runtime::scheduler::Handle>::spawn @mod.rs:158:0 <- trixdb_server_tns::session::impl$6::execute::async_block$0<trixdb_server_tns::guard::Guard @session.rs:655:0
+      2.0  trixdb_server_tns::session::impl$6::execute<trixdb_server_tns::guard::GuardedRuntime<tnswi @session.rs:547:0 <- tnswire::server::handle_connection::async_fn$0<trixdb_server_tns::guard::GuardedRuntime<tn @server.rs:2255:0
+      2.0  trixdb_engine::dml::update_tracked @dml.rs:1891:0 <- trixdb_engine::execution::StatementEnv::dispatch @execution.rs:194:0
+      2.0  trixdb_server_tns::session::impl$6::execute::async_block$0<trixdb_server_tns::guard::Guard @session.rs:668:0 <- futures_util::future::future::fuse::impl$3::poll @fuse.rs:85:0
+      2.0  event_listener::Event<tuple$<> >::listen<tuple$<> > @lib.rs:310:0 <- tnswire::contract::impl$1::cancelled::async_fn$0 @contract.rs:71:0
+      2.0  trixdb_core::cancel::Cancel::new @cancel.rs:73:0 <- trixdb_server_tns::backend::CancelClaims::begin @backend.rs:156:0
+      2.0  trixdb_server_tns::guard::TnsGuard::complete_packet @guard.rs:709:0 <- trixdb_server_tns::guard::TnsGuard::feed @guard.rs:603:0
+      1.0  trixdb_engine::dml::update_tracked @dml.rs:1945:0 <- trixdb_engine::execution::StatementEnv::dispatch @execution.rs:194:0
+      1.0  trixdb_engine::write_program::CompiledWrite::instantiate @write_program.rs:202:0 <- trixdb_engine::dml::update_tracked @dml.rs:1834:0
+      1.0  tnswire::buffer::ReadBuffer::read_bytes_with_length @buffer.rs:288:0 <- tnswire::wire::read_bind_row @wire.rs:1251:0
+      1.0  trixdb_storage::txn::Transaction::submit_commit @txn.rs:2833:0 <- trixdb_engine::session::SessionCore::commit_outcome @session.rs:1015:0
+      1.0  trixdb_ir::expr::arena::BoundExpr::fill_slots<ref$<trixdb_compiler_port::frame::Frame> > @arena.rs:1091:0 <- trixdb_compiler_port::frame::Frame::expr @frame.rs:91:0
+      1.0  trixdb_ir::expr::arena::BoundExpr::fill_slots<ref$<trixdb_compiler_port::frame::Frame> > @arena.rs:1045:0 <- trixdb_compiler_port::frame::Frame::expr @frame.rs:91:0
+      1.0  trixdb_storage::txn::Transaction::note_relation @txn.rs:2442:0 <- trixdb_storage::txn::Transaction::lock_relation @txn.rs:2413:0
+      1.0  trixdb_storage::key_codec::PostcardValueCursor::value @key_codec.rs:1319:0 <- trixdb_storage::key_codec::decode_v2_column @key_codec.rs:797:0
+      1.0  trixdb_planner::access::AccessTemplate::bind<enum2$<trixdb_core::error::DbError>,trixdb_en @access.rs:360:0 <- trixdb_engine::write_program::CompiledWrite::access @write_program.rs:248:0
+      1.0  tnswire::wire::decode_oracle_number @wire.rs:2645:0 <- tnswire::wire::decode_bind_value<tnswire::wire::BindType> @wire.rs:2488:0
+
