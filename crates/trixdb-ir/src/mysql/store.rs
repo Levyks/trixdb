@@ -204,7 +204,7 @@ fn decode(bytes: &[u8], to: &Ty, env: &Env) -> Result<Option<String>> {
 /// Text with the characters the target set lacks replaced.
 fn in_charset(text: String, to: &Ty) -> String {
     let charset = to.charset();
-    if text.is_ascii() || text.chars().all(|c| charset.contains(c)) {
+    if text.is_ascii() || charset.first_missing(&text).is_none() {
         return text;
     }
     text.chars()
@@ -765,7 +765,7 @@ fn store_text(
         },
         _ => convert::to_text(value, from).unwrap_or_default(),
     };
-    if let Some(at) = text.find(|c| !charset.contains(c)) {
+    if let Some(at) = charset.first_missing(&text) {
         bad(&text.as_bytes()[at..])?;
         text = text
             .chars()

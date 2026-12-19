@@ -178,6 +178,8 @@ mod key_lists;
 #[cfg(feature = "test-support")]
 #[path = "suites/outer_index_joins.rs"]
 mod outer_index_joins;
+#[path = "suites/keyed_merge_subquery.rs"]
+mod keyed_merge_subquery;
 #[path = "suites/p3_typed_agg.rs"]
 mod p3_typed_agg;
 #[path = "suites/partition_utils.rs"]

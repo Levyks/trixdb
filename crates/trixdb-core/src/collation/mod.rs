@@ -702,6 +702,38 @@ impl Collation {
     }
 
     fn key(&self, text: &str) -> Vec<u8> {
+        if let Some(ascii) = self.ascii_keyed(text) {
+            return self.ascii_key(ascii, text);
+        }
+        self.weighed_key(text)
+    }
+
+    /// The ASCII weight table, when `text` is ASCII and this collation keys
+    /// the primary level only, so each byte has one primary weight or none.
+    fn ascii_keyed(&self, text: &str) -> Option<&[u16; 128]> {
+        let ascii = self.ascii.as_ref()?;
+        let Rule::Uca { levels, .. } = &self.rule else {
+            return None;
+        };
+        ((*levels == 1 || self.pad == Pad::Space) && text.is_ascii()).then_some(ascii)
+    }
+
+    /// The key read from the table without building the weight levels.
+    fn ascii_key(&self, ascii: &[u16; 128], text: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(text.len() * 2 + 3);
+        let weights = text
+            .bytes()
+            .map(|byte| ascii[usize::from(byte)])
+            .filter(|weight| *weight != 0);
+        if self.pad == Pad::None {
+            out.extend(weights.flat_map(u16::to_be_bytes));
+        } else {
+            push_padded(weights, ascii[0x20], true, &mut out);
+        }
+        out
+    }
+
+    fn weighed_key(&self, text: &str) -> Vec<u8> {
         let mut out = Vec::with_capacity(text.len() * 2 + 3);
         match (&self.rule, self.pad) {
             (Rule::CodePoint, Pad::None) => out.extend(text.as_bytes()),
@@ -745,6 +777,25 @@ mod tests {
 
     fn collation(name: &str) -> CollationId {
         CollationId::from_name(name).unwrap()
+    }
+
+    #[test]
+    fn ascii_sort_keys_match_the_weighed_keys() {
+        let texts = [
+            "", " ", "a", "A", "abc", "ABC", "a b", "a  ", "  a", "Z-z_9", "status", "SHIPPED ",
+            "x\ty", "\u{1}ctl", "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", "1234567890",
+        ];
+        let mut tried = 0;
+        for id in CollationId::all().filter(|id| id.is_supported()) {
+            let rules = id.rules();
+            for text in texts {
+                if let Some(ascii) = rules.ascii_keyed(text) {
+                    tried += 1;
+                    assert_eq!(rules.ascii_key(ascii, text), rules.weighed_key(text), "{} {text:?}", id.name());
+                }
+            }
+        }
+        assert!(tried > 100, "only {tried} keys took the ASCII path");
     }
 
     #[test]

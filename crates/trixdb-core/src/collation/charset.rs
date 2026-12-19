@@ -233,6 +233,22 @@ impl CharsetId {
         }
     }
 
+    /// The byte offset of the first character of `text` the set lacks. The
+    /// set is resolved once for the whole text: a Unicode set holding every
+    /// character costs nothing per character.
+    pub fn first_missing(self, text: &str) -> Option<usize> {
+        let missing = |test: &dyn Fn(char) -> bool| {
+            text.char_indices().find(|(_, c)| !test(*c)).map(|(at, _)| at)
+        };
+        match self.single() {
+            Some(single) => missing(&|c| single.from_unicode.contains_key(&c)),
+            None => match self.name() {
+                "utf8mb3" | "ucs2" if !text.is_ascii() => missing(&|c| (c as u32) < 0x1_0000),
+                _ => None,
+            },
+        }
+    }
+
     /// How many bytes `text` takes.
     pub fn byte_len(self, text: &str) -> usize {
         if text.is_ascii() {

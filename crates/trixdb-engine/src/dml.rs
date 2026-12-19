@@ -2702,6 +2702,57 @@ fn compile_insert_program_for_columns(
     })
 }
 
+/// For each source row, the key access its values give the ON condition on
+/// the target, or `None` when some source row selects no key range and the
+/// whole target has to be read. Only columns whose keys compare as their
+/// values do are used: blank-padded text compares by its declared type, which
+/// a literal would not carry.
+fn merge_target_keys(
+    on: &BoundExpr,
+    table: &trixdb_catalog::TableDef,
+    sources: &[&[Value]],
+) -> Option<Vec<AccessPath>> {
+    let width = table.columns.len();
+    let mut columns = Vec::new();
+    trixdb_ir::expr::collect_expr_columns(on.as_ref(), &mut columns);
+    let exact = |column: &trixdb_catalog::ColumnDef| {
+        let declared = column.declared.trim_start().to_ascii_uppercase();
+        matches!(
+            column.data_type,
+            trixdb_core::DataType::Int64
+                | trixdb_core::DataType::Decimal { .. }
+                | trixdb_core::DataType::Varchar { .. }
+                | trixdb_core::DataType::Date
+                | trixdb_core::DataType::Timestamp { .. }
+        ) && !declared.starts_with("CHAR")
+            && !declared.starts_with("NCHAR")
+            && !declared.starts_with("CHARACTER")
+    };
+    if columns
+        .iter()
+        .filter(|column| **column < width)
+        .any(|column| !exact(&table.columns[*column]))
+    {
+        return None;
+    }
+    fn with_source(expr: ExprRef<'_>, width: usize, source: &[Value]) -> Result<BoundExpr, DbError> {
+        if let ExprKind::Column { index, .. } = expr.node()
+            && *index >= width
+        {
+            return Ok(BoundExpr::literal(source.get(*index - width).cloned().unwrap_or(Value::Null)));
+        }
+        trixdb_ir::expr::map_bound_children(expr, |child| with_source(child, width, source))
+    }
+    sources
+        .iter()
+        .map(|source| {
+            let predicate = trixdb_ir::expr::fold_constants(with_source(on.as_ref(), width, source).ok()?);
+            let path = trixdb_planner::access::choose_access(table, Some(&predicate), false);
+            (!matches!(path, AccessPath::Full)).then_some(path)
+        })
+        .collect()
+}
+
 pub fn merge_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
@@ -2742,19 +2793,45 @@ pub fn merge_tracked(
     } = compiled.body(&lowering, source, &headings, &frame)?;
     let mut subq_eval = env.subqueries(txn, &captures, &frozen, config, inputs)?;
 
-    // Snapshot target rows at statement start.
+    // Target rows as of statement start, and the source rows each one
+    // matches through the ON condition.
     let partitions = partitions_for_scan(txn, env.catalog, &table, &[], None)?;
-    let target_rows = scan_table_rows(
-        &frozen,
-        &table,
-        &partitions,
-        &AccessPath::Full,
-        None,
-        None,
-        &env.cancel,
-    )?;
+    let source_values: Vec<&[Value]> = source_rows.iter().map(|row| row.values.as_slice()).collect();
+    let keyed = if captures.is_none() {
+        merge_target_keys(&on_cond, &table, &source_values)
+    } else {
+        None
+    };
+    let target_rows = match &keyed {
+        // Only the rows each source row's keys select.
+        Some(paths) => {
+            let mut found: Vec<trixdb_executor::LocatedRow> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for path in paths {
+                for row in scan_table_rows(&frozen, &table, &partitions, path, None, None, &env.cancel)? {
+                    if seen.insert((row.partition, row.key.clone())) {
+                        found.push(row);
+                    }
+                }
+            }
+            // In the order a scan of the whole table visits them.
+            let rank = |partition| partitions.iter().position(|meta| meta.id == partition);
+            found.sort_by(|a, b| (rank(a.partition), &a.key).cmp(&(rank(b.partition), &b.key)));
+            found
+        }
+        None => scan_table_rows(
+            &frozen,
+            &table,
+            &partitions,
+            &AccessPath::Full,
+            None,
+            None,
+            &env.cancel,
+        )?,
+    };
 
-    // Join target_rows and source_rows via ON condition.
+    // Join target_rows and source_rows via ON condition. A keyed read is only
+    // a superset: the condition itself still decides every pair.
     let mut target_matches: Vec<Vec<usize>> = vec![Vec::new(); target_rows.len()];
     let mut source_matched = vec![false; source_rows.len()];
     for (t_idx, t_loc) in target_rows.iter().enumerate() {
