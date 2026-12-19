@@ -895,15 +895,18 @@ fn key_has_conflict(
             .is_some_and(|commit_seq| *commit_seq > snapshot_seq)
 }
 
-fn collect_batch(first: CommitRequest, rx: &mpsc::Receiver<CommitRequest>) -> Vec<CommitRequest> {
-    let mut batch = vec![first];
+fn collect_batch(
+    first: CommitRequest,
+    rx: &mpsc::Receiver<CommitRequest>,
+    batch: &mut Vec<(CommitRequest, TxnId)>,
+) {
+    batch.push((first, 0));
     while batch.len() < 64 {
         match rx.try_recv() {
-            Ok(req) => batch.push(req),
+            Ok(req) => batch.push((req, 0)),
             Err(_) => break,
         }
     }
-    batch
 }
 
 fn collect_msg_batch(
@@ -911,8 +914,9 @@ fn collect_msg_batch(
     first_txn_id: TxnId,
     rx: &mpsc::Receiver<CoordinatorMsg>,
     shutdown_seen: &mut bool,
-) -> Vec<(CommitRequest, TxnId)> {
-    let mut batch = vec![(first, first_txn_id)];
+    batch: &mut Vec<(CommitRequest, TxnId)>,
+) {
+    batch.push((first, first_txn_id));
     while batch.len() < 64 {
         match rx.try_recv() {
             Ok(CoordinatorMsg::Request(req, txn_id, queued)) => {
@@ -925,16 +929,29 @@ fn collect_msg_batch(
             Err(_) => break,
         }
     }
-    batch
 }
 
-fn partition_zero_last(mut writes: Vec<PartitionWrites>) -> Vec<PartitionWrites> {
+fn partition_zero_last(writes: &mut [PartitionWrites]) {
     // Data partitions are made durable before catalog/metadata writes. Redb
     // uses this order inside its roll-forward WAL protocol; keeping it in the
     // coordinator contract also prevents metadata visibility from preceding
     // data durability in alternative OrderedKv implementations.
-    writes.sort_by_key(|(partition, _)| (*partition == 0, *partition));
-    writes
+    // Partitions are unique, so an unstable sort orders them fully.
+    writes.sort_unstable_by_key(|(partition, _)| (*partition == 0, *partition));
+}
+
+/// A commit's reply channel.
+type CommitReply = mpsc::SyncSender<Result<u64, DbError>>;
+
+/// Lists one coordinator batch fills and empties again, kept between
+/// batches.
+#[derive(Default)]
+struct BatchScratch {
+    leases: Vec<Option<WriterLease>>,
+    txns: Vec<TxnId>,
+    writes: Vec<PartitionWrites>,
+    accepted: Vec<(CommitReply, Vec<ConflictKey>, Option<CommitCompletion>)>,
+    replies: Vec<CommitReply>,
 }
 
 /// Maximum key visits per conflict-history GC pass. Continuation happens on
@@ -957,7 +974,16 @@ struct CoordinatorState {
     /// removes the map entry only when it still names that sequence — a
     /// newer overwrite is never deleted.
     write_history: std::collections::VecDeque<(u64, Vec<ConflictKey>)>,
+    /// Emptied key lists of published requests and collected history,
+    /// reused by later commits.
+    spare_keys: Vec<Vec<ConflictKey>>,
+    scratch: BatchScratch,
+    /// The batch being collected, kept between batches.
+    incoming: Vec<(CommitRequest, TxnId)>,
 }
+
+/// Spare key lists the coordinator keeps.
+const SPARE_KEY_LISTS: usize = 64;
 
 impl CoordinatorState {
     fn new(
@@ -974,6 +1000,9 @@ impl CoordinatorState {
             locks: None,
             committed_writers: HashMap::new(),
             write_history: std::collections::VecDeque::new(),
+            spare_keys: Vec::new(),
+            scratch: BatchScratch::default(),
+            incoming: Vec::new(),
         }
     }
 
@@ -1009,8 +1038,8 @@ impl CoordinatorState {
             // Always process the whole front entry even when it exceeds the
             // remaining budget, so one very large batch cannot starve GC.
             visits += keys.len();
-            let (seq, keys) = self.write_history.pop_front().expect("front exists");
-            for key in keys {
+            let (seq, mut keys) = self.write_history.pop_front().expect("front exists");
+            for key in keys.drain(..) {
                 if self.committed_writers.get(&key) == Some(&seq) {
                     self.committed_writers.remove(&key);
                     if key.0 == SIGNAL_PUBLISH
@@ -1020,14 +1049,33 @@ impl CoordinatorState {
                     }
                 }
             }
+            if self.spare_keys.len() < SPARE_KEY_LISTS {
+                self.spare_keys.push(keys);
+            }
         }
     }
 
-    fn process_batch(&mut self, batch: Vec<CommitRequest>) {
-        self.process_batch_with_txns(batch.into_iter().map(|req| (req, 0)).collect());
+    /// Commit the collected batch in `incoming`.
+    fn process_incoming(&mut self) {
+        let mut batch = std::mem::take(&mut self.incoming);
+        self.process_batch(&mut batch);
+        self.incoming = batch;
     }
 
-    fn process_batch_with_txns(&mut self, batch: Vec<(CommitRequest, TxnId)>) {
+    fn process_batch(&mut self, batch: &mut Vec<(CommitRequest, TxnId)>) {
+        // The per-batch lists live on the coordinator so a commit allocates
+        // none of them; each is empty again when a batch is done.
+        let mut scratch = std::mem::take(&mut self.scratch);
+        self.process_batch_in(batch, &mut scratch);
+        debug_assert!(batch.is_empty());
+        self.scratch = scratch;
+    }
+
+    fn process_batch_in(
+        &mut self,
+        batch: &mut Vec<(CommitRequest, TxnId)>,
+        scratch: &mut BatchScratch,
+    ) {
         #[cfg(not(target_arch = "wasm32"))]
         let validation_start = Some(std::time::Instant::now());
         #[cfg(target_arch = "wasm32")]
@@ -1038,19 +1086,22 @@ impl CoordinatorState {
         let batch_len = batch.len();
         // Leases stay pinned through validation and publication even when a
         // reply receiver was dropped; they release at the end of processing.
-        let mut held_leases = Vec::new();
-        let mut committed_txns: Vec<TxnId> = Vec::new();
-        let mut merged_writes: BTreeMap<PartitionId, Vec<(Vec<u8>, WriteOp)>> = BTreeMap::new();
-        let mut accepted = Vec::new();
+        let BatchScratch {
+            leases: held_leases,
+            txns: committed_txns,
+            writes: write_vec,
+            accepted,
+            replies,
+        } = scratch;
         // Only physical writes belong in this set. Lock-only validation keys
         // must not poison later independent writers, while a lock key is still
         // checked against writes that were serialized before it in this batch.
         let mut batch_written: HashSet<ConflictKey> = HashSet::new();
         let validation_span = stage::enter(Stage::Validation);
 
-        for (req, txn_id) in batch {
+        for (req, txn_id) in batch.drain(..) {
             bump(&CM_VALIDATIONS, 1);
-            let mut write_keys = Vec::new();
+            let mut write_keys = self.spare_keys.pop().unwrap_or_default();
             for (pid, ops) in &req.writes {
                 write_keys.reserve(ops.len());
                 for (key, _) in ops {
@@ -1086,6 +1137,10 @@ impl CoordinatorState {
                     locks.release_all(txn_id);
                 }
                 let _ = req.reply.send(Err(DbError::SerializationConflict));
+                write_keys.clear();
+                if self.spare_keys.len() < SPARE_KEY_LISTS {
+                    self.spare_keys.push(write_keys);
+                }
                 continue;
             }
 
@@ -1098,8 +1153,13 @@ impl CoordinatorState {
             if batch_len > 1 {
                 batch_written.extend(write_keys.iter().cloned());
             }
+            // A partition's operations keep request order; a partition first
+            // written by this request moves its list in whole.
             for (pid, ops) in req.writes {
-                merged_writes.entry(pid).or_default().extend(ops);
+                match write_vec.iter_mut().find(|(written, _)| *written == pid) {
+                    Some((_, merged)) => merged.extend(ops),
+                    None => write_vec.push((pid, ops)),
+                }
             }
             held_leases.push(req.lease);
             committed_txns.push(txn_id);
@@ -1108,6 +1168,7 @@ impl CoordinatorState {
 
         drop(validation_span);
         if accepted.is_empty() {
+            held_leases.clear();
             return;
         }
 
@@ -1120,7 +1181,7 @@ impl CoordinatorState {
         );
         #[cfg(target_arch = "wasm32")]
         let _ = validation_start;
-        let write_vec = partition_zero_last(merged_writes.into_iter().collect());
+        partition_zero_last(write_vec);
         #[cfg(not(target_arch = "wasm32"))]
         let apply_start = Some(std::time::Instant::now());
         bump(&CM_APPLIES, 1);
@@ -1137,7 +1198,7 @@ impl CoordinatorState {
             let _publication = stage::enter(Stage::Publication);
             let applied = {
                 let _apply = stage::enter(Stage::Apply);
-                self.kv.apply_batch(&write_vec)
+                self.kv.apply_batch(write_vec)
             };
             match applied {
                 Ok(()) => {
@@ -1146,7 +1207,7 @@ impl CoordinatorState {
                     // the sequence: a begin_with capture either precedes the
                     // whole publication or observes all of it.
                     let _completion = stage::enter(Stage::Completion);
-                    for (_, _, completion) in &mut accepted {
+                    for (_, _, completion) in accepted.iter_mut() {
                         if let Some(completion) = completion.take() {
                             completion();
                         }
@@ -1159,6 +1220,8 @@ impl CoordinatorState {
                 Err(error) => Err(error),
             }
         };
+        // The requests' operation lists are spent once applied.
+        write_vec.clear();
         match outcome {
             Ok(new_seq) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1178,10 +1241,9 @@ impl CoordinatorState {
                 }
                 // Only actual writes become committed versions. Lock-only keys
                 // validate against committed writes but never create a version.
-                let mut batch_keys = Vec::new();
-                let mut replies = Vec::with_capacity(accepted.len());
-                for (reply, keys, _) in accepted {
-                    for key in keys {
+                let mut batch_keys = self.spare_keys.pop().unwrap_or_default();
+                for (reply, mut keys, _) in accepted.drain(..) {
+                    for key in keys.drain(..) {
                         if key.0 == SIGNAL_PUBLISH
                             && let Some(locks) = &self.locks
                         {
@@ -1190,6 +1252,9 @@ impl CoordinatorState {
                         batch_keys.push(key.clone());
                         self.committed_writers.insert(key, new_seq);
                     }
+                    if self.spare_keys.len() < SPARE_KEY_LISTS {
+                        self.spare_keys.push(keys);
+                    }
                     replies.push(reply);
                 }
                 bump(&CM_HISTORY_KEYS_RETAINED, batch_keys.len() as u64);
@@ -1197,15 +1262,16 @@ impl CoordinatorState {
                 // Release batch leases & row locks before waking callers or sweeping history
                 // so `commit()` returns with the lease and locks already released.
                 let unlock_span = stage::enter(Stage::Unlock);
-                drop(held_leases);
+                held_leases.clear();
                 if let Some(locks) = &self.locks {
-                    for txn_id in committed_txns {
+                    for txn_id in committed_txns.drain(..) {
                         locks.release_all(txn_id);
                     }
                 }
+                committed_txns.clear();
                 drop(unlock_span);
                 self.gc_conflict_history();
-                for reply in replies {
+                for reply in replies.drain(..) {
                     bump(&CM_REPLIES, 1);
                     let _ = reply.send(Ok(new_seq));
                 }
@@ -1218,13 +1284,14 @@ impl CoordinatorState {
                 // outcome no sequence is published and no writer history is
                 // recorded: whether the batch applied is not decidable in
                 // this process, so speculative state is forbidden.
-                drop(held_leases);
+                held_leases.clear();
                 if let Some(locks) = &self.locks {
-                    for txn_id in committed_txns {
+                    for txn_id in committed_txns.drain(..) {
                         locks.release_all(txn_id);
                     }
                 }
-                for (reply, _, _) in accepted {
+                committed_txns.clear();
+                for (reply, _, _) in accepted.drain(..) {
                     let _ = reply.send(Err(error.clone()));
                 }
             }
@@ -1243,8 +1310,8 @@ pub fn run_commit_coordinator(
 ) {
     let mut state = CoordinatorState::new(kv, current_seq, publication, leases);
     while let Ok(first) = rx.recv() {
-        let batch = collect_batch(first, &rx);
-        state.process_batch(batch);
+        collect_batch(first, &rx, &mut state.incoming);
+        state.process_incoming();
     }
 }
 
@@ -1268,8 +1335,8 @@ fn run_commit_coordinator_with_shutdown(
             while let Ok(msg) = rx.try_recv() {
                 if let CoordinatorMsg::Request(first, txn_id, queued) = msg {
                     drop(queued);
-                    let batch = collect_msg_batch(first, txn_id, &rx, &mut shutdown_seen);
-                    state.process_batch_with_txns(batch);
+                    collect_msg_batch(first, txn_id, &rx, &mut shutdown_seen, &mut state.incoming);
+                    state.process_incoming();
                 }
             }
             break;
@@ -1277,8 +1344,8 @@ fn run_commit_coordinator_with_shutdown(
         match rx.recv() {
             Ok(CoordinatorMsg::Request(first, txn_id, queued)) => {
                 drop(queued);
-                let batch = collect_msg_batch(first, txn_id, &rx, &mut shutdown_seen);
-                state.process_batch_with_txns(batch);
+                collect_msg_batch(first, txn_id, &rx, &mut shutdown_seen, &mut state.incoming);
+                state.process_incoming();
             }
             Ok(CoordinatorMsg::Shutdown) => {
                 shutdown_seen = true;
@@ -2777,7 +2844,8 @@ impl Transaction {
                 drop(self.ctx.snapshot.take());
                 {
                     let mut state = inline.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.process_batch_with_txns(vec![(request, txn_id)]);
+                    state.incoming.push((request, txn_id));
+                    state.process_incoming();
                 }
                 Ok(CommitWaiter { rx })
             }
