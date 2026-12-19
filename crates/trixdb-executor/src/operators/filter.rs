@@ -177,17 +177,22 @@ impl Executor for ProjectExec {
             }
             return Ok(true);
         }
+        if self.append_input_row {
+            // The previous row is dropped before this one is built and the
+            // input row is moved in: a large value is never held twice.
+            values.clear();
+            values.reserve(self.expressions.len());
+            for expression in &self.expressions {
+                values.push(expression.eval(self.scratch.as_row())?);
+            }
+            values.append(self.scratch.values_mut());
+            return Ok(true);
+        }
         // The output row is assigned in place: a column is copied into the
         // value already there, reusing its text, and the input keeps its own
-        // values for the next decode. An appended input row follows the
-        // expressions the same way.
+        // values for the next decode.
+        values.truncate(self.expressions.len());
         let input = self.scratch.as_row();
-        let appended = if self.append_input_row {
-            input.values.len()
-        } else {
-            0
-        };
-        values.truncate(self.expressions.len() + appended);
         for (at, expression) in self.expressions.iter().enumerate() {
             let column = match expression.node() {
                 ExprKind::Column { index, .. } => input.values.get(*index),
@@ -198,15 +203,6 @@ impl Executor for ProjectExec {
                 (None, Some(source)) => values.push(source.clone()),
                 (Some(slot), None) => *slot = expression.eval(input)?,
                 (None, None) => values.push(expression.eval(input)?),
-            }
-        }
-        if self.append_input_row {
-            let width = self.expressions.len();
-            for (at, source) in input.values.iter().enumerate() {
-                match values.get_mut(width + at) {
-                    Some(slot) => slot.clone_from(source),
-                    None => values.push(source.clone()),
-                }
             }
         }
         Ok(true)
