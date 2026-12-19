@@ -14,7 +14,7 @@ build = "build.rs"
 [features]
 default = ["wire"]
 # TNS client/listener for the Wire layer (self-owned loopback listener + oracle-rs client).
-wire = ["trixdb/tns", "dep:oracle-rs"]
+wire = ["trixdb/tns", "trixdb/mysql", "dep:oracle-rs", "dep:mysql_async"]
 join-profile = ["trixdb-sql/join-profile", "trixdb-engine/join-profile"]
 # Statement section clocks (trixdb-sql `test-support`). Off by default so Session numbers carry no section
 # timing; build one binary with and one without it for an instrumentation A/B pair.
@@ -49,6 +49,7 @@ redb = "2"
 sqlparser = "0.62"
 sha2 = "0.10"
 oracle-rs = { version = "0.1", optional = true }
+mysql_async = { version = "0.36", optional = true, default-features = false, features = ["default-rustls"] }
 duckdb = { version = "1.20001.0", optional = true }
 tikv-jemallocator = { version = "0.6", optional = true }
 mimalloc = { version = "0.1", optional = true }
@@ -64,6 +65,11 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 turso = { version = "0.8.4", default-features = false }
 stoolap = { version = "0.5.2", default-features = false, features = ["parallel"] }
+
+[[bin]]
+name = "wire_patterns"
+path = "src/bin/wire_patterns.rs"
+required-features = ["wire"]
 
 [[bin]]
 name = "payload_probe"
