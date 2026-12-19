@@ -1816,6 +1816,12 @@ impl OracleCursor {
         let mut invalid_views = HashSet::new();
 
         match table {
+            VirtualTable::AllMviewLogs
+            | VirtualTable::AllDimensions
+            | VirtualTable::AllQueueTables
+            | VirtualTable::AllDbLinks
+            | VirtualTable::AllContext
+            | VirtualTable::AllCredentials => {}
             VirtualTable::SessionPrivs => {
                 let mut privileges = BTreeSet::new();
                 if let Some(subject) = subject {
