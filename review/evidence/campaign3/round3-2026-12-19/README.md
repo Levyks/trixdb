@@ -34,16 +34,16 @@ TNS, server allocations per request:
 | Request | Before round 3 | After |
 |---|---:|---:|
 | Prepared point read | 888 (with client) | 44 |
-| 100-row range read | ~16 per row | 175 total |
+| 100-row range read | ~16 per row | about 160 total |
 | Insert and commit | 876 (with client) | 135 |
 | Update and commit | | 128 |
 | Point read as literal SQL text | | 324 |
 
 Embedded, Oracle prepared statements, allocations per execution (round 2 → round 3):
-point read 24 → 14; 100-row range 391 → 246; join with grouping over 10k
-customers 341,561 → 12,451; DISTINCT 20,984 → 218; top-N sort 2,571 → 269;
-deletes and inserts 7-23% fewer. Across all 104 measured patterns, the median
-round 3 count is 0.90× round 2's.
+point read 24 → 14; 100-row range 391 → 224; join with grouping over 10k
+customers 341,561 → 12,422; DISTINCT 20,984 → 199; top-N sort 2,571 → 247;
+correlated scalar subquery 2,760 → 1,654; deletes and inserts 7-23% fewer.
+Across all 104 measured patterns, the median round 3 count is 0.84× round 2's.
 
 ## What changed
 
@@ -69,6 +69,9 @@ round 3 count is 0.90× round 2's.
   - Result schemas are shared `Arc`s.
   - Statement setup reuses its diagnostics and runtime frame text.
 - **Executor.**
+  - Scans, ROWNUM operators and correlated subqueries share their schema and
+    outer scope across plan opens.
+  - The direct index-range path projects into vectors consumers give back.
   - Scans keep read-ahead rows as stored bytes and decode each into the
     consumer's row. Rows larger than the read-ahead are re-read instead of
     copied.
@@ -124,9 +127,10 @@ Not verified, or open:
   copies.
 - **INSERT ... VALUES:** builds literal expressions and four intermediate
   vectors per row. Bind cells could go straight to values.
-- **Correlated subqueries:** re-open their compiled plan per outer row, and
-  every operator copies its schema. Operators holding `Arc<[ColumnMeta]>`
-  would make an open cheap.
+- **Correlated subqueries:** re-open their compiled plan per outer row. Scans
+  and ROWNUM now share their schema and the outer scope is shared, but the
+  other operators still copy theirs, and Oracle completes the filled
+  expressions again on each open.
 - **Statements sent as literal text:** parsed by sqlparser on each distinct
   text, about 190 allocations. Only replacing literals with binds before
   parsing would avoid this.

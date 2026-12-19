@@ -1,5 +1,5 @@
 tns pk_point allocs/request 94.0  bytes/request 24737
 tns pk_point_text allocs/request 363.9  bytes/request 89772
-tns range_100 allocs/request 1518.7  bytes/request 201715
+tns range_100 allocs/request 1502.7  bytes/request 200322
 tns insert_commit allocs/request 333.1  bytes/request 53282
 tns update_commit allocs/request 290.0  bytes/request 51354
