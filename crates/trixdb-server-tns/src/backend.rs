@@ -234,6 +234,8 @@ pub(crate) struct RoutedStatement {
     pub(crate) out_binds: Option<usize>,
     /// `RETURNING` without `INTO`, which Oracle clients cannot receive.
     pub(crate) returning_without_into: bool,
+    /// Analysed through its literal shape: the text itself is not kept.
+    pub(crate) shaped: bool,
     /// The description of the rows it last returned: re-executions return
     /// the same columns, checked before reuse.
     pub(crate) described: StdMutex<Option<Arc<crate::session::Described>>>,
@@ -485,6 +487,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
                 self.limits.max_statement_bytes,
             ))),
             analyses: StdMutex::new(AnalysisCache::new(self.limits.max_cached_statements)),
+            shapes: StdMutex::new(Vec::new()),
             claims: Arc::new(CancelClaims::default()),
             workers: self.workers.clone(),
         }))
@@ -514,6 +517,10 @@ pub struct TrixdbBackend<R: AsyncRuntime> {
     pub(crate) caps: DescribeCaps,
     pub(crate) statements: Arc<StdMutex<StatementCache>>,
     pub(crate) analyses: StdMutex<AnalysisCache>,
+    /// Analyses of literal shapes (see `Engine::literal_shape`), most
+    /// recently used first: statements that differ only in their literals
+    /// are analysed once.
+    pub(crate) shapes: StdMutex<Vec<(String, trixdb_engine::compiler_port::ScriptAnalysis)>>,
     pub(crate) claims: Arc<CancelClaims>,
     pub(crate) workers: Workers,
 }

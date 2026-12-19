@@ -413,6 +413,22 @@ impl Engine {
     /// Parser-free analysis of one SQL source or script through the injected
     /// compiler port, for adapters that must route requests without owning a
     /// parser.
+    /// The text of `source` with its literals as placeholders, when it is a
+    /// simple statement whose literals can be binds: every spelling of its
+    /// literals shares this shape, and so its analysis.
+    pub fn literal_shape(&self, source: &str, dialect: trixdb_core::Dialect) -> Option<String> {
+        self.inner
+            .compiler
+            .normalize(
+                &Source {
+                    text: source,
+                    language: dialect.into(),
+                },
+                dialect == trixdb_core::Dialect::Oracle,
+            )
+            .map(|normalized| normalized.text)
+    }
+
     pub fn analyze_source(
         &self,
         source: &str,

@@ -437,7 +437,44 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
     }
 }
 
+/// Literal shapes whose analysis a connection keeps.
+const SHAPES: usize = 64;
+
 impl<R: AsyncRuntime> TrixdbBackend<R> {
+    /// The analysis of a bind-free statement's literal shape, shared by every
+    /// spelling of its literals; `None` when it has binds or no shape.
+    fn shape_analysis(
+        &self,
+        statement: &tnswire::contract::Statement,
+        value_count: usize,
+    ) -> Result<Option<trixdb_engine::compiler_port::ScriptAnalysis>> {
+        if value_count != 0 {
+            return Ok(None);
+        }
+        let Some(shape) = self
+            .engine
+            .literal_shape(&statement.sql, trixdb_core::Dialect::Oracle)
+        else {
+            return Ok(None);
+        };
+        let mut shapes = self.shapes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = shapes.iter().position(|(text, _)| *text == shape) {
+            let entry = shapes.remove(found);
+            let analysis = entry.1;
+            shapes.insert(0, entry);
+            return Ok(Some(analysis));
+        }
+        drop(shapes);
+        let analysis = self
+            .engine
+            .analyze_source(&shape, trixdb_core::Dialect::Oracle)
+            .map_err(db_error)?;
+        let mut shapes = self.shapes.lock().unwrap_or_else(|e| e.into_inner());
+        shapes.insert(0, (shape, analysis));
+        shapes.truncate(SHAPES);
+        Ok(Some(analysis))
+    }
+
     /// Derive what executing `statement` with `value_count` values needs.
     fn route(
         &self,
@@ -447,10 +484,14 @@ impl<R: AsyncRuntime> TrixdbBackend<R> {
         let layout = statement
             .layout(value_count)
             .map_err(|e| Error::DataConversionError(e.to_string()))?;
-        let raw_analysis = self
-            .engine
-            .analyze_source(&statement.sql, trixdb_core::Dialect::Oracle)
-            .map_err(db_error)?;
+        let shaped = self.shape_analysis(statement, value_count)?;
+        let raw_analysis = match shaped {
+            Some(analysis) => analysis,
+            None => self
+                .engine
+                .analyze_source(&statement.sql, trixdb_core::Dialect::Oracle)
+                .map_err(db_error)?,
+        };
         let sql = if raw_analysis.needs_raw_binds {
             statement.sql.to_string()
         } else {
@@ -485,6 +526,7 @@ impl<R: AsyncRuntime> TrixdbBackend<R> {
             bind_labels,
             out_binds,
             returning_without_into,
+            shaped: shaped.is_some(),
             described: StdMutex::new(None),
         })
     }
@@ -547,10 +589,14 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
             Some(routed) => routed,
             None => {
                 let routed = Arc::new(self.route(request.statement, value_count)?);
-                self.analyses
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .keep(&request.statement.sql, value_count, Arc::clone(&routed));
+                // A text with literals is usually sent once; its shape's
+                // analysis is what is kept.
+                if !routed.shaped {
+                    self.analyses
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .keep(&request.statement.sql, value_count, Arc::clone(&routed));
+                }
                 routed
             }
         };

@@ -437,3 +437,43 @@ async fn oracle_rs_repeated_statements_follow_ddl() {
     assert_eq!(result.columns[1].oracle_type, OracleType::Number);
     assert_eq!(row_i64(&result.rows[0], 1), Some(42));
 }
+
+/// Statements that differ only in their literals share one analysis on a
+/// connection, never one result: each spelling reads and writes its own
+/// values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oracle_rs_literal_spellings_keep_their_own_values() {
+    let db = facade::developer_database();
+    let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
+    let conn = connect(listener.local_addr().port()).await;
+    conn.execute(
+        "CREATE TABLE lit_shape (id NUMBER PRIMARY KEY, v NUMBER)",
+        &[],
+    )
+    .await
+    .unwrap();
+    for id in 1..=5 {
+        conn.execute(
+            &format!("INSERT INTO lit_shape VALUES ({id}, {})", id * 10),
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+    for id in [3, 1, 5, 3] {
+        let result = conn
+            .query(&format!("SELECT v FROM lit_shape WHERE id = {id}"), &[])
+            .await
+            .unwrap();
+        assert_eq!(row_i64(&result.rows[0], 0), Some(id * 10));
+    }
+    conn.execute("UPDATE lit_shape SET v = 99 WHERE id = 2", &[])
+        .await
+        .unwrap();
+    let result = conn
+        .query("SELECT id FROM lit_shape WHERE v = 99", &[])
+        .await
+        .unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(row_i64(&result.rows[0], 0), Some(2));
+}
