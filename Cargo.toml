@@ -3,6 +3,7 @@ resolver = "3"
 # Patched third-party code built as an ordinary path dependency.
 exclude = ["vendor/opensrv-mysql"]
 members = [
+    "crates/mysqlwire",
     "crates/trixdb-core",
     "crates/trixdb-ir",
     "crates/trixdb-storage",
@@ -73,3 +74,4 @@ opt-level = 2
 
 [patch.crates-io]
 oracle-rs = { path = "vendor/oracle-rs" }
+
