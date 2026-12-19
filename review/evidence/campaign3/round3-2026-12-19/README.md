@@ -192,11 +192,16 @@ Not verified, or open:
   at execution time (a conversion that does apply, a MERGE's source
   expressions, a correlated subquery's filled predicates) builds each
   rewritten child as its own arena. MERGE spends most of its 175 there.
-- **Correlated subqueries:** re-open their compiled plan per outer row.
-- **Joins:** a hash join's build side takes about one allocation per build
-  row (the 12,417 of the 10k-customer join).
-- **MySQL statements planned by bind types:** re-bind through the frontend
-  for each new type signature; an IN list costs 359 against Oracle's 80.
+- **Correlated subqueries:** a single-aggregate subquery is folded on the
+  direct path (Oracle 1,109 → 921, MySQL 1,561 → 1,032); other shapes still
+  re-open their compiled plan per outer row.
+- **Joins:** fixed after the tables above: join probe groups are chained,
+  not bucketed, so the Oracle 10k-customer join is 2,693 (was 12,417).
+- **MySQL statements planned by bind types:** binds compared with a column
+  are now planned by type without width (IN list 359 → 90); a bind elsewhere
+  still keys its plan by width.
+- **MERGE:** source keys are evaluated directly (Oracle upsert 174 → 127).
+- The figures above the tables predate these last four commits.
 - **Statements sent as literal text:** a simple statement is analysed and
   cached by its literal shape, both in the engine and on the TNS connection;
   a complex one is still parsed per distinct text.
