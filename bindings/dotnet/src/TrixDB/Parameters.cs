@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Collections;
 using System.Data;
 using System.Data.Common;
@@ -15,7 +16,9 @@ public sealed class TrixDbParameter : DbParameter
         set { if (value != ParameterDirection.Input) throw new NotSupportedException("Only input parameters are supported."); }
     }
     public override bool IsNullable { get; set; } = true;
+    [AllowNull]
     public override string ParameterName { get; set; } = "";
+    [AllowNull]
     public override string SourceColumn { get; set; } = "";
     public override object? Value { get; set; }
     public override bool SourceColumnNullMapping { get; set; }
@@ -54,3 +57,4 @@ internal sealed class TrixDbParameterCollection : DbParameterCollection
         if (i < 0) Add(value); else SetParameter(i, value);
     }
 }
+

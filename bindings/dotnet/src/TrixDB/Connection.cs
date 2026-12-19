@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Data;
 using System.Data.Common;
 using TrixDB.Native;
@@ -27,6 +28,7 @@ internal static class DatabaseRegistry
             {
                 try
                 {
+                    if (TrixNative.TrixdbAbiVersion() != 2) throw new InvalidOperationException("TrixDB native ABI mismatch.");
                     entry = new Entry(memory ? TrixNative.OpenInMemory() : TrixNative.OpenFile(name));
                 }
                 catch (TrixErrorException e) { throw TrixDbException.From(e); }
@@ -66,6 +68,7 @@ public sealed class TrixDbDataSource : DbDataSource
     }
     public static TrixDbDataSource Create(string connectionString) => new(connectionString);
     public TrixDbDialect Dialect { get; }
+    [AllowNull]
     public override string ConnectionString => connectionString;
     public new TrixDbConnection CreateConnection()
     {
@@ -93,7 +96,7 @@ public sealed class TrixDbDataSource : DbDataSource
     }
 }
 
-public sealed class TrixDbConnection : DbConnection
+public sealed partial class TrixDbConnection : DbConnection
 {
     private string connectionString;
     private TrixDbConnectionStringBuilder Options => new(connectionString);
@@ -104,6 +107,7 @@ public sealed class TrixDbConnection : DbConnection
     public TrixDbConnection() : this("") { }
     public TrixDbConnection(string connectionString) => this.connectionString = connectionString;
     public TrixDbDialect Dialect => Options.Dialect;
+    [AllowNull]
     public override string ConnectionString
     {
         get => connectionString;
@@ -172,3 +176,6 @@ public sealed class TrixDbConnection : DbConnection
             ? IsolationLevel.ReadCommitted : isolationLevel);
     }
 }
+
+
+

@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Data;
 using System.Data.Common;
 using TrixDB.Native;
@@ -16,6 +17,7 @@ public sealed class TrixDbCommand : DbCommand
     private TrixCancelToken? active;
     private int timeout;
     private CommandType type = CommandType.Text;
+    [AllowNull]
     public override string CommandText
     {
         get => text;
@@ -100,8 +102,8 @@ public sealed class TrixDbCommand : DbCommand
     private TrixExecution Run()
     {
         var session = Session();
-        Prepare();
-        var args = Bind();
+        if (parameters.Count > 0) Prepare();
+        var args = parameters.Count > 0 ? Bind() : Array.Empty<FfiParam>();
         var token = TrixNative.NewCancelToken();
         lock (cancelGate)
         {
@@ -109,7 +111,7 @@ public sealed class TrixDbCommand : DbCommand
             active = token;
         }
         using var timer = timeout > 0 ? new Timer(_ => Cancel(), null, TimeSpan.FromSeconds(timeout), Timeout.InfiniteTimeSpan) : null;
-        try { return session.ExecutePreparedWithCancel(token, prepared!, args, Keys()); }
+        try { return parameters.Count == 0 ? session.ExecuteWithCancel(token, text, args, Keys()) : session.ExecutePreparedWithCancel(token, prepared!, args, Keys()); }
         catch (TrixErrorException e) { throw TrixDbException.From(e); }
         finally
         {
@@ -155,3 +157,7 @@ public sealed class TrixDbCommand : DbCommand
     }
     protected override void Dispose(bool disposing) { if (disposing) ClearPrepared(); base.Dispose(disposing); }
 }
+
+
+
+

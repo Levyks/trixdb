@@ -1,0 +1,93 @@
+using System.Data;
+using TrixDB;
+
+static void Check(bool ok, string message)
+{
+    if (!ok) throw new Exception(message);
+}
+static void Sql(TrixDbConnection connection, string sql)
+{
+    using var command = connection.CreateCommand();
+    command.CommandText = sql;
+    command.ExecuteNonQuery();
+}
+static object? Scalar(TrixDbConnection connection, string sql)
+{
+    using var command = connection.CreateCommand();
+    command.CommandText = sql;
+    return command.ExecuteScalar();
+}
+static void Run(TrixDbDialect dialect, string cs)
+{
+    using var source = TrixDbDataSource.Create(cs);
+    using var connection = source.OpenConnection();
+    Sql(connection, "CREATE TABLE sample (id INTEGER PRIMARY KEY, name VARCHAR(40))");
+    using (var insert = connection.CreateCommand())
+    {
+        insert.CommandText = dialect == TrixDbDialect.Oracle
+            ? "INSERT INTO sample (id, name) VALUES (:id, :name)"
+            : "INSERT INTO sample (id, name) VALUES (?, ?)";
+        insert.Parameters.Add(new TrixDbParameter("id", 1));
+        insert.Parameters.Add(new TrixDbParameter("name", "alpha"));
+        insert.Prepare();
+        Check(insert.ExecuteNonQuery() == 1, "insert");
+        insert.Parameters[0].Value = 2;
+        insert.Parameters[1].Value = "beta";
+        Check(insert.ExecuteNonQuery() == 1, "prepared reuse");
+    }
+    using (var tx = connection.BeginTransaction())
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "UPDATE sample SET name = 'changed' WHERE id = 1";
+        Check(cmd.ExecuteNonQuery() == 1, "update");
+        tx.Rollback();
+    }
+    using (var tx = connection.BeginTransaction())
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "DELETE FROM sample WHERE id = 2";
+        Check(cmd.ExecuteNonQuery() == 1, "delete");
+        tx.Commit();
+    }
+    using (var query = connection.CreateCommand())
+    {
+        query.CommandText = "SELECT id, name FROM sample ORDER BY id";
+        using var reader = query.ExecuteReader();
+        Check(reader.FieldCount == 2 && reader.GetSchemaTable()!.Rows.Count == 2, "schema");
+        Check(reader.Read() && reader.GetInt32(0) == 1 && reader.GetString(1) == "alpha", "rollback");
+        Check(!reader.Read(), "commit");
+    }
+    foreach (string collection in new[] { "Tables", "Columns", "PrimaryKeys" })
+    {
+        var schema = connection.GetSchema(collection);
+        Check(schema.Rows.Cast<DataRow>().Any(r => string.Equals(Convert.ToString(r["TABLE_NAME"]), "sample", StringComparison.OrdinalIgnoreCase)),
+            $"missing {collection} metadata");
+    }
+    try { Sql(connection, "SELECT missing_column FROM sample"); throw new Exception("missing error"); }
+    catch (TrixDbException e) { Check(!string.IsNullOrEmpty(e.SqlState), "diagnostics"); }
+    Check(Convert.ToInt32(Scalar(connection, "SELECT COUNT(*) FROM sample")) == 1, "failure recovery");
+    using var second = source.OpenConnection();
+    Check(Convert.ToInt32(Scalar(second, "SELECT COUNT(*) FROM sample")) == 1, "shared session");
+}
+foreach (var dialect in new[] { TrixDbDialect.MySql, TrixDbDialect.Oracle })
+{
+    string name = Guid.NewGuid().ToString("N");
+    Run(dialect, $"Data Source={name};Mode=Memory;Dialect={dialect}");
+    string dir = Path.Combine(Path.GetTempPath(), "trixdb-dotnet-" + name);
+    Directory.CreateDirectory(dir);
+    try
+    {
+        string path = Path.Combine(dir, "test.redb");
+        string cs = $"Data Source={path};Mode=File;Dialect={dialect}";
+        Run(dialect, cs);
+        using var reopened = TrixDbDataSource.Create(cs);
+        using var connection = reopened.OpenConnection();
+        Check(Convert.ToInt32(Scalar(connection, "SELECT COUNT(*) FROM sample")) == 1, "reopen");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+    Console.WriteLine($"{dialect} passed");
+}
+
+
