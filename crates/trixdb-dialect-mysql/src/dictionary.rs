@@ -34,6 +34,7 @@ enum IsTable {
     Statistics,
     TableConstraints,
     KeyColumnUsage,
+    ReferentialConstraints,
     Views,
     Partitions,
     CharacterSets,
@@ -52,6 +53,7 @@ fn relation_for_name(name: &str) -> Option<IsTable> {
         "STATISTICS" => Some(IsTable::Statistics),
         "TABLE_CONSTRAINTS" => Some(IsTable::TableConstraints),
         "KEY_COLUMN_USAGE" => Some(IsTable::KeyColumnUsage),
+        "REFERENTIAL_CONSTRAINTS" => Some(IsTable::ReferentialConstraints),
         "VIEWS" => Some(IsTable::Views),
         "PARTITIONS" => Some(IsTable::Partitions),
         "CHARACTER_SETS" => Some(IsTable::CharacterSets),
@@ -151,6 +153,19 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
             meta("TABLE_NAME", varchar()),
             meta("CONSTRAINT_TYPE", varchar()),
             meta("ENFORCED", varchar()),
+        ],
+        IsTable::ReferentialConstraints => vec![
+            meta("CONSTRAINT_CATALOG", varchar()),
+            meta("CONSTRAINT_SCHEMA", varchar()),
+            meta("CONSTRAINT_NAME", varchar()),
+            meta("UNIQUE_CONSTRAINT_CATALOG", varchar()),
+            meta("UNIQUE_CONSTRAINT_SCHEMA", varchar()),
+            nullable("UNIQUE_CONSTRAINT_NAME", varchar()),
+            meta("MATCH_OPTION", varchar()),
+            meta("UPDATE_RULE", varchar()),
+            meta("DELETE_RULE", varchar()),
+            meta("TABLE_NAME", varchar()),
+            meta("REFERENCED_TABLE_NAME", varchar()),
         ],
         IsTable::KeyColumnUsage => vec![
             meta("CONSTRAINT_CATALOG", varchar()),
@@ -849,6 +864,7 @@ impl MysqlCursor {
             IsTable::Statistics
             | IsTable::TableConstraints
             | IsTable::KeyColumnUsage
+            | IsTable::ReferentialConstraints
             | IsTable::Partitions => {
                 tables = visible_tables(catalog, host);
             }
@@ -1028,6 +1044,7 @@ impl MysqlCursor {
             IsTable::Statistics => self.next_statistic(),
             IsTable::TableConstraints => self.next_table_constraint(),
             IsTable::KeyColumnUsage => self.next_key_column_usage(catalog),
+            IsTable::ReferentialConstraints => self.next_referential_constraint(catalog),
         }?;
         Some(row)
     }
@@ -1224,6 +1241,54 @@ impl MysqlCursor {
                     self.sub_idx = 0;
                 }
             }
+        }
+    }
+
+    fn next_referential_constraint(&mut self, catalog: &CatalogState) -> Option<Row> {
+        fn rule(rule: DeleteRule) -> &'static str {
+            match rule {
+                DeleteRule::NoAction => "NO ACTION",
+                DeleteRule::Restrict => "RESTRICT",
+                DeleteRule::Cascade => "CASCADE",
+                DeleteRule::SetNull => "SET NULL",
+            }
+        }
+        loop {
+            let table = self.tables.get(self.idx)?;
+            let Some(fk) = table.foreign_keys.get(self.sub_idx) else {
+                self.idx += 1;
+                self.sub_idx = 0;
+                continue;
+            };
+            self.sub_idx += 1;
+            let parent = catalog.table(&fk.parent_schema, &fk.parent_table);
+            let unique_name = parent.as_ref().and_then(|p| {
+                p.indexes
+                    .iter()
+                    .find(|i| {
+                        i.unique
+                            && i.columns.len() == fk.parent_columns.len()
+                            && i.starts_with(&fk.parent_columns)
+                    })
+                    .map(constraint_index_name)
+            });
+            let parent_name = parent
+                .as_ref()
+                .map(|p| p.display_spelling())
+                .unwrap_or(&fk.parent_table);
+            return Some(Row::new(vec![
+                v("def"),
+                v(shown(&table.schema)),
+                v(fk.display_spelling()),
+                v("def"),
+                v(shown(&fk.parent_schema)),
+                unique_name.map(v).unwrap_or(Value::Null),
+                v("NONE"),
+                v(rule(fk.on_update)),
+                v(rule(fk.on_delete)),
+                v(table.display_spelling()),
+                v(parent_name),
+            ]));
         }
     }
 
