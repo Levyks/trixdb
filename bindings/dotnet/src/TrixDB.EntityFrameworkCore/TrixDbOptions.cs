@@ -7,6 +7,14 @@ namespace TrixDB.EntityFrameworkCore;
 
 public static class TrixDbOptions
 {
+    public static DbContextOptionsBuilder UseTrixDB(this DbContextOptionsBuilder builder, TrixDbConnection connection)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        var extension = builder.Options.FindExtension<TrixDbOptionsExtension>() ?? new TrixDbOptionsExtension();
+        ((IDbContextOptionsBuilderInfrastructure)builder).AddOrUpdateExtension(extension.WithExistingConnection(connection));
+        return builder;
+    }
+
     public static DbContextOptionsBuilder UseTrixDB(this DbContextOptionsBuilder builder, string connectionString)
     {
         var settings = new System.Data.Common.DbConnectionStringBuilder { ConnectionString = connectionString };
@@ -53,6 +61,14 @@ public sealed class TrixDbOptionsExtension : RelationalOptionsExtension
         Dialect = copy.Dialect;
     }
     protected override RelationalOptionsExtension Clone() => new TrixDbOptionsExtension(this);
+    public TrixDbOptionsExtension WithExistingConnection(TrixDbConnection connection)
+    {
+        var clone = (TrixDbOptionsExtension)WithConnection(connection);
+        clone.Source = null;
+        clone.SourceConnectionString = null;
+        clone.Dialect = connection.Dialect;
+        return clone;
+    }
     public TrixDbOptionsExtension WithSource(TrixDbDataSource source, TrixDbDialect dialect)
     {
         if (source.Dialect != dialect) throw new ArgumentException("The EF dialect must match the data source dialect.", nameof(dialect));

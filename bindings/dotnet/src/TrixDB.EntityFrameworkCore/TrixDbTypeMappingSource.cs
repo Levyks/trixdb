@@ -16,6 +16,7 @@ public sealed class TrixDbTypeMappingSource(
         var store = info.StoreTypeName;
         var size = info.Size ?? 255;
         RelationalTypeMapping? mapping =
+            type == typeof(JsonTypePlaceholder) ? new TrixDbJsonTypeMapping(oracle ? "CLOB" : "JSON") :
             type == typeof(string) ? new StringTypeMapping(oracle ? $"VARCHAR2({size})" : $"VARCHAR({size})", DbType.String, true, size) :
             type == typeof(int) ? new IntTypeMapping(oracle ? "NUMBER(10)" : "INT", DbType.Int32) :
             type == typeof(long) ? new LongTypeMapping(oracle ? "NUMBER(19)" : "BIGINT", DbType.Int64) :

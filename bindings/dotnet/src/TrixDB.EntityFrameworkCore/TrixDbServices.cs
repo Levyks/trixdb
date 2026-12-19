@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore.Query;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Update;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Scaffolding;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace TrixDB.EntityFrameworkCore;
@@ -19,6 +20,7 @@ public static class TrixDbServiceCollectionExtensions
         services.AddSingleton<TrixDbSingletonOptions>();
         services.AddSingleton<ISingletonOptions>(p => p.GetRequiredService<TrixDbSingletonOptions>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IMethodCallTranslatorPlugin, TrixDbMethodCallTranslatorPlugin>());
+        services.TryAddSingleton<IDatabaseModelFactory, TrixDbDatabaseModelFactory>();
         new EntityFrameworkRelationalServicesBuilder(services)
             .TryAdd<LoggingDefinitions, TrixDbLoggingDefinitions>()
             .TryAdd<IDatabaseProvider, DatabaseProvider<TrixDbOptionsExtension>>()

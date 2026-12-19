@@ -73,8 +73,8 @@ public sealed class TrixDbModificationCommandBatch(ModificationCommandBatchFacto
             var reads = columns.Where(c => c.IsRead).ToArray();
             if (reads.Length != 0)
             {
-                if (commands.Single().EntityState != EntityState.Added || reads.Length != 1 || !reads[0].IsKey)
-                    throw new NotSupportedException("Only a single generated key can be read from an insert receipt.");
+                if (commands.Single().EntityState != EntityState.Added)
+                    throw new NotSupportedException("Generated values on updates require a result row.");
                 ((TrixDbCommand)command).GeneratedKeyColumns = reads.Select(c => c.ColumnName).ToArray();
             }
             return command;
@@ -88,14 +88,17 @@ public sealed class TrixDbModificationCommandBatch(ModificationCommandBatchFacto
         var reads = commands.Single().ColumnModifications.Where(c => c.IsRead).ToArray();
         if (reads.Length == 0) return;
         var keys = ((TrixDbCommand)command).GeneratedKeys;
-        if (keys.Count != 1 || keys[0].Length != 1)
-            throw new InvalidOperationException("The insert did not return exactly one generated key.");
-        object? value = keys[0][0];
-        if (reads[0].TypeMapping?.Converter is { } converter) value = converter.ConvertFromProvider(value);
-        var type = reads[0].Property!.ClrType;
-        if (value != null && !type.IsInstanceOfType(value))
-            value = Convert.ChangeType(value, Nullable.GetUnderlyingType(type) ?? type, System.Globalization.CultureInfo.InvariantCulture);
-        reads[0].Value = value;
+        if (keys.Count != 1 || keys[0].Length != reads.Length)
+            throw new InvalidOperationException("The insert receipt does not match the requested columns.");
+        for (var i = 0; i < reads.Length; i++)
+        {
+            object? value = keys[0][i];
+            if (reads[i].TypeMapping?.Converter is { } converter) value = converter.ConvertFromProvider(value);
+            var type = reads[i].Property!.ClrType;
+            if (value != null && !type.IsInstanceOfType(value))
+                value = Convert.ChangeType(value, Nullable.GetUnderlyingType(type) ?? type, System.Globalization.CultureInfo.InvariantCulture);
+            reads[i].Value = value;
+        }
     }
 
     public override void Execute(IRelationalConnection connection)
@@ -105,6 +108,10 @@ public sealed class TrixDbModificationCommandBatch(ModificationCommandBatchFacto
         {
             using var command = CreateCommand(connection);
             ApplyResult(command, command.ExecuteNonQuery());
+        }
+        catch (System.Data.Common.DbException e)
+        {
+            throw new DbUpdateException("An error occurred while saving the entity changes.", e, commands.Single().Entries);
         }
         finally { connection.Close(); }
     }
@@ -116,6 +123,10 @@ public sealed class TrixDbModificationCommandBatch(ModificationCommandBatchFacto
             await using var command = CreateCommand(connection);
             var count = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             ApplyResult(command, count);
+        }
+        catch (System.Data.Common.DbException e)
+        {
+            throw new DbUpdateException("An error occurred while saving the entity changes.", e, commands.Single().Entries);
         }
         finally { await connection.CloseAsync().ConfigureAwait(false); }
     }
