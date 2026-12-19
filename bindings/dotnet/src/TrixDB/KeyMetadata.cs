@@ -39,11 +39,11 @@ public sealed partial class TrixDbConnection
             return keys;
         }
         var constraints = QueryMetadata(
-            "SELECT OWNER, TABLE_NAME, CONSTRAINT_NAME, CONSTRAINT_TYPE, R_OWNER, R_CONSTRAINT_NAME FROM ALL_CONSTRAINTS", collection);
+            "SELECT OWNER, TABLE_NAME, CONSTRAINT_NAME, CONSTRAINT_TYPE, R_OWNER, R_CONSTRAINT_NAME, DELETE_RULE FROM ALL_CONSTRAINTS", collection);
         var columns = QueryMetadata("SELECT OWNER, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, POSITION FROM ALL_CONS_COLUMNS", "columns");
         var result = new DataTable(collection);
         foreach (string name in new[] { "TABLE_SCHEMA", "TABLE_NAME", "CONSTRAINT_NAME", "COLUMN_NAME",
-                     "ORDINAL_POSITION", "REFERENCED_TABLE_SCHEMA", "REFERENCED_TABLE_NAME", "REFERENCED_COLUMN_NAME" })
+                     "ORDINAL_POSITION", "REFERENCED_TABLE_SCHEMA", "REFERENCED_TABLE_NAME", "REFERENCED_COLUMN_NAME", "DELETE_RULE" })
             result.Columns.Add(name, name == "ORDINAL_POSITION" ? typeof(long) : typeof(string));
         string Text(DataRow row, string field) => Convert.ToString(row[field]) ?? "";
         string type = collection == "PrimaryKeys" ? "P" : "R";
@@ -62,9 +62,13 @@ public sealed partial class TrixDbConnection
                         Equals(c["POSITION"], column["POSITION"]));
                 result.Rows.Add(owner, column["TABLE_NAME"], name, column["COLUMN_NAME"],
                     column["POSITION"], referenced?["OWNER"] ?? DBNull.Value,
-                    referenced?["TABLE_NAME"] ?? DBNull.Value, referenced?["COLUMN_NAME"] ?? DBNull.Value);
+                    referenced?["TABLE_NAME"] ?? DBNull.Value, referenced?["COLUMN_NAME"] ?? DBNull.Value, constraint["DELETE_RULE"]);
             }
         }
         return result;
     }
 }
+
+
+
+

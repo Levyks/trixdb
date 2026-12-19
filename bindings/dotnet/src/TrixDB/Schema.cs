@@ -36,8 +36,8 @@ public sealed partial class TrixDbConnection
         {
             ("Tables", true) => "SELECT OWNER, TABLE_NAME FROM ALL_TABLES",
             ("Tables", false) => "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES",
-            ("Columns", true) => "SELECT OWNER, TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_ID, NULLABLE, DATA_LENGTH, DATA_PRECISION, DATA_SCALE FROM ALL_TAB_COLUMNS",
-            ("Columns", false) => "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE FROM information_schema.COLUMNS",
+            ("Columns", true) => "SELECT OWNER, TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_ID, NULLABLE, DATA_LENGTH, DATA_PRECISION, DATA_SCALE, DATA_DEFAULT, IDENTITY_COLUMN FROM ALL_TAB_COLS WHERE USER_GENERATED = 'YES'",
+            ("Columns", false) => "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, ORDINAL_POSITION, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, COLUMN_DEFAULT, EXTRA FROM information_schema.COLUMNS",
             ("Indexes", true) => "SELECT TABLE_OWNER, TABLE_NAME, INDEX_NAME, UNIQUENESS FROM ALL_INDEXES",
             ("Indexes", false) => "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE FROM information_schema.STATISTICS",
             ("IndexColumns", true) => "SELECT TABLE_OWNER, TABLE_NAME, INDEX_NAME, COLUMN_NAME, COLUMN_POSITION FROM ALL_IND_COLUMNS",
@@ -65,6 +65,12 @@ public sealed partial class TrixDbConnection
         }
         // Normalize the first column to the standard schema identifier.
         if (table.Columns.Count > 0) table.Columns[0].ColumnName = collection == "Schemas" ? "SCHEMA_NAME" : "TABLE_SCHEMA";
+        if (collection == "Columns")
+        {
+            foreach (var (from, to) in new[] { ("COLUMN_TYPE", "DATA_TYPE"), ("COLUMN_ID", "ORDINAL_POSITION"),
+                ("NULLABLE", "IS_NULLABLE"), ("DATA_DEFAULT", "COLUMN_DEFAULT"), ("IDENTITY_COLUMN", "IS_IDENTITY") })
+                if (table.Columns.Contains(from)) table.Columns[from]!.ColumnName = to;
+        }
         if (collection is "PrimaryKeys" or "ForeignKeys")
         {
             string kind = oracle ? (collection == "PrimaryKeys" ? "P" : "R")
@@ -76,5 +82,9 @@ public sealed partial class TrixDbConnection
         return table;
     }
 }
+
+
+
+
 
 
