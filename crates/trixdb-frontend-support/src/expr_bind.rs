@@ -1504,6 +1504,22 @@ impl<'a> Binder<'a> {
             DbError::Internal(format!("unknown bind occurrence id {id} in this statement"))
         })?;
         let index = occurrence.slot as usize;
+        if self.layout.value_typed
+            && self.layout.declared_type(index).is_none()
+            && self.config.dialect() == Dialect::MySql
+            && let Some(value) = self.binds.get(index)
+        {
+            // The slot stands for a value of this exact MySQL type, built as
+            // the literal path builds it; the caller keys the plan by it.
+            let slot = BoundExpr::bind_slot(index, BoundExpr::literal(value.clone()).data_type());
+            return Ok(BoundExpr::scalar(
+                trixdb_ir::expr::ScalarFunc::MySql(trixdb_ir::mysql::Call::new(
+                    trixdb_ir::mysql::Func::SystemVariable,
+                    trixdb_ir::mysql::Ty::of_value(value),
+                )),
+                vec![slot],
+            ));
+        }
         let data_type = self
             .layout
             .declared_type(index)

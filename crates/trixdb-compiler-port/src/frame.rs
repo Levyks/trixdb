@@ -122,7 +122,10 @@ impl<'a> Frame<'a> {
     /// The value of an operand compared with `side`, in the spelling `side`
     /// stores. `None` when the values of this execution leave it an expression.
     pub fn key(&self, side: &BoundExpr, operand: &BoundExpr) -> Result<Option<Value>, DbError> {
-        let mut operand = self.expr(operand)?;
+        let mut operand = match operand.as_ref().typed_bind() {
+            Some(bind) => self.expr(&bind.to_expr())?,
+            None => self.expr(operand)?,
+        };
         normalize_literal(side, &mut operand);
         Ok(match operand.node() {
             ExprKind::Literal(value) => Some(value.clone()),

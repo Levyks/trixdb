@@ -33,11 +33,30 @@ pub(crate) struct SqlQuery {
     output: Vec<ColumnMeta>,
     bound_columns: Vec<(usize, usize)>,
     /// MySQL text binds carry their own types: an expression built over an
-    /// undeclared slot must be planned afresh per execution so its result
-    /// descriptor and conversions follow the supplied values.
+    /// undeclared slot is planned for the types of the supplied values, as
+    /// MySQL itself re-prepares when a parameter's type changes.
     replan_with_binds: bool,
+    /// Those plans, one per set of bind types, most recently used first.
+    typed: Mutex<Vec<(Vec<trixdb_ir::mysql::Ty>, Arc<TypedPlan>)>>,
     mysql_routines: bool,
 }
+
+/// A MySQL statement planned for one set of bind types.
+struct TypedPlan {
+    /// The statement's layout with `value_typed` set, which nested plans built
+    /// at execution read too.
+    layout: BindLayout,
+    /// `None` when the shape depends on more than the types, such as a
+    /// statement clock or temporal arithmetic over parameters; those
+    /// executions plan from the values.
+    program: Option<QueryProgram>,
+    direct: Option<Arc<DirectPlan>>,
+}
+
+/// Bind-type variants kept per statement. A statement whose values keep
+/// changing type (text of every length, say) cycles through them and plans
+/// once per new type, which is what it did for every execution before.
+const TYPED_PLANS: usize = 16;
 
 fn query_of(parsed: &ParsedStatement) -> Result<&Query, DbError> {
     match &parsed.statement {
@@ -89,8 +108,49 @@ impl SqlQuery {
             output,
             bound_columns,
             replan_with_binds,
+            typed: Mutex::new(Vec::new()),
             mysql_routines,
         })
+    }
+}
+
+impl SqlQuery {
+    /// The plan for the types of this execution's values, compiled on first
+    /// sight of those types.
+    fn typed_plan(&self, ctx: &QueryContext<'_>) -> Result<Arc<TypedPlan>, DbError> {
+        let signature: Vec<_> = ctx.binds.iter().map(trixdb_ir::mysql::Ty::of_value).collect();
+        {
+            let mut plans = self.typed.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(found) = plans.iter().position(|(types, _)| *types == signature) {
+                let entry = plans.remove(found);
+                let plan = Arc::clone(&entry.1);
+                plans.insert(0, entry);
+                return Ok(plan);
+            }
+        }
+        let read = ReadContext::of_query(ctx);
+        let layout = BindLayout {
+            value_typed: true,
+            ..read.layout.clone()
+        };
+        let typed_read = ReadContext {
+            layout: &layout,
+            ..read
+        };
+        let program = QueryProgram::compile_body(query_of(&self.parsed)?, &typed_read, &self.usage)?;
+        let direct = program
+            .as_ref()
+            .and_then(QueryProgram::direct_select)
+            .map(Arc::new);
+        let plan = Arc::new(TypedPlan {
+            layout,
+            program,
+            direct,
+        });
+        let mut plans = self.typed.lock().unwrap_or_else(|error| error.into_inner());
+        plans.insert(0, (signature, Arc::clone(&plan)));
+        plans.truncate(TYPED_PLANS);
+        Ok(plan)
     }
 }
 
@@ -100,17 +160,41 @@ impl QueryPort for SqlQuery {
     }
 
     fn open(&self, ctx: &QueryContext<'_>) -> Result<QueryOutput, DbError> {
-        let read = ReadContext::of_query(ctx);
         if self.replan_with_binds {
+            let typed = self.typed_plan(ctx)?;
+            let read = ReadContext {
+                layout: &typed.layout,
+                ..ReadContext::of_query(ctx)
+            };
+            if let Some(direct) = &typed.direct
+                && let Some(output) = direct::execute_txn(
+                    direct,
+                    ctx.txn,
+                    ctx.catalog,
+                    ctx.config,
+                    ctx.binds,
+                    ctx.instr.as_ref(),
+                    &ctx.cancel,
+                )?
+            {
+                if let Some(instr) = &ctx.instr {
+                    instr.stats.count(&instr.stats.simple_selects, 1);
+                }
+                return Ok(output.into());
+            }
             if let Some(instr) = &ctx.instr {
                 instr.stats.count(&instr.stats.generic_selects, 1);
             }
-            return Ok(QueryOutput::Planned(plan_query_with_column_usage(
-                query_of(&self.parsed)?,
-                &read,
-                &self.usage,
-            )?));
+            return Ok(QueryOutput::Planned(match &typed.program {
+                Some(program) => program.open(&read)?,
+                None => plan_query_with_column_usage(
+                    query_of(&self.parsed)?,
+                    &ReadContext::of_query(ctx),
+                    &self.usage,
+                )?,
+            }));
         }
+        let read = ReadContext::of_query(ctx);
         if let Some(direct) = &self.direct
             && let Some(output) = direct::execute_txn(
                 direct,

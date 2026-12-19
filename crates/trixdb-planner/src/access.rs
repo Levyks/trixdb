@@ -93,6 +93,7 @@ fn is_key_operand(expr: ExprRef<'_>) -> bool {
         | ExprKind::Outer { .. }
         | ExprKind::RuntimeSlot { .. } => true,
         ExprKind::Unary { expr, .. } => is_key_operand(expr),
+        ExprKind::Scalar { .. } => expr.typed_bind().is_some(),
         ExprKind::Binary { left, op, right } => {
             op.comparison().is_none()
                 && !matches!(op, BinaryOp::And | BinaryOp::Or)

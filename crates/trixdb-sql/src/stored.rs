@@ -79,6 +79,7 @@ pub(crate) fn client_statement(sql: &str, modes: SqlModes) -> Result<Option<Stat
             arity,
             occurrences: Vec::new(),
             declared: Vec::new(),
+            value_typed: false,
         },
         class: StatementClass {
             effects: Effects::code(),

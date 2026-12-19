@@ -567,6 +567,28 @@ impl std::fmt::Debug for Arms<'_> {
 }
 
 impl<'a> ExprRef<'a> {
+    /// The parameter under a MySQL typing wrapper: a plan compiled for one set
+    /// of bind types types each parameter as its literal would be, which
+    /// evaluates to the parameter itself.
+    pub fn typed_bind(self) -> Option<ExprRef<'a>> {
+        let ExprKind::Scalar {
+            func: ScalarFunc::MySql(call),
+            args,
+        } = self.node()
+        else {
+            return None;
+        };
+        if !matches!(
+            call.func,
+            crate::mysql::Func::Typed | crate::mysql::Func::SystemVariable
+        ) || args.len() != 1
+        {
+            return None;
+        }
+        let inner = args.at(0);
+        matches!(inner.node(), ExprKind::BindSlot { .. }).then_some(inner)
+    }
+
     fn child(self, offset: u32) -> ExprRef<'a> {
         let end = self.0.len() - offset as usize;
         ExprRef(&self.0[end - self.0[end - 1].size as usize..end], self.1)

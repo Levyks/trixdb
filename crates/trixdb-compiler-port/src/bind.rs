@@ -25,6 +25,11 @@ pub struct BindLayout {
     pub occurrences: Vec<Occurrence>,
     pub arity: usize,
     pub declared: Vec<Option<trixdb_core::DataType>>,
+    /// A plan compiled for one set of MySQL bind types: an undeclared
+    /// parameter becomes a slot typed as the compiling value would be as a
+    /// literal, so the plan is reused for every execution whose values have
+    /// those same types.
+    pub value_typed: bool,
 }
 
 impl BindLayout {
@@ -33,6 +38,7 @@ impl BindLayout {
             occurrences: Vec::new(),
             arity: 0,
             declared: Vec::new(),
+            value_typed: false,
         };
         &EMPTY
     }

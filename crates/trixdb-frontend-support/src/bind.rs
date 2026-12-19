@@ -350,6 +350,7 @@ pub fn scan_tokens(
             occurrences,
             arity,
             declared: Vec::new(),
+            value_typed: false,
         },
     })
 }

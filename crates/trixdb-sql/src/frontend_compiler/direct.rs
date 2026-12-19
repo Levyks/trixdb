@@ -407,7 +407,7 @@ fn collect_conjuncts(
         BinaryOp::GtEq => CompareOp::GtEq,
         _ => return None,
     };
-    let operand = |expr: ExprRef<'_>| match expr.node() {
+    let operand = |expr: ExprRef<'_>| match expr.typed_bind().unwrap_or(expr).node() {
         ExprKind::Column {
             index,
             data_type,
