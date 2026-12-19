@@ -8,6 +8,8 @@
 /// Canonical Oracle virtual relation names.
 pub const VIRTUAL_RELATIONS: &[&str] = &[
     "DUAL",
+    "SESSION_PRIVS",
+    "SESSION_ROLES",
     "USER_TABLES",
     "ALL_TABLES",
     "DBA_TABLES",

@@ -25,6 +25,8 @@ use trixdb_core::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VirtualTable {
     Dual,
+    SessionPrivs,
+    SessionRoles,
     UserTables,
     AllTables,
     DbaTables,
@@ -157,6 +159,8 @@ impl VirtualTable {
 fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
     match name {
         "DUAL" => Some(VirtualTable::Dual),
+        "SESSION_PRIVS" => Some(VirtualTable::SessionPrivs),
+        "SESSION_ROLES" => Some(VirtualTable::SessionRoles),
         "USER_TABLES" => Some(VirtualTable::UserTables),
         "ALL_TABLES" => Some(VirtualTable::AllTables),
         "DBA_TABLES" => Some(VirtualTable::DbaTables),
@@ -427,6 +431,8 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
 fn oracle_view_name(table: VirtualTable) -> &'static str {
     match table {
         VirtualTable::Dual => "DUAL",
+        VirtualTable::SessionPrivs => "SESSION_PRIVS",
+        VirtualTable::SessionRoles => "SESSION_ROLES",
         VirtualTable::UserTables => "USER_TABLES",
         VirtualTable::AllTables => "ALL_TABLES",
         VirtualTable::DbaTables => "DBA_TABLES",
@@ -636,6 +642,8 @@ fn virtual_schema_raw(table: VirtualTable) -> Vec<ColumnMeta> {
     let all = table.includes_owner();
     match table {
         VirtualTable::Dual => vec![meta("DUMMY", varchar())],
+        VirtualTable::SessionPrivs => vec![meta("PRIVILEGE", varchar())],
+        VirtualTable::SessionRoles => vec![meta("ROLE", varchar())],
         VirtualTable::NlsSessionParameters => {
             vec![meta("PARAMETER", varchar()), meta("VALUE", varchar())]
         }
@@ -1718,6 +1726,50 @@ impl OracleCursor {
         let mut invalid_views = HashSet::new();
 
         match table {
+            VirtualTable::SessionPrivs => {
+                let mut privileges = BTreeSet::new();
+                if let Some(subject) = subject {
+                    for (grant, _) in catalog.grants() {
+                        if subject.holders.contains(&grant.grantee) {
+                            if let Privilege::System(name) = &grant.privilege {
+                                privileges.insert(name.clone());
+                            }
+                        }
+                    }
+                    if subject.holders.contains(&trixdb_catalog::CONNECT_ID) {
+                        privileges.insert("CREATE SESSION".into());
+                    }
+                    if subject.holders.contains(&trixdb_catalog::RESOURCE_ID) {
+                        privileges.extend(["CREATE TABLE".into(), "CREATE SEQUENCE".into()]);
+                    }
+                    if subject.is_dba {
+                        privileges.extend(trixdb_catalog::SYSTEM_PRIVILEGES.iter().map(|s| (*s).to_owned()));
+                    }
+                } else {
+                    privileges.extend(trixdb_catalog::SYSTEM_PRIVILEGES.iter().map(|s| (*s).to_owned()));
+                }
+                for name in privileges {
+                    static_rows.push(Row::new(vec![Value::Varchar(name)]));
+                }
+            }
+            VirtualTable::SessionRoles => {
+                let mut roles = BTreeSet::new();
+                if let Some(subject) = subject {
+                    for (name, id) in trixdb_catalog::BUILTIN_ROLES {
+                        if subject.holders.contains(&id) {
+                            roles.insert(name.to_owned());
+                        }
+                    }
+                    for (name, principal) in catalog.principals() {
+                        if principal.kind == trixdb_catalog::PrincipalKind::Role && subject.holders.contains(&principal.id) {
+                            roles.insert(name.to_owned());
+                        }
+                    }
+                }
+                for name in roles {
+                    static_rows.push(Row::new(vec![Value::Varchar(name)]));
+                }
+            }
             VirtualTable::Dual => {
                 static_rows.push(Row::new(vec![Value::Varchar("X".into())]));
             }
@@ -2291,6 +2343,8 @@ impl OracleCursor {
         let all = self.table.includes_owner();
         let row = match self.table {
             VirtualTable::Dual
+            | VirtualTable::SessionPrivs
+            | VirtualTable::SessionRoles
             | VirtualTable::Version
             | VirtualTable::VSession
             | VirtualTable::VDatabase
