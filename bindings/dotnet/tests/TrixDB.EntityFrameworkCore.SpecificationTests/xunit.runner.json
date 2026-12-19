@@ -1,0 +1,5 @@
+{
+  "parallelizeTestCollections": true,
+  "maxParallelThreads": 2,
+  "preEnumerateTheories": false
+}

@@ -1,33 +1,53 @@
 from pathlib import Path
-import re, sys, subprocess
+import os, re, sys, subprocess
 root=Path(sys.argv[1])
 expected="9dae88ee8afe88ac03286758b568d628fe05e5c6"
 assert subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip()==expected
-out=Path(__file__).parent
+out=Path(os.environ.get("TRIXDB_GENERATED_OUT", Path(__file__).parent))
+out.mkdir(parents=True, exist_ok=True)
 sqlite=root/"test/EFCore.Sqlite.FunctionalTests/Query"
-spec=root/"test/EFCore.Relational.Specification.Tests"
+specs=[root/"test/EFCore.Relational.Specification.Tests",root/"test/EFCore.Specification.Tests"]
 bases={}
-for f in spec.rglob("*.cs"):
-    t=f.read_text(encoding="utf-8-sig")
-    for m in re.finditer(r'\bclass\s+(\w+)(?:<[^>{}]+>)?\s*(\()? ',t): bases[m[1]]=bool(m[2])
+for spec in specs:
+    for f in spec.rglob("*.cs"):
+        t=f.read_text(encoding="utf-8-sig")
+        for m in re.finditer(r'\bclass\s+(\w+)(?:<[^>{}]+>)?\s*[:(;{]',t): bases[m[1]]=True
 fixtures={}
-for f in sqlite.rglob("*Fixture.cs"):
+pending=[]
+for f in sqlite.rglob("*.cs"):
     t=f.read_text(encoding="utf-8-sig")
-    m=re.search(r'public class (\w+)(<[^>]+>)?\s*:\s*([\w]+)(<[^>{;]+>)?(?:\s*,\s*([\w]+))?',t)
-    if not m or "TestStoreFactory" not in t or "protected override" not in t: continue
+    m=re.search(r'^( *)(?:public class) (\w*Sqlite\w*Fixture)(<[^>]+>)?\s*:\s*([\w]+)(<[^>{;]+>)?(?:\s*,\s*([\w]+))?',t,re.M)
+    if not m: continue
     # Other provider-specific overrides need an explicit implementation.
-    overrides=re.findall(r'(?:protected|public) override\s+[\w<>?]+\s+(\w+)',t)
-    if set(overrides)-{"TestStoreFactory","ContextType"}: continue
-    if "ContextType" in overrides and not m[1].startswith("NorthwindQuery"): continue
+    body=t[m.end():]
+    end=re.search(r'^'+m[1]+r'}',body,re.M)
+    body=body[:end.start()] if end else body
+    overrides=re.findall(r'(?:protected|public) override\s+[\w<>?]+\s+(\w+)',body)
+    # Do not copy SQLite's model exclusions. Test the full shared model.
+    if set(overrides)-{"TestStoreFactory","ContextType","OnModelCreating"}: continue
+    if "ContextType" in overrides and not m[2].startswith("NorthwindQuery"): continue
     ns=re.search(r'namespace\s+([\w.]+);',t)
     if not ns: continue
-    name=m[1]; generic=m[2] or ""; base=m[3]+(m[4] or "")
-    iface=m[5]
+    name=m[2]; generic=m[3] or ""; base=m[4]+(m[5] or "")
+    iface=m[6]
     if iface and iface!="ITestSqlLoggerFactory": continue
-    fixtures[name]=(ns[1],generic,base,iface)
+    pending.append((name,ns[1],generic,base,iface,m[4],"TestStoreFactory" in overrides))
+while pending:
+    remaining=[]
+    for name,ns,generic,base,iface,parent,owns_factory in pending:
+        if owns_factory or parent in fixtures:
+            fixtures[name]=(ns,generic,base,iface)
+        else:
+            remaining.append((name,ns,generic,base,iface,parent,owns_factory))
+    if len(remaining)==len(pending): break
+    pending=remaining
 def ren(s): return s.replace("Sqlite","Trix")
 blocks=[]
 for name,(ns,generic,base,iface) in sorted(fixtures.items()):
+    nested={"FunkyDataQueryFixtureBase":"FunkyDataQueryTestBase", "Ef6GroupByFixtureBase":"Ef6GroupByTestBase",
+            "NullKeysFixtureBase":"NullKeysTestBase", "OneToOneQueryFixtureBase":"IncludeOneToOneTestBase"}
+    if base in nested:
+        base=f"{nested[base]}<{ren(name)}>.{base}"
     impl=" , ITestSqlLoggerFactory" if iface else ""
     prop="\n    public TestSqlLoggerFactory TestSqlLoggerFactory => (TestSqlLoggerFactory)ListLoggerFactory;" if iface else ""
     blocks.append(f"namespace {ns} {{\npublic class {ren(name)}{generic} : {ren(base)}{impl}\n" + ("    where TModelCustomizer : ITestModelCustomizer, new()\n" if generic=="<TModelCustomizer>" else "") + "{\n    protected override ITestStoreFactory TestStoreFactory => TrixDB.SpecificationTests.TrixTestStoreFactory.Instance;"+prop+"\n}\n}")
@@ -39,6 +59,13 @@ for f in sqlite.rglob("*Test.cs"):
     if not ns: continue
     for m in re.finditer(r'^public class (\w+SqliteTest)\s*(?:\([^{}\n]*\))?\s*:\s*(\w+)(<[^;{}]+?>)?(?:\([^{}\n]*\))?\s*(?=[{;])',t,re.M):
         name,base,args=m.groups(); args=args or ""
+        # These suites require provider-specific seed hooks. Keep them visible as
+        # unwired in the inventory until their seed implementations exist.
+        if base in {"AdHocJsonQueryRelationalTestBase", "AdHocMiscellaneousQueryRelationalTestBase",
+                    "AdHocQuerySplittingQueryTestBase", "NonSharedPrimitiveCollectionsQueryRelationalTestBase"}: continue
+        # SQLite nests some fixtures in the test class. Our generated fixtures
+        # are top-level and retain the same fixture type.
+        args=re.sub(r'\b\w+SqliteTest\.(?=\w+SqliteFixture)', '', args)
         if "." in args: continue
         if args and not any(re.search(r'\b'+re.escape(x)+r'\b',args) for x in fixtures) and "NonSharedFixture" not in args: continue
         if not args and base not in bases: continue
@@ -51,7 +78,9 @@ for f in sqlite.rglob("*Test.cs"):
         ctor=(f"({fixture} fixture" + (", ITestOutputHelper testOutputHelper" if needs_output else "") + ")") if fixture else ""
         call=("(fixture, testOutputHelper)" if needs_output else "(fixture)") if fixture else ""
         body = ""
-        if base in ("AdHocPrecompiledQueryRelationalTestBase", "EntitySplittingQueryTestBase", "OperatorsProceduralQueryTestBase"):
+        if re.search(r'^    protected override ITestStoreFactory TestStoreFactory',t,re.M):
+            body += "protected override ITestStoreFactory TestStoreFactory => TrixDB.SpecificationTests.TrixTestStoreFactory.Instance;"
+        elif base in ("AdHocPrecompiledQueryRelationalTestBase", "EntitySplittingQueryTestBase", "OperatorsProceduralQueryTestBase"):
             body += "protected override ITestStoreFactory TestStoreFactory => TrixDB.SpecificationTests.TrixTestStoreFactory.Instance;"
         if base == "AdHocPrecompiledQueryRelationalTestBase":
             body += "protected override PrecompiledQueryTestHelpers PrecompiledQueryTestHelpers => TrixDB.SpecificationTests.TrixPrecompiledQueryHelpers.Instance;"
