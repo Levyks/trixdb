@@ -316,6 +316,33 @@ struct LockTableState {
     exclusive_relations: usize,
     /// When each signal a live transaction may ask about was last published.
     signals: HashMap<Vec<u8>, u64>,
+    /// Emptied holder maps and held-key sets, reused by later locks so a
+    /// steady load of short transactions settles on a fixed set of them.
+    spare_holders: Vec<HashMap<TxnId, LockMode>>,
+    spare_held: Vec<HashSet<ConflictKey>>,
+}
+
+/// Spare lock-table containers kept for reuse.
+const LOCK_SPARES: usize = 256;
+
+impl LockTableState {
+    /// Record `txn_id` holding `key` in `mode`.
+    fn hold_key(&mut self, key: &ConflictKey, txn_id: TxnId, mode: LockMode) {
+        let spare = &mut self.spare_holders;
+        self.keys
+            .entry(key.clone())
+            .or_insert_with(|| spare.pop().unwrap_or_default())
+            .insert(txn_id, mode);
+    }
+
+    /// Note that `txn_id` holds `key`, for its release.
+    fn note_held(&mut self, txn_id: TxnId, key: ConflictKey) {
+        let spare = &mut self.spare_held;
+        self.held_by_txn
+            .entry(txn_id)
+            .or_insert_with(|| spare.pop().unwrap_or_default())
+            .insert(key);
+    }
 }
 
 type SharedLockTable = Arc<LockTable>;
@@ -559,14 +586,10 @@ impl LockTable {
                         {
                             guard.exclusive_relations += 1;
                         }
-                        guard
-                            .keys
-                            .entry(key.clone())
-                            .or_default()
-                            .insert(txn_id, mode);
+                        guard.hold_key(&key, txn_id, mode);
                     }
                 }
-                guard.held_by_txn.entry(txn_id).or_default().insert(key);
+                guard.note_held(txn_id, key);
                 return Ok((true, Some(current_mode)));
             }
             match wait {
@@ -652,16 +675,8 @@ impl LockTable {
             if key.0 == SIGNAL_PUBLISH {
                 continue;
             }
-            guard
-                .keys
-                .entry(key.clone())
-                .or_default()
-                .insert(txn_id, LockMode::Exclusive);
-            guard
-                .held_by_txn
-                .entry(txn_id)
-                .or_default()
-                .insert(key.clone());
+            guard.hold_key(key, txn_id, LockMode::Exclusive);
+            guard.note_held(txn_id, key.clone());
         }
         true
     }
@@ -733,10 +748,10 @@ impl LockTable {
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.waiting_for.remove(&txn_id);
-        let Some(held) = guard.held_by_txn.remove(&txn_id) else {
+        let Some(mut held) = guard.held_by_txn.remove(&txn_id) else {
             return;
         };
-        for key in held {
+        for key in held.drain() {
             if let Some(range) = guard.ranges.get_mut(&key) {
                 range.holders.remove(&txn_id);
                 if range.holders.is_empty() {
@@ -750,14 +765,20 @@ impl LockTable {
                     == Some(&LockMode::Exclusive);
                 if let Some(holders) = guard.keys.get_mut(&key) {
                     holders.remove(&txn_id);
-                    if holders.is_empty() {
-                        guard.keys.remove(&key);
+                    if holders.is_empty()
+                        && let Some(holders) = guard.keys.remove(&key)
+                        && guard.spare_holders.len() < LOCK_SPARES
+                    {
+                        guard.spare_holders.push(holders);
                     }
                 }
                 if was_exclusive && locked_relation(&key).is_some() {
                     guard.exclusive_relations = guard.exclusive_relations.saturating_sub(1);
                 }
             }
+        }
+        if guard.spare_held.len() < LOCK_SPARES {
+            guard.spare_held.push(held);
         }
         self.cvar.notify_all();
     }
