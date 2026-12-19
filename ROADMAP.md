@@ -46,7 +46,7 @@ Freeze the candidate. Execute [qualification](QUALIFICATION.md) across platforms
 
 ## Wire dependency
 
-Use a clean sibling `../tnswire` on branch `trixdb-v2` at `6e1d006f2f61eab4342df97ba197e996672ff05f`, including for embedded Cargo builds. CI uses this direct pin. Fix library defects in that repository and update the pin only after verification and authorized publication. Preserve unrelated sibling work. Use an isolated paired checkout where necessary.
+Use a clean sibling `../tnswire` at `4ec411c2e53f840b3caa36dd949d8ea02e515e62`, including for embedded Cargo builds. CI checks this pin. The JDBC LOB acceptance requires the paired wire implementation at this revision. Fix library defects in that repository and update the pin after verification and authorized publication. Preserve unrelated sibling work. Use an isolated paired checkout where necessary.
 
 ## Correctness
 

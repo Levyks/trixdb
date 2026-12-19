@@ -11,3 +11,10 @@ min_version = 17
 [targets.java.jvm]
 enabled = true
 output = "../../bindings/java/trixdb-native/generated"
+
+[targets.csharp]
+enabled = true
+namespace = "TrixDB.Native"
+module_class = "TrixNative"
+native_library = "trixdb_ffi"
+output = "../../bindings/dotnet/generated"

@@ -988,3 +988,56 @@ fn show_tables_and_views_follow_principal_visibility_like_information_schema() {
 }
 
 use trixdb_sql::EngineExt as _;
+
+#[test]
+fn mysql_referential_constraints_report_declared_actions() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    for sql in [
+        "CREATE TABLE rc_parent (id INT PRIMARY KEY)",
+        "CREATE TABLE rc_child (id INT PRIMARY KEY, a INT, b INT, c INT, d INT, \
+         CONSTRAINT fk_cascade FOREIGN KEY (a) REFERENCES rc_parent(id) ON DELETE CASCADE ON UPDATE CASCADE, \
+         CONSTRAINT fk_null FOREIGN KEY (b) REFERENCES rc_parent(id) ON DELETE SET NULL, \
+         CONSTRAINT fk_restrict FOREIGN KEY (c) REFERENCES rc_parent(id) ON DELETE RESTRICT, \
+         CONSTRAINT fk_default FOREIGN KEY (d) REFERENCES rc_parent(id))",
+    ] {
+        session.execute(sql, &[]).unwrap();
+    }
+    let result = rows(
+        &mut session,
+        "SELECT CONSTRAINT_NAME, UPDATE_RULE, DELETE_RULE, TABLE_NAME, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE TABLE_NAME = 'rc_child' ORDER BY CONSTRAINT_NAME",
+    );
+    let actual: Vec<_> = result
+        .iter()
+        .map(|r| {
+            (
+                varchar(&r[0]),
+                varchar(&r[1]),
+                varchar(&r[2]),
+                varchar(&r[3]),
+                varchar(&r[4]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            ("fk_cascade", "CASCADE", "CASCADE", "rc_child", "rc_parent"),
+            (
+                "fk_default",
+                "NO ACTION",
+                "NO ACTION",
+                "rc_child",
+                "rc_parent"
+            ),
+            ("fk_null", "NO ACTION", "SET NULL", "rc_child", "rc_parent"),
+            (
+                "fk_restrict",
+                "NO ACTION",
+                "RESTRICT",
+                "rc_child",
+                "rc_parent"
+            ),
+        ]
+    );
+}
