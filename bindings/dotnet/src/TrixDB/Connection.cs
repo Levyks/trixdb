@@ -152,17 +152,27 @@ public sealed partial class TrixDbConnection : DbConnection
         {
             if (owner is not null) throw new InvalidOperationException("Connection settings belong to the data source.");
             if (state != ConnectionState.Closed) throw new InvalidOperationException("Connection is open.");
-            connectionString = value ?? "";
+            string candidate = value ?? "";
+            var parsed = new TrixDbConnectionStringBuilder(candidate);
+            foreach (string key in parsed.Keys)
+                if (!key.Equals("Data Source", StringComparison.OrdinalIgnoreCase)
+                    && !key.Equals("Mode", StringComparison.OrdinalIgnoreCase)
+                    && !key.Equals("Dialect", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException($"Unknown connection option: {key}");
+            connectionString = candidate;
         }
     }
     public override string Database => Options.DataSource;
     public override string DataSource => Options.DataSource;
-    public override string ServerVersion => TrixNative.TrixdbEngineVersion();
+    public override string ServerVersion => state == ConnectionState.Open ? TrixNative.TrixdbEngineVersion()
+        : throw new InvalidOperationException("Connection is closed.");
+    protected override DbProviderFactory DbProviderFactory => TrixDbProviderFactory.Instance;
     public override ConnectionState State => state;
     public override void ChangeDatabase(string databaseName) => throw new NotSupportedException();
     public override void Open()
     {
         if (state != ConnectionState.Closed) throw new InvalidOperationException("Connection is already open.");
+        if (string.IsNullOrWhiteSpace(connectionString)) throw new InvalidOperationException("ConnectionString is required.");
         var options = Options;
         var acquired = owner?.AcquireConnection() ?? DatabaseRegistry.Acquire(options);
         try

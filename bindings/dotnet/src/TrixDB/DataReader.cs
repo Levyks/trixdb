@@ -54,24 +54,33 @@ public sealed class TrixDbDataReader : DbDataReader
     {
         get { if (!started && batch.Rows.Length == 0 && !batch.Eof) Fill(); return hasRows; }
     }
-    public override int FieldCount => columns.Length;
+    private void EnsureOpen() { if (closed) throw new InvalidOperationException("Reader is closed."); }
+    private ColumnDescriptor Column(int ordinal)
+    {
+        EnsureOpen();
+        if (columns.Length == 0) throw new InvalidOperationException("The result has no columns.");
+        return columns[ordinal];
+    }
+    public override int FieldCount { get { EnsureOpen(); return columns.Length; } }
     public override int Depth => 0;
     public override bool IsClosed => closed;
     public override int RecordsAffected => affected;
-    public override bool NextResult() => false;
-    public override string GetName(int ordinal) => columns[ordinal].Name;
+    public override bool NextResult() { EnsureOpen(); return false; }
+    public override string GetName(int ordinal) => Column(ordinal).Name;
     public override int GetOrdinal(string name)
     {
+        EnsureOpen();
         for (int i = 0; i < columns.Length; i++) if (columns[i].Name == name) return i;
         for (int i = 0; i < columns.Length; i++)
             if (string.Equals(columns[i].Name, name, StringComparison.OrdinalIgnoreCase)) return i;
         throw new IndexOutOfRangeException(name);
     }
-    public override Type GetFieldType(int ordinal) => Values.ClrType(columns[ordinal].TypeTag);
-    public override string GetDataTypeName(int ordinal) => columns[ordinal].TypeTag.ToString();
+    public override Type GetFieldType(int ordinal) => Values.ClrType(Column(ordinal).TypeTag);
+    public override string GetDataTypeName(int ordinal) => Column(ordinal).TypeTag.ToString();
     public override object GetValue(int ordinal)
     {
         if (!current || closed) throw new InvalidOperationException("Reader is not on a row.");
+        _ = Column(ordinal);
         object value = Values.Decode(batch.Rows[index].Values[ordinal]);
         if (value is DBNull) return value;
         return columns[ordinal].TypeTag switch
@@ -83,6 +92,7 @@ public sealed class TrixDbDataReader : DbDataReader
     }
     public override int GetValues(object[] values)
     {
+        ArgumentNullException.ThrowIfNull(values);
         int n = Math.Min(values.Length, FieldCount);
         for (int i = 0; i < n; i++) values[i] = GetValue(i);
         return n;
@@ -90,18 +100,42 @@ public sealed class TrixDbDataReader : DbDataReader
     public override object this[int ordinal] => GetValue(ordinal);
     public override object this[string name] => GetValue(GetOrdinal(name));
     public override bool IsDBNull(int ordinal) => GetValue(ordinal) is DBNull;
-    public override bool GetBoolean(int ordinal) => Convert.ToBoolean(GetValue(ordinal), CultureInfo.InvariantCulture);
-    public override byte GetByte(int ordinal) => Convert.ToByte(GetValue(ordinal), CultureInfo.InvariantCulture);
-    public override short GetInt16(int ordinal) => Convert.ToInt16(GetValue(ordinal), CultureInfo.InvariantCulture);
-    public override int GetInt32(int ordinal) => Convert.ToInt32(GetValue(ordinal), CultureInfo.InvariantCulture);
-    public override long GetInt64(int ordinal) => Convert.ToInt64(GetValue(ordinal), CultureInfo.InvariantCulture);
-    public override float GetFloat(int ordinal) => Convert.ToSingle(GetValue(ordinal), CultureInfo.InvariantCulture);
-    public override double GetDouble(int ordinal) => Convert.ToDouble(GetValue(ordinal), CultureInfo.InvariantCulture);
-    public override decimal GetDecimal(int ordinal) => Convert.ToDecimal(GetValue(ordinal), CultureInfo.InvariantCulture);
+    private object Number(int ordinal)
+    {
+        object value = GetValue(ordinal);
+        return value is long or ulong or decimal or double or float or int or short or byte or sbyte or ushort or uint
+            ? value : throw new InvalidCastException("Column is not numeric.");
+    }
+    public override bool GetBoolean(int ordinal) => GetValue(ordinal) is bool b ? b : throw new InvalidCastException();
+    public override byte GetByte(int ordinal) => Convert.ToByte(Number(ordinal), CultureInfo.InvariantCulture);
+    public override short GetInt16(int ordinal) => Convert.ToInt16(Number(ordinal), CultureInfo.InvariantCulture);
+    public override int GetInt32(int ordinal) => Convert.ToInt32(Number(ordinal), CultureInfo.InvariantCulture);
+    public override long GetInt64(int ordinal) => Convert.ToInt64(Number(ordinal), CultureInfo.InvariantCulture);
+    public override float GetFloat(int ordinal) => Convert.ToSingle(Number(ordinal), CultureInfo.InvariantCulture);
+    public override double GetDouble(int ordinal) => Convert.ToDouble(Number(ordinal), CultureInfo.InvariantCulture);
+    public override decimal GetDecimal(int ordinal) => Number(ordinal) is double or float
+        ? throw new InvalidCastException() : Convert.ToDecimal(Number(ordinal), CultureInfo.InvariantCulture);
     public override string GetString(int ordinal) => (string)GetValue(ordinal);
     public override char GetChar(int ordinal) => GetString(ordinal)[0];
     public override Guid GetGuid(int ordinal) => (Guid)GetValue(ordinal);
     public override DateTime GetDateTime(int ordinal) => (DateTime)GetValue(ordinal);
+    public override Stream GetStream(int ordinal) => GetValue(ordinal) is byte[] b ? new MemoryStream(b, writable: false) : throw new InvalidCastException();
+    public override TextReader GetTextReader(int ordinal) => GetValue(ordinal) is string s ? new StringReader(s) : throw new InvalidCastException();
+    public override T GetFieldValue<T>(int ordinal)
+    {
+        if (typeof(T) == typeof(Stream)) return (T)(object)GetStream(ordinal);
+        if (typeof(T) == typeof(TextReader)) return (T)(object)GetTextReader(ordinal);
+        if (typeof(T) == typeof(bool)) return (T)(object)GetBoolean(ordinal);
+        if (typeof(T) == typeof(byte)) return (T)(object)GetByte(ordinal);
+        if (typeof(T) == typeof(short)) return (T)(object)GetInt16(ordinal);
+        if (typeof(T) == typeof(int)) return (T)(object)GetInt32(ordinal);
+        if (typeof(T) == typeof(long)) return (T)(object)GetInt64(ordinal);
+        if (typeof(T) == typeof(float)) return (T)(object)GetFloat(ordinal);
+        if (typeof(T) == typeof(double)) return (T)(object)GetDouble(ordinal);
+        if (typeof(T) == typeof(decimal)) return (T)(object)GetDecimal(ordinal);
+        if (typeof(T) == typeof(char)) return (T)(object)GetChar(ordinal);
+        return (T)GetValue(ordinal);
+    }
     public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length) =>
         Copy((byte[])GetValue(ordinal), dataOffset, buffer, bufferOffset, length);
     public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length) =>
@@ -109,13 +143,19 @@ public sealed class TrixDbDataReader : DbDataReader
     private static long Copy<T>(T[] source, long offset, T[]? buffer, int dest, int length)
     {
         if (buffer is null) return source.LongLength;
-        if (offset < 0 || offset > source.LongLength) throw new ArgumentOutOfRangeException(nameof(offset));
-        int n = Math.Min(length, source.Length - checked((int)offset));
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ArgumentOutOfRangeException.ThrowIfNegative(dest);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        if (dest > buffer.Length || length > buffer.Length - dest) throw new ArgumentOutOfRangeException(nameof(length));
+        if (offset >= source.LongLength) return 0;
+        int n = Math.Min(length, source.Length - (int)offset);
         Array.Copy(source, offset, buffer, dest, n);
         return n;
     }
     public override DataTable GetSchemaTable()
     {
+        EnsureOpen();
+        if (columns.Length == 0) return null!;
         var table = new DataTable("SchemaTable");
         table.Columns.Add("ColumnName", typeof(string));
         table.Columns.Add("ColumnOrdinal", typeof(int));

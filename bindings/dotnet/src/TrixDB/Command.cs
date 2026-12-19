@@ -22,7 +22,7 @@ public sealed class TrixDbCommand : DbCommand
     public override string CommandText
     {
         get => text;
-        set { if (text != value) { ClearPrepared(); text = value ?? ""; } }
+        set { if (text != value) { EnsureIdle(); ClearPrepared(); text = value ?? ""; } }
     }
     public override int CommandTimeout
     {
@@ -42,7 +42,7 @@ public sealed class TrixDbCommand : DbCommand
         set
         {
             if (value is not null and not TrixDbConnection) throw new ArgumentException("Expected TrixDbConnection.");
-            if (connection != value) { ClearPrepared(); connection = (TrixDbConnection?)value; transaction = null; }
+            if (connection != value) { EnsureIdle(); ClearPrepared(); connection = (TrixDbConnection?)value; transaction = null; }
         }
     }
     protected override DbTransaction? DbTransaction
@@ -59,6 +59,10 @@ public sealed class TrixDbCommand : DbCommand
     public string[]? GeneratedKeyColumns { get; set; }
     public IReadOnlyList<object?[]> GeneratedKeys { get; private set; } = Array.Empty<object?[]>();
     private void ClearPrepared() { prepared?.Dispose(); prepared = null; preparedSession = null; }
+    private void EnsureIdle()
+    {
+        lock (cancelGate) if (active is not null) throw new InvalidOperationException("Command has an active execution or reader.");
+    }
     private TrixSession Session()
     {
         var c = connection ?? throw new InvalidOperationException("Connection is required.");
@@ -71,6 +75,7 @@ public sealed class TrixDbCommand : DbCommand
     public override void Prepare()
     {
         var session = Session();
+        if (string.IsNullOrWhiteSpace(text)) throw new InvalidOperationException("CommandText is required.");
         if (prepared is not null && ReferenceEquals(preparedSession, session)) return;
         ClearPrepared();
         try
@@ -98,8 +103,13 @@ public sealed class TrixDbCommand : DbCommand
             };
             if (index < 0 || index >= parameters.Count) throw new ArgumentException($"Missing parameter {meta.Name ?? i.ToString()}.");
             var parameter = (TrixDbParameter)parameters[index];
-            result[i] = Values.Encode(values is null ? parameter : new TrixDbParameter(parameter.ParameterName, values[index])
-                { DbType = parameter.DbType });
+            if (values is null) result[i] = Values.Encode(parameter);
+            else
+            {
+                var rowParameter = new TrixDbParameter(parameter.ParameterName, values[index] ?? DBNull.Value);
+                if (parameter.HasExplicitDbType) rowParameter.DbType = parameter.DbType;
+                result[i] = Values.Encode(rowParameter);
+            }
         }
         return result;
     }
@@ -151,6 +161,7 @@ public sealed class TrixDbCommand : DbCommand
     private (TrixExecution Execution, ExecutionScope Scope) Run(CancellationToken cancellationToken = default)
     {
         var session = Session();
+        if (string.IsNullOrWhiteSpace(text)) throw new InvalidOperationException("CommandText is required.");
         if (parameters.Count > 0) Prepare();
         var args = parameters.Count > 0 ? Bind() : Array.Empty<FfiParam>();
         var scope = new ExecutionScope(this, cancellationToken);
@@ -228,9 +239,9 @@ public sealed class TrixDbCommand : DbCommand
         return reader.Read() && reader.FieldCount > 0 ? reader.GetValue(0) : null;
     }
     public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) =>
-        Task.Run(() => ExecuteNonQueryCore(cancellationToken), CancellationToken.None);
+        Task.Run(() => ExecuteNonQueryCore(cancellationToken), cancellationToken);
     protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken) =>
-        Task.Run(() => ExecuteReaderCore(behavior, cancellationToken), CancellationToken.None);
+        Task.Run(() => ExecuteReaderCore(behavior, cancellationToken), cancellationToken);
     public override async Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
     {
         using var reader = await ExecuteReaderCoreAsync(cancellationToken).ConfigureAwait(false);

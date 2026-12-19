@@ -7,6 +7,7 @@ namespace TrixDB;
 public sealed class TrixDbTransaction : DbTransaction
 {
     private TrixDbConnection? connection;
+    private bool disposed;
     private readonly IsolationLevel isolation;
     internal TrixDbTransaction(TrixDbConnection connection, IsolationLevel isolation)
     { this.connection = connection; this.isolation = isolation; }
@@ -15,6 +16,7 @@ public sealed class TrixDbTransaction : DbTransaction
     internal void Invalidate() => connection = null;
     private void Finish(bool commit)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         var c = connection ?? throw new InvalidOperationException("Transaction has completed.");
         var session = c.RequireSession();
         try
@@ -45,7 +47,11 @@ public sealed class TrixDbTransaction : DbTransaction
     }
     protected override void Dispose(bool disposing)
     {
-        if (disposing && connection is not null) Rollback();
+        if (disposing && !disposed)
+        {
+            if (connection is not null) Rollback();
+            disposed = true;
+        }
         base.Dispose(disposing);
     }
 }

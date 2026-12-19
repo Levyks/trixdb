@@ -26,8 +26,15 @@ internal static class Values
     private static long Micros(DateTime value) => checked((value.Ticks - DateTime.UnixEpoch.Ticks) / 10);
     internal static FfiParam Encode(TrixDbParameter p)
     {
-        var hint = Tag(p.DbType);
+        var hint = p.HasExplicitDbType ? Tag(p.DbType) : null;
         var value = p.Value;
+        if (value is null) throw new InvalidOperationException("Parameter value is unset. Use DBNull.Value for SQL NULL.");
+        if (value is Stream stream)
+        {
+            using var buffer = new MemoryStream();
+            stream.CopyTo(buffer);
+            value = buffer.ToArray();
+        }
         FfiValue result = value switch
         {
             null or DBNull => new FfiValue.Null(),
@@ -43,6 +50,7 @@ internal static class Values
             DateOnly v => new FfiValue.Timestamp(Micros(v.ToDateTime(TimeOnly.MinValue))),
             DateTimeOffset v => new FfiValue.TimestampTz(Micros(v.UtcDateTime), checked((short)v.Offset.TotalMinutes)),
             TimeOnly v => new FfiValue.Time(v.Ticks / 10),
+            TimeSpan v when p.HasExplicitDbType && p.DbType == DbType.Time => new FfiValue.Time(v.Ticks / 10),
             TimeSpan v => new FfiValue.IntervalDs(v.Ticks / 10),
             _ => throw new NotSupportedException($"Unsupported parameter type {value.GetType()}.")
         };
