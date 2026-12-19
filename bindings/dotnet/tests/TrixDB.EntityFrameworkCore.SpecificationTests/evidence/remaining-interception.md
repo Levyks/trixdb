@@ -3,6 +3,7 @@
 Microsoft EF Core 10.0.4 specification bases, .NET 10, Windows x64.
 Native debug DLL SHA-256
 `F2CF4C9748B1E89AF50244916316BB3A8F39A893507F6134B37A1657E7EDD431`.
+The final runs used the integrated specification harness with nonshared store cleanup.
 The two ledgers contain VSTest outcomes and failure diagnostics for every
 executed case. No cases were skipped.
 
