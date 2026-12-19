@@ -1323,7 +1323,9 @@ fn open_join(
 fn keyed_outer(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::Scan(scan) => !matches!(scan.path, AccessPath::Full),
-        PhysicalPlan::Filter { input, .. } | PhysicalPlan::Project { input, .. } => keyed_outer(input),
+        PhysicalPlan::Filter { input, .. } | PhysicalPlan::Project { input, .. } => {
+            keyed_outer(input)
+        }
         PhysicalPlan::IndexedNestedLoop { left, .. }
         | PhysicalPlan::LookupJoin { left, .. }
         | PhysicalPlan::HashJoin { left, .. }

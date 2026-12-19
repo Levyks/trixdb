@@ -10,7 +10,9 @@ use trixdb_ir::access::{AccessPath, KeyBound};
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_rowstore::encode::{decode_scanned_row, decode_scanned_row_into};
-use trixdb_rowstore::keyutil::{index_key_pk_suffix, row_key_for_pk_suffix};
+use trixdb_rowstore::keyutil::{
+    index_key_pk_suffix, index_key_pk_suffix_slice, row_key_for_pk_suffix,
+};
 use trixdb_rowstore::partition_runtime::{
     TimestampComparison, bounds_from_comparisons, prune_fixed_partitions, prune_partitions,
 };
@@ -620,7 +622,12 @@ pub struct LazyScan {
     /// Whether chunk rows must carry their physical key.
     keep_keys: bool,
     /// Buffered index keys of the current chunk awaiting row probes.
-    index_chunk: std::collections::VecDeque<Vec<u8>>,
+    /// Index entries of the current chunk, end to end, and their spans.
+    index_arena: Vec<u8>,
+    index_spans: std::collections::VecDeque<(usize, usize)>,
+    /// The entry being probed and its row key, kept across entries.
+    index_key: Vec<u8>,
+    row_key: Vec<u8>,
     /// Set when the last index scan returned fewer entries than the chunk
     /// size, proving the range is exhausted: the next refill must finish the
     /// partition instead of scanning an empty tail (one full storage scan
@@ -1267,7 +1274,10 @@ impl LazyScan {
             chunk_limit: FIRST_CHUNK,
             filter: None,
             keep_keys: false,
-            index_chunk: std::collections::VecDeque::new(),
+            index_arena: Vec::new(),
+            index_spans: std::collections::VecDeque::new(),
+            index_key: Vec::new(),
+            row_key: Vec::new(),
             index_range_done: false,
             resume: None,
             range_start: None,
@@ -1461,7 +1471,8 @@ impl LazyScan {
         self.current_partition = None;
         self.chunk_limit = FIRST_CHUNK;
         self.row_chunk.clear();
-        self.index_chunk.clear();
+        self.index_arena.clear();
+        self.index_spans.clear();
         self.index_range_done = false;
         self.covering_rows.clear();
         self.resume = None;
@@ -1828,74 +1839,27 @@ impl LazyScan {
 
     fn refill_index_probe(&mut self) -> Result<(), DbError> {
         loop {
-            if let Some(index_key) = self.index_chunk.pop_front() {
-                // Record resume progress by the consumed index key. The
-                // popped key's own allocation becomes the resume position —
-                // every decode use of it finishes in the statements below
-                // before the move, so tracking never clones (J2).
-                // A reverse scan resumes from the key itself, its exclusive
-                // upper bound.
-                macro_rules! track_resume {
-                    ($key:expr) => {{
-                        let mut next = $key;
-                        if !self.desc {
-                            next.push(0);
-                        }
-                        self.resume = Some(next);
-                    }};
+            if let Some((entry_start, entry_end)) = self.index_spans.pop_front() {
+                // The entry is copied out of the chunk into a buffer the scan
+                // keeps, and the row key is built in another: probing an
+                // entry allocates nothing. Both go back before any exit.
+                let mut index_key = std::mem::take(&mut self.index_key);
+                index_key.clear();
+                index_key.extend_from_slice(&self.index_arena[entry_start..entry_end]);
+                let mut row_key = std::mem::take(&mut self.row_key);
+                let outcome = self.probe_index_entry(&index_key, &mut row_key);
+                // Record resume progress by the consumed index key. A reverse
+                // scan resumes from the key itself, its exclusive upper bound.
+                let resume = self.resume.get_or_insert_with(Vec::new);
+                resume.clear();
+                resume.extend_from_slice(&index_key);
+                if !self.desc {
+                    resume.push(0);
                 }
-                let KeyAccess::IndexRange { index_columns, .. } = &self.access else {
-                    return Err(DbError::Internal(
-                        "index scan phase without index access".into(),
-                    ));
-                };
-                let suffix = index_key_pk_suffix(
-                    &index_key,
-                    self.table.id,
-                    self.index_id()?,
-                    index_columns,
-                )?;
-                let row_key = row_key_for_pk_suffix(self.table.id, &suffix);
-                if self.covering.is_some() {
-                    // Covering probe (J1): the row reconstructs from the
-                    // index key itself — no base-row visit, no row-bytes
-                    // copy, no payload decode. Index entries are written in
-                    // the same commit as their base rows, so snapshot
-                    // visibility is identical either way.
-                    let mut values = trixdb_storage::profile::timed(
-                        trixdb_storage::profile::Phase::KeyDecode,
-                        || self.decode_covering_row(&index_key),
-                    )?;
-                    track_resume!(index_key);
-                    if let Some(filter) = self.filter.as_mut()
-                        && !filter.accepts_values(&mut values)?
-                    {
-                        continue;
-                    }
-                    self.covering_rows.push_back((row_key, values));
+                self.index_key = index_key;
+                self.row_key = row_key;
+                if outcome? {
                     return Ok(());
-                }
-                let partition = self.current_partition.as_ref().expect("partition").id;
-                let read = std::sync::Arc::clone(&self.read);
-                let mut buffered = false;
-                let mut buf_err: Result<(), DbError> = Ok(());
-                let found = trixdb_storage::profile::timed(
-                    trixdb_storage::profile::Phase::BaseGet,
-                    || {
-                        read.get_with(partition, &row_key, &mut |bytes| {
-                            let len_before = self.row_chunk.len();
-                            buf_err = self.buffer_row_slice(&row_key, bytes);
-                            buffered = self.row_chunk.len() > len_before;
-                            Ok(())
-                        })
-                    },
-                )?;
-                track_resume!(index_key);
-                if found {
-                    buf_err?;
-                    if buffered {
-                        return Ok(());
-                    }
                 }
                 continue;
             }
@@ -1932,13 +1896,18 @@ impl LazyScan {
             let limit = self.chunk_limit;
             self.chunk_limit = (limit * 4).min(MAX_CHUNK);
             let mut count = 0usize;
-            let mut entries: std::collections::VecDeque<Vec<u8>> =
-                std::collections::VecDeque::new();
+            // Entries are laid end to end in one buffer the scan reuses.
+            let mut arena = std::mem::take(&mut self.index_arena);
+            let mut spans = std::mem::take(&mut self.index_spans);
+            arena.clear();
+            spans.clear();
             if let Some(instr) = &self.instr {
                 instr.stats.count(&instr.stats.scan_visit_calls, 1);
             }
             let mut visitor = |key: &[u8], _value: &[u8]| {
-                entries.push_back(key.to_vec());
+                let at = arena.len();
+                arena.extend_from_slice(key);
+                spans.push_back((at, arena.len()));
                 count += 1;
                 if count >= limit {
                     Ok(trixdb_storage::Visit::Stop)
@@ -1955,20 +1924,73 @@ impl LazyScan {
             if !self.desc {
                 self.range_end = end;
             }
+            let found = !spans.is_empty();
+            self.index_arena = arena;
+            self.index_spans = spans;
             scan_outcome?;
             if count < limit {
                 self.index_range_done = true;
             }
-            if entries.is_empty() {
+            if !found {
                 self.phase = ScanPhase::PartitionDone;
                 return Ok(());
             }
-            self.index_chunk = entries;
             // Termination: consumed entries advance the resume position past
             // themselves; a partial chunk means the range is exhausted, so
             // the next refill finishes the partition without scanning.
-            let _ = count;
         }
+    }
+
+    /// Read the row of one index entry into the chunk. `true` when a row was
+    /// buffered.
+    fn probe_index_entry(
+        &mut self,
+        index_key: &[u8],
+        row_key: &mut Vec<u8>,
+    ) -> Result<bool, DbError> {
+        let KeyAccess::IndexRange { index_columns, .. } = &self.access else {
+            return Err(DbError::Internal(
+                "index scan phase without index access".into(),
+            ));
+        };
+        let suffix =
+            index_key_pk_suffix_slice(index_key, self.table.id, self.index_id()?, index_columns)?;
+        key_codec::row_prefix_into(self.table.id, row_key);
+        row_key.extend_from_slice(suffix);
+        if self.covering.is_some() {
+            // Covering probe (J1): the row reconstructs from the index key
+            // itself — no base-row visit, no row-bytes copy, no payload
+            // decode. Index entries are written in the same commit as their
+            // base rows, so snapshot visibility is identical either way.
+            let mut values =
+                trixdb_storage::profile::timed(trixdb_storage::profile::Phase::KeyDecode, || {
+                    self.decode_covering_row(index_key)
+                })?;
+            if let Some(filter) = self.filter.as_mut()
+                && !filter.accepts_values(&mut values)?
+            {
+                return Ok(false);
+            }
+            self.covering_rows.push_back((row_key.clone(), values));
+            return Ok(true);
+        }
+        let partition = self.current_partition.as_ref().expect("partition").id;
+        let read = std::sync::Arc::clone(&self.read);
+        let mut buffered = false;
+        let mut buf_err: Result<(), DbError> = Ok(());
+        let found =
+            trixdb_storage::profile::timed(trixdb_storage::profile::Phase::BaseGet, || {
+                read.get_with(partition, row_key, &mut |bytes| {
+                    let len_before = self.row_chunk.len();
+                    buf_err = self.buffer_row_slice(row_key, bytes);
+                    buffered = self.row_chunk.len() > len_before;
+                    Ok(())
+                })
+            })?;
+        if found {
+            buf_err?;
+        }
+        Ok(found && buffered)
     }
 
     /// Count exactly the rows this scan would yield, without decoding any

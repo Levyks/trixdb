@@ -610,6 +610,16 @@ impl CollationId {
         }
     }
 
+    /// [`Self::group_key`] appended to `out`, which a caller keeps across
+    /// rows.
+    pub fn group_key_into(self, text: &str, out: &mut Vec<u8>) {
+        if self.key_is_text() {
+            out.extend_from_slice(text.as_bytes());
+        } else {
+            self.rules().key_into(text, out);
+        }
+    }
+
     /// `text` as it is hashed and compared when grouping by equality.
     pub fn group_key(self, text: &str) -> Cow<'_, [u8]> {
         if self.key_is_text() {
@@ -702,10 +712,17 @@ impl Collation {
     }
 
     fn key(&self, text: &str) -> Vec<u8> {
-        if let Some(ascii) = self.ascii_keyed(text) {
-            return self.ascii_key(ascii, text);
+        let mut out = Vec::new();
+        self.key_into(text, &mut out);
+        out
+    }
+
+    /// Append the sort key of `text` to `out`.
+    fn key_into(&self, text: &str, out: &mut Vec<u8>) {
+        match self.ascii_keyed(text) {
+            Some(ascii) => self.ascii_key_into(ascii, text, out),
+            None => out.extend(self.weighed_key(text)),
         }
-        self.weighed_key(text)
     }
 
     /// The ASCII weight table, when `text` is ASCII and this collation keys
@@ -719,8 +736,15 @@ impl Collation {
     }
 
     /// The key read from the table without building the weight levels.
+    #[cfg(test)]
     fn ascii_key(&self, ascii: &[u16; 128], text: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(text.len() * 2 + 3);
+        let mut out = Vec::new();
+        self.ascii_key_into(ascii, text, &mut out);
+        out
+    }
+
+    fn ascii_key_into(&self, ascii: &[u16; 128], text: &str, out: &mut Vec<u8>) {
+        out.reserve(text.len() * 2 + 3);
         let weights = text
             .bytes()
             .map(|byte| ascii[usize::from(byte)])
@@ -728,9 +752,8 @@ impl Collation {
         if self.pad == Pad::None {
             out.extend(weights.flat_map(u16::to_be_bytes));
         } else {
-            push_padded(weights, ascii[0x20], true, &mut out);
+            push_padded(weights, ascii[0x20], true, out);
         }
-        out
     }
 
     fn weighed_key(&self, text: &str) -> Vec<u8> {

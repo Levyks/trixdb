@@ -784,23 +784,8 @@ impl<'a> RawV2Row<'a> {
                 out.clear();
                 return Ok(());
             }
-            out.clear();
-            out.reserve(self.view.col_count);
-            for (i, &need) in needed.iter().enumerate() {
-                if need {
-                    out.push(decode_v2_column(self.view.col_slice(i))?);
-                } else {
-                    out.push(Value::Null);
-                }
-            }
-        } else {
-            out.clear();
-            out.reserve(self.view.col_count);
-            for i in 0..self.view.col_count {
-                out.push(decode_v2_column(self.view.col_slice(i))?);
-            }
         }
-        Ok(())
+        decode_v2_projected_in_place(&self.view, needed, out)
     }
 }
 
@@ -817,6 +802,54 @@ fn decode_v2_column(slice: &[u8]) -> Result<Value, DbError> {
         )));
     }
     Ok(val)
+}
+
+/// Decode one V2 column into `slot`. Text into a slot that already holds text
+/// reuses its allocation, so a scan that decodes into one row buffer does not
+/// allocate a string per row.
+fn decode_v2_column_into(slot: &mut Value, slice: &[u8]) -> Result<(), DbError> {
+    if let Value::Varchar(text) = slot
+        && slice.first() == Some(&5)
+    {
+        let mut cursor = PostcardValueCursor {
+            bytes: slice,
+            pos: 1,
+        };
+        let len = cursor.varint_usize()?;
+        if cursor.pos.saturating_add(len) != slice.len() {
+            return Err(DbError::Storage(format!(
+                "v2 column value length mismatch: {} remaining vs {len}",
+                slice.len().saturating_sub(cursor.pos)
+            )));
+        }
+        let value = std::str::from_utf8(cursor.take(len)?)
+            .map_err(|_| DbError::Storage("varchar row value is not valid UTF-8".into()))?;
+        text.clear();
+        text.push_str(value);
+        return Ok(());
+    }
+    *slot = decode_v2_column(slice)?;
+    Ok(())
+}
+
+/// Fill `out` with the columns of a V2 row, `needed` ones decoded in place
+/// (see [`decode_v2_column_into`]) and the rest NULL.
+fn decode_v2_projected_in_place(
+    view: &V2RowView<'_>,
+    needed: Option<&[bool]>,
+    out: &mut Vec<Value>,
+) -> Result<(), DbError> {
+    // Resizing keeps the column slots (and their text) of a row that a
+    // consumer extended, as Oracle's ROWNUM does.
+    out.resize(view.col_count, Value::Null);
+    for (i, slot) in out.iter_mut().enumerate() {
+        if needed.is_none_or(|needed| needed[i]) {
+            decode_v2_column_into(slot, view.col_slice(i))?;
+        } else if !matches!(slot, Value::Null) {
+            *slot = Value::Null;
+        }
+    }
+    Ok(())
 }
 
 /// Inspect the encoded row's column count without decoding column values.
@@ -1019,16 +1052,7 @@ pub fn decode_row_projected_into(
                 needed.len()
             )));
         }
-        out.clear();
-        out.reserve(view.col_count);
-        for (i, &need) in needed.iter().enumerate() {
-            if need {
-                out.push(decode_v2_column(view.col_slice(i))?);
-            } else {
-                out.push(Value::Null);
-            }
-        }
-        return Ok(());
+        return decode_v2_projected_in_place(&view, Some(needed), out);
     }
     if *version != ROW_FORMAT_V1 {
         return Err(DbError::Storage(format!(
@@ -1083,10 +1107,7 @@ pub fn decode_row_projected_reuse(
     needed: &[bool],
     out: &mut Vec<Value>,
 ) -> Result<(), DbError> {
-    if out.len() != needed.len() {
-        out.clear();
-        out.resize(needed.len(), Value::Null);
-    }
+    out.resize(needed.len(), Value::Null);
     let (version, payload) = bytes
         .split_first()
         .ok_or_else(|| DbError::Storage("empty encoded row".into()))?;
@@ -1099,37 +1120,7 @@ pub fn decode_row_projected_reuse(
                 needed.len()
             )));
         }
-        for (i, (slot, &need)) in out.iter_mut().zip(needed.iter()).enumerate() {
-            if need {
-                let slice = view.col_slice(i);
-                if let Value::Varchar(text) = slot
-                    && slice.first() == Some(&5)
-                {
-                    let mut cursor = PostcardValueCursor {
-                        bytes: slice,
-                        pos: 1,
-                    };
-                    let len = cursor.varint_usize()?;
-                    if cursor.pos.saturating_add(len) != slice.len() {
-                        return Err(DbError::Storage(format!(
-                            "v2 column value length mismatch: {} remaining vs {len}",
-                            slice.len().saturating_sub(cursor.pos)
-                        )));
-                    }
-                    let str_bytes = cursor.take(len)?;
-                    let value = std::str::from_utf8(str_bytes).map_err(|_| {
-                        DbError::Storage("varchar row value is not valid UTF-8".into())
-                    })?;
-                    text.clear();
-                    text.push_str(value);
-                } else {
-                    *slot = decode_v2_column(slice)?;
-                }
-            } else if !matches!(slot, Value::Null) {
-                *slot = Value::Null;
-            }
-        }
-        return Ok(());
+        return decode_v2_projected_in_place(&view, Some(needed), out);
     }
     if *version != ROW_FORMAT_V1 {
         return Err(DbError::Storage(format!(

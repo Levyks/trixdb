@@ -126,7 +126,10 @@ fn left_joins_through_index_match_hash_joins() {
             if sql.contains("WHERE c.id =") {
                 assert!(lookups > 0, "{int_type}: {sql} did not probe the index");
             } else if sql.starts_with("SELECT c.") {
-                assert_eq!(lookups, 0, "{int_type}: {sql} probed per row of a whole table");
+                assert_eq!(
+                    lookups, 0,
+                    "{int_type}: {sql} probed per row of a whole table"
+                );
             }
         }
         // The anti-join shape keeps exactly the customers without orders.

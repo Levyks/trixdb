@@ -7,8 +7,9 @@ use trixdb_core::{ColumnMeta, DbError, Decimal, Domain, Row, Value};
 
 use crate::spill::{SpillFile, SpillReader, SpillScope, SpillWriter, encoded_record_size};
 use crate::volcano::{
-    Executor, FxHashMap, KeyDomain, OperatorLimits, RowBuf, coerce_key_row, compare_keys_for_sort,
-    estimate_row_bytes, hash_key_row, key_domains_for_types, key_rows_equal, sort_domain,
+    Executor, FxHashMap, KeyDomain, OperatorLimits, RowBuf, coerce_key_row, coerce_key_row_into,
+    compare_keys_for_sort, estimate_row_bytes, hash_key_row, key_domains_for_types, key_rows_equal,
+    sort_domain,
 };
 use trixdb_ir::spec::{FetchCount, FetchWindow};
 
@@ -51,6 +52,8 @@ pub struct DistinctExec {
     input: Option<Box<dyn Executor>>,
     schema: Vec<ColumnMeta>,
     seen_keys: Vec<Vec<Value>>,
+    /// The current row's coerced key, kept across rows.
+    key_scratch: Vec<Value>,
     seen_buckets: FxHashMap<u64, Vec<usize>>,
     key_domains: Vec<KeyDomain>,
     distinct_width: Option<usize>,
@@ -73,6 +76,7 @@ impl DistinctExec {
             input: Some(input),
             schema,
             seen_keys: Vec::new(),
+            key_scratch: Vec::new(),
             seen_buckets: FxHashMap::default(),
             key_domains,
             distinct_width: None,
@@ -95,6 +99,7 @@ impl DistinctExec {
             input: Some(input),
             schema,
             seen_keys: Vec::new(),
+            key_scratch: Vec::new(),
             seen_buckets: FxHashMap::default(),
             key_domains,
             distinct_width: Some(width),
@@ -289,12 +294,13 @@ impl Executor for DistinctExec {
             self.limits.poll_cancel(self.examined)?;
             let width = self.distinct_width.unwrap_or(out.values().len());
             let domains = &self.key_domains[..width];
-            let key = coerce_key_row(&out.values()[..width], domains)?;
-            let hash = hash_key_row(&key, domains);
+            coerce_key_row_into(&out.values()[..width], domains, &mut self.key_scratch)?;
+            let key = &self.key_scratch;
+            let hash = hash_key_row(key, domains);
             let duplicate = self.seen_buckets.get(&hash).is_some_and(|bucket| {
                 bucket
                     .iter()
-                    .any(|&idx| key_rows_equal(&self.seen_keys[idx], &key, domains))
+                    .any(|&idx| key_rows_equal(&self.seen_keys[idx], key, domains))
             });
             if !duplicate {
                 let retained = estimate_row_bytes(out.as_row())
@@ -304,7 +310,7 @@ impl Executor for DistinctExec {
                         .sum::<u64>();
                 self.limits.charge_workspace(retained, "distinct")?;
                 let idx = self.seen_keys.len();
-                self.seen_keys.push(key);
+                self.seen_keys.push(key.clone());
                 self.seen_buckets.entry(hash).or_default().push(idx);
                 return Ok(true);
             }

@@ -12,7 +12,7 @@ use trixdb_storage::profile::{Phase, timed};
 use super::{
     Executor, FxHashMap, InlAccess, KeyDomain, OperatorLimits, RowBuf, RowProbe, UniqueLookup,
     VolcanoExpr, VolcanoShape, coerce_key_row, estimate_row_bytes, hash_key_row,
-    key_domains_for_types, key_rows_equal,
+    key_domains_for_types, key_position_eq, key_rows_equal,
 };
 use crate::operators::{SpillRun, SpillRunReader, SpillRunWriter};
 use crate::spill::{SpillFile, SpillFileReader};
@@ -484,7 +484,6 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
                         None => {
                             int_map.insert(key, ordered.len());
                             let key_values = vec![Value::Int64(key)];
-                            group_coerced.push(key_values.clone());
                             ordered.push((key_values.clone(), key_values, vec![position]));
                         }
                     }
@@ -554,15 +553,19 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
         right: &Row,
         coerced_left: &[Value],
     ) -> Result<bool, DbError> {
-        let right_key_values: Vec<Value> = right_keys
-            .iter()
-            .map(|index| right.values.get(*index).cloned().unwrap_or(Value::Null))
-            .collect();
-        if right_key_values.iter().any(|value| value.is_null()) {
+        if right_keys.len() != coerced_left.len() {
             return Ok(false);
         }
-        let coerced_right = coerce_key_row(&right_key_values, key_domains)?;
-        Ok(key_rows_equal(coerced_left, &coerced_right, key_domains))
+        for ((index, domain), left) in right_keys.iter().zip(key_domains).zip(coerced_left) {
+            let Some(value) = right.values.get(*index).filter(|value| !value.is_null()) else {
+                return Ok(false);
+            };
+            let right = domain.coerce_ref(value)?;
+            if !key_position_eq(left, &right, *domain) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn residual_matches(&self, combined: &Row) -> Result<bool, DbError> {

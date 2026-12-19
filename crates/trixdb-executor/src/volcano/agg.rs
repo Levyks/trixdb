@@ -439,16 +439,23 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                     }
                 }
             } else {
-                key_scratch.clear();
-                for expression in group_exprs {
-                    key_scratch.push(expression.eval_row(row)?);
+                // The row's key is coerced into scratch slots that keep their
+                // allocations; only a new group copies it.
+                key_scratch.resize(group_exprs.len(), Value::Null);
+                for ((expression, domain), slot) in group_exprs
+                    .iter()
+                    .zip(key_domains)
+                    .zip(key_scratch.iter_mut())
+                {
+                    let value = expression.eval_borrow(row)?;
+                    domain.coerce_into(&value, slot)?;
                 }
-                let key = coerce_key_row(&key_scratch, key_domains)?;
-                let hash = hash_key_row(&key, key_domains);
+                let key = &key_scratch;
+                let hash = hash_key_row(key, key_domains);
                 let group_index = hash_table.get(&hash).and_then(|candidates| {
                     candidates.iter().copied().find(|index| {
                         groups.get(*index).is_some_and(|(existing, _, _)| {
-                            key_rows_equal(existing, &key, key_domains)
+                            key_rows_equal(existing, key, key_domains)
                         })
                     })
                 });
@@ -457,9 +464,9 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                     None => {
                         let index = groups.len();
                         let representative = mask_row(row);
-                        charge_group(limits, &key, &representative, aggregates.len())?;
+                        charge_group(limits, key, &representative, aggregates.len())?;
                         groups.push((
-                            key,
+                            key.clone(),
                             representative,
                             aggregates.iter().map(AggState::<E>::new).collect(),
                         ));
