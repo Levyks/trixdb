@@ -1,6 +1,12 @@
 //! MySQL 8.4.13 information_schema.KEYWORDS facts.
-//! Derived from the server lex.h and sql_yacc.yy using the classification
-//! described by sql/gen_keyword_list.cc in mysql-server tag mysql-8.4.13.
+//!
+//! Derived from the mysql-server mysql-8.4.13 lex.h and sql_yacc.yy token
+//! classifications. All 734 words and 262 reserved flags were compared with
+//! `SELECT WORD, RESERVED FROM information_schema.KEYWORDS ORDER BY WORD`
+//! on mysql:8.4.13 (image digest
+//! sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac).
+//! To refresh, query a disposable instance of the pinned version and compare
+//! every word and flag before updating this table and the version evidence.
 
 pub(crate) const KEYWORDS: &[(&str, bool)] = &[
     ("ACCESSIBLE", true),
