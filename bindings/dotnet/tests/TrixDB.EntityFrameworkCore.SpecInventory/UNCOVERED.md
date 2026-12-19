@@ -1,6 +1,6 @@
 # Unwired EF Core 10.0.4 specification methods
 
-930 distinct method definitions lack a concrete provider binding. These are not test-case counts. Inherited methods may occur in several suites. The reasons below describe the missing harness or capability, not an upstream exemption.
+770 distinct method definitions lack a concrete provider binding. These are not test-case counts. Inherited methods may occur in several suites. The reasons below describe the missing harness or capability, not an upstream exemption.
 
 | Declaring type | Methods | Missing coverage |
 |---|---:|---|
@@ -13,7 +13,6 @@
 | `Microsoft.EntityFrameworkCore.ConnectionInterceptionTestBase` | 9 | No connection interception fixture and event assertions. |
 | `Microsoft.EntityFrameworkCore.DataBindingTestBase`1` | 38 | No data-binding fixture for the provider. |
 | `Microsoft.EntityFrameworkCore.EntityFrameworkServiceCollectionExtensionsTestBase` | 3 | No service registration test fixture. |
-| `Microsoft.EntityFrameworkCore.LazyLoadProxyTestBase`1` | 75 | No proxy-enabled fixture or proxy integration. |
 | `Microsoft.EntityFrameworkCore.LoggingRelationalTestBase`2` | 9 | No logging fixture with expected event baselines. |
 | `Microsoft.EntityFrameworkCore.LoggingTestBase` | 4 | No logging fixture with expected event baselines. |
 | `Microsoft.EntityFrameworkCore.ManyToManyFieldsLoadTestBase`1` | 23 | No many-to-many loading fixture and seed data. |
@@ -24,7 +23,6 @@
 | `Microsoft.EntityFrameworkCore.MonsterFixupTestBase`1` | 12 | No MonsterFixup store fixture. |
 | `Microsoft.EntityFrameworkCore.MusicStoreTestBase`1` | 16 | No MusicStore store fixture. |
 | `Microsoft.EntityFrameworkCore.OverzealousInitializationTestBase`1` | 1 | No initialization regression fixture. |
-| `Microsoft.EntityFrameworkCore.ProxyGraphUpdatesTestBase`1` | 85 | No proxy-enabled graph update fixture. |
 | `Microsoft.EntityFrameworkCore.Query.AdHocMiscellaneousQueryRelationalTestBase` | 7 | No dedicated ad hoc fixture or its per-test store setup. |
 | `Microsoft.EntityFrameworkCore.Query.AdHocQuerySplittingQueryTestBase` | 10 | No query splitting ad hoc fixture. |
 | `Microsoft.EntityFrameworkCore.Query.Associations.AssociationsBulkUpdateTestBase`1` | 33 | No association bulk update fixture. |
