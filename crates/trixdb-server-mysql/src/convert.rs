@@ -9,8 +9,8 @@ use opensrv_mysql::{
 use trixdb_core::{
     CharsetId, CollationId, ColumnMeta, DataType, DbError, FaultContext, Phase, Value,
 };
-use trixdb_ir::mysql::temporal::{Fields, Kind};
-use trixdb_ir::mysql::{Class, NOT_FIXED, Ty, convert};
+use trixdb_engine::mysql_values::temporal::{Fields, Kind};
+use trixdb_engine::mysql_values::{Class, NOT_FIXED, Ty, convert};
 
 /// The protocol type and flags a column of `data_type` is described with.
 pub(crate) fn column_type(data_type: &DataType) -> (ColumnType, ColumnFlags) {
@@ -155,7 +155,7 @@ fn decimal_text(value: &Value, data_type: &DataType, ty: &Ty) -> Option<String> 
         Value::Decimal(v) => v.to_string(),
         Value::Int64(v) => v.to_string(),
         Value::Bool(flag) => i64::from(*flag).to_string(),
-        Value::Float64(v) if v.is_finite() => trixdb_ir::mysql::double_text(*v),
+        Value::Float64(v) if v.is_finite() => trixdb_engine::mysql_values::double_text(*v),
         _ => return None,
     })
 }
@@ -247,8 +247,8 @@ impl Cell {
             Cell::Null | Cell::Bytes(_) | Cell::Span { .. } => return None,
             Cell::Int(v) => v.to_string(),
             Cell::UInt(v) => v.to_string(),
-            Cell::Float(v) => trixdb_ir::mysql::double_text(*v),
-            Cell::Single(v) => trixdb_ir::mysql::float_text(*v),
+            Cell::Float(v) => trixdb_engine::mysql_values::double_text(*v),
+            Cell::Single(v) => trixdb_engine::mysql_values::float_text(*v),
             Cell::Text(s) => s.clone(),
             Cell::DateTime(fields, decimals) => {
                 if fields.micros == 0 {

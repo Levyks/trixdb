@@ -5,7 +5,15 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Outcome, SessionConfig};
+use trixdb_sql::{Engine, EngineOptions, Outcome, SessionConfig};
+
+// Manual maintenance assertions require exclusive control of maintenance.
+fn maintenance_options() -> EngineOptions {
+    EngineOptions {
+        retention_janitor_interval: None,
+        ..EngineOptions::default()
+    }
+}
 
 fn count_guard_keys(engine: &Engine) -> usize {
     let txn = engine.storage().begin().unwrap();
@@ -33,7 +41,7 @@ fn setup_unique_table(engine: &Engine) -> trixdb_sql::Session {
 
 #[test]
 fn retention_debt_swept_incrementally() {
-    let engine = Engine::in_memory().unwrap();
+    let engine = Engine::in_memory_with_options(maintenance_options()).unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session.execute(
         "CREATE TABLE ru (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, email VARCHAR2(30) UNIQUE) PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) RETENTION (NUMTOYMINTERVAL(1, 'MONTH'))",
@@ -72,7 +80,7 @@ fn retention_debt_swept_incrementally() {
 
 #[test]
 fn manual_partition_drop_leaves_debt_that_sweep_reclaims() {
-    let engine = Engine::in_memory().unwrap();
+    let engine = Engine::in_memory_with_options(maintenance_options()).unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
         .execute(
@@ -120,7 +128,7 @@ fn manual_partition_drop_leaves_debt_that_sweep_reclaims() {
 
 #[test]
 fn live_replacement_survives_sweep() {
-    let engine = Engine::in_memory().unwrap();
+    let engine = Engine::in_memory_with_options(maintenance_options()).unwrap();
     let mut session = setup_unique_table(&engine);
     exec(&mut session, "INSERT INTO sw VALUES (1, 'x')");
     session.commit().unwrap();
@@ -152,7 +160,7 @@ fn live_replacement_survives_sweep() {
 
 #[test]
 fn reinsert_before_sweep_uses_membership_not_bytes() {
-    let engine = Engine::in_memory().unwrap();
+    let engine = Engine::in_memory_with_options(maintenance_options()).unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session.execute(
         "CREATE TABLE mp (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, email VARCHAR2(30) UNIQUE) PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) RETENTION (NUMTOYMINTERVAL(1, 'MONTH'))",
@@ -182,7 +190,7 @@ fn reinsert_before_sweep_uses_membership_not_bytes() {
 
 #[test]
 fn malformed_owner_bytes_fail_closed_during_sweep() {
-    let engine = Engine::in_memory().unwrap();
+    let engine = Engine::in_memory_with_options(maintenance_options()).unwrap();
     let mut session = setup_unique_table(&engine);
     exec(&mut session, "INSERT INTO sw VALUES (1, 'x')");
     session.commit().unwrap();
@@ -210,7 +218,7 @@ fn sweep_reclaims_across_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     {
-        let engine = Engine::open(&path).unwrap();
+        let engine = Engine::open_with_options(&path, maintenance_options()).unwrap();
         let mut session = engine.session(SessionConfig::oracle());
         session.execute(
             "CREATE TABLE rp (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, email VARCHAR2(30) UNIQUE) PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) RETENTION (NUMTOYMINTERVAL(1, 'MONTH'))",
@@ -224,7 +232,7 @@ fn sweep_reclaims_across_reopen() {
         assert_eq!(engine.run_retention_now().unwrap(), 1);
     }
     // Reopen: debt survives restart, sweep reclaims it, repeat is idempotent.
-    let engine = Engine::open(&path).unwrap();
+    let engine = Engine::open_with_options(&path, maintenance_options()).unwrap();
     assert!(count_guard_keys(&engine) > 0, "debt survives reopen");
     let report = engine.sweep_guards_now().unwrap();
     assert!(report.reclaimed > 0);
@@ -243,7 +251,7 @@ fn sweep_reclaims_across_reopen() {
 fn replacement_inside_sweep_window_never_deleted() {
     use std::sync::mpsc;
 
-    let engine = Engine::in_memory().unwrap();
+    let engine = Engine::in_memory_with_options(maintenance_options()).unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session.execute(
         "CREATE TABLE rw (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, email VARCHAR2(30) UNIQUE) PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) RETENTION (NUMTOYMINTERVAL(1, 'MONTH'))",
@@ -304,6 +312,45 @@ fn replacement_inside_sweep_window_never_deleted() {
     );
 }
 
+/// Two sweepers can read the same debt. The later commit must retry against
+/// the current snapshot without counting or deleting the debt twice.
+#[cfg(feature = "test-support")]
+#[test]
+fn overlapping_sweeps_revalidate_deleted_debt() {
+    use std::sync::mpsc;
+
+    let engine = Engine::in_memory_with_options(maintenance_options()).unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    exec(
+        &mut session,
+        "CREATE TABLE sw (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, email VARCHAR2(30) UNIQUE) PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) RETENTION (NUMTOYMINTERVAL(1, 'MONTH'))",
+    );
+    exec(
+        &mut session,
+        "INSERT INTO sw VALUES (1, TIMESTAMP '2020-01-15 00:00:00', 'x')",
+    );
+    session.commit().unwrap();
+    assert_eq!(engine.run_retention_now().unwrap(), 1);
+    let debt = count_guard_keys(&engine);
+    assert!(debt > 0);
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    engine.install_sweep_pre_commit_barrier(move || {
+        ready_tx.send(()).unwrap();
+        resume_rx.recv().unwrap();
+    });
+    let other = engine.clone();
+    let first = std::thread::spawn(move || other.sweep_guards_now());
+    ready_rx.recv().unwrap();
+    let second = engine.sweep_guards_now().unwrap();
+    resume_tx.send(()).unwrap();
+    let first = first.join().unwrap().unwrap();
+    assert_eq!(second.reclaimed, debt);
+    assert_eq!(first.reclaimed, 0);
+    assert_eq!(count_guard_keys(&engine), 0);
+}
+
 use trixdb_sql::EngineExt as _;
 
 /// The sweep reads guards only: rows and indexes of unpartitioned tables,
@@ -311,7 +358,7 @@ use trixdb_sql::EngineExt as _;
 /// one batch are all reached.
 #[test]
 fn sweep_reads_only_guard_ranges() {
-    let engine = Engine::in_memory().unwrap();
+    let engine = Engine::in_memory_with_options(maintenance_options()).unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     exec(
         &mut session,

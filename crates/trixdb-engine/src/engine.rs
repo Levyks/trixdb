@@ -262,7 +262,7 @@ impl Engine {
                             break;
                         }
                         let (guard, _) = cvar
-                            .wait_timeout(stopped, period)
+                            .wait_timeout_while(stopped, period, |stopped| !*stopped)
                             .unwrap_or_else(|e| e.into_inner());
                         stopped = guard;
                         if *stopped {

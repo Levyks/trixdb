@@ -28,8 +28,8 @@ use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_core::stage::{self, Stage};
 use trixdb_core::{DbError, Fault, FaultContext, Phase};
 use trixdb_engine::cursor::FetchLimits;
+use trixdb_engine::mysql_values::Diagnostics;
 use trixdb_engine::result::{CallResult, Execution, MutationResult, Outcome, SessionStatus};
-use trixdb_ir::mysql::Diagnostics;
 use trixdb_sql::{Engine, Prepared, Session, SessionConfig};
 
 use crate::convert::{Cell, ResultMode, RowEncoder, param_value, wire_error, wire_fault};

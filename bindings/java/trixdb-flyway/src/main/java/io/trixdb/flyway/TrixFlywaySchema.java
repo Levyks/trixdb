@@ -44,11 +44,15 @@ final class TrixFlywaySchema extends Schema<TrixFlywayDatabase, TrixFlywayTable>
     @Override
     protected boolean doEmpty() throws SQLException {
         if (database.isOracleDialect()) {
-            List<String> owners = jdbcTemplate.queryForStringList(
-                    "SELECT OWNER FROM ALL_OBJECTS");
-            for (String owner : owners) {
-                if (sameName(owner)) {
-                    return false;
+            // The coordination table can be created by another migrator
+            // before Flyway creates its history table. It is not user data.
+            try (ResultSet rs = jdbcTemplate.getConnection().prepareStatement(
+                    "SELECT OWNER, OBJECT_NAME FROM ALL_OBJECTS").executeQuery()) {
+                while (rs.next()) {
+                    if (sameName(rs.getString(1))
+                            && !TrixFlywayDatabase.LOCK_TABLE.equalsIgnoreCase(rs.getString(2))) {
+                        return false;
+                    }
                 }
             }
             return true;
@@ -56,7 +60,8 @@ final class TrixFlywaySchema extends Schema<TrixFlywayDatabase, TrixFlywayTable>
         try (ResultSet rs = jdbcTemplate.getConnection().getMetaData()
                 .getTables(null, null, "%", null)) {
             while (rs.next()) {
-                if (sameName(rs.getString("TABLE_SCHEM"))) {
+                if (sameName(rs.getString("TABLE_SCHEM"))
+                        && !TrixFlywayDatabase.LOCK_TABLE.equalsIgnoreCase(rs.getString("TABLE_NAME"))) {
                     return false;
                 }
             }

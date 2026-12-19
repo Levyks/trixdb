@@ -77,3 +77,10 @@ pub use trixdb_executor::spill::SpillPolicy;
 
 /// One OUT value of a procedural block, with the session's cursor type.
 pub type VarValue = trixdb_compiler_port::VarValue<QueryCursor>;
+
+/// MySQL expression types and formatting used by protocol adapters.
+pub mod mysql_values {
+    pub use trixdb_ir::mysql::{
+        Class, Diagnostics, NOT_FIXED, Ty, convert, double_text, float_text, temporal,
+    };
+}

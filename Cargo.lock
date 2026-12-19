@@ -2513,7 +2513,6 @@ dependencies = [
  "tracing",
  "trixdb-core",
  "trixdb-engine",
- "trixdb-ir",
  "trixdb-sql",
 ]
 

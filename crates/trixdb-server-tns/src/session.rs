@@ -678,7 +678,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                         // cannot be prepared.
                         let executed = session.run_cancellable(worker_token.request(), |session| {
                             session.execute_statement_ref(
-                                trixdb_sql::StatementRef::Sql(&routed.sql),
+                                trixdb_engine::StatementRef::Sql(&routed.sql),
                                 &params,
                             )
                         });
