@@ -305,8 +305,12 @@ impl Drop for CreditConsumer {
 /// indicates a worker panic or abnormal termination and NEVER terminates the
 /// wire result as a successful EOF (G20.B).
 enum StreamEvent {
-    /// The cells of whole rows, row after row, each row one cell per column.
-    Batch(Vec<crate::convert::Cell>),
+    /// The cells of whole rows, row after row, each row one cell per column,
+    /// and the bytes their spans point into.
+    Batch {
+        cells: Vec<crate::convert::Cell>,
+        arena: Vec<u8>,
+    },
     Eof,
     Failed(DbError),
 }
@@ -430,7 +434,7 @@ fn encode_sets(
         let mut rows = Vec::new();
         for mut row in cursor.into_rows()? {
             let cells = encoder.encode_row(&mut row.values)?;
-            let bytes = encoder.wire_row_bytes(&cells, mode);
+            let bytes = encoder.wire_row_bytes(&cells, &[], mode);
             if bytes > max_packet {
                 return Err(DbError::ResourceExceeded(format!(
                     "result row of {bytes} bytes exceeds MySQL packet limit {max_packet}"
@@ -799,14 +803,17 @@ async fn stream_outcome(
                             let _ = cursor.close();
                             return;
                         }
-                        // Rows are encoded as the cursor yields them, straight
-                        // from its row buffer, into one cell vector per batch.
+                        // Rows are encoded as the cursor yields them, read in
+                        // place from its row buffer (which keeps its text for
+                        // the next row), into one cell vector and byte arena
+                        // per batch.
                         let mut encoded = Vec::new();
+                        let mut arena = Vec::new();
                         let fetched = cursor.fetch_bounded_with(limits, |values| {
                             let _encoding = stage::enter(Stage::ClientEncoding);
                             let start = encoded.len();
-                            encoder.encode_row_into(values, &mut encoded)?;
-                            let bytes = encoder.wire_row_bytes(&encoded[start..], mode);
+                            encoder.encode_row_ref(values, &mut arena, &mut encoded)?;
+                            let bytes = encoder.wire_row_bytes(&encoded[start..], &arena, mode);
                             if bytes > max_packet_bytes {
                                 return Err(DbError::ResourceExceeded(format!(
                                     "result row of {bytes} bytes exceeds MySQL packet limit {max_packet_bytes}"
@@ -822,7 +829,13 @@ async fn stream_outcome(
                                     // acknowledge.
                                     credits.release();
                                 } else {
-                                    if tx.blocking_send(StreamEvent::Batch(encoded)).is_err() {
+                                    if tx
+                                        .blocking_send(StreamEvent::Batch {
+                                            cells: encoded,
+                                            arena,
+                                        })
+                                        .is_err()
+                                    {
                                         accounting.cancelled.fetch_add(1, Ordering::AcqRel);
                                         worker_token.cancel();
                                         let _ = cursor.close();
@@ -940,10 +953,14 @@ async fn send<W: AsyncWrite + Send + Unpin>(
             let mut saw_eof = false;
             while let Some(event) = rx.recv().await {
                 match event {
-                    StreamEvent::Batch(cells) => {
+                    StreamEvent::Batch { cells, arena } => {
                         let _sink = stage::enter(Stage::Sink);
                         let width = columns.len().max(1);
-                        for (index, cell) in cells.into_iter().enumerate() {
+                        for (index, cell) in cells.iter().enumerate() {
+                            let cell = crate::convert::WireCell {
+                                cell,
+                                arena: &arena,
+                            };
                             if let Err(error) = writer.write_col(cell) {
                                 claim.cancel();
                                 return Err(error);

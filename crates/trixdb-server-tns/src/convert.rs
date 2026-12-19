@@ -1,6 +1,6 @@
 #[allow(unused_imports)]
 use chrono::{DateTime, NaiveDateTime};
-use tnswire::backend::DescribeCaps;
+use tnswire::backend::{DescribeCaps, RowBatch};
 use tnswire::encode;
 use tnswire::error::{Error, Result};
 use tnswire::wire::{self, BindValue};
@@ -347,13 +347,33 @@ impl ColumnEncoder {
         &self.heading
     }
 
-    /// [`Self::encode`] taking the value: text and bytes a database-charset
-    /// column carries as they are move into the encoded column instead of
-    /// being copied.
-    pub(crate) fn encode_owned(&self, value: Value) -> Result<Option<Vec<u8>>> {
-        let moves = !self.national
+    /// Append `value`, encoded as [`Self::encode`] does, to `batch`. Text and
+    /// bytes a database-charset column sends as they are and integers of a
+    /// number column are written straight into the batch.
+    pub(crate) fn encode_into(&self, value: &Value, batch: &mut RowBatch) -> Result<()> {
+        match value {
+            Value::Null => batch.push_null(),
+            Value::Varchar(text) if self.sends_as_is(value) => batch.push_value(text.as_bytes()),
+            Value::Bytes(bytes) if self.sends_as_is(value) => batch.push_value(bytes),
+            Value::Int64(number) if self.number_column() => {
+                batch.push_with(|out| {
+                    wire::encode_oracle_number_i64_into(*number, out);
+                    Ok::<_, Error>(())
+                })?;
+            }
+            value => match self.encode(value)? {
+                Some(bytes) => batch.push_value(&bytes),
+                None => batch.push_null(),
+            },
+        }
+        Ok(())
+    }
+
+    /// Whether [`Self::encode`] sends this text or bytes value unchanged.
+    fn sends_as_is(&self, value: &Value) -> bool {
+        !self.national
             && !matches!(self.oracle_type, 100 | 101)
-            && match (&value, &self.data_type) {
+            && match (value, &self.data_type) {
                 (
                     Value::Varchar(_),
                     DataType::Varchar { .. }
@@ -373,12 +393,23 @@ impl ColumnEncoder {
                     | DataType::Geometry { .. },
                 ) => true,
                 _ => false,
-            };
-        match value {
-            Value::Varchar(text) if moves => Ok(Some(text.into_bytes())),
-            Value::Bytes(bytes) if moves => Ok(Some(bytes)),
-            value => self.encode(&value),
-        }
+            }
+    }
+
+    /// Whether [`Self::encode`] sends an integer as an Oracle NUMBER.
+    fn number_column(&self) -> bool {
+        !self.national
+            && !matches!(self.oracle_type, 1 | 8 | 96 | 100 | 101)
+            && matches!(
+                self.data_type,
+                DataType::Int64
+                    | DataType::Unsigned { .. }
+                    | DataType::Decimal { .. }
+                    | DataType::BinaryDecimal { .. }
+                    | DataType::Year
+                    | DataType::Bit { .. }
+                    | DataType::Bool
+            )
     }
 
     pub(crate) fn encode(&self, value: &Value) -> Result<Option<Vec<u8>>> {

@@ -120,6 +120,19 @@ pub(crate) enum Cell {
     DateTime(Fields, u8),
     /// Signed microseconds of a `TIME` and the decimals shown.
     Time(i64, u8),
+    /// Bytes at `start..start + len` of the batch's byte arena, sent as they
+    /// are; written through [`WireCell`], which holds the arena.
+    Span {
+        start: u32,
+        len: u32,
+    },
+}
+
+/// A cell with the byte arena its batch wrote spans into.
+#[derive(Clone, Copy)]
+pub(crate) struct WireCell<'a> {
+    pub(crate) cell: &'a Cell,
+    pub(crate) arena: &'a [u8],
 }
 
 /// Whether a decimal type has no declared precision or scale and so shows
@@ -230,7 +243,8 @@ impl Cell {
     /// The value as the text protocol sends it.
     fn text(&self) -> Option<String> {
         Some(match self {
-            Cell::Null | Cell::Bytes(_) => return None,
+            // A span's bytes are in its batch's arena, written by `WireCell`.
+            Cell::Null | Cell::Bytes(_) | Cell::Span { .. } => return None,
             Cell::Int(v) => v.to_string(),
             Cell::UInt(v) => v.to_string(),
             Cell::Float(v) => trixdb_ir::mysql::double_text(*v),
@@ -274,7 +288,39 @@ fn bad(cell: &str, c: &Column) -> io::Error {
 
 impl ToMysqlValue for Cell {
     fn to_mysql_text<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        match self {
+        WireCell {
+            cell: self,
+            arena: &[],
+        }
+        .to_mysql_text(w)
+    }
+
+    fn to_mysql_bin<W: Write>(&self, w: &mut W, c: &Column) -> io::Result<()> {
+        WireCell {
+            cell: self,
+            arena: &[],
+        }
+        .to_mysql_bin(w, c)
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(self, Cell::Null)
+    }
+}
+
+impl WireCell<'_> {
+    fn span(&self, start: u32, len: u32) -> io::Result<&[u8]> {
+        let start = start as usize;
+        self.arena
+            .get(start..start + len as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "cell outside its arena"))
+    }
+}
+
+impl ToMysqlValue for WireCell<'_> {
+    fn to_mysql_text<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        match self.cell {
+            Cell::Span { start, len } => write_lenenc(w, self.span(*start, *len)?),
             Cell::Null => w.write_all(&[0xFB]),
             Cell::Text(s) => write_lenenc(w, s.as_bytes()),
             Cell::Bytes(b) => write_lenenc(w, b),
@@ -285,7 +331,8 @@ impl ToMysqlValue for Cell {
     }
 
     fn to_mysql_bin<W: Write>(&self, w: &mut W, c: &Column) -> io::Result<()> {
-        match self {
+        match self.cell {
+            Cell::Span { start, len } => write_lenenc(w, self.span(*start, *len)?),
             Cell::Null => unreachable!("NULL is carried by the null bitmap"),
             Cell::Int(v) => match c.coltype {
                 ColumnType::MYSQL_TYPE_LONGLONG => w.write_all(&v.to_le_bytes()),
@@ -372,7 +419,7 @@ impl ToMysqlValue for Cell {
     }
 
     fn is_null(&self) -> bool {
-        matches!(self, Cell::Null)
+        matches!(self.cell, Cell::Null)
     }
 }
 
@@ -436,6 +483,48 @@ impl ColumnEncoder {
                 self.data_type, self.column.column
             ))
         })
+    }
+
+    /// [`Self::encode`] without taking `value`: text that a character column
+    /// sends as it is goes into `arena` as a span, so the caller keeps its
+    /// value buffers. Other values take the owned path on a copy.
+    pub(crate) fn encode_ref(&self, value: &Value, arena: &mut Vec<u8>) -> Result<Cell, DbError> {
+        if let Value::Varchar(text) = value
+            && self.sends_text_as_is()
+            && let (Ok(start), Ok(len)) = (u32::try_from(arena.len()), u32::try_from(text.len()))
+            && start.checked_add(len).is_some()
+        {
+            arena.extend_from_slice(text.as_bytes());
+            return Ok(Cell::Span { start, len });
+        }
+        self.encode(value.clone())
+    }
+
+    /// Whether [`Self::conform`] sends a text value's own bytes: a character
+    /// column, not CHAR (whose trailing blanks are trimmed), in a result
+    /// character set that needs no transcoding.
+    fn sends_text_as_is(&self) -> bool {
+        use ColumnType::*;
+        let character = !matches!(
+            self.column.coltype,
+            MYSQL_TYPE_TINY
+                | MYSQL_TYPE_SHORT
+                | MYSQL_TYPE_LONG
+                | MYSQL_TYPE_LONGLONG
+                | MYSQL_TYPE_YEAR
+                | MYSQL_TYPE_NEWDECIMAL
+                | MYSQL_TYPE_DOUBLE
+                | MYSQL_TYPE_FLOAT
+                | MYSQL_TYPE_BIT
+                | MYSQL_TYPE_GEOMETRY
+                | MYSQL_TYPE_DATETIME
+                | MYSQL_TYPE_TIMESTAMP
+                | MYSQL_TYPE_DATE
+                | MYSQL_TYPE_TIME
+        );
+        character
+            && !matches!(&self.data_type, DataType::Text(text) if text.is_fixed())
+            && !matches!(self.results, Some(charset) if !charset.is_unicode() || charset.max_bytes() < 3)
     }
 
     fn conform(&self, value: Value) -> Option<Cell> {
@@ -572,6 +661,35 @@ impl RowEncoder {
     }
 
     /// Append a row's cells to `out`, which may hold earlier rows of the same
+    /// batch, reading the values in place (see [`ColumnEncoder::encode_ref`]).
+    /// On error `out` keeps only the earlier rows.
+    pub(crate) fn encode_row_ref(
+        &self,
+        values: &[Value],
+        arena: &mut Vec<u8>,
+        out: &mut Vec<Cell>,
+    ) -> Result<(), DbError> {
+        if values.len() != self.encoders.len() {
+            return Err(DbError::Internal(format!(
+                "result row has {} values for {} described columns",
+                values.len(),
+                self.encoders.len()
+            )));
+        }
+        let start = out.len();
+        for (value, encoder) in values.iter().zip(&self.encoders) {
+            match encoder.encode_ref(value, arena) {
+                Ok(cell) => out.push(cell),
+                Err(error) => {
+                    out.truncate(start);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Append a row's cells to `out`, which may hold earlier rows of the same
     /// batch. On error `out` keeps only the earlier rows.
     pub(crate) fn encode_row_into(
         &self,
@@ -601,7 +719,7 @@ impl RowEncoder {
     /// Exact bytes `opensrv-mysql` will write for this row (without the packet
     /// header), including the binary NULL bitmap. Used to enforce the protocol
     /// packet limit before the row reaches the socket (G20.B).
-    pub(crate) fn wire_row_bytes(&self, row: &[Cell], mode: ResultMode) -> usize {
+    pub(crate) fn wire_row_bytes(&self, row: &[Cell], arena: &[u8], mode: ResultMode) -> usize {
         struct Counter(usize);
         impl Write for Counter {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -616,7 +734,7 @@ impl RowEncoder {
         match mode {
             ResultMode::Text => {
                 for cell in row {
-                    let _ = cell.to_mysql_text(&mut counter);
+                    let _ = WireCell { cell, arena }.to_mysql_text(&mut counter);
                 }
                 counter.0
             }
@@ -625,7 +743,7 @@ impl RowEncoder {
                 counter.0 += 1 + (self.columns.len() + 7 + 2) / 8;
                 for (cell, column) in row.iter().zip(&self.columns) {
                     if !matches!(cell, Cell::Null) {
-                        let _ = cell.to_mysql_bin(&mut counter, column);
+                        let _ = WireCell { cell, arena }.to_mysql_bin(&mut counter, column);
                     }
                 }
                 counter.0
@@ -795,6 +913,85 @@ mod encoder_tests {
         ColumnMeta::new(name, data_type, nullable)
     }
 
+    /// Encoding a row in place, with its text in a batch arena, writes the
+    /// bytes the owned encoding writes, in both protocols, for text that is
+    /// sent as it is, text that is converted (CHAR trimming, a non-Unicode
+    /// result character set) and values of other types.
+    #[test]
+    fn in_place_encoding_writes_the_owned_bytes() {
+        let schema = vec![
+            meta("v", DataType::Varchar { max_len: None }, true),
+            meta("c", DataType::char(6), true),
+            meta("n", DataType::Int64, true),
+            meta("d", DataType::number(), true),
+            meta("e", DataType::Varchar { max_len: Some(3) }, true),
+        ];
+        let rows = [
+            vec![
+                Value::Varchar("ação".into()),
+                Value::Varchar("ab  ".into()),
+                Value::Int64(12),
+                Value::Int64(1),
+                Value::Varchar(String::new()),
+            ],
+            vec![
+                Value::Varchar("x".repeat(300)),
+                Value::Null,
+                Value::Int64(-4),
+                Value::Int64(3),
+                Value::Int64(9),
+            ],
+        ];
+        for results in [None, Some(CharsetId::LATIN1)] {
+            let encoder = RowEncoder::new(&schema).unwrap().with_results(results);
+            let mut cells = Vec::new();
+            let mut arena = Vec::new();
+            for row in &rows {
+                encoder.encode_row_ref(row, &mut arena, &mut cells).unwrap();
+            }
+            for (index, row) in rows.iter().enumerate() {
+                let owned = encoder.encode_row(&mut row.clone()).unwrap();
+                let width = schema.len();
+                let in_place = &cells[index * width..(index + 1) * width];
+                for mode in [ResultMode::Text, ResultMode::Binary] {
+                    assert_eq!(
+                        encoder.wire_row_bytes(in_place, &arena, mode),
+                        encoder.wire_row_bytes(&owned, &[], mode),
+                    );
+                }
+                for ((cell, owned), column) in in_place.iter().zip(&owned).zip(&encoder.columns) {
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    WireCell {
+                        cell,
+                        arena: &arena,
+                    }
+                    .to_mysql_text(&mut a)
+                    .unwrap();
+                    owned.to_mysql_text(&mut b).unwrap();
+                    assert_eq!(a, b, "{results:?} text {}", column.column);
+                    if !matches!(owned, Cell::Null) {
+                        let (mut a, mut b) = (Vec::new(), Vec::new());
+                        WireCell {
+                            cell,
+                            arena: &arena,
+                        }
+                        .to_mysql_bin(&mut a, column)
+                        .unwrap();
+                        owned.to_mysql_bin(&mut b, column).unwrap();
+                        assert_eq!(a, b, "{results:?} binary {}", column.column);
+                    }
+                }
+            }
+            // Text sent as it is was not copied into a cell of its own.
+            if results.is_none() {
+                assert!(matches!(cells[0], Cell::Span { .. }));
+                assert!(!matches!(cells[1], Cell::Span { .. }), "CHAR is trimmed");
+            } else {
+                assert!(!cells.iter().any(|cell| matches!(cell, Cell::Span { .. })));
+            }
+        }
+    }
+
     #[test]
     fn descriptor_and_encoder_agree_on_null_map_and_binary_width() {
         let schema = vec![
@@ -810,7 +1007,7 @@ mod encoder_tests {
         // Binary row: 0x00 header, one NULL-map byte for two columns, 8-byte
         // little-endian integer; the NULL column contributes no payload bytes.
         assert_eq!(
-            encoder.wire_row_bytes(&cells, ResultMode::Binary),
+            encoder.wire_row_bytes(&cells, &[], ResultMode::Binary),
             1 + 1 + 8
         );
         let mut binary = Vec::new();
@@ -873,7 +1070,7 @@ mod encoder_tests {
         cells[2].to_mysql_text(&mut nul_text).unwrap();
         assert_eq!(nul_text, vec![3, b'a', 0, b'b']);
         assert_eq!(
-            encoder.wire_row_bytes(&cells, ResultMode::Text),
+            encoder.wire_row_bytes(&cells, &[], ResultMode::Text),
             decimal_text.len() + tz_text.len() + nul_text.len()
         );
     }
@@ -1188,8 +1385,8 @@ mod fuzz_tests {
                 no_panic("mysql row encoding", &[], || {
                     if let Ok(cells) = encoder.encode_row(&mut vec![value]) {
                         let cell = &cells[0];
-                        let _ = encoder.wire_row_bytes(&cells, ResultMode::Text);
-                        let _ = encoder.wire_row_bytes(&cells, ResultMode::Binary);
+                        let _ = encoder.wire_row_bytes(&cells, &[], ResultMode::Text);
+                        let _ = encoder.wire_row_bytes(&cells, &[], ResultMode::Binary);
                         let mut text = Vec::new();
                         let _ = cell.to_mysql_text(&mut text);
                         if !matches!(cell, Cell::Null) {

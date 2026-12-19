@@ -79,9 +79,9 @@ async fn fetch_single_number_typed(backend: &Arc<TestBackend>, sql: &str) -> Opt
         Reply::Rows(cursor) => cursor,
         other => panic!("expected rows, got {other:?}"),
     };
-    let rows = cursor.next_batch(10).await.unwrap();
+    let rows = cursor.next_batch(10, usize::MAX).await.unwrap();
     assert_eq!(rows.len(), 1);
-    rows[0][0].clone()
+    rows.row(0).get(0).map(<[u8]>::to_vec)
 }
 
 /// ALTER SESSION reaches the engine for the settings it implements; the
@@ -142,7 +142,7 @@ async fn typed_execute_binds_by_logical_slot() {
     let Reply::Rows(mut cursor) = reply else {
         panic!("expected rows");
     };
-    let rows = cursor.next_batch(10).await.unwrap();
+    let rows = cursor.next_batch(10, usize::MAX).await.unwrap();
     assert_eq!(rows.len(), 1, "b = 2 matches the shared slot");
 }
 
@@ -161,7 +161,7 @@ async fn typed_execute_appearance_numerics() {
     let Reply::Rows(mut cursor) = reply else {
         panic!("expected rows");
     };
-    let rows = cursor.next_batch(10).await.unwrap();
+    let rows = cursor.next_batch(10, usize::MAX).await.unwrap();
     assert_eq!(rows.len(), 1, "appearance numerics resolve in order");
 }
 
@@ -263,7 +263,7 @@ async fn cancel_during_long_fetch_terminates_engine_work_early() {
         Reply::Rows(cursor) => cursor,
         other => panic!("expected rows, got {other:?}"),
     };
-    let control_rows = control_cursor.next_batch(1000).await.unwrap();
+    let control_rows = control_cursor.next_batch(1000, usize::MAX).await.unwrap();
     assert!(control_rows.is_empty(), "no negative matches exist");
     let control = control_start.elapsed();
     assert!(
@@ -278,7 +278,7 @@ async fn cancel_during_long_fetch_terminates_engine_work_early() {
     };
     let cancel_backend = backend.clone();
     let started = std::time::Instant::now();
-    let fetch = tokio::spawn(async move { cursor.next_batch(1000).await });
+    let fetch = tokio::spawn(async move { cursor.next_batch(1000, usize::MAX).await });
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     use tnswire::contract::BackendSession as _;
     cancel_backend.cancel().await;
@@ -301,7 +301,7 @@ async fn cancel_during_long_fetch_terminates_engine_work_early() {
         Reply::Rows(cursor) => cursor,
         other => panic!("expected rows, got {other:?}"),
     };
-    let rows = fresh.next_batch(10).await.unwrap();
+    let rows = fresh.next_batch(10, usize::MAX).await.unwrap();
     assert_eq!(rows.len(), 1, "post-cancel work unaffected");
 }
 
@@ -328,7 +328,7 @@ async fn wire_extras_are_truncated_at_the_adapter() {
     let Reply::Rows(mut cursor) = reply else {
         panic!("expected rows");
     };
-    let rows = cursor.next_batch(10).await.unwrap();
+    let rows = cursor.next_batch(10, usize::MAX).await.unwrap();
     assert_eq!(rows.len(), 1, "a = 1 matches; extras are ignored");
 
     // Batch path normalizes identically per row.
@@ -364,7 +364,7 @@ async fn wire_extras_are_truncated_at_the_adapter() {
     let Reply::Rows(mut cursor) = reply else {
         panic!("expected rows");
     };
-    let rows = cursor.next_batch(10).await.unwrap();
+    let rows = cursor.next_batch(10, usize::MAX).await.unwrap();
     assert_eq!(rows.len(), 2, "both batch rows inserted exactly once");
 }
 
@@ -414,7 +414,7 @@ async fn read_only_backend_permits_reads_and_blocks_mutations_with_ora_01031() {
             .await
             .unwrap_or_else(|e| panic!("expected read-only statement to succeed `{sql}`: {e}"));
         if let Reply::Rows(mut cursor) = reply {
-            let _ = cursor.next_batch(10).await.unwrap();
+            let _ = cursor.next_batch(10, usize::MAX).await.unwrap();
         }
     }
 
@@ -543,14 +543,14 @@ async fn typed_number_bind_describes_number_and_keeps_its_value() {
             column.name
         );
     }
-    let rows = cursor.next_batch(10).await.unwrap();
+    let rows = cursor.next_batch(10, usize::MAX).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(
-        rows[0][0].as_deref(),
+        rows.row(0).get(0),
         Some(tnswire::wire::encode_oracle_number_i64(42).as_slice())
     );
     assert_eq!(
-        rows[0][1].as_deref(),
+        rows.row(0).get(1),
         Some(tnswire::wire::encode_oracle_number_i64(43).as_slice())
     );
 }
@@ -617,13 +617,13 @@ async fn national_lob_describes_as_nclob_for_locator_clients() {
     assert_eq!(columns[0].charset_form, 2, "NCLOB national character form");
     assert_eq!(columns[1].oracle_type, 112);
     assert_eq!(columns[1].charset_form, 1, "CLOB database character form");
-    let rows = cursor.next_batch(10).await.unwrap();
+    let rows = cursor.next_batch(10, usize::MAX).await.unwrap();
     assert_eq!(
-        rows[0][0].as_deref(),
+        rows.row(0).get(0),
         Some("a\u{f1}\u{20ac}\u{65e5}".as_bytes())
     );
     assert_eq!(
-        rows[0][1].as_deref(),
+        rows.row(0).get(1),
         Some("a\u{f1}\u{20ac}\u{65e5}".as_bytes())
     );
 }
@@ -653,21 +653,21 @@ async fn unicode_escape_literals_from_jdbc_parse_and_round_trip() {
     let Reply::Rows(mut cursor) = reply else {
         panic!("expected rows");
     };
-    let rows = cursor.next_batch(10).await.unwrap();
+    let rows = cursor.next_batch(10, usize::MAX).await.unwrap();
     assert_eq!(rows.len(), 1);
     // NCHAR(3) is blank-padded to three characters and sent as UTF-16.
     let expected_c: Vec<u8> = "\u{e9}  "
         .encode_utf16()
         .flat_map(u16::to_be_bytes)
         .collect();
-    assert_eq!(rows[0][0].as_deref(), Some(expected_c.as_slice()));
+    assert_eq!(rows.row(0).get(0), Some(expected_c.as_slice()));
     let expected_d: Vec<u8> = "a\u{f1}\u{20ac}\u{65e5}"
         .encode_utf16()
         .flat_map(u16::to_be_bytes)
         .collect();
-    assert_eq!(rows[0][1].as_deref(), Some(expected_d.as_slice()));
+    assert_eq!(rows.row(0).get(1), Some(expected_d.as_slice()));
     assert_eq!(
-        rows[0][2].as_deref(),
+        rows.row(0).get(2),
         Some("a\u{f1}\u{20ac}\u{65e5}".as_bytes())
     );
 }

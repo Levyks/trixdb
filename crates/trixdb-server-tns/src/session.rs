@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use trixdb_core::cancel::CancelFlag;
 use trixdb_engine::cursor::{FetchLimits, QueryCursor};
 
-use tnswire::backend::{DescribeCaps, OracleCursor};
+use tnswire::backend::{DescribeCaps, OracleCursor, RowBatch};
 use tnswire::contract::{BackendSession, Input, Reply, Request, Statement};
 use tnswire::error::Error;
 use tnswire::runtime::{AsyncJoinHandle, AsyncRuntime};
@@ -323,16 +323,18 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
         self.exhausted || self.closed.load(Ordering::Acquire)
     }
 
-    async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
+    async fn next_batch(&mut self, n: usize, max_bytes: usize) -> Result<RowBatch> {
         if self.exhausted || self.closed.load(Ordering::Acquire) {
-            return Ok(Vec::new());
+            return Ok(RowBatch::new());
         }
         let Some(nz) = std::num::NonZeroUsize::new(n) else {
-            return Ok(Vec::new());
+            return Ok(RowBatch::new());
         };
         let max_rows = nz.get().min(self.limits.max_fetch_rows.max(1)).max(1);
         let nz = std::num::NonZeroUsize::new(max_rows).expect("nonzero rows");
-        let mut limits = FetchLimits::new(nz, self.limits.max_batch_bytes.max(1024));
+        // The cursor's byte measure approximates the wire's; tnswire keeps
+        // whatever it cannot send yet.
+        let mut limits = FetchLimits::new(nz, self.limits.max_batch_bytes.min(max_bytes).max(1));
         limits.hard_value_cap_bytes = self.limits.max_single_row_bytes.max(1);
         let cursor_arc = Arc::clone(&self.cursor);
         let closed = Arc::clone(&self.closed);
@@ -344,7 +346,7 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
         let active = self.workers.admit().await;
         let joined = self
             .runtime
-            .spawn_blocking(move || -> Result<(Vec<Vec<Option<Vec<u8>>>>, bool)> {
+            .spawn_blocking(move || -> Result<(RowBatch, bool)> {
                 let _active = active;
                 if worker_token.is_cancelled() {
                     return Err(db_error(trixdb_core::DbError::Cancelled));
@@ -353,11 +355,12 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let Some(cursor) = guard.as_mut() else {
-                    return Ok((Vec::new(), true));
+                    return Ok((RowBatch::new(), true));
                 };
-                // Rows are encoded as the cursor yields them, straight from its
-                // row buffer.
-                let mut out = Vec::new();
+                // Rows are encoded as the cursor yields them, read in place
+                // from its row buffer (which keeps its text for the next row)
+                // into one batch.
+                let mut out = RowBatch::new();
                 let mut conversion = None;
                 let result = cursor.fetch_bounded_with(limits, |values| {
                     let encoders = &described.encoders;
@@ -374,14 +377,13 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
                             encoders.len()
                         ))));
                     }
-                    let mut encoded = Vec::with_capacity(encoders.len());
-                    for (value, encoder) in values.drain(..).zip(encoders.iter()) {
-                        match encoder.encode_owned(value) {
-                            Ok(column) => encoded.push(column),
-                            Err(error) => return Err(failed(error)),
+                    for (value, encoder) in values.iter().zip(encoders.iter()) {
+                        if let Err(error) = encoder.encode_into(value, &mut out) {
+                            out.discard_row();
+                            return Err(failed(error));
                         }
                     }
-                    out.push(encoded);
+                    out.end_row();
                     Ok(())
                 });
                 if let Some(error) = conversion {
@@ -392,7 +394,7 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
                     if let Some(cursor) = guard.take() {
                         let _ = cursor.close();
                     }
-                    return Ok((Vec::new(), true));
+                    return Ok((RowBatch::new(), true));
                 }
                 Ok((out, summary.eof))
             })

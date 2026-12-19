@@ -158,20 +158,26 @@ impl Executor for ProjectExec {
             return Ok(false);
         }
         let values = out.values_mut();
-        values.clear();
         if let Some(indexes) = &self.direct_projection {
-            values.reserve(indexes.len());
+            // Values are swapped, not moved: the input gets the previous
+            // output row's values back, and a scan decodes the next row into
+            // them, reusing their text.
+            values.truncate(indexes.len());
             let source = self.scratch.values_mut();
-            for index in indexes {
+            for (at, index) in indexes.iter().enumerate() {
                 let Some(value) = source.get_mut(*index) else {
                     return Err(DbError::Internal(format!(
                         "row column index {index} out of bounds"
                     )));
                 };
-                values.push(std::mem::replace(value, Value::Null));
+                match values.get_mut(at) {
+                    Some(slot) => std::mem::swap(slot, value),
+                    None => values.push(std::mem::replace(value, Value::Null)),
+                }
             }
             return Ok(true);
         }
+        values.clear();
         values.reserve(self.expressions.len());
         for expression in &self.expressions {
             values.push(expression.eval(self.scratch.as_row())?);
