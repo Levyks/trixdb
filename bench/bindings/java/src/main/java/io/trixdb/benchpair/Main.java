@@ -38,7 +38,7 @@ public final class Main {
                 || !("trixdb".equals(engine) || "sqlite".equals(engine))
                 || !("memory".equals(mode) || "file".equals(mode))
                 || !("point".equals(workload) || "range100".equals(workload)
-                || "update_commit".equals(workload) || "batch100".equals(workload))) {
+                || "update_commit".equals(workload) || "batch100".equals(workload) || "native_batch100".equals(workload))) {
             throw new IllegalArgumentException("Invalid options");
         }
         boolean file = mode.equals("file");
@@ -85,7 +85,7 @@ public final class Main {
             }
             c.commit();
             c.setAutoCommit(true);
-            boolean write = workload.equals("update_commit") || workload.equals("batch100");
+            boolean write = workload.equals("update_commit") || workload.equals("batch100") || workload.equals("native_batch100");
             if (write) c.setAutoCommit(false);
             String sql = switch (workload) {
                 case "point" -> "SELECT v FROM bench_items WHERE id=?";
@@ -153,7 +153,18 @@ public final class Main {
             if (count != 100) throw new SQLException("Range row count " + count);
             return sum;
         }
-        int count = workload.equals("batch100") ? 100 : 1;
+        int count = workload.equals("batch100") || workload.equals("native_batch100") ? 100 : 1;
+        if (workload.equals("native_batch100")) {
+            for (int j = 0; j < count; j++) {
+                s.setInt(1, id((long) count * i + j, N));
+                s.addBatch();
+            }
+            int[] counts = s.executeBatch();
+            if (counts.length != count) throw new SQLException("Batch count length");
+            for (int n : counts) if (n != 1 && n != Statement.SUCCESS_NO_INFO) throw new SQLException("Batch count " + n);
+            c.commit();
+            return count;
+        }
         int affected = 0;
         for (int j = 0; j < count; j++) {
             s.setInt(1, id((long) count * i + j, N));
@@ -173,7 +184,7 @@ public final class Main {
             for (int k = lo; k < lo + 100; k++) sum += (long) k + values[k];
             return sum;
         }
-        int count = workload.equals("batch100") ? 100 : 1;
+        int count = workload.equals("batch100") || workload.equals("native_batch100") ? 100 : 1;
         for (int j = 0; j < count; j++) values[id((long) count * i + j, N)]++;
         return count;
     }

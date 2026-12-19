@@ -15,8 +15,9 @@ string Get(string key) => options.TryGetValue("--" + key, out var value) ? value
 string engine = Get("engine"), mode = Get("mode"), workload = Get("workload"), path = Get("path");
 int warmup = int.Parse(Get("warmup")), iterations = int.Parse(Get("iterations"));
 if (options.Count != 6 || engine is not ("trixdb" or "sqlite") || mode is not ("memory" or "file")
-    || workload is not ("point" or "range100" or "update_commit" or "batch100") || warmup < 0 || iterations < 1)
+    || workload is not ("point" or "range100" or "update_commit" or "batch100" or "native_batch100") || warmup < 0 || iterations < 1)
     throw new ArgumentException("Invalid benchmark options");
+if (workload == "native_batch100" && engine != "trixdb") throw new ArgumentException("Native batch requires TrixDB");
 if (mode == "file" && (File.Exists(path) || Directory.Exists(path) || File.Exists(path + "-wal") || File.Exists(path + "-shm")))
     throw new IOException("Database path must be new");
 
@@ -123,7 +124,17 @@ long Run(DbCommand cmd, int i)
     }
     using var tx = connection.BeginTransaction();
     cmd.Transaction = tx;
-    int size = workload == "batch100" ? 100 : 1;
+    int size = workload is "batch100" or "native_batch100" ? 100 : 1;
+    if (workload == "native_batch100")
+    {
+        var rows = new IReadOnlyList<object?>[size];
+        for (int j = 0; j < size; j++) rows[j] = new object?[] { Id(size * i + j) };
+        var counts = ((TrixDbCommand)cmd).ExecuteBatch(rows);
+        if (counts.Count != size || counts.Any(n => n != 1)) throw new Exception("Batch counts");
+        tx.Commit();
+        cmd.Transaction = null;
+        return size;
+    }
     for (int j = 0; j < size; j++)
     {
         cmd.Parameters[0].Value = Id(size * i + j);
@@ -142,7 +153,7 @@ long Model(int i)
         for (int id = Lo(i); id < Lo(i) + 100; id++) sum += id + expected[id];
         return sum;
     }
-    int size = workload == "batch100" ? 100 : 1;
+    int size = workload is "batch100" or "native_batch100" ? 100 : 1;
     for (int j = 0; j < size; j++) expected[Id(size * i + j)]++;
     return size;
 }
