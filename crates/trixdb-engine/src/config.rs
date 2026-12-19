@@ -69,7 +69,7 @@ impl CreationContextExt for CreationContext {
     fn caller_binding_config(&self, caller: &LanguageState) -> LanguageState {
         LanguageState {
             frame_text: FrameText::default(),
-            named_locks: Default::default(),
+            named_locks: caller.named_locks.clone(),
             user: caller.user.clone(),
             user_id: caller.user_id,
             date_format: caller.date_format.clone(),
@@ -559,6 +559,7 @@ impl LanguageState {
     /// Runtime state the session starts with for `config`.
     pub fn from_config(config: &SessionConfig) -> Self {
         Self {
+            named_locks: Default::default(),
             frame_text: FrameText::default(),
             dialect: config.dialect,
             strict_vendor: config.strict_vendor,
