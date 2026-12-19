@@ -31,8 +31,8 @@ fn assert_scan(tree: &Tree, oracle: &Oracle, start: &[u8], end: &[u8]) {
     let want = oracle_scan(oracle, start, end);
     assert_eq!(got.len(), want.len(), "scan length {start:?}..{end:?}");
     for (g, w) in got.iter().zip(want.iter()) {
-        assert_eq!(g.0, w.0);
-        assert_eq!(g.1, w.1);
+        assert_eq!(g.key(), w.0.as_ref());
+        assert_eq!(g.value(), w.1.as_ref());
     }
 }
 
@@ -41,7 +41,7 @@ fn assert_matches_oracle(tree: &Tree, oracle: &Oracle) {
     tree.check_invariants().expect("invariants hold");
     for (key, value) in oracle {
         assert_eq!(
-            tree.get(key).as_deref(),
+            tree.get(key),
             Some(value.as_ref()),
             "get {key:?}"
         );
@@ -239,7 +239,7 @@ fn randomized_soak_matches_oracle() {
                 }
                 _ => {
                     assert_eq!(
-                        tree.get(&key(index)).as_deref(),
+                        tree.get(&key(index)),
                         oracle.get(&key(index)).map(|value| value.as_ref())
                     );
                 }
@@ -346,7 +346,7 @@ fn overwrite_with_live_snapshot_copies_at_most_one_node_per_level() {
     }
     // The snapshot still reads the original values.
     for round in 0..50u64 {
-        assert_eq!(snapshot.get(&key(round)).as_deref(), Some(&key(round)[..]));
+        assert_eq!(snapshot.get(&key(round)), Some(&key(round)[..]));
     }
 }
 
@@ -413,7 +413,7 @@ fn visit_range_matches_scan() {
     let mut tree = Tree::new();
     for n in (0u32..5000).step_by(3) {
         let key = n.to_be_bytes().to_vec();
-        tree.insert(key.clone().into(), key.into());
+        tree.insert(&key, &key);
     }
     let bounds = [
         0u32, 1, 2, 3, 300, 301, 1499, 1500, 2999, 4998, 4999, 5000, 9000,
@@ -421,7 +421,10 @@ fn visit_range_matches_scan() {
     for &start in &bounds {
         for &end in &bounds {
             let (start, end) = (start.to_be_bytes(), end.to_be_bytes());
-            let scanned: Vec<Vec<u8>> = tree.scan(&start, &end).map(|(k, _)| k.to_vec()).collect();
+            let scanned: Vec<Vec<u8>> = tree
+                .scan(&start, &end)
+                .map(|entry| entry.key().to_vec())
+                .collect();
             let mut visited = Vec::new();
             tree.visit_range::<()>(&start, &end, &mut |key, value| {
                 assert_eq!(key, value);

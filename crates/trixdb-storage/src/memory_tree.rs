@@ -3,8 +3,8 @@
 //! Every mutation copies only the root-to-leaf path (`Arc::make_mut` on
 //! uniquely held nodes, cloning the `Arc` handle otherwise), so any number of
 //! historical roots can coexist: a snapshot is one `Arc` clone away and stays
-//! valid forever. Keys and values are immutable shared byte payloads — a copy
-//! never duplicates payload bytes, only the slot entries.
+//! valid forever. Each key and its value are one immutable shared payload (an
+//! [`Entry`]) — a copy never duplicates payload bytes, only the slot entries.
 //!
 //! Shape contract: leaves hold at most [`LEAF_CAPACITY`] entries, branches at
 //! most [`BRANCH_CAPACITY`] children. Every branch child records the exact
@@ -17,6 +17,42 @@ type VisitFn<'a, E> = dyn FnMut(&[u8], &[u8]) -> Result<(), E> + 'a;
 use std::sync::Arc;
 
 pub type Bytes = Arc<[u8]>;
+
+/// One stored pair: the key's bytes followed by the value's, in one shared
+/// allocation, so storing a pair allocates once.
+#[derive(Clone)]
+pub struct Entry {
+    bytes: Arc<[u8]>,
+    key_len: usize,
+}
+
+impl Entry {
+    fn new(key: &[u8], value: &[u8]) -> Self {
+        // An exact-size iterator: the shared slice is allocated once.
+        let bytes: Arc<[u8]> = key.iter().chain(value).copied().collect();
+        Self {
+            bytes,
+            key_len: key.len(),
+        }
+    }
+
+    pub fn key(&self) -> &[u8] {
+        &self.bytes[..self.key_len]
+    }
+
+    pub fn value(&self) -> &[u8] {
+        &self.bytes[self.key_len..]
+    }
+}
+
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Entry")
+            .field(&self.key())
+            .field(&self.value())
+            .finish()
+    }
+}
 
 /// Copy instrumentation (M1.5). These counters prove the persistence cost
 /// model: a mutation copies node shells along the root-to-leaf path and
@@ -67,14 +103,14 @@ pub const BRANCH_CAPACITY: usize = 32;
 
 #[derive(Clone, Debug)]
 enum Node {
-    Leaf(Vec<(Bytes, Bytes)>),
+    Leaf(Vec<Entry>),
     Branch(Vec<Child>),
 }
 
 #[derive(Clone, Debug)]
 struct Child {
-    /// Exact maximum key in this child's subtree.
-    high: Bytes,
+    /// The entry with the exact maximum key in this child's subtree.
+    high: Entry,
     ptr: Arc<Node>,
 }
 
@@ -93,9 +129,9 @@ impl Default for Tree {
 }
 
 impl Node {
-    fn maximum(&self) -> Option<&Bytes> {
+    fn maximum(&self) -> Option<&Entry> {
         match self {
-            Node::Leaf(entries) => entries.last().map(|(key, _)| key),
+            Node::Leaf(entries) => entries.last(),
             Node::Branch(children) => children.last().map(|child| &child.high),
         }
     }
@@ -130,15 +166,15 @@ impl Tree {
 
     /// Point lookup. Descends to the first child with `high >= key` at every
     /// level and binary-searches the leaf.
-    pub fn get(&self, key: &[u8]) -> Option<Bytes> {
+    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
         let mut node = &self.root;
         loop {
             match &**node {
                 Node::Leaf(entries) => {
                     return entries
-                        .binary_search_by(|(probe, _)| probe.as_ref().cmp(key))
+                        .binary_search_by(|probe| probe.key().cmp(key))
                         .ok()
-                        .map(|index| entries[index].1.clone());
+                        .map(|index| entries[index].value());
                 }
                 Node::Branch(children) => {
                     let index = child_index(children, key);
@@ -152,8 +188,9 @@ impl Tree {
     /// uniquely are mutated in place — no copy, no fresh `Arc` — while any
     /// node shared with a snapshot or sibling tree is cloned exactly once
     /// before mutation, preserving persistent-tree semantics (M1).
-    pub fn insert(&mut self, key: Bytes, value: Bytes) {
-        let (split, inserted) = insert_recursive(&mut self.root, key, value);
+    pub fn insert(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) {
+        let entry = Entry::new(key.as_ref(), value.as_ref());
+        let (split, inserted) = insert_recursive(&mut self.root, entry);
         if inserted {
             self.len += 1;
         }
@@ -218,10 +255,10 @@ impl Tree {
             match node {
                 Node::Leaf(entries) => {
                     let from = start.map_or(0, |start| {
-                        entries.partition_point(|(probe, _)| probe.as_ref() < start)
+                        entries.partition_point(|probe| probe.key() < start)
                     });
-                    for (key, value) in &entries[from..] {
-                        if key.as_ref() >= end || !visit(key, value)? {
+                    for entry in &entries[from..] {
+                        if entry.key() >= end || !visit(entry.key(), entry.value())? {
                             return Ok(false);
                         }
                     }
@@ -264,7 +301,7 @@ impl Tree {
         loop {
             match &*node {
                 Node::Leaf(entries) => {
-                    leaf_index = entries.partition_point(|(probe, _)| probe.as_ref() < start);
+                    leaf_index = entries.partition_point(|probe| probe.key() < start);
                     break;
                 }
                 Node::Branch(children) => {
@@ -310,7 +347,7 @@ impl Tree {
                 Node::Leaf(entries) => {
                     // Entries strictly below `end` are candidates; iteration
                     // begins at the greatest of them.
-                    leaf_index = entries.partition_point(|(probe, _)| probe.as_ref() < end);
+                    leaf_index = entries.partition_point(|probe| probe.key() < end);
                     break;
                 }
                 Node::Branch(children) => {
@@ -336,8 +373,8 @@ impl Tree {
         fn walk<E>(node: &Node, f: &mut VisitFn<'_, E>) -> Result<(), E> {
             match node {
                 Node::Leaf(entries) => {
-                    for (key, value) in entries {
-                        f(key.as_ref(), value.as_ref())?;
+                    for entry in entries {
+                        f(entry.key(), entry.value())?;
                     }
                     Ok(())
                 }
@@ -394,7 +431,7 @@ fn check_node(
         Node::Leaf(entries) => {
             leaf_depths.push(depth);
             for pair in entries.windows(2) {
-                if pair[0].0 >= pair[1].0 {
+                if pair[0].key() >= pair[1].key() {
                     return Err("leaf keys not strictly increasing".into());
                 }
             }
@@ -416,7 +453,7 @@ fn check_node(
                 return Err("empty branch".into());
             }
             for pair in children.windows(2) {
-                if pair[0].high >= pair[1].high {
+                if pair[0].high.key() >= pair[1].high.key() {
                     return Err("branch highs not strictly increasing".into());
                 }
             }
@@ -426,7 +463,7 @@ fn check_node(
                     .maximum()
                     .cloned()
                     .ok_or_else(|| "empty child subtree".to_string())?;
-                if maximum != child.high {
+                if maximum.key() != child.high.key() {
                     return Err("child high does not match subtree maximum".into());
                 }
                 check_node(&child.ptr, false, depth + 1, leaf_depths)?;
@@ -450,26 +487,22 @@ fn count_entries(node: &Node, count: &mut usize) {
 /// First child whose `high >= key`; insertion past the maximum uses the last
 /// child so the leaf split logic decides placement.
 fn child_index(children: &[Child], key: &[u8]) -> usize {
-    let index = children.partition_point(|child| child.high.as_ref() < key);
+    let index = children.partition_point(|child| child.high.key() < key);
     index.min(children.len() - 1)
 }
 
 /// Returns (new_node, optional split as (right_high, right_node), inserted).
-fn insert_recursive(
-    node: &mut Arc<Node>,
-    key: Bytes,
-    value: Bytes,
-) -> (Option<(Bytes, Node)>, bool) {
+fn insert_recursive(node: &mut Arc<Node>, entry: Entry) -> (Option<(Entry, Node)>, bool) {
     // Copy-on-write boundary: `node` is unique afterwards, so the mutation
     // below can never perturb a historical version.
     match unique(node) {
         Node::Leaf(entries) => {
-            let position = entries.partition_point(|(probe, _)| probe.as_ref() < key.as_ref());
-            let inserted = if position < entries.len() && entries[position].0 == key {
-                entries[position].1 = value;
+            let position = entries.partition_point(|probe| probe.key() < entry.key());
+            let inserted = if position < entries.len() && entries[position].key() == entry.key() {
+                entries[position] = entry;
                 false
             } else {
-                entries.insert(position, (key, value));
+                entries.insert(position, entry);
                 true
             };
             if entries.len() <= LEAF_CAPACITY {
@@ -482,8 +515,8 @@ fn insert_recursive(
             }
         }
         Node::Branch(children) => {
-            let index = child_index(children, &key);
-            let (split, inserted) = insert_recursive(&mut children[index].ptr, key, value);
+            let index = child_index(children, entry.key());
+            let (split, inserted) = insert_recursive(&mut children[index].ptr, entry);
             // Only the descended child's maximum can have changed — every
             // other subtree is untouched by construction.
             children[index].high = children[index]
@@ -517,7 +550,7 @@ fn insert_recursive(
 fn remove_recursive(node: &mut Arc<Node>, key: &[u8]) {
     match unique(node) {
         Node::Leaf(entries) => {
-            let position = entries.partition_point(|(probe, _)| probe.as_ref() < key);
+            let position = entries.partition_point(|probe| probe.key() < key);
             entries.remove(position);
         }
         Node::Branch(children) => {
@@ -644,7 +677,7 @@ pub struct Scan {
 impl Scan {
     /// Entries of the current leaf node. The leaf frame invariant makes
     /// this unconditional: scans never hold a branch in `leaf`.
-    fn leaf_entries(&self) -> &[(Bytes, Bytes)] {
+    fn leaf_entries(&self) -> &[Entry] {
         match &*self.leaf {
             Node::Leaf(entries) => entries,
             Node::Branch(_) => unreachable!("scan leaf frame holds a branch"),
@@ -653,7 +686,7 @@ impl Scan {
 }
 
 impl Iterator for Scan {
-    type Item = (Bytes, Bytes);
+    type Item = Entry;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -662,13 +695,13 @@ impl Iterator for Scan {
             }
             let entries = self.leaf_entries();
             if self.leaf_index < entries.len() {
-                let (key, value) = entries[self.leaf_index].clone();
-                if key.as_ref() >= self.end.as_ref() {
+                let entry = entries[self.leaf_index].clone();
+                if entry.key() >= self.end.as_ref() {
                     self.done = true;
                     return None;
                 }
                 self.leaf_index += 1;
-                return Some((key, value));
+                return Some(entry);
             }
             // Advance to the next leaf through the saved branch indices.
             if !self.descend_next_leaf() {
@@ -693,7 +726,7 @@ pub struct ReverseScan {
 }
 
 impl ReverseScan {
-    fn leaf_entries(&self) -> &[(Bytes, Bytes)] {
+    fn leaf_entries(&self) -> &[Entry] {
         match &*self.leaf {
             Node::Leaf(entries) => entries,
             Node::Branch(_) => unreachable!("scan leaf frame holds a branch"),
@@ -702,7 +735,7 @@ impl ReverseScan {
 }
 
 impl Iterator for ReverseScan {
-    type Item = (Bytes, Bytes);
+    type Item = Entry;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -710,13 +743,13 @@ impl Iterator for ReverseScan {
                 return None;
             }
             if self.leaf_index > 0 {
-                let (key, value) = self.leaf_entries()[self.leaf_index - 1].clone();
-                if key.as_ref() < self.start.as_ref() {
+                let entry = self.leaf_entries()[self.leaf_index - 1].clone();
+                if entry.key() < self.start.as_ref() {
                     self.done = true;
                     return None;
                 }
                 self.leaf_index -= 1;
-                return Some((key, value));
+                return Some(entry);
             }
             if !self.descend_prev_leaf() {
                 self.done = true;

@@ -285,7 +285,7 @@ impl KvSnapshot for InMemorySnapshot {
         let Some(value) = tree.get(key) else {
             return Ok(false);
         };
-        f(value.as_ref())?;
+        f(value)?;
         Ok(true)
     }
 
@@ -306,7 +306,7 @@ impl KvSnapshot for InMemorySnapshot {
         // stable view independent of later writes.
         let rows: Vec<KvPair> = tree
             .scan(start, end)
-            .map(|(key, value)| (key.to_vec(), value.to_vec()))
+            .map(|entry| (entry.key().to_vec(), entry.value().to_vec()))
             .collect();
         Ok(Box::new(rows.into_iter().map(Ok)))
     }
@@ -344,8 +344,8 @@ impl KvSnapshot for InMemorySnapshot {
         let Some(tree) = self.partitions.get(&partition) else {
             return Ok(());
         };
-        for (key, value) in tree.scan_reverse(start, end) {
-            if visitor(key.as_ref(), value.as_ref())? == Visit::Stop {
+        for entry in tree.scan_reverse(start, end) {
+            if visitor(entry.key(), entry.value())? == Visit::Stop {
                 break;
             }
         }
@@ -396,7 +396,7 @@ impl OrderedKv for InMemoryKv {
             for (key, op) in ops {
                 match op {
                     WriteOp::Put(value) => {
-                        tree.insert(key.as_slice().into(), value.as_slice().into());
+                        tree.insert(key, value);
                     }
                     WriteOp::Delete => {
                         tree.remove(key);
