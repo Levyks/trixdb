@@ -345,9 +345,122 @@ impl FileSnapshot {
     }
 }
 
+// Counts belong to a membership epoch, shared by snapshots until a key is
+// inserted or removed. Bounds and entries are capped, and old snapshots keep
+// their own epoch when later commits change membership.
+const COUNT_CACHE_ENTRIES: usize = 32;
+const COUNT_CACHE_BOUND_BYTES: usize = 1024;
+const COUNT_CHANGE_KEYS: usize = 128;
+const COUNT_CHANGE_BYTES: usize = 16 * 1024;
+
+#[derive(Clone)]
+struct CountEntry {
+    partition: PartitionId,
+    start: Box<[u8]>,
+    end: Box<[u8]>,
+    count: u64,
+}
+
+#[derive(Default)]
+struct CountEpoch {
+    entries: Mutex<Vec<CountEntry>>,
+}
+
+impl CountEpoch {
+    fn eligible(start: &[u8], end: &[u8]) -> bool {
+        start.len().saturating_add(end.len()) <= COUNT_CACHE_BOUND_BYTES
+    }
+
+    fn get(&self, partition: PartitionId, start: &[u8], end: &[u8]) -> Option<u64> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .find(|entry| {
+                entry.partition == partition
+                    && entry.start.as_ref() == start
+                    && entry.end.as_ref() == end
+            })
+            .map(|entry| entry.count)
+    }
+
+    fn insert(&self, partition: PartitionId, start: &[u8], end: &[u8], count: u64) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.iter().any(|entry| {
+            entry.partition == partition
+                && entry.start.as_ref() == start
+                && entry.end.as_ref() == end
+        }) {
+            return;
+        }
+        if entries.len() == COUNT_CACHE_ENTRIES {
+            entries.remove(0);
+        }
+        entries.push(CountEntry {
+            partition,
+            start: start.into(),
+            end: end.into(),
+            count,
+        });
+    }
+
+    fn rollover(&self, changes: &CountChanges, dropped: &BTreeSet<PartitionId>) -> Self {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = if changes.overflow {
+            Vec::new()
+        } else {
+            entries
+                .iter()
+                .filter(|entry| {
+                    !dropped.contains(&entry.partition)
+                        && !changes.keys.iter().any(|(partition, key)| {
+                            *partition == entry.partition
+                                && entry.start.as_ref() <= key.as_slice()
+                                && key.as_slice() < entry.end.as_ref()
+                        })
+                })
+                .cloned()
+                .collect()
+        };
+        Self {
+            entries: Mutex::new(entries),
+        }
+    }
+}
+
+// Only membership changes matter. On a large batch, discard all cached
+// ranges instead of retaining an unbounded list of keys.
+#[derive(Default)]
+struct CountChanges {
+    keys: Vec<(PartitionId, Vec<u8>)>,
+    bytes: usize,
+    overflow: bool,
+}
+
+impl CountChanges {
+    fn record(&mut self, partition: PartitionId, key: &[u8]) {
+        if self.overflow {
+            return;
+        }
+        if self.keys.len() == COUNT_CHANGE_KEYS
+            || self.bytes.saturating_add(key.len()) > COUNT_CHANGE_BYTES
+        {
+            self.overflow = true;
+            self.keys.clear();
+            return;
+        }
+        self.bytes += key.len();
+        self.keys.push((partition, key.to_vec()));
+    }
+
+    fn changed(&self) -> bool {
+        self.overflow || !self.keys.is_empty()
+    }
+}
+
 struct GroupedSnapshot {
     divider: Option<u64>,
     groups: BTreeMap<u64, FileSnapshot>,
+    counts: Arc<CountEpoch>,
 }
 
 impl GroupedSnapshot {
@@ -368,8 +481,12 @@ impl KvSnapshot for GroupedSnapshot {
             cancel.check()?;
             return Ok(0);
         }
+        cancel.check()?;
+        let cacheable = CountEpoch::eligible(start, end);
+        if cacheable && let Some(count) = self.counts.get(partition, start, end) {
+            return Ok(count);
+        }
         let Some(file) = self.file(partition) else {
-            cancel.check()?;
             return Ok(0);
         };
         let lower = data_key(partition, start);
@@ -387,6 +504,9 @@ impl KvSnapshot for GroupedSnapshot {
             }
         }
         cancel.check()?;
+        if cacheable {
+            self.counts.insert(partition, start, end, count);
+        }
         Ok(count)
     }
 
@@ -553,6 +673,7 @@ pub struct SingleFileRedbKv {
     groups: RwLock<BTreeMap<u64, Arc<GroupDb>>>,
     lifecycle: RwLock<BTreeMap<PartitionId, Lifecycle>>,
     consistency: RwLock<()>,
+    counts: RwLock<Arc<CountEpoch>>,
     in_doubt: AtomicBool,
     durability: RedbDurability,
     #[cfg(feature = "fault-injection")]
@@ -778,6 +899,7 @@ impl SingleFileRedbKv {
             groups: RwLock::new(groups),
             lifecycle: RwLock::new(BTreeMap::new()),
             consistency: RwLock::new(()),
+            counts: RwLock::new(Arc::new(CountEpoch::default())),
             in_doubt: AtomicBool::new(false),
             durability,
             #[cfg(feature = "fault-injection")]
@@ -1074,6 +1196,26 @@ impl SingleFileRedbKv {
         write.commit().map_err(storage_error)
     }
 
+    // Called while holding the backend consistency write lock. A snapshot
+    // may fill an old epoch concurrently, but can never fill the new one.
+    fn count_tracking_needed(&self) -> bool {
+        let counts = self.counts.read().unwrap_or_else(|e| e.into_inner());
+        Arc::strong_count(&counts) > 1
+            || !counts
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
+    fn publish_count_changes(&self, changes: &CountChanges, dropped: &BTreeSet<PartitionId>) {
+        if !changes.changed() && dropped.is_empty() {
+            return;
+        }
+        let mut counts = self.counts.write().unwrap_or_else(|e| e.into_inner());
+        *counts = Arc::new(counts.rollover(changes, dropped));
+    }
+
     fn apply_group(
         &self,
         group: u64,
@@ -1082,6 +1224,7 @@ impl SingleFileRedbKv {
         publish_live: &BTreeSet<PartitionId>,
         mark_dropped: &BTreeSet<PartitionId>,
         durability: redb::Durability,
+        mut changes: Option<&mut CountChanges>,
     ) -> Result<(), DbError> {
         let mut write = db.begin_write()?;
         write.set_durability(durability);
@@ -1095,12 +1238,22 @@ impl SingleFileRedbKv {
                     let encoded = data_key(*partition, key);
                     match op {
                         WriteOp::Put(value) => {
-                            table
+                            let existed = table
                                 .insert(encoded.as_slice(), value.as_slice())
-                                .map_err(storage_error)?;
+                                .map_err(storage_error)?
+                                .is_some();
+                            if !existed && let Some(changes) = changes.as_deref_mut() {
+                                changes.record(*partition, key);
+                            }
                         }
                         WriteOp::Delete => {
-                            table.remove(encoded.as_slice()).map_err(storage_error)?;
+                            let existed = table
+                                .remove(encoded.as_slice())
+                                .map_err(storage_error)?
+                                .is_some();
+                            if existed && let Some(changes) = changes.as_deref_mut() {
+                                changes.record(*partition, key);
+                            }
                         }
                     }
                 }
@@ -1148,6 +1301,7 @@ impl SingleFileRedbKv {
                 &publish_live,
                 &mark_dropped,
                 durability.redb(),
+                None,
             )?;
             if index == 0 && self.fault_fires(FaultPoint::ExitDuringReplay) {
                 unreachable!("ExitProcess fault mode never returns");
@@ -1450,6 +1604,7 @@ fn open_existing_groups(
         groups: RwLock::new(groups),
         lifecycle: RwLock::new(BTreeMap::new()),
         consistency: RwLock::new(()),
+        counts: RwLock::new(Arc::new(CountEpoch::default())),
         in_doubt: AtomicBool::new(false),
         durability,
         #[cfg(feature = "fault-injection")]
@@ -1578,9 +1733,11 @@ impl OrderedKv for SingleFileRedbKv {
             let txn = db.begin_read()?;
             snapshots.insert(group, FileSnapshot::new(txn));
         }
+        let counts = Arc::clone(&self.counts.read().unwrap_or_else(|e| e.into_inner()));
         Ok(Arc::new(GroupedSnapshot {
             divider: self.divider,
             groups: snapshots,
+            counts,
         }))
     }
 
@@ -1615,6 +1772,7 @@ impl OrderedKv for SingleFileRedbKv {
             }
         }
         let (publish_live, mark_dropped) = self.lifecycle_transitions(writes);
+        let mut count_changes = self.count_tracking_needed().then(CountChanges::default);
         let groups = touched_groups(self.divider, writes, &publish_live, &mark_dropped);
         if groups.is_empty() {
             return Ok(());
@@ -1634,6 +1792,7 @@ impl OrderedKv for SingleFileRedbKv {
                 &publish_live,
                 &mark_dropped,
                 self.durability.redb(),
+                count_changes.as_mut(),
             ) {
                 self.in_doubt.store(true, Ordering::Release);
                 return Err(DbError::CommitOutcomeUnknown {
@@ -1649,6 +1808,11 @@ impl OrderedKv for SingleFileRedbKv {
                 });
             }
             self.apply_lifecycle_memory(&publish_live, &mark_dropped);
+            if let Some(changes) = &count_changes {
+                self.publish_count_changes(changes, &mark_dropped);
+            } else if !mark_dropped.is_empty() {
+                self.publish_count_changes(&CountChanges::default(), &mark_dropped);
+            }
             return Ok(());
         }
         #[cfg(feature = "fault-injection")]
@@ -1712,6 +1876,7 @@ impl OrderedKv for SingleFileRedbKv {
                 &publish_live,
                 &mark_dropped,
                 redb::Durability::Immediate,
+                count_changes.as_mut(),
             ) {
                 self.in_doubt.store(true, Ordering::Release);
                 return Err(DbError::CommitOutcomeUnknown {
@@ -1745,6 +1910,11 @@ impl OrderedKv for SingleFileRedbKv {
             unreachable!("ExitProcess fault mode never returns");
         }
         self.apply_lifecycle_memory(&publish_live, &mark_dropped);
+        if let Some(changes) = &count_changes {
+            self.publish_count_changes(changes, &mark_dropped);
+        } else if !mark_dropped.is_empty() {
+            self.publish_count_changes(&CountChanges::default(), &mark_dropped);
+        }
         Ok(())
     }
 
@@ -1810,6 +1980,7 @@ impl OrderedKv for SingleFileRedbKv {
         if !known {
             return Ok(());
         }
+        self.publish_count_changes(&CountChanges::default(), &BTreeSet::from([partition]));
         let group = group_of(self.divider, partition);
         let db = self.group(group)?;
         let mut write = db.begin_write()?;
@@ -1893,6 +2064,7 @@ mod tests {
             &publish_live,
             &mark_dropped,
             redb::Durability::Immediate,
+            None,
         )
         .unwrap();
         drop(kv);
@@ -1949,5 +2121,140 @@ mod tests {
             .unwrap()
             .map(|value| value.value().to_vec());
         assert_eq!(stored.as_deref(), Some(&b"not-a-record"[..]));
+    }
+}
+
+#[cfg(test)]
+mod count_cache_tests {
+    use super::*;
+    use trixdb_core::cancel::Cancel;
+
+    fn put(kv: &SingleFileRedbKv, partition: PartitionId, key: &[u8], value: &[u8]) {
+        kv.apply_batch(&[(
+            partition,
+            vec![(key.to_vec(), WriteOp::Put(value.to_vec()))],
+        )])
+        .unwrap();
+    }
+
+    fn count(snapshot: &dyn KvSnapshot, partition: PartitionId, start: &[u8], end: &[u8]) -> u64 {
+        let (cancel, _) = Cancel::new();
+        snapshot
+            .count_range(partition, start, end, &cancel)
+            .unwrap()
+    }
+
+    #[test]
+    fn count_epochs_preserve_only_unaffected_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = SingleFileRedbKv::create(dir.path().join("db")).unwrap();
+        put(&kv, 0, b"a1", b"one");
+        put(&kv, 0, b"a2", b"two");
+        let old = kv.snapshot().unwrap();
+        assert_eq!(count(old.as_ref(), 0, b"a", b"b"), 2);
+        assert_eq!(count(old.as_ref(), 0, b"a1", b"a2"), 1);
+
+        // A payload replacement preserves membership and the shared epoch.
+        let epoch = kv.counts.read().unwrap().clone();
+        put(&kv, 0, b"a1", b"changed");
+        assert!(Arc::ptr_eq(&epoch, &kv.counts.read().unwrap()));
+
+        // An unrelated insertion retains both cached ranges.
+        put(&kv, 0, b"z", b"other");
+        let next = kv.counts.read().unwrap().clone();
+        assert!(!Arc::ptr_eq(&epoch, &next));
+        assert_eq!(next.get(0, b"a", b"b"), Some(2));
+        assert_eq!(next.get(0, b"a1", b"a2"), Some(1));
+
+        // The upper bound is exclusive; only the wider range is invalidated.
+        put(&kv, 0, b"a2x", b"three");
+        let next = kv.counts.read().unwrap().clone();
+        assert_eq!(next.get(0, b"a", b"b"), None);
+        assert_eq!(next.get(0, b"a1", b"a2"), Some(1));
+        assert_eq!(count(kv.snapshot().unwrap().as_ref(), 0, b"a", b"b"), 3);
+        kv.apply_batch(&[(0, vec![(b"a1".to_vec(), WriteOp::Delete)])])
+            .unwrap();
+        assert_eq!(count(kv.snapshot().unwrap().as_ref(), 0, b"a", b"b"), 2);
+        assert_eq!(count(old.as_ref(), 0, b"a", b"b"), 2);
+        assert_eq!(count(old.as_ref(), 0, b"a1", b"a2"), 1);
+    }
+
+    #[test]
+    fn late_old_snapshot_fill_cannot_poison_new_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = SingleFileRedbKv::create(dir.path().join("db")).unwrap();
+        put(&kv, 0, b"a1", b"one");
+        let old = kv.snapshot().unwrap();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            resumed.recv().unwrap();
+            count(old.as_ref(), 0, b"a", b"b")
+        });
+        wait.recv().unwrap();
+        put(&kv, 0, b"a2", b"two");
+        resume.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), 1);
+        assert_eq!(kv.counts.read().unwrap().get(0, b"a", b"b"), None);
+        assert_eq!(count(kv.snapshot().unwrap().as_ref(), 0, b"a", b"b"), 2);
+    }
+
+    #[test]
+    fn count_cache_bounds_cancellation_and_overflow_are_conservative() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = SingleFileRedbKv::create(dir.path().join("db")).unwrap();
+        put(&kv, 0, b"a", b"one");
+        let snapshot = kv.snapshot().unwrap();
+        for i in 0..COUNT_CACHE_ENTRIES + 5 {
+            let start = format!("a{i:03}");
+            let end = format!("b{i:03}");
+            count(snapshot.as_ref(), 0, start.as_bytes(), end.as_bytes());
+        }
+        let epoch = kv.counts.read().unwrap().clone();
+        assert_eq!(epoch.entries.lock().unwrap().len(), COUNT_CACHE_ENTRIES);
+        let long = vec![b'x'; COUNT_CACHE_BOUND_BYTES + 1];
+        count(snapshot.as_ref(), 0, b"a", &long);
+        assert_eq!(epoch.entries.lock().unwrap().len(), COUNT_CACHE_ENTRIES);
+        let (cancel, signal) = Cancel::new();
+        signal.cancel();
+        assert!(matches!(
+            snapshot.count_range(0, b"a", b"b", &cancel),
+            Err(DbError::Cancelled)
+        ));
+
+        let mut changes = CountChanges::default();
+        for _ in 0..=COUNT_CHANGE_KEYS {
+            changes.record(0, b"x");
+        }
+        assert!(changes.overflow);
+        assert!(
+            epoch
+                .rollover(&changes, &BTreeSet::new())
+                .entries
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        let mut changes = CountChanges::default();
+        changes.record(0, &vec![0; COUNT_CHANGE_BYTES + 1]);
+        assert!(changes.overflow);
+    }
+
+    #[test]
+    fn dropped_partition_preserves_old_snapshot_without_reusing_its_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = SingleFileRedbKv::create(dir.path().join("db")).unwrap();
+        kv.ensure_partition(1).unwrap();
+        put(&kv, 1, b"a", b"one");
+        let old = kv.snapshot().unwrap();
+        assert_eq!(count(old.as_ref(), 1, b"a", b"b"), 1);
+        kv.mark_partition_dropped(1).unwrap();
+        assert_eq!(count(old.as_ref(), 1, b"a", b"b"), 1);
+        assert_eq!(count(kv.snapshot().unwrap().as_ref(), 1, b"a", b"b"), 0);
+        assert!(kv.ensure_partition(1).is_err());
+        kv.ensure_partition(2).unwrap();
+        put(&kv, 2, b"a", b"new");
+        assert_eq!(count(kv.snapshot().unwrap().as_ref(), 2, b"a", b"b"), 1);
     }
 }
