@@ -69,4 +69,3 @@ Optimized TrixDB memory versus SQLite file uses paired trial rates.
 | csharp | range100 | 20074 | 32643 | 0.62× [0.59–0.63] |
 | csharp | update_commit | 103361 | 95 | 1050.05× [1012.91–1112.66] |
 | csharp | batch100 | 1631 | 97 | 15.78× [15.20–17.40] |
-

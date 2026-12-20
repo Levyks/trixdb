@@ -23,6 +23,8 @@ def main():
     parser.add_argument('files', nargs='+', type=Path)
     args = parser.parse_args()
     for file in args.files:
+        if file != args.files[0]:
+            print()
         groups = defaultdict(dict)
         for line in file.read_text(encoding='utf-8').splitlines():
             row = json.loads(line)
@@ -59,7 +61,6 @@ def main():
                 print(f'| {lang} | {work} | {median(map(rate, trix.values())):.0f} | '
                       f'{median(map(rate, sqlite.values())):.0f} | '
                       f'{median(ratios):.2f}× [{min(ratios):.2f}–{max(ratios):.2f}] |')
-        print()
 
 
 if __name__ == '__main__':
