@@ -30,6 +30,17 @@ The collection script verifies the JNI resource hashes and copies the POMs,
 main JARs, source JARs and Javadocs into the specified empty directory.
 The resulting files are local release inputs for a later publication process.
 
+To build a fixed release version without changing development POMs, create
+an isolated tree after staging the native libraries:
+
+```sh
+python scripts/stage-maven-version.py 0.1.0 /absolute/path/to/new-release-tree
+```
+
+Run the Maven release build and collection commands from that tree's
+`bindings/java` directory. The staging script copies the selected modules,
+generated bindings, native resources and shared test fixture.
+
 For an isolated consumer check, install into a new local repository with
 `-Dmaven.repo.local=/absolute/path/to/repository` on both Maven commands.
 Build `release-consumer` separately with `package
