@@ -17,11 +17,15 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # patterns, review/evidence/campaign3). A Rust program that links the rlib keeps
 # its own allocator: this stays off unless the packaging script asks for it.
 native-allocator = ["dep:mimalloc"]
+# Wire runtimes are opt-in for the Java server surface. Embedded-only native
+# builds retain their synchronous dependency closure.
+listeners = ["trixdb/mysql", "trixdb/tns", "dep:tokio"]
 
 [dependencies]
 boltffi = "=0.32.1"
 trixdb = { path = "../trixdb" }
 mimalloc = { version = "0.1", optional = true, default-features = false }
+tokio = { version = "1", optional = true, features = ["rt", "net", "time", "sync"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -12,6 +12,8 @@
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod error;
+#[cfg(feature = "listeners")]
+mod listeners;
 mod packed;
 pub mod types;
 
@@ -27,6 +29,8 @@ use trixdb::{
 };
 
 pub use error::{ErrorCode, ErrorPhase, RetryKind, TrixError};
+#[cfg(feature = "listeners")]
+pub use listeners::TrixListener;
 pub use types::{
     BatchOutcome, BindKindTag, ColumnDescriptor, ExecutionSummary, FfiParam, FfiRow, FfiValue,
     KeyRequest, KeyRows, MutationOutcome, OutcomeKind, ParamMeta, ParamRow, RowBatch,
@@ -71,18 +75,26 @@ pub fn open_file_with_durability(
 #[export]
 pub struct TrixDatabase {
     inner: RwLock<Option<Database>>,
+    #[cfg(feature = "listeners")]
+    listeners: std::sync::Mutex<Vec<std::sync::Arc<listeners::ListenerInner>>>,
 }
 
 #[export]
 impl TrixDatabase {
+    fn from_database(db: Database) -> Self {
+        Self {
+            inner: RwLock::new(Some(db)),
+            #[cfg(feature = "listeners")]
+            listeners: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
     pub fn in_memory() -> Result<TrixDatabase, TrixError> {
         let db = Database::builder()
             .retention_janitor_interval(None)
             .in_memory()
             .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Connect))?;
-        Ok(Self {
-            inner: RwLock::new(Some(db)),
-        })
+        Ok(Self::from_database(db))
     }
 
     pub fn open(path: String) -> Result<TrixDatabase, TrixError> {
@@ -90,9 +102,7 @@ impl TrixDatabase {
             .retention_janitor_interval(None)
             .open(&path)
             .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Connect))?;
-        Ok(Self {
-            inner: RwLock::new(Some(db)),
-        })
+        Ok(Self::from_database(db))
     }
 
     pub fn open_with_durability(
@@ -109,9 +119,23 @@ impl TrixDatabase {
             .retention_janitor_interval(None)
             .open(&path)
             .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Connect))?;
-        Ok(Self {
-            inner: RwLock::new(Some(db)),
-        })
+        Ok(Self::from_database(db))
+    }
+
+    /// Start a catalog-authenticated MySQL listener on this database.
+    #[cfg(feature = "listeners")]
+    pub fn serve_mysql(&self, address: String) -> Result<TrixListener, TrixError> {
+        self.start_listener(address, listeners::Protocol::Mysql)
+    }
+
+    /// Start a catalog-authenticated Oracle listener on this database.
+    #[cfg(feature = "listeners")]
+    pub fn serve_tns(
+        &self,
+        address: String,
+        service_name: String,
+    ) -> Result<TrixListener, TrixError> {
+        self.start_listener(address, listeners::Protocol::Tns(service_name))
     }
 
     pub fn connect(&self, options: SessionOptions) -> Result<TrixSession, TrixError> {
@@ -227,35 +251,43 @@ impl TrixDatabase {
     }
 
     pub fn close_checked(&self) -> Result<(), TrixError> {
-        let taken = {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| TrixError::internal("database lock poisoned"))?;
-            guard.take()
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| TrixError::internal("database lock poisoned"))?;
+        let taken = guard.take();
+        #[cfg(feature = "listeners")]
+        let stopped = self.stop_listeners();
+        let closed = if let Some(db) = taken {
+            db.close()
+                .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Commit))
+        } else {
+            Ok(())
         };
-        if let Some(db) = taken {
-            db.close().map_err(|e| {
-                TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Commit)
-            })?;
-        }
-        Ok(())
+        #[cfg(feature = "listeners")]
+        stopped?;
+        drop(guard);
+        closed
     }
 
     pub fn shutdown(&self) -> Result<(), TrixError> {
-        let taken = {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| TrixError::internal("database lock poisoned"))?;
-            guard.take()
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| TrixError::internal("database lock poisoned"))?;
+        let taken = guard.take();
+        #[cfg(feature = "listeners")]
+        let stopped = self.stop_listeners();
+        let closed = if let Some(db) = taken {
+            db.shutdown()
+                .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Commit))
+        } else {
+            Ok(())
         };
-        if let Some(db) = taken {
-            db.shutdown().map_err(|e| {
-                TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Commit)
-            })?;
-        }
-        Ok(())
+        #[cfg(feature = "listeners")]
+        stopped?;
+        drop(guard);
+        closed
     }
 }
 
@@ -278,9 +310,7 @@ impl TrixTemplate {
         let child = tpl
             .fork()
             .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Connect))?;
-        Ok(TrixDatabase {
-            inner: RwLock::new(Some(child)),
-        })
+        Ok(TrixDatabase::from_database(child))
     }
 
     pub fn release(&self) {
