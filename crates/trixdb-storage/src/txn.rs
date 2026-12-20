@@ -2601,43 +2601,39 @@ impl Transaction {
     }
 
     pub fn put(&mut self, partition: PartitionId, key: Vec<u8>, value: Vec<u8>) {
-        stage::count(Counter::KeyBytes, key.len() as u64);
-        self.record_undo(partition, &key);
-        self.branch_dirty = true;
-        Arc::make_mut(&mut self.ctx.write_buf)
-            .entry(partition)
-            .or_default()
-            .insert(key, WriteOp::Put(value));
+        self.write_op(partition, key, WriteOp::Put(value));
     }
 
     pub fn delete(&mut self, partition: PartitionId, key: Vec<u8>) {
-        stage::count(Counter::KeyBytes, key.len() as u64);
-        self.record_undo(partition, &key);
-        self.branch_dirty = true;
-        Arc::make_mut(&mut self.ctx.write_buf)
-            .entry(partition)
-            .or_default()
-            .insert(key, WriteOp::Delete);
+        self.write_op(partition, key, WriteOp::Delete);
     }
 
-    fn record_undo(&mut self, partition: PartitionId, key: &[u8]) {
-        if self.suppress_statement_undo {
-            return;
-        }
-        let Some(frame) = self.ctx.savepoints.last_mut() else {
-            return;
+    fn write_op(&mut self, partition: PartitionId, key: Vec<u8>, op: WriteOp) {
+        stage::count(Counter::KeyBytes, key.len() as u64);
+        // The first write to a key in this frame owns the previous overlay
+        // value. Insert returns that value, avoiding a second tree lookup and
+        // a copy of the previous payload. The Arc snapshot may still share
+        // the old tree; make_mut preserves that view before the insertion.
+        let undo = if self.suppress_statement_undo {
+            None
+        } else {
+            self.ctx.savepoints.last_mut().and_then(|frame| {
+                let keys = frame.undo.entry(partition).or_default();
+                if keys.contains_key(key.as_slice()) {
+                    None
+                } else {
+                    Some((keys, Arc::<[u8]>::from(key.as_slice())))
+                }
+            })
         };
-        let undo = frame.undo.entry(partition).or_default();
-        if undo.contains_key(key) {
-            return;
+        self.branch_dirty = true;
+        let prior = Arc::make_mut(&mut self.ctx.write_buf)
+            .entry(partition)
+            .or_default()
+            .insert(key, op);
+        if let Some((keys, key)) = undo {
+            keys.insert(key, prior);
         }
-        let prior = self
-            .ctx
-            .write_buf
-            .get(&partition)
-            .and_then(|part| part.get(key))
-            .cloned();
-        undo.insert(Arc::from(key), prior);
     }
 
     pub fn savepoint(&mut self, name: impl Into<String>) {
@@ -3201,6 +3197,40 @@ mod tests {
         // removes the successful statement's write.
         txn.rollback_to_savepoint("user_sp").unwrap();
         assert_eq!(txn.get(0, b"x").unwrap(), None);
+    }
+
+    #[test]
+    fn repeated_writes_preserve_frozen_views_and_nested_undo() {
+        let storage = storage();
+        let mut txn = storage.begin().unwrap();
+        txn.put(0, b"a".to_vec(), b"original".to_vec());
+        txn.delete(0, b"b".to_vec());
+        let frozen = FrozenReadView::capture(&txn);
+        txn.savepoint("outer");
+        let frame = txn.push_statement_frame();
+        txn.put(0, b"a".to_vec(), b"changed".to_vec());
+        txn.delete(0, b"a".to_vec());
+        txn.put(0, b"b".to_vec(), b"visible".to_vec());
+        txn.put(0, b"c".to_vec(), b"temporary".to_vec());
+        txn.delete(0, b"c".to_vec());
+        let keys = txn.statement_new_keys(frame);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(&*keys[0].1, b"c");
+        txn.commit_statement_frame(frame).unwrap();
+        let inner = txn.push_statement_frame();
+        txn.put(0, b"a".to_vec(), b"inner".to_vec());
+        txn.delete(0, b"b".to_vec());
+        txn.rollback_statement_frame(inner).unwrap();
+        assert_eq!(txn.get(0, b"a").unwrap(), None);
+        assert_eq!(txn.get(0, b"b").unwrap(), Some(b"visible".to_vec()));
+        assert_eq!(frozen.get(0, b"a").unwrap(), Some(b"original".to_vec()));
+        assert_eq!(frozen.get(0, b"b").unwrap(), None);
+        txn.rollback_to_savepoint("outer").unwrap();
+        assert_eq!(txn.get(0, b"a").unwrap(), Some(b"original".to_vec()));
+        assert_eq!(txn.get(0, b"b").unwrap(), None);
+        assert_eq!(txn.get(0, b"c").unwrap(), None);
+        txn.rollback();
+        assert_eq!(frozen.get(0, b"a").unwrap(), Some(b"original".to_vec()));
     }
 
     #[test]
