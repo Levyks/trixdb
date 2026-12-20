@@ -59,6 +59,14 @@ public final class Main {
         long[] samples = new long[iterations];
         long checksum = 0;
         long elapsed;
+        long managedBytes = -1;
+        com.sun.management.ThreadMXBean allocationBean = null;
+        if ("1".equals(System.getenv("TRIXDB_BENCH_ALLOCATIONS"))) {
+            var bean = java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.ThreadMXBean.class);
+            if (bean == null || !bean.isThreadAllocatedMemorySupported()) throw new UnsupportedOperationException("Thread allocation counters unavailable");
+            if (!bean.isThreadAllocatedMemoryEnabled()) bean.setThreadAllocatedMemoryEnabled(true);
+            allocationBean = bean;
+        }
         String version;
         try (Connection c = DriverManager.getConnection(url)) {
             version = c.getMetaData().getDriverVersion();
@@ -101,6 +109,7 @@ public final class Main {
                 long wanted = 0;
                 // Compute expected results independently before timing.
                 for (int i = 0; i < iterations; i++) wanted += expectedOperation(expected, workload, i);
+                long allocatedBefore = allocationBean == null ? 0 : allocationBean.getCurrentThreadAllocatedBytes();
                 long start = System.nanoTime();
                 for (int i = 0; i < iterations; i++) {
                     long before = System.nanoTime();
@@ -108,6 +117,7 @@ public final class Main {
                     samples[i] = System.nanoTime() - before;
                 }
                 elapsed = System.nanoTime() - start;
+                if (allocationBean != null) managedBytes = allocationBean.getCurrentThreadAllocatedBytes() - allocatedBefore;
                 if (checksum != wanted) throw new SQLException("Checksum mismatch: " + checksum + " != " + wanted);
             }
             if (write) c.setAutoCommit(true);
@@ -123,6 +133,7 @@ public final class Main {
                 + ",\"warmup\":" + warmup + ",\"total_ns\":" + elapsed
                 + ",\"p50_ns\":" + percentile(samples, 50) + ",\"p95_ns\":" + percentile(samples, 95)
                 + ",\"p99_ns\":" + percentile(samples, 99) + ",\"checksum\":" + checksum
+                + ",\"managed_alloc_bytes\":" + managedBytes
                 + ",\"runtime_version\":" + quote(System.getProperty("java.runtime.version"))
                 + ",\"driver_version\":" + quote(version) + "}");
     }

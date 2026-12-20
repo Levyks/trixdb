@@ -158,6 +158,8 @@ long Model(int i)
     return size;
 }
 long total;
+bool measureAllocations = Environment.GetEnvironmentVariable("TRIXDB_BENCH_ALLOCATIONS") == "1";
+long managedAllocBytes = -1;
 using (var cmd = Prepare(connection, query, workload == "range100" ? 2 : 1))
 {
     for (int i = 0; i < warmup; i++)
@@ -166,6 +168,7 @@ using (var cmd = Prepare(connection, query, workload == "range100" ? 2 : 1))
         if (actual != model) throw new Exception("Warmup mismatch");
     }
     // Time each operation including materialization and transaction acknowledgement.
+    long allocatedBefore = measureAllocations ? GC.GetAllocatedBytesForCurrentThread() : 0;
     long start = Stopwatch.GetTimestamp();
     for (int i = 0; i < iterations; i++)
     {
@@ -174,6 +177,7 @@ using (var cmd = Prepare(connection, query, workload == "range100" ? 2 : 1))
         latencies[i] = Stopwatch.GetTimestamp() - t;
     }
     total = Stopwatch.GetTimestamp() - start;
+    if (measureAllocations) managedAllocBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
     for (int i = 0; i < iterations; i++) expectedChecksum += Model(i);
 }
 if (checksum != expectedChecksum) throw new Exception("Measured checksum mismatch");
@@ -204,6 +208,6 @@ long Percentile(double p) => Ns(latencies[Math.Max(0, (int)Math.Ceiling(p * iter
 Console.WriteLine(JsonSerializer.Serialize(new {
     engine, mode, workload, iterations, warmup, total_ns = Ns(total),
     p50_ns = Percentile(.50), p95_ns = Percentile(.95), p99_ns = Percentile(.99),
-    checksum, runtime_version = Environment.Version.ToString(), engine_version = version
+    checksum, managed_alloc_bytes = managedAllocBytes, runtime_version = Environment.Version.ToString(), engine_version = version
 }));
 
