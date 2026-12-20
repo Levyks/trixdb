@@ -13,10 +13,9 @@ use trixdb_catalog::{CatalogState, CompiledSlot};
 use trixdb_compiler_port::dml::*;
 use trixdb_compiler_port::frame::Frame;
 use trixdb_compiler_port::{BindConfig, BindInputs, Compiler, DefinitionNotes};
-use trixdb_core::{ColumnMeta, DataType, DbError, Value};
+use trixdb_core::{ColumnMeta, DbError};
 use trixdb_ir::access::AccessPath;
-use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, ScalarFunc};
-use trixdb_ir::{BinaryOp, CompareOp};
+use trixdb_ir::expr::BoundExpr;
 use trixdb_planner::access::{AccessTemplate, choose_access, partition_bounds};
 
 use crate::dml::{CompiledTarget, InsertProgram, strip_subquery_conjuncts};
@@ -68,92 +67,6 @@ pub struct CompiledWrite {
     /// MySQL `IGNORE`: row errors become warnings and the row is skipped.
     pub ignore: bool,
     pub body: CompiledWriteBody,
-    /// A single integer primary-key equality whose bind can remain a slot
-    /// when the execution supplies an exact integer value.
-    point_bind: Option<usize>,
-}
-
-fn point_bind(primary_key: &[usize], predicate: &BoundExpr) -> Option<usize> {
-    let (left, right) = match predicate.node() {
-        ExprKind::Binary {
-            left,
-            op: BinaryOp::Eq,
-            right,
-        } => (left, right),
-        ExprKind::Scalar {
-            func: ScalarFunc::MySql(call),
-            args,
-        } if matches!(call.func, trixdb_ir::mysql::Func::Compare(CompareOp::Eq, _))
-            && args.len() == 2 =>
-        {
-            (args.at(0), args.at(1))
-        }
-        _ => return None,
-    };
-    let match_side = |column: ExprRef<'_>, operand: ExprRef<'_>| {
-        let ExprKind::Column {
-            index,
-            data_type: DataType::Int64,
-            declared,
-        } = column.node()
-        else {
-            return None;
-        };
-        // YEAR has special literal normalization even when represented as an integer.
-        if primary_key != [*index] || declared.starts_with("year") {
-            return None;
-        }
-        let operand = operand.typed_bind().unwrap_or(operand);
-        match operand.node() {
-            ExprKind::BindSlot {
-                index,
-                data_type: DataType::Int64,
-            } => Some(*index),
-            _ => None,
-        }
-    };
-    match_side(left, right).or_else(|| match_side(right, left))
-}
-
-fn plain_point_bind(index: Option<usize>, binds: &[Value]) -> bool {
-    index.is_some_and(|index| matches!(binds.get(index), Some(Value::Int64(_))))
-}
-
-#[cfg(test)]
-mod point_bind_tests {
-    use super::*;
-
-    #[test]
-    fn only_exact_integer_primary_key_equalities_use_runtime_binds() {
-        let column = || BoundExpr::column(0, DataType::Int64, "int".into());
-        let bind = || BoundExpr::bind_slot(0, DataType::Int64);
-        let equal = BoundExpr::binary(column(), BinaryOp::Eq, bind());
-        let reversed = BoundExpr::binary(bind(), BinaryOp::Eq, column());
-        assert_eq!(point_bind(&[0], &equal), Some(0));
-        assert_eq!(point_bind(&[0], &reversed), Some(0));
-        assert_eq!(point_bind(&[1], &equal), None);
-        assert_eq!(point_bind(&[0, 1], &equal), None);
-        let compound = BoundExpr::binary(equal.clone(), BinaryOp::And, equal.clone());
-        assert_eq!(point_bind(&[0], &compound), None);
-        let wrong_type = BoundExpr::binary(
-            column(),
-            BinaryOp::Eq,
-            BoundExpr::bind_slot(0, DataType::Varchar { max_len: None }),
-        );
-        assert_eq!(point_bind(&[0], &wrong_type), None);
-        let year = BoundExpr::binary(
-            BoundExpr::column(0, DataType::Int64, "year".into()),
-            BinaryOp::Eq,
-            bind(),
-        );
-        assert_eq!(point_bind(&[0], &year), None);
-        let slot = point_bind(&[0], &equal);
-        assert!(plain_point_bind(slot, &[Value::Int64(42)]));
-        assert!(!plain_point_bind(slot, &[]));
-        assert!(!plain_point_bind(slot, &[Value::Null]));
-        assert!(!plain_point_bind(slot, &[Value::Varchar("42".into())]));
-        assert!(!plain_point_bind(None, &[Value::Int64(42)]));
-    }
 }
 
 #[allow(
@@ -230,11 +143,6 @@ impl CompiledWrite {
                 Ok(Self {
                     ignore: plan.ignore,
                     captures: plan.captures,
-                    point_bind: plan
-                        .exprs
-                        .predicate
-                        .as_ref()
-                        .and_then(|predicate| point_bind(&target.table.primary_key, predicate)),
                     body: CompiledWriteBody::Single {
                         access: AccessTemplate::compile(&target.table, predicate.as_ref(), false),
                         target,
@@ -261,7 +169,6 @@ impl CompiledWrite {
                 Ok(Self {
                     ignore: plan.ignore,
                     captures: plan.captures,
-                    point_bind: None,
                     body: CompiledWriteBody::Join {
                         source: plan.source,
                         targets,
@@ -272,15 +179,7 @@ impl CompiledWrite {
     }
 
     /// The expressions with this execution's parameters and session values.
-    pub fn runtime_point_bind(&self, binds: &[Value]) -> bool {
-        plain_point_bind(self.point_bind, binds)
-    }
-
-    pub fn instantiate(
-        &self,
-        frame: &Frame<'_>,
-        runtime_point: bool,
-    ) -> Result<Cow<'_, WriteExprs>, DbError> {
+    pub fn instantiate(&self, frame: &Frame<'_>) -> Result<Cow<'_, WriteExprs>, DbError> {
         let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Instantiation);
         let CompiledWriteBody::Single { exprs, .. } = &self.body else {
             return Err(DbError::Internal(
@@ -301,14 +200,7 @@ impl CompiledWrite {
         }
         Ok(Cow::Owned(WriteExprs {
             assignments: fill_assignments(frame, &exprs.assignments)?,
-            predicate: if runtime_point {
-                exprs
-                    .predicate
-                    .as_ref()
-                    .map(|expr| frame.expr_with_runtime_binds(expr))
-            } else {
-                frame.option(&exprs.predicate)?
-            },
+            predicate: frame.option(&exprs.predicate)?,
             order_keys: exprs
                 .order_keys
                 .iter()

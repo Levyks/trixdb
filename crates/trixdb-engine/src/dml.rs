@@ -1831,8 +1831,7 @@ pub fn update_tracked(
     else {
         unreachable!("join writes returned above");
     };
-    let runtime_point = program.runtime_point_bind(binds);
-    let exprs = program.instantiate(&frame, runtime_point)?;
+    let exprs = program.instantiate(&frame)?;
     let WriteExprs {
         assignments,
         predicate,
@@ -1856,18 +1855,7 @@ pub fn update_tracked(
 
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
-    // If key binding cannot use the point path, a full scan still evaluates
-    // the original predicate with this execution's binds.
-    let access = program.access(
-        target,
-        access_template,
-        if runtime_point {
-            None
-        } else {
-            predicate.as_ref()
-        },
-        &frame,
-    )?;
+    let access = program.access(target, access_template, predicate.as_ref(), &frame)?;
     let partitions = partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
@@ -1908,13 +1896,9 @@ pub fn update_tracked(
             }
             let original = Row::new(located.values.clone());
             if let Some(predicate) = predicate {
-                let passed = if runtime_point {
-                    predicate.eval_ctx(&original, &trixdb_ir::EvalCtx::EMPTY.with_binds(binds))?
-                } else {
-                    match &mut subq_eval {
-                        Some(eval) => eval.eval(txn, predicate, &original)?,
-                        None => predicate.eval(&original)?,
-                    }
+                let passed = match &mut subq_eval {
+                    Some(eval) => eval.eval(txn, predicate, &original)?,
+                    None => predicate.eval(&original)?,
                 };
                 if passed.truthy() != Some(true) {
                     continue;
@@ -2096,7 +2080,7 @@ pub fn delete_tracked(
     else {
         unreachable!("join deletes returned above");
     };
-    let exprs = program.instantiate(&frame, false)?;
+    let exprs = program.instantiate(&frame)?;
     let WriteExprs {
         predicate,
         order_keys,
