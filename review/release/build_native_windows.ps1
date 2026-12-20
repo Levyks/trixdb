@@ -49,8 +49,17 @@ try {
     Copy-Item "$libDir/trixdb_ffi.dll" "$native/trixdb_ffi.dll" -Force
     $dumpbin = (Get-Command dumpbin.exe).Source
     foreach ($name in @("trixdb_ffi.dll", "trixdb_ffi_jni.dll")) {
-        & $dumpbin /headers /dependents /exports "$native/$name" | Set-Content -Encoding utf8 (Join-Path $logs "$Rid-$name-pe.txt")
+        $audit = Join-Path $logs "$Rid-$name-pe.txt"
+        & $dumpbin /headers /dependents /exports "$native/$name" | Set-Content -Encoding utf8 $audit
         if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $name" }
+        $machine = if ($Rid -eq "win-x86") { "14C machine \(x86\)" } else { "8664 machine \(x64\)" }
+        if (!(Select-String -Path $audit -Pattern $machine -Quiet)) { throw "Wrong machine for $name" }
+        if (!(Select-String -Path $audit -Pattern "boltffi_function_10trixdb_ffi18trixdb_abi_version" -Quiet)) {
+            throw "Missing ABI export in $name"
+        }
+        if ($name -eq "trixdb_ffi_jni.dll" -and !(Select-String -Path $audit -Pattern "Java_io_trixdb_nativeffi_Native_" -Quiet)) {
+            throw "Missing JNI exports"
+        }
     }
     Get-FileHash "$native/trixdb_ffi.dll", "$native/trixdb_ffi_jni.dll" -Algorithm SHA256
 } finally { Pop-Location }

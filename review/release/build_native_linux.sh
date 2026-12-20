@@ -36,7 +36,13 @@ native="$out/native/$rid"
 cp "$target_dir/libtrixdb_ffi.so" "$native/libtrixdb_ffi.so"
 for lib in "$native/libtrixdb_ffi.so" "$native/libtrixdb_ffi_jni.so"; do
     audit="$out/scripts/$rid-$(basename "$lib")-elf.txt"
-    readelf -h -d --dyn-syms "$lib" > "$audit"
+    readelf -W -h -d --dyn-syms --version-info "$lib" > "$audit"
     grep -q "$elf" "$audit" || { echo "Wrong ELF architecture: $lib" >&2; exit 1; }
+    grep -q 'boltffi_function_10trixdb_ffi18trixdb_abi_version' "$audit" || {
+        echo "Missing ABI export: $lib" >&2; exit 1;
+    }
 done
+grep -q 'Java_io_trixdb_nativeffi_Native_' "$out/scripts/$rid-libtrixdb_ffi_jni.so-elf.txt" || {
+    echo 'Missing JNI exports' >&2; exit 1;
+}
 sha256sum "$native/"*.so
