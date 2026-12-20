@@ -463,7 +463,7 @@ fn direct_plans_match_the_generic_program() {
         generic_only: true,
         ..PlanControls::default()
     });
-    let cases: [(&str, Vec<Value>); 6] = [
+    let cases: [(&str, Vec<Value>); 10] = [
         ("SELECT name FROM a WHERE id = ?", vec![Value::Int64(7)]),
         (
             "SELECT name, grp AS g FROM a WHERE id = ? AND grp > -1",
@@ -479,6 +479,10 @@ fn direct_plans_match_the_generic_program() {
         ),
         ("SELECT id, id FROM a WHERE id = ?", vec![Value::Int64(9)]),
         ("SELECT name FROM a WHERE id = ?", vec![Value::Null]),
+        ("SELECT id, name, grp FROM a WHERE id = ?", vec![Value::Int64(7)]),
+        ("SELECT name, id FROM a WHERE id = ?", vec![Value::Int64(7)]),
+        ("SELECT id, grp FROM a WHERE id = ?", vec![Value::Int64(7)]),
+        ("SELECT name FROM a WHERE id = ?", vec![Value::Int64(999)]),
     ];
     for (sql, binds) in &cases {
         direct.reset_plan_stats();

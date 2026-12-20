@@ -216,6 +216,33 @@ pub fn encode_row_key_scratch(
 /// Encode a primary-key tuple (one value per primary-key column, in key
 /// order) with the same canonicalization as a full-row write.
 pub fn row_key_for_pk_values(table: &TableDef, pk_values: &[Value]) -> Result<Vec<u8>, DbError> {
+    Ok(encode_pk_key(table, pk_values)?.into_vec())
+}
+
+/// Keep the common single signed key on the stack until the storage lookup.
+/// Other key domains and composite keys retain the ordinary ordered encoding.
+pub enum EncodedPkKey {
+    Signed([u8; 14]),
+    Other(Vec<u8>),
+}
+
+impl EncodedPkKey {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Signed(bytes) => bytes,
+            Self::Other(bytes) => bytes,
+        }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Signed(bytes) => bytes.to_vec(),
+            Self::Other(bytes) => bytes,
+        }
+    }
+}
+
+pub fn encode_pk_key(table: &TableDef, pk_values: &[Value]) -> Result<EncodedPkKey, DbError> {
     if pk_values.len() != table.primary_key.len() {
         return Err(DbError::Internal(format!(
             "primary key of {} has {} columns, but {} values were supplied",
@@ -231,11 +258,11 @@ pub fn row_key_for_pk_values(table: &TableDef, pk_values: &[Value]) -> Result<Ve
         }
         let canon = column_key(&table.columns[*pk_idx], value)?;
         if let Value::Int64(id) = &canon {
-            return Ok(key_codec::row_key_i64_buf(table.id, *id).to_vec());
+            return Ok(EncodedPkKey::Signed(key_codec::row_key_i64_buf(table.id, *id)));
         }
         let mut key = Vec::new();
         key_codec::row_key_into(table.id, std::slice::from_ref(&canon), &mut key);
-        return Ok(key);
+        return Ok(EncodedPkKey::Other(key));
     }
     let mut canonical = Vec::with_capacity(pk_values.len());
     for (ordinal, &col_idx) in table.primary_key.iter().enumerate() {
@@ -247,7 +274,7 @@ pub fn row_key_for_pk_values(table: &TableDef, pk_values: &[Value]) -> Result<Ve
     }
     let mut key = Vec::new();
     key_codec::row_key_into(table.id, &canonical, &mut key);
-    Ok(key)
+    Ok(EncodedPkKey::Other(key))
 }
 
 /// Decode only the specified `col_indices` (in the requested order) into `out`,

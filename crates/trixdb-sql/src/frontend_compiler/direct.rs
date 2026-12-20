@@ -1382,6 +1382,34 @@ fn project_row_vals(plan: &DirectPlan, row_vals: &mut [Value]) -> Result<Row, Db
     Ok(Row::new(out_vals))
 }
 
+/// A point read owns its decoded values. For a narrow, ordered column
+/// projection, compact that allocation into the result instead of allocating
+/// a second value buffer. Wide rows use the ordinary projection so a small
+/// result does not retain an arbitrarily large allocation.
+fn project_owned_point(plan: &DirectPlan, mut values: Vec<Value>) -> Result<Row, DbError> {
+    if values.capacity() <= plan.projection.len().saturating_mul(2) {
+        let mut previous = None;
+        let ordered = plan.projection.iter().all(|projection| match projection {
+            Projection::Column { source_idx } if previous.is_none_or(|p| p < *source_idx) => {
+                previous = Some(*source_idx);
+                true
+            }
+            _ => false,
+        });
+        if ordered {
+            for (dst, projection) in plan.projection.iter().enumerate() {
+                let Projection::Column { source_idx } = projection else {
+                    unreachable!("ordered column projection");
+                };
+                values.swap(dst, *source_idx);
+            }
+            values.truncate(plan.projection.len());
+            return Ok(Row::new(values));
+        }
+    }
+    project_row_vals(plan, &mut values)
+}
+
 /// Project a decoded row into `out`, reusing the values it holds. A column
 /// projected once is swapped with the decoded row's, which gets the old
 /// value back for its next decode; otherwise it is copied in place.
@@ -1696,7 +1724,8 @@ fn try_execute_direct_point(
     let keys = match &direct.target {
         PointTarget::PrimaryKey { keys } | PointTarget::UniqueIndex { keys, .. } => keys,
     };
-    let mut key_values = Vec::with_capacity(keys.len());
+    let mut single = None;
+    let mut multiple = Vec::with_capacity(if keys.len() == 1 { 0 } else { keys.len() });
     for (data_type, domain, operand) in keys {
         let raw = eval_operand(operand, None, binds, config)?;
         if raw.is_null() {
@@ -1705,8 +1734,14 @@ fn try_execute_direct_point(
         let Some(canon) = trixdb_core::probe_domain_key(data_type, domain, &raw) else {
             return Ok(None);
         };
-        key_values.push(canon);
+        if keys.len() == 1 {
+            single = Some(canon);
+        } else {
+            multiple.push(canon);
+        }
     }
+    let key_values = single.as_slice();
+    let key_values = if single.is_some() { key_values } else { multiple.as_slice() };
     if let Some(instr) = instr {
         instr.stats.count(&instr.stats.program_executions, 1);
     }
@@ -1716,9 +1751,9 @@ fn try_execute_direct_point(
             if let Some(instr) = instr {
                 instr.stats.count(&instr.stats.point_scans, 1);
             }
-            Some(trixdb_rowstore::encode::row_key_for_pk_values(
+            Some(trixdb_rowstore::encode::encode_pk_key(
                 &plan.table,
-                &key_values,
+                key_values,
             )?)
         }
         PointTarget::UniqueIndex { index_id, .. } => {
@@ -1731,7 +1766,8 @@ fn try_execute_direct_point(
                 instr.stats.count(&instr.stats.index_scans, 1);
                 instr.stats.count(&instr.stats.scan_visit_calls, 1);
             }
-            trixdb_executor::unique_index_row_key(read, &plan.table, index, &key_values, cancel)?
+            trixdb_executor::unique_index_row_key(read, &plan.table, index, key_values, cancel)?
+                .map(trixdb_rowstore::encode::EncodedPkKey::Other)
         }
     };
     let mut rows = Vec::new();
@@ -1739,7 +1775,7 @@ fn try_execute_direct_point(
         let mut row_values = Vec::new();
         let mut matched = false;
         // Unpartitioned tables live in partition 0.
-        trixdb_executor::read_row_bytes_with(read, 0, &row_key, cancel, &mut |bytes| {
+        trixdb_executor::read_row_bytes_with(read, 0, row_key.as_bytes(), cancel, &mut |bytes| {
             matched = eval_residual_and_decode(
                 bytes,
                 plan,
@@ -1752,7 +1788,7 @@ fn try_execute_direct_point(
             Ok(())
         })?;
         if matched {
-            rows.push(project_row_vals(plan, &mut row_values)?);
+            rows.push(project_owned_point(plan, row_values)?);
         }
     }
     Ok(Some((plan.output_schema.clone(), rows)))
