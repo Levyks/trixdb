@@ -153,11 +153,9 @@ impl StatementFrameToken {
     }
 }
 
-/// Publication state shared by transaction capture and the commit
-/// coordinator. The gate orders one consistent publication cut: physical
-/// application, completion hooks (catalog publication) and the sequence
-/// bump all happen inside the write section, so a capture under the read
-/// section either precedes the whole commit or observes all of it.
+/// Publication state shared by transaction capture and the commit coordinator.
+/// During durable I/O readers use the preceding snapshot. Completion hooks,
+/// snapshot removal and the sequence bump are published under the same gate.
 ///
 /// Lock order (documented, single direction): a holder of the publication
 /// gate — read or write — may acquire the leaf lease-registry lock inside
@@ -167,6 +165,23 @@ impl StatementFrameToken {
 #[derive(Default)]
 pub struct Publication {
     seq: u64,
+    applying_snapshot: Option<Arc<dyn KvSnapshot>>,
+    failed: bool,
+}
+
+impl Publication {
+    fn snapshot(&self, kv: &dyn OrderedKv) -> Result<Arc<dyn KvSnapshot>, DbError> {
+        if self.failed {
+            return Err(DbError::CommitOutcomeUnknown {
+                batch_id: None,
+                detail: "publication failed during commit".into(),
+            });
+        }
+        match &self.applying_snapshot {
+            Some(snapshot) => Ok(Arc::clone(snapshot)),
+            None => kv.snapshot(),
+        }
+    }
 }
 
 /// Writer-lease registry: open transaction snapshot sequences with
@@ -1188,41 +1203,82 @@ impl CoordinatorState {
         #[cfg(not(target_arch = "wasm32"))]
         let apply_start = Some(std::time::Instant::now());
         bump(&CM_APPLIES, 1);
-        // One consistent publication cut (E1): physical application,
-        // completion hooks and the sequence bump all happen inside the same
-        // write section. A capture under the read section — snapshot, catalog
-        // pin, destructive generation, memory image — therefore either
-        // precedes this commit entirely or observes all of it; the torn
-        // intermediate state (applied but unpublished) is unreachable.
+        // Durable application can wait on disk. Pin the preceding physical
+        // snapshot under the gate before releasing it, so readers can still
+        // capture the old catalog and data while the write is in flight.
         #[cfg(not(target_arch = "wasm32"))]
         let publication_start = Some(std::time::Instant::now());
-        let outcome = {
-            let mut guard = self.publication.write().unwrap_or_else(|e| e.into_inner());
+        let outcome = (|| -> Result<u64, DbError> {
+            let mut guard = Some(self.publication.write().unwrap_or_else(|e| e.into_inner()));
+            if guard.as_ref().unwrap().failed {
+                return Err(DbError::CommitOutcomeUnknown {
+                    batch_id: None,
+                    detail: "publication failed during commit".into(),
+                });
+            }
+            let detached = self.kv.ordinary_commit_durable();
+            if detached {
+                guard.as_mut().unwrap().applying_snapshot = Some(self.kv.snapshot()?);
+                drop(guard.take());
+            }
             let _publication = stage::enter(Stage::Publication);
-            let applied = {
+            let apply = || {
                 let _apply = stage::enter(Stage::Apply);
                 self.kv.apply_batch(write_vec)
             };
-            match applied {
+            // A panic after physical application leaves the outcome unknown.
+            // Fence future captures rather than expose an unpublished store.
+            let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(apply));
+            let mut guard = guard
+                .unwrap_or_else(|| self.publication.write().unwrap_or_else(|e| e.into_inner()));
+            let applied = match applied {
+                Ok(result) => result,
+                Err(_) => {
+                    guard.failed = true;
+                    guard.applying_snapshot = None;
+                    return Err(DbError::CommitOutcomeUnknown {
+                        batch_id: None,
+                        detail: "storage application panicked".into(),
+                    });
+                }
+            };
+            let result = match applied {
                 Ok(()) => {
                     bump(&CM_PUBLICATIONS, 1);
                     // Completions publish derived state in the same cut as
                     // the sequence: a begin_with capture either precedes the
                     // whole publication or observes all of it.
                     let _completion = stage::enter(Stage::Completion);
-                    for (_, _, completion) in accepted.iter_mut() {
-                        if let Some(completion) = completion.take() {
-                            completion();
+                    let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        for (_, _, completion) in accepted.iter_mut() {
+                            if let Some(completion) = completion.take() {
+                                completion();
+                            }
                         }
+                    }));
+                    if completed.is_err() {
+                        guard.failed = true;
+                        guard.applying_snapshot = None;
+                        return Err(DbError::CommitOutcomeUnknown {
+                            batch_id: None,
+                            detail: "publication completion panicked".into(),
+                        });
                     }
                     guard.seq += 1;
                     let new_seq = guard.seq;
                     self.current_seq.store(new_seq, Ordering::Release);
                     Ok(new_seq)
                 }
-                Err(error) => Err(error),
-            }
-        };
+                Err(error) => {
+                    if matches!(error, DbError::CommitOutcomeUnknown { .. }) {
+                        guard.failed = true;
+                    }
+                    Err(error)
+                }
+            };
+            guard.applying_snapshot = None;
+            result
+        })();
         // The requests' operation lists are spent once applied.
         write_vec.clear();
         match outcome {
@@ -1840,7 +1896,7 @@ impl Storage {
             capture()
         };
         let partitions = stage::enter(Stage::PartitionSnapshot);
-        let snapshot = match self.inner.kv.snapshot() {
+        let snapshot = match guard.snapshot(self.inner.kv.as_ref()) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 drop(guard);
@@ -1883,7 +1939,7 @@ impl Storage {
             capture()
         };
         let partitions = stage::enter(Stage::PartitionSnapshot);
-        let snapshot = match self.inner.kv.snapshot() {
+        let snapshot = match guard.snapshot(self.inner.kv.as_ref()) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 drop(guard);
@@ -1949,7 +2005,7 @@ impl Storage {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let seq = guard.seq;
-        let snap = self.inner.kv.snapshot()?;
+        let snap = guard.snapshot(self.inner.kv.as_ref())?;
         drop(guard);
         Ok((seq, snap.get(partition, key)?))
     }
@@ -2298,13 +2354,19 @@ impl Transaction {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let new_seq = guard.seq;
+        if guard.failed {
+            return Err(DbError::CommitOutcomeUnknown {
+                batch_id: None,
+                detail: "publication failed during commit".into(),
+            });
+        }
         let captured = capture();
         // Nothing was published since the snapshot held was taken, so it is
         // already the committed state at this cut: a partition created since
         // is empty, and one is dropped only after a commit moved the cut.
         let new_snapshot = match &self.ctx.snapshot {
             Some(held) if self.ctx.snapshot_seq == new_seq => Arc::clone(held),
-            _ => storage.inner.kv.snapshot()?,
+            _ => guard.snapshot(storage.inner.kv.as_ref())?,
         };
         // Checks already recorded (foreign keys, catalog) were made against an
         // older cut and must still be validated from there: the lease stays
@@ -2919,6 +2981,143 @@ mod tests {
 
     fn storage() -> Storage {
         Storage::new(Arc::new(InMemoryKv::default())).unwrap()
+    }
+
+    struct PausedKv {
+        inner: InMemoryKv,
+        entered: std::sync::mpsc::Sender<()>,
+        resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        action: std::sync::atomic::AtomicU8,
+    }
+
+    impl OrderedKv for PausedKv {
+        fn snapshot(&self) -> Result<Arc<dyn KvSnapshot>, DbError> {
+            self.inner.snapshot()
+        }
+
+        fn apply_batch(&self, writes: &[PartitionWrites]) -> Result<(), DbError> {
+            let action = self.action.swap(0, Ordering::SeqCst);
+            if action != 0 {
+                self.entered.send(()).unwrap();
+                self.resume.lock().unwrap().recv().unwrap();
+            }
+            match action {
+                2 => Err(DbError::Storage("injected before apply".into())),
+                3 => panic!("injected apply panic"),
+                _ => self.inner.apply_batch(writes),
+            }
+        }
+
+        fn ensure_partition(&self, partition: PartitionId) -> Result<(), DbError> {
+            self.inner.ensure_partition(partition)
+        }
+
+        fn mark_partition_dropped(&self, partition: PartitionId) -> Result<(), DbError> {
+            self.inner.mark_partition_dropped(partition)
+        }
+    }
+
+    #[test]
+    fn durable_apply_keeps_old_snapshot_readable_until_publication() {
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let kv = Arc::new(PausedKv {
+            inner: InMemoryKv::default(),
+            entered,
+            resume: std::sync::Mutex::new(resumed),
+            action: std::sync::atomic::AtomicU8::new(0),
+        });
+        let storage = Storage::new(kv.clone()).unwrap();
+        let mut seed = storage.begin().unwrap();
+        seed.put(0, b"key".to_vec(), b"old".to_vec());
+        seed.commit().unwrap();
+        let mut update = storage.begin().unwrap();
+        update.put(0, b"key".to_vec(), b"new".to_vec());
+        kv.action.store(1, Ordering::SeqCst);
+        let writer = std::thread::spawn(move || update.commit());
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let reader_storage = storage.clone();
+        let (captured, result) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let (seq, snapshot, ()) = reader_storage.read_snapshot_with(|| ()).unwrap();
+            let transaction = reader_storage.begin().unwrap();
+            captured.send((seq, snapshot, transaction)).unwrap();
+        });
+        // Always unblock the writer before asserting, even if captures were blocked.
+        let capture = result.recv_timeout(std::time::Duration::from_secs(5));
+        resume.send(()).unwrap();
+        let new_seq = writer.join().unwrap().unwrap();
+        reader.join().unwrap();
+        let (old_seq, snapshot, mut transaction) = capture.expect("capture blocked on durable I/O");
+        assert!(old_seq < new_seq);
+        assert_eq!(
+            snapshot.get(0, b"key").unwrap().as_deref(),
+            Some(b"old".as_slice())
+        );
+        assert_eq!(
+            transaction.get(0, b"key").unwrap().as_deref(),
+            Some(b"old".as_slice())
+        );
+        assert_eq!(
+            storage.committed_get(0, b"key").unwrap().1.as_deref(),
+            Some(b"new".as_slice())
+        );
+        // A writer that captured the old cut during I/O retains its lease and
+        // must conflict if it later attempts to overwrite the committed key.
+        transaction.put(0, b"key".to_vec(), b"stale".to_vec());
+        assert!(matches!(
+            transaction.commit(),
+            Err(DbError::SerializationConflict)
+        ));
+    }
+
+    #[test]
+    fn failed_durable_apply_preserves_or_fences_publication() {
+        for action in [2, 3] {
+            let (entered, waiting) = std::sync::mpsc::channel();
+            let (resume, resumed) = std::sync::mpsc::channel();
+            let kv = Arc::new(PausedKv {
+                inner: InMemoryKv::default(),
+                entered,
+                resume: std::sync::Mutex::new(resumed),
+                action: std::sync::atomic::AtomicU8::new(0),
+            });
+            let storage = Storage::new(kv.clone()).unwrap();
+            let mut seed = storage.begin().unwrap();
+            seed.put(0, b"key".to_vec(), b"old".to_vec());
+            seed.commit().unwrap();
+            let mut update = storage.begin().unwrap();
+            update.put(0, b"key".to_vec(), b"new".to_vec());
+            kv.action.store(action, Ordering::SeqCst);
+            let writer = std::thread::spawn(move || update.commit());
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            resume.send(()).unwrap();
+            let outcome = writer.join().unwrap();
+            if action == 2 {
+                assert!(matches!(outcome, Err(DbError::Storage(_))));
+                assert_eq!(
+                    storage.committed_get(0, b"key").unwrap().1.as_deref(),
+                    Some(b"old".as_slice())
+                );
+                let mut retry = storage.begin().unwrap();
+                retry.put(0, b"key".to_vec(), b"retry".to_vec());
+                retry.commit().unwrap();
+            } else {
+                assert!(matches!(outcome, Err(DbError::CommitOutcomeUnknown { .. })));
+                assert!(matches!(
+                    storage.begin(),
+                    Err(DbError::CommitOutcomeUnknown { .. })
+                ));
+                assert!(matches!(
+                    storage.committed_get(0, b"key"),
+                    Err(DbError::CommitOutcomeUnknown { .. })
+                ));
+            }
+        }
     }
 
     fn coordinator_state() -> CoordinatorState {
