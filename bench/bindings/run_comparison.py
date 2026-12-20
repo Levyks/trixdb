@@ -17,18 +17,26 @@ def main():
     p.add_argument("--versions", nargs="+", default=["old", "new", "sqlite"])
     p.add_argument("--workloads", nargs="+", choices=COUNTS, default=list(COUNTS))
     p.add_argument("--trials", type=int, default=3)
+    p.add_argument("--languages", nargs="+", choices=("java", "csharp"), default=("java", "csharp"))
+    p.add_argument("--modes", nargs="+", choices=("memory", "file"), default=("memory", "file"))
+    p.add_argument("--warmup", type=int)
+    p.add_argument("--iterations", type=int)
     args = p.parse_args()
     if args.trials < 1 or len(args.versions) < 2 or len(set(args.versions)) != len(args.versions):
         p.error("expected positive trials and distinct versions")
+    if (args.warmup is None) != (args.iterations is None) or (args.warmup is not None and (args.warmup < 0 or args.iterations < 1)):
+        p.error("provide both a nonnegative warmup and positive iteration count")
     config = json.loads(args.config.read_text(encoding="utf-8"))
     args.scratch.mkdir(parents=True, exist_ok=True)
     checksums = {}
     with args.output.open("x", encoding="utf-8") as out:
         for trial in range(args.trials):
-            for language in ("java", "csharp"):
-                for mode in ("memory", "file"):
+            for language in args.languages:
+                for mode in args.modes:
                     for workload in args.workloads:
                         warmup, iterations = COUNTS[workload]
+                        if args.warmup is not None:
+                            warmup, iterations = args.warmup, args.iterations
                         versions = args.versions
                         offset = trial % len(versions)
                         order = versions[offset:] + versions[:offset]
