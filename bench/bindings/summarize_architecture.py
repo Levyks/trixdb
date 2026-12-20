@@ -26,6 +26,8 @@ def main():
     parser.add_argument("--trials", type=int, default=5)
     args = parser.parse_args()
     for path in args.files:
+        if path != args.files[0]:
+            print()
         groups = defaultdict(dict)
         for line in path.read_text(encoding="utf-8").splitlines():
             row = json.loads(line)
@@ -67,7 +69,6 @@ def main():
                 values = [rate(a[t]) / rate(b[t]) for t in sorted(trials)]
                 print(f"| {lang} | {work} | {median(map(rate, a.values())):.0f} | "
                       f"{median(map(rate, b.values())):.0f} | {median(values):.2f}× [{min(values):.2f}–{max(values):.2f}] |")
-        print()
 
 
 if __name__ == "__main__":

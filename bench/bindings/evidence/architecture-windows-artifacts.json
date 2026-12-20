@@ -1,0 +1,57 @@
+{
+  "csharp/compat": {
+    "Bench.dll": "c8be20538ae925a427e9d0148dffec4980c40a627177165fb6796b01f7e0194a",
+    "TrixDB.dll": "83a0279b9c7583fed04fe193a2ff138c252936c89fb4e6625cceed7a8f4c6526",
+    "trixdb_ffi.dll": "67e805a7e4a91e393f79bd9eed7129fb8457c7f8e0f20a971c231e8416c8162f"
+  },
+  "csharp/new": {
+    "Bench.dll": "c8be20538ae925a427e9d0148dffec4980c40a627177165fb6796b01f7e0194a",
+    "TrixDB.dll": "41931c764d3f157506b948336da9bcc8ab208a20e4756956b97459a4e6a2577c",
+    "trixdb_ffi.dll": "67e805a7e4a91e393f79bd9eed7129fb8457c7f8e0f20a971c231e8416c8162f"
+  },
+  "csharp/old": {
+    "Bench.dll": "c8be20538ae925a427e9d0148dffec4980c40a627177165fb6796b01f7e0194a",
+    "TrixDB.dll": "83a0279b9c7583fed04fe193a2ff138c252936c89fb4e6625cceed7a8f4c6526",
+    "trixdb_ffi.dll": "402a30d0cddc4b34dc326600daa14191e7f6769429a7ba6fcb52317af58fc5ee"
+  },
+  "csharp/sqlite": {
+    "Bench.dll": "c8be20538ae925a427e9d0148dffec4980c40a627177165fb6796b01f7e0194a",
+    "TrixDB.dll": "41931c764d3f157506b948336da9bcc8ab208a20e4756956b97459a4e6a2577c",
+    "trixdb_ffi.dll": "67e805a7e4a91e393f79bd9eed7129fb8457c7f8e0f20a971c231e8416c8162f"
+  },
+  "csharp/variant": {
+    "Bench.dll": "8a708282074d01e3faf8c7141f7ac35316640c279fed9d2acc1a8f2874295f69",
+    "TrixDB.dll": "2cdad9b4a8399509b181db6a0fcddcfeca25f12398860ff36bce339f9bb3d734",
+    "trixdb_ffi.dll": "59f323d37152cad859e71f17a71abcae0b8e534233f415f5277a5a8ab7b8fbda"
+  },
+  "java/compat": {
+    "compat-native.jar": "3f92b2fa33e4dfe79566ec2e34b19cdc36862da5dd93b25e1cae173ddf07c0e4",
+    "sqlite-jdbc-3.53.4.0.jar": "bcb1f51e36f940867e83342f9efbf5968ac44a6bef4d397bb4af7b17b45cd2fb",
+    "trixdb-jdbc-0.1.0-SNAPSHOT.jar": "f3f7f99a0d32548bfad1212f84aa148da845ac60933abf646b2af2df9d8db293",
+    "trixdb_ffi_jni.dll": "b81ef9a11c56cf37078de013d75f25311b382b2eb44541b8472a6d6c8ec49b26"
+  },
+  "java/new": {
+    "sqlite-jdbc-3.53.4.0.jar": "bcb1f51e36f940867e83342f9efbf5968ac44a6bef4d397bb4af7b17b45cd2fb",
+    "trixdb-jdbc-0.1.0-SNAPSHOT.jar": "a9177ad5a03c0d72f391ea1a7adc24d4275c7100ca487e7f42d2a95a24f08e2c",
+    "trixdb-native-0.1.0-SNAPSHOT.jar": "1292d0b1a1d8b2af8c487d2a3481dd52105775078b427ee539ffa6f2e0b6b150",
+    "trixdb_ffi_jni.dll": "b81ef9a11c56cf37078de013d75f25311b382b2eb44541b8472a6d6c8ec49b26"
+  },
+  "java/old": {
+    "sqlite-jdbc-3.53.4.0.jar": "bcb1f51e36f940867e83342f9efbf5968ac44a6bef4d397bb4af7b17b45cd2fb",
+    "trixdb-jdbc-0.1.0-SNAPSHOT.jar": "f3f7f99a0d32548bfad1212f84aa148da845ac60933abf646b2af2df9d8db293",
+    "trixdb-native-budget.jar": "a037f172809d11cd20ddea742d622c9df970d141b533e595335a75cc0d1ac5c8",
+    "trixdb_ffi_jni.dll": "a05001bc607c9bd7e61750c4dd5ecbbb9e60369db756def8c575840e4545e91d"
+  },
+  "java/sqlite": {
+    "sqlite-jdbc-3.53.4.0.jar": "bcb1f51e36f940867e83342f9efbf5968ac44a6bef4d397bb4af7b17b45cd2fb",
+    "trixdb-jdbc-0.1.0-SNAPSHOT.jar": "a9177ad5a03c0d72f391ea1a7adc24d4275c7100ca487e7f42d2a95a24f08e2c",
+    "trixdb-native-0.1.0-SNAPSHOT.jar": "1292d0b1a1d8b2af8c487d2a3481dd52105775078b427ee539ffa6f2e0b6b150",
+    "trixdb_ffi_jni.dll": "b81ef9a11c56cf37078de013d75f25311b382b2eb44541b8472a6d6c8ec49b26"
+  },
+  "java/variant": {
+    "sqlite-jdbc-3.53.4.0.jar": "bcb1f51e36f940867e83342f9efbf5968ac44a6bef4d397bb4af7b17b45cd2fb",
+    "trixdb-jdbc-0.1.0-SNAPSHOT.jar": "a9177ad5a03c0d72f391ea1a7adc24d4275c7100ca487e7f42d2a95a24f08e2c",
+    "trixdb-native.jar": "0d790d9cf9fc5a4e9ae96ca88abbf5c6be0b1588e857277956cc900f94b73780",
+    "trixdb_ffi_jni.dll": "c1f3b22107a998c5847e0965baf8bc69fa732caf01336454b6a88aad59971a34"
+  }
+}

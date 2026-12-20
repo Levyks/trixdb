@@ -1,0 +1,35 @@
+{
+  "csharp/final": {
+    "Bench.dll": "bcf0d94dd6e9572b63b8de8e434a2c3fc14044c14026d29ddd8704e9bc92f207",
+    "TrixDB.dll": "b99306e1fcf54f5cdddb101b65d40dbd5e3c46e9b0146b20b7d7d0e76efad361",
+    "libtrixdb_ffi.so": "c89fe583d875665b851d39bb0bff5a85221d5d7dc39e574bfe920e9ec5dbad94"
+  },
+  "csharp/old": {
+    "Bench.dll": "c4562c8a0aca79d3ab8fee01e1a010b0f829a6936f7109da577640b0374a3bc9",
+    "TrixDB.dll": "26fe015429ed968aaf53e140bd4e6f3a6f9658adbf8e67d4c29d9acdeba64995",
+    "libtrixdb_ffi.so": "46d2b24a59ae0332dd7b2125e490e6a0e7b6e87e0030ff91035315d6ca58fc7d"
+  },
+  "csharp/sqlite": {
+    "Bench.dll": "bcf0d94dd6e9572b63b8de8e434a2c3fc14044c14026d29ddd8704e9bc92f207",
+    "TrixDB.dll": "b99306e1fcf54f5cdddb101b65d40dbd5e3c46e9b0146b20b7d7d0e76efad361",
+    "libtrixdb_ffi.so": "c89fe583d875665b851d39bb0bff5a85221d5d7dc39e574bfe920e9ec5dbad94"
+  },
+  "java/final": {
+    "libtrixdb_ffi_jni.so": "077b3005855b146c11fc5b8ced26edd9f3965cc511518e7a7a7caabfb251ec70",
+    "sqlite-jdbc-3.53.4.0.jar": "bcb1f51e36f940867e83342f9efbf5968ac44a6bef4d397bb4af7b17b45cd2fb",
+    "trixdb-jdbc.jar": "eca5411492908fe90d136eacdd7150c5ee6759247874d28909d4f6ad20ef67af",
+    "trixdb-native.jar": "409c3e063eacf0d050154832c1817a71222a4db0223ab7bd167f2757d5b83fde"
+  },
+  "java/old": {
+    "libtrixdb_ffi_jni.so": "54e7572ac066d5b6c224b339ba4fd81e43c30f151da23dcf7540971161dd8e00",
+    "sqlite-jdbc-3.53.4.0.jar": "bcb1f51e36f940867e83342f9efbf5968ac44a6bef4d397bb4af7b17b45cd2fb",
+    "trixdb-jdbc.jar": "0789b6e62a4b980cdac171ac28e93736181691c357c7655c7a16ee65b242f2d4",
+    "trixdb-native.jar": "fd642fb466a3c23073610056746e8c7cd8dc82d2e08249583d564340c0ede619"
+  },
+  "java/sqlite": {
+    "libtrixdb_ffi_jni.so": "077b3005855b146c11fc5b8ced26edd9f3965cc511518e7a7a7caabfb251ec70",
+    "sqlite-jdbc-3.53.4.0.jar": "bcb1f51e36f940867e83342f9efbf5968ac44a6bef4d397bb4af7b17b45cd2fb",
+    "trixdb-jdbc.jar": "eca5411492908fe90d136eacdd7150c5ee6759247874d28909d4f6ad20ef67af",
+    "trixdb-native.jar": "409c3e063eacf0d050154832c1817a71222a4db0223ab7bd167f2757d5b83fde"
+  }
+}

@@ -7,3 +7,5 @@ Build the native bridge in release mode with `native-allocator` on each host. Ja
 `run.py` accepts a JSON configuration containing `java` and `csharp` arrays of executable arguments, excluding benchmark options. Supply the installed classpath and compiled executable respectively. Run with `--config CONFIG --output NEW_JSONL --scratch LOCAL_DIRECTORY`. Use a fresh output file and a local filesystem for scratch. Trials alternate engine order and run sequentially. Linux can be run in the supplied Docker image with scratch inside its writable Linux filesystem. The Dockerfile pins the base images by digest.
 
 The [optimization evidence](evidence/optimization.md) describes the original and optimized builds, raw trials and reporting commands. The paired runner accepts executable arrays for each version and rotates their order across trials.
+
+The [architectural measurements](evidence/architecture.md) include the final ABI-3 comparison, allocation diagnostics, longer repeats, artifact identities and reproduction commands.

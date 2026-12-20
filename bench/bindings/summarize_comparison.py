@@ -55,6 +55,18 @@ def main():
                     ratios = [rate(versions[1][i]) / rate(versions[0][i]) for i in trials]
                     print(f'| {lang} | {mode} | {work} | ' + ' | '.join(metric(list(v.values())) for v in versions)
                           + f' | {median(ratios):.2f}× [{min(ratios):.2f}–{max(ratios):.2f}] |')
+        print('\nSame-mode optimized TrixDB versus SQLite uses paired trial rates.\n')
+        print('| Binding | Mode | Workload | TrixDB ops/s | SQLite ops/s | Paired ratio |')
+        print('|---|---|---|---:|---:|---:|')
+        for lang in ('java', 'csharp'):
+            for mode in ('memory', 'file'):
+                for work in COUNTS:
+                    trix = groups[lang, mode, work, args.new_version]
+                    sqlite = groups[lang, mode, work, 'sqlite']
+                    ratios = [rate(trix[i]) / rate(sqlite[i]) for i in trials]
+                    print(f'| {lang} | {mode} | {work} | {median(map(rate, trix.values())):.0f} | '
+                          f'{median(map(rate, sqlite.values())):.0f} | {median(ratios):.2f}× '
+                          f'[{min(ratios):.2f}–{max(ratios):.2f}] |')
         print('\nOptimized TrixDB memory versus SQLite file uses paired trial rates.\n')
         print('| Binding | Workload | TrixDB memory ops/s | SQLite file ops/s | Paired ratio |')
         print('|---|---|---:|---:|---:|')

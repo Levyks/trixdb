@@ -1,0 +1,35 @@
+{
+  "csharp/final": {
+    "Bench.dll": "c3b29d2ede1a5402f4470d150b8ce52b121dabdd60de05b4f3838c5fb5d8a1ae",
+    "TrixDB.dll": "aabf034dd41809384be0af09fb8b534c338e0e5d5a4bb34d7cbe527f219a69a0",
+    "trixdb_ffi.dll": "3c055593e84f6d9ac32033c603059f9c55f0692dfe58f816b7245495a6e49af0"
+  },
+  "csharp/old": {
+    "Bench.dll": "c8be20538ae925a427e9d0148dffec4980c40a627177165fb6796b01f7e0194a",
+    "TrixDB.dll": "83a0279b9c7583fed04fe193a2ff138c252936c89fb4e6625cceed7a8f4c6526",
+    "trixdb_ffi.dll": "402a30d0cddc4b34dc326600daa14191e7f6769429a7ba6fcb52317af58fc5ee"
+  },
+  "csharp/sqlite": {
+    "Bench.dll": "c3b29d2ede1a5402f4470d150b8ce52b121dabdd60de05b4f3838c5fb5d8a1ae",
+    "TrixDB.dll": "aabf034dd41809384be0af09fb8b534c338e0e5d5a4bb34d7cbe527f219a69a0",
+    "trixdb_ffi.dll": "3c055593e84f6d9ac32033c603059f9c55f0692dfe58f816b7245495a6e49af0"
+  },
+  "java/final": {
+    "sqlite-jdbc-3.53.4.0.jar": "bcb1f51e36f940867e83342f9efbf5968ac44a6bef4d397bb4af7b17b45cd2fb",
+    "trixdb-jdbc-0.1.0-SNAPSHOT.jar": "d0ddda6e4ab5dc1935f64e64fe6423b52f712cba4abf8a150a85a79bf95f5bae",
+    "trixdb-native-0.1.0-SNAPSHOT.jar": "2c550c4d6ea13223e398a5e11469e68637c59e1542092c56119e9baf799d1f32",
+    "trixdb_ffi_jni.dll": "f3016956044f3fdea1268866c9ddcf8deff6998f165eed53e0f2b6e8f94a8450"
+  },
+  "java/old": {
+    "sqlite-jdbc-3.53.4.0.jar": "bcb1f51e36f940867e83342f9efbf5968ac44a6bef4d397bb4af7b17b45cd2fb",
+    "trixdb-jdbc-0.1.0-SNAPSHOT.jar": "f3f7f99a0d32548bfad1212f84aa148da845ac60933abf646b2af2df9d8db293",
+    "trixdb-native-budget.jar": "a037f172809d11cd20ddea742d622c9df970d141b533e595335a75cc0d1ac5c8",
+    "trixdb_ffi_jni.dll": "a05001bc607c9bd7e61750c4dd5ecbbb9e60369db756def8c575840e4545e91d"
+  },
+  "java/sqlite": {
+    "sqlite-jdbc-3.53.4.0.jar": "bcb1f51e36f940867e83342f9efbf5968ac44a6bef4d397bb4af7b17b45cd2fb",
+    "trixdb-jdbc-0.1.0-SNAPSHOT.jar": "d0ddda6e4ab5dc1935f64e64fe6423b52f712cba4abf8a150a85a79bf95f5bae",
+    "trixdb-native-0.1.0-SNAPSHOT.jar": "2c550c4d6ea13223e398a5e11469e68637c59e1542092c56119e9baf799d1f32",
+    "trixdb_ffi_jni.dll": "f3016956044f3fdea1268866c9ddcf8deff6998f165eed53e0f2b6e8f94a8450"
+  }
+}
