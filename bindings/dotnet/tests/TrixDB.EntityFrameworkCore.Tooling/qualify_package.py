@@ -14,8 +14,10 @@ VERSION = "0.1.0"
 RIDS = ("win-x86", "win-x64", "linux-x64", "linux-arm64")
 parser = argparse.ArgumentParser()
 parser.add_argument("--packages", required=True, type=Path)
-parser.add_argument("--run-rid", choices=RIDS, help="Run the published consumers on a matching host")
+parser.add_argument("--run-rid", choices=RIDS, action="append", default=[],
+                    help="Run the published consumers on a matching host")
 parser.add_argument("--dotnet", default="dotnet", help="Runtime executable matching --run-rid")
+parser.add_argument("--publish-output", type=Path, help="Retain published consumers in this owned directory")
 args = parser.parse_args()
 feed = args.packages.resolve(strict=True)
 with zipfile.ZipFile(feed / f"TrixDB.{VERSION}.nupkg") as package:
@@ -75,14 +77,15 @@ with TemporaryDirectory(prefix="trixdb-nuget-qualification-") as directory:
             f'<PackageReference Include="{package}" Version="{VERSION}" />'
             '</ItemGroup></Project>', encoding="utf-8")
         for rid in RIDS:
-            run(["dotnet", "restore", "--configfile", str(temp / "NuGet.Config"), "-r", rid], consumer)
-            output = temp / f"{kind}-{rid}"
+            run(["dotnet", "restore", "--configfile", str(temp / "NuGet.Config"), "-r", rid,
+                 "-p:UseAppHost=false", "-p:NuGetAudit=false"], consumer)
+            output = (args.publish_output.resolve() if args.publish_output else temp) / f"{kind}-{rid}"
             run(["dotnet", "publish", "--no-restore", "-c", "Release", "-r", rid,
                  "--no-self-contained", "-p:UseAppHost=false", "-o", str(output)], consumer)
             native = output / ("trixdb_ffi.dll" if rid.startswith("win-") else "libtrixdb_ffi.so")
             if hashlib.sha256(native.read_bytes()).hexdigest() != hashes[rid]:
                 raise RuntimeError(f"Incorrect native asset selected for {kind}/{rid}")
-            if rid == args.run_rid:
+            if rid in args.run_rid:
                 checks = ([],) if kind == "ado" else ([], ["--derived"], ["--migrations"], ["--metadata"])
                 for check in checks:
                     run([args.dotnet, str(output / "Consumer.dll"), *check], output)
