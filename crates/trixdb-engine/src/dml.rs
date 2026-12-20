@@ -1887,8 +1887,11 @@ pub fn update_tracked(
             None,
             &env.cancel,
         )?;
+        // A singleton cannot repeat its identity. Keep deduplication for
+        // multi-row scans, including secondary-index and partition walks.
+        let deduplicate = scanned.len() > 1;
         for located in scanned {
-            if !seen_identities.insert((located.partition, located.key.clone())) {
+            if deduplicate && !seen_identities.insert((located.partition, located.key.clone())) {
                 continue;
             }
             let original = Row::new(located.values.clone());
