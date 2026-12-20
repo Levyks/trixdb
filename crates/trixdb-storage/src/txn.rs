@@ -166,6 +166,9 @@ impl StatementFrameToken {
 pub struct Publication {
     seq: u64,
     applying_snapshot: Option<Arc<dyn KvSnapshot>>,
+    /// Captures that waited for publication or used an in-flight snapshot
+    /// request detachment for the next durable batch.
+    contention: Arc<AtomicBool>,
     failed: bool,
 }
 
@@ -1216,7 +1219,12 @@ impl CoordinatorState {
                     detail: "publication failed during commit".into(),
                 });
             }
-            let detached = self.kv.ordinary_commit_durable();
+            let detached = self.kv.ordinary_commit_durable()
+                && guard
+                    .as_ref()
+                    .unwrap()
+                    .contention
+                    .swap(false, Ordering::Relaxed);
             if detached {
                 guard.as_mut().unwrap().applying_snapshot = Some(self.kv.snapshot()?);
                 drop(guard.take());
@@ -1459,12 +1467,50 @@ struct StorageInner {
     strategy: CommitStrategy,
     current_seq: Arc<AtomicU64>,
     publication: Arc<std::sync::RwLock<Publication>>,
+    /// Absent for memory and relaxed storage, which never detach application.
+    read_contention: Option<Arc<AtomicBool>>,
     leases: SharedLeases,
     locks: SharedLockTable,
     next_txn_id: AtomicU64,
     /// Session-duration table-lock owners are distinct from transaction ids so
     /// `LOCK TABLES` survives statements that commit and roll back.
     next_session_lock_owner: AtomicU64,
+}
+
+impl StorageInner {
+    fn publication_read(&self) -> std::sync::RwLockReadGuard<'_, Publication> {
+        let Some(contention) = &self.read_contention else {
+            return self.publication.read().unwrap_or_else(|e| e.into_inner());
+        };
+        let guard = match self.publication.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                contention.store(true, Ordering::Relaxed);
+                self.publication.read().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        // A reader overlapping detached I/O renews the next batch. Avoid a
+        // write to the shared cache line once another reader has signaled.
+        if guard.applying_snapshot.is_some() && !contention.load(Ordering::Relaxed) {
+            contention.store(true, Ordering::Relaxed);
+        }
+        guard
+    }
+}
+
+fn read_contention(
+    kv: &dyn OrderedKv,
+    publication: &std::sync::RwLock<Publication>,
+) -> Option<Arc<AtomicBool>> {
+    kv.ordinary_commit_durable().then(|| {
+        Arc::clone(
+            &publication
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contention,
+        )
+    })
 }
 
 impl Drop for StorageInner {
@@ -1645,6 +1691,7 @@ impl Storage {
                     LIVE_COORDINATORS.fetch_sub(1, Ordering::AcqRel);
                     DbError::Storage(format!("could not spawn commit coordinator: {e}"))
                 })?;
+            let read_contention = read_contention(kv.as_ref(), &publication);
             Ok(Self {
                 inner: Arc::new(StorageInner {
                     kv,
@@ -1659,6 +1706,7 @@ impl Storage {
                     },
                     current_seq,
                     publication,
+                    read_contention,
                     leases,
                     locks,
                     next_txn_id: AtomicU64::new(1),
@@ -1675,6 +1723,7 @@ impl Storage {
         let publication = Arc::new(std::sync::RwLock::new(Publication::default()));
         let leases: SharedLeases = Arc::new(std::sync::Mutex::new(LeaseRegistry::default()));
         let locks: SharedLockTable = Arc::new(LockTable::default());
+        let read_contention = read_contention(kv.as_ref(), &publication);
         let state = CoordinatorState::new(
             kv.clone(),
             current_seq.clone(),
@@ -1691,6 +1740,7 @@ impl Storage {
                 })),
                 current_seq,
                 publication,
+                read_contention,
                 leases,
                 locks,
                 next_txn_id: AtomicU64::new(1),
@@ -1885,10 +1935,7 @@ impl Storage {
     ) -> Result<(u64, Arc<dyn KvSnapshot>, T), DbError> {
         let guard = {
             let _wait = stage::enter(Stage::ReadGateWait);
-            self.inner
-                .publication
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
+            self.inner.publication_read()
         };
         let snapshot_seq = guard.seq;
         let captured = {
@@ -1928,10 +1975,7 @@ impl Storage {
         // reenters the gate.
         let guard = {
             let _wait = stage::enter(Stage::ReadGateWait);
-            self.inner
-                .publication
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
+            self.inner.publication_read()
         };
         let snapshot_seq = guard.seq;
         let captured = {
@@ -1999,11 +2043,7 @@ impl Storage {
         partition: PartitionId,
         key: &[u8],
     ) -> Result<(u64, Option<Vec<u8>>), DbError> {
-        let guard = self
-            .inner
-            .publication
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.publication_read();
         let seq = guard.seq;
         let snap = guard.snapshot(self.inner.kv.as_ref())?;
         drop(guard);
@@ -2348,11 +2388,7 @@ impl Transaction {
         storage: &Storage,
         capture: impl FnOnce() -> T,
     ) -> Result<(u64, T), DbError> {
-        let guard = storage
-            .inner
-            .publication
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = storage.inner.publication_read();
         let new_seq = guard.seq;
         if guard.failed {
             return Err(DbError::CommitOutcomeUnknown {
@@ -3033,6 +3069,13 @@ mod tests {
         seed.commit().unwrap();
         let mut update = storage.begin().unwrap();
         update.put(0, b"key".to_vec(), b"new".to_vec());
+        // This test exercises an already activated detached batch.
+        storage
+            .inner
+            .read_contention
+            .as_ref()
+            .unwrap()
+            .store(true, Ordering::Relaxed);
         kv.action.store(1, Ordering::SeqCst);
         let writer = std::thread::spawn(move || update.commit());
         waiting
@@ -3071,6 +3114,84 @@ mod tests {
             transaction.commit(),
             Err(DbError::SerializationConflict)
         ));
+    }
+
+    #[test]
+    fn durable_publication_adapts_only_while_readers_overlap() {
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let kv = Arc::new(PausedKv {
+            inner: InMemoryKv::default(),
+            entered,
+            resume: std::sync::Mutex::new(resumed),
+            action: std::sync::atomic::AtomicU8::new(0),
+        });
+        let storage = Storage::new(kv.clone()).unwrap();
+        let contention = storage.inner.read_contention.as_ref().unwrap();
+
+        let start_write = |value: u8| {
+            let mut txn = storage.begin().unwrap();
+            txn.put(0, b"key".to_vec(), vec![value]);
+            kv.action.store(1, Ordering::SeqCst);
+            let writer = std::thread::spawn(move || txn.commit());
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            writer
+        };
+
+        // The first uncontended batch uses the original gate without a
+        // snapshot. A blocked capture requests detachment of the next batch.
+        let writer = start_write(1);
+        let cold_locked = storage.inner.publication.try_read().is_err();
+        let reader_storage = storage.clone();
+        let reader = std::thread::spawn(move || reader_storage.committed_get(0, b"key"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !contention.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let signaled = contention.load(Ordering::Relaxed);
+        resume.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        reader.join().unwrap().unwrap();
+        assert!(cold_locked && signaled);
+
+        // A capture during detached I/O sees the previous cut and renews
+        // detachment for one further batch.
+        let writer = start_write(2);
+        let detached = storage
+            .inner
+            .publication
+            .try_read()
+            .is_ok_and(|g| g.applying_snapshot.is_some());
+        let old = if detached {
+            Some(storage.committed_get(0, b"key").unwrap().1)
+        } else {
+            None
+        };
+        let renewed = contention.load(Ordering::Relaxed);
+        resume.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(detached && renewed);
+        assert_eq!(old, Some(Some(vec![1])));
+
+        // No capture overlaps this batch, so the following one returns to
+        // the serial path. Inspect the gate without introducing a capture.
+        let writer = start_write(3);
+        let detached_again = storage
+            .inner
+            .publication
+            .try_read()
+            .is_ok_and(|g| g.applying_snapshot.is_some());
+        resume.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(detached_again);
+        let writer = start_write(4);
+        let serial_again = storage.inner.publication.try_read().is_err();
+        resume.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(serial_again);
+        assert_eq!(storage.committed_get(0, b"key").unwrap().1, Some(vec![4]));
     }
 
     #[test]
