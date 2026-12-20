@@ -171,6 +171,12 @@ impl<'a> Frame<'a> {
         normalize_literal(side, &mut operand);
         Ok(match operand.node() {
             ExprKind::Literal(value) => Some(value.clone()),
+            // A typed bind may fill to CAST(literal AS type). Evaluate only
+            // this constant cast, and fall back to the predicate on failure.
+            // In particular, an empty scan must not raise a conversion error.
+            ExprKind::Cast { expr, .. } if matches!(expr.node(), ExprKind::Literal(_)) => {
+                operand.eval(&trixdb_core::Row::new(Vec::new())).ok()
+            }
             _ => None,
         })
     }
