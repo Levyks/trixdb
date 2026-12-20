@@ -1756,7 +1756,7 @@ fn try_execute_direct_point(
             if let Some(instr) = instr {
                 instr.stats.count(&instr.stats.point_scans, 1);
             }
-            Some(trixdb_rowstore::encode::encode_pk_key(
+            Some(trixdb_rowstore::encode::encode_canonical_pk_key(
                 &plan.table,
                 key_values,
             )?)

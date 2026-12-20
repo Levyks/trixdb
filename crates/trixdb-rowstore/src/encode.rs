@@ -257,14 +257,7 @@ pub fn encode_pk_key(table: &TableDef, pk_values: &[Value]) -> Result<EncodedPkK
             return Err(pk_null(table, *pk_idx));
         }
         let canon = column_key(&table.columns[*pk_idx], value)?;
-        if let Value::Int64(id) = &canon {
-            return Ok(EncodedPkKey::Signed(key_codec::row_key_i64_buf(
-                table.id, *id,
-            )));
-        }
-        let mut key = Vec::new();
-        key_codec::row_key_into(table.id, std::slice::from_ref(&canon), &mut key);
-        return Ok(EncodedPkKey::Other(key));
+        return encode_canonical_pk_key(table, std::slice::from_ref(&canon));
     }
     let mut canonical = Vec::with_capacity(pk_values.len());
     for (ordinal, &col_idx) in table.primary_key.iter().enumerate() {
@@ -274,8 +267,32 @@ pub fn encode_pk_key(table: &TableDef, pk_values: &[Value]) -> Result<EncodedPkK
         }
         canonical.push(column_key(&table.columns[col_idx], value)?);
     }
+    encode_canonical_pk_key(table, &canonical)
+}
+
+/// Encode primary-key components already canonicalized by their column domains.
+/// Collation weights are binary and must not be canonicalized a second time.
+pub fn encode_canonical_pk_key(table: &TableDef, keys: &[Value]) -> Result<EncodedPkKey, DbError> {
+    if keys.len() != table.primary_key.len() {
+        return Err(DbError::Internal(format!(
+            "primary key of {} has {} columns, but {} values were supplied",
+            table.qualified_name(),
+            table.primary_key.len(),
+            keys.len()
+        )));
+    }
+    for (&column, value) in table.primary_key.iter().zip(keys) {
+        if value.is_null() {
+            return Err(pk_null(table, column));
+        }
+    }
+    if let [Value::Int64(id)] = keys {
+        return Ok(EncodedPkKey::Signed(key_codec::row_key_i64_buf(
+            table.id, *id,
+        )));
+    }
     let mut key = Vec::new();
-    key_codec::row_key_into(table.id, &canonical, &mut key);
+    key_codec::row_key_into(table.id, keys, &mut key);
     Ok(EncodedPkKey::Other(key))
 }
 

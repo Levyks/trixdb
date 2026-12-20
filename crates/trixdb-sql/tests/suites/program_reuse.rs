@@ -560,6 +560,10 @@ fn point_keys_and_projection_match_generic_across_storage_and_reopen() {
                     "SELECT v FROM compound_key WHERE id = ? AND code = ?",
                     vec![Value::Int64(-7), Value::Varchar("ab".into())],
                 ),
+                (
+                    "SELECT v FROM compound_key WHERE id = ? AND code = ?",
+                    vec![Value::Int64(-7), Value::Varchar("AB".into())],
+                ),
             ] {
                 assert_eq!(
                     rows(&mut direct, sql, &binds),
