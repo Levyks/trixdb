@@ -12,6 +12,7 @@
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod error;
+mod packed;
 pub mod types;
 
 use std::num::NonZeroUsize;
@@ -401,6 +402,48 @@ impl TrixCursor {
 impl TrixCursor {
     pub fn columns(&self) -> Vec<ColumnDescriptor> {
         self.columns.clone()
+    }
+
+    /// Fetch an owned packed batch. `inline_bytes` enables row-scoped LOB
+    /// handles for large strings and bytes; None returns values inline.
+    pub fn fetch_packed(
+        &self,
+        max_rows: u32,
+        max_bytes: u64,
+        inline_bytes: Option<u32>,
+    ) -> Result<Vec<u8>, TrixError> {
+        let rows = NonZeroUsize::new(max_rows as usize)
+            .ok_or_else(|| TrixError::invalid_argument("zero row limit"))?;
+        let mut guard = self.inner.lock()
+            .map_err(|_| TrixError::internal("cursor lock poisoned"))?;
+        let cursor = guard.as_mut().ok_or_else(|| TrixError::handle_closed("cursor"))?;
+        let limits = FetchLimits::new(rows, max_bytes as usize);
+        if let Some(inline) = inline_bytes {
+            let batch = cursor.fetch_with_lobs(limits, inline as usize)
+                .map_err(|e| TrixError::from_db_error(e, self.dialect, None, ErrorPhase::Fetch))?;
+            let width = batch.rows.first().map_or(0, Vec::len);
+            let mut packed = packed::PackedBatch::new(batch.rows.len(), width, batch.bytes, batch.eof)?;
+            for row in &batch.rows {
+                if row.len() != width { return Err(TrixError::internal("inconsistent packed row width")); }
+                for cell in row {
+                    match cell {
+                        trixdb::CursorCell::Inline(value) => packed.value(value)?,
+                        trixdb::CursorCell::Lob { id, length, text } => packed.lob(*id, *length, *text)?,
+                    }
+                }
+            }
+            packed.finish()
+        } else {
+            let batch = cursor.fetch_bounded(limits)
+                .map_err(|e| TrixError::from_db_error(e, self.dialect, None, ErrorPhase::Fetch))?;
+            let width = batch.rows.first().map_or(0, |row| row.values.len());
+            let mut packed = packed::PackedBatch::new(batch.rows.len(), width, batch.bytes, batch.eof)?;
+            for row in &batch.rows {
+                if row.values.len() != width { return Err(TrixError::internal("inconsistent packed row width")); }
+                for value in &row.values { packed.value(value)?; }
+            }
+            packed.finish()
+        }
     }
 
     pub fn fetch_with_lobs(
