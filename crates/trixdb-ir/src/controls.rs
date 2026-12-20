@@ -65,6 +65,8 @@ pub struct PlanStats {
     /// Storage scan_visit invocations across all scan refills of this
     /// session's operators — the deterministic per-probe cost proof (E8).
     pub scan_visit_calls: AtomicU64,
+    /// Base rows copied into the pull scan's read-ahead buffer.
+    pub scan_buffered_rows: AtomicU64,
     /// Joins where gathered statistics preferred hashing over probing.
     pub cost_hash_joins: AtomicU64,
     /// Compiled immutable programs executed for prepared/text direct reads.
@@ -116,6 +118,7 @@ impl PlanStats {
             simple_plan_cache_hits,
             partitions_pruned,
             scan_visit_calls,
+            scan_buffered_rows,
             cost_hash_joins,
             program_executions,
             program_validation_failures,
@@ -144,6 +147,7 @@ impl PlanStats {
             &self.simple_plan_cache_hits,
             &self.partitions_pruned,
             &self.scan_visit_calls,
+            &self.scan_buffered_rows,
             &self.cost_hash_joins,
             &self.program_executions,
             &self.program_validation_failures,
@@ -176,6 +180,7 @@ pub struct PlanStatsSnapshot {
     pub simple_plan_cache_hits: u64,
     pub partitions_pruned: u64,
     pub scan_visit_calls: u64,
+    pub scan_buffered_rows: u64,
     pub cost_hash_joins: u64,
     pub program_executions: u64,
     pub program_validation_failures: u64,

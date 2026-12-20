@@ -90,6 +90,30 @@ fn offset_skips_decoding_only_for_plain_unfiltered_columns() {
     );
 }
 
+#[test]
+fn offset_discards_rows_before_read_ahead() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    run(&mut session, "CREATE TABLE page_cost (id INT PRIMARY KEY, v VARCHAR(80))");
+    run(&mut session, "START TRANSACTION");
+    for id in 1..=1300 {
+        run(&mut session, &format!("INSERT INTO page_cost VALUES ({id}, 'payload')"));
+    }
+    run(&mut session, "COMMIT");
+
+    for (order, expected) in [("ASC", vec![1026, 1027, 1028]), ("DESC", vec![275, 274, 273])] {
+        session.reset_plan_stats();
+        assert_eq!(
+            ids(&mut session, &format!("SELECT id, v FROM page_cost ORDER BY id {order} LIMIT 3 OFFSET 1025")),
+            expected
+        );
+        let stats = session.plan_stats();
+        assert!(stats.scan_buffered_rows > 0, "{stats:?}");
+        assert!(stats.scan_buffered_rows <= 256, "{stats:?}");
+        assert_eq!(stats.projected_row_decodes + stats.full_row_decodes, 3, "{stats:?}");
+    }
+}
+
 fn sql_number(value: Option<i64>) -> String {
     value.map_or_else(|| "NULL".to_string(), |v| v.to_string())
 }

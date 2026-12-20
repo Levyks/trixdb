@@ -703,6 +703,12 @@ impl RawChunk {
         self.rows.len()
     }
 
+    fn discard(&mut self, count: u64) -> u64 {
+        let n = count.min(self.rows.len() as u64) as usize;
+        self.rows.drain(..n);
+        n as u64
+    }
+
     fn clear(&mut self) {
         self.rows.clear();
         self.bytes.clear();
@@ -1393,7 +1399,7 @@ impl LazyScan {
                     self.begin_partition(partition)?;
                 }
                 ScanPhase::Rows => {
-                    self.refill_rows()?;
+                    self.refill_rows(0)?;
                 }
                 ScanPhase::IndexEntries => {
                     self.refill_index_probe()?;
@@ -1429,7 +1435,7 @@ impl LazyScan {
                     self.begin_partition(partition)?;
                 }
                 ScanPhase::Rows => {
-                    self.refill_rows()?;
+                    self.refill_rows(0)?;
                 }
                 ScanPhase::IndexEntries => {
                     self.refill_index_probe()?;
@@ -1443,9 +1449,9 @@ impl LazyScan {
     fn skip_unfiltered_rows(&mut self, count: u64) -> Result<u64, DbError> {
         let mut skipped = 0;
         while skipped < count {
-            if self.row_chunk.pop().is_some() {
-                skipped += 1;
-                continue;
+            skipped += self.row_chunk.discard(count - skipped);
+            if skipped == count {
+                break;
             }
             match self.phase {
                 ScanPhase::PartitionDone => {
@@ -1459,7 +1465,9 @@ impl LazyScan {
                     self.partition_pos += 1;
                     self.begin_partition(partition)?;
                 }
-                ScanPhase::Rows => self.refill_rows()?,
+                ScanPhase::Rows => {
+                    skipped += self.refill_rows(count - skipped)?;
+                }
                 ScanPhase::IndexEntries => unreachable!("base row range cannot enter index scan"),
             }
         }
@@ -1884,7 +1892,7 @@ impl LazyScan {
     /// inside the visitor. A reverse scan resumes from an EXCLUSIVE upper
     /// bound — the smallest key visited — so no key is repeated or skipped
     /// (P3.1.3); a forward scan resumes just past the largest.
-    fn refill_rows(&mut self) -> Result<(), DbError> {
+    fn refill_rows(&mut self, discard: u64) -> Result<u64, DbError> {
         let partition = self.current_partition.expect("partition");
         // The bounds are taken for the visit and given back after it, so a
         // refill copies no key.
@@ -1902,7 +1910,7 @@ impl LazyScan {
         if start >= end {
             self.give_back_bounds(start, end);
             self.phase = ScanPhase::PartitionDone;
-            return Ok(());
+            return Ok(0);
         }
         if self.desc
             && let Some(instr) = &self.instr
@@ -1910,13 +1918,30 @@ impl LazyScan {
             instr.stats.count(&instr.stats.scan_visit_calls, 1);
         }
         let limit = self.chunk_limit;
-        self.chunk_limit = (limit * 4).min(MAX_CHUNK);
+        // Discarding rows does not populate the read-ahead buffer. Grow only
+        // when actually fetching rows for the consumer.
+        if discard == 0 {
+            self.chunk_limit = (limit * 4).min(MAX_CHUNK);
+        }
         let keep_keys = self.keep_keys;
         let mut last = std::mem::take(&mut self.key_scratch);
         let mut stopped = false;
         let mut read_ahead = 0usize;
+        let mut discarded = 0u64;
         let chunk = &mut self.row_chunk;
         let mut visitor = |key: &[u8], bytes: &[u8]| {
+            // OFFSET can discard visible rows without copying or decoding their
+            // payloads. Save only the last key to resume the same ordered scan.
+            if discarded < discard {
+                discarded += 1;
+                if discarded == discard {
+                    last.clear();
+                    last.extend_from_slice(key);
+                    stopped = true;
+                    return Ok(trixdb_storage::Visit::Stop);
+                }
+                return Ok(trixdb_storage::Visit::Continue);
+            }
             if bytes.len() > READ_AHEAD_BYTES {
                 chunk.push_deferred(key);
             } else {
@@ -1952,7 +1977,10 @@ impl LazyScan {
             self.phase = ScanPhase::PartitionDone;
         }
         self.key_scratch = last;
-        Ok(())
+        if let Some(instr) = &self.instr {
+            instr.stats.count(&instr.stats.scan_buffered_rows, self.row_chunk.len() as u64);
+        }
+        Ok(discarded)
     }
 
     /// Probe rows for buffered index entries, refilling the entry chunk when
