@@ -73,7 +73,7 @@ pub struct CompiledWrite {
     point_bind: Option<usize>,
 }
 
-fn point_bind(table: &trixdb_catalog::TableDef, predicate: &BoundExpr) -> Option<usize> {
+fn point_bind(primary_key: &[usize], predicate: &BoundExpr) -> Option<usize> {
     let (left, right) = match predicate.node() {
         ExprKind::Binary {
             left,
@@ -100,7 +100,7 @@ fn point_bind(table: &trixdb_catalog::TableDef, predicate: &BoundExpr) -> Option
             return None;
         };
         // YEAR has special literal normalization even when represented as an integer.
-        if table.primary_key.as_slice() != [*index] || declared.starts_with("year") {
+        if primary_key != [*index] || declared.starts_with("year") {
             return None;
         }
         let operand = operand.typed_bind().unwrap_or(operand);
@@ -113,6 +113,47 @@ fn point_bind(table: &trixdb_catalog::TableDef, predicate: &BoundExpr) -> Option
         }
     };
     match_side(left, right).or_else(|| match_side(right, left))
+}
+
+fn plain_point_bind(index: Option<usize>, binds: &[Value]) -> bool {
+    index.is_some_and(|index| matches!(binds.get(index), Some(Value::Int64(_))))
+}
+
+#[cfg(test)]
+mod point_bind_tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_integer_primary_key_equalities_use_runtime_binds() {
+        let column = || BoundExpr::column(0, DataType::Int64, "int".into());
+        let bind = || BoundExpr::bind_slot(0, DataType::Int64);
+        let equal = BoundExpr::binary(column(), BinaryOp::Eq, bind());
+        let reversed = BoundExpr::binary(bind(), BinaryOp::Eq, column());
+        assert_eq!(point_bind(&[0], &equal), Some(0));
+        assert_eq!(point_bind(&[0], &reversed), Some(0));
+        assert_eq!(point_bind(&[1], &equal), None);
+        assert_eq!(point_bind(&[0, 1], &equal), None);
+        let compound = BoundExpr::binary(equal.clone(), BinaryOp::And, equal.clone());
+        assert_eq!(point_bind(&[0], &compound), None);
+        let wrong_type = BoundExpr::binary(
+            column(),
+            BinaryOp::Eq,
+            BoundExpr::bind_slot(0, DataType::Varchar { max_len: None }),
+        );
+        assert_eq!(point_bind(&[0], &wrong_type), None);
+        let year = BoundExpr::binary(
+            BoundExpr::column(0, DataType::Int64, "year".into()),
+            BinaryOp::Eq,
+            bind(),
+        );
+        assert_eq!(point_bind(&[0], &year), None);
+        let slot = point_bind(&[0], &equal);
+        assert!(plain_point_bind(slot, &[Value::Int64(42)]));
+        assert!(!plain_point_bind(slot, &[]));
+        assert!(!plain_point_bind(slot, &[Value::Null]));
+        assert!(!plain_point_bind(slot, &[Value::Varchar("42".into())]));
+        assert!(!plain_point_bind(None, &[Value::Int64(42)]));
+    }
 }
 
 #[allow(
@@ -193,7 +234,7 @@ impl CompiledWrite {
                         .exprs
                         .predicate
                         .as_ref()
-                        .and_then(|predicate| point_bind(&target.table, predicate)),
+                        .and_then(|predicate| point_bind(&target.table.primary_key, predicate)),
                     body: CompiledWriteBody::Single {
                         access: AccessTemplate::compile(&target.table, predicate.as_ref(), false),
                         target,
@@ -232,8 +273,7 @@ impl CompiledWrite {
 
     /// The expressions with this execution's parameters and session values.
     pub fn runtime_point_bind(&self, binds: &[Value]) -> bool {
-        self.point_bind
-            .is_some_and(|index| matches!(binds.get(index), Some(Value::Int64(_))))
+        plain_point_bind(self.point_bind, binds)
     }
 
     pub fn instantiate(
