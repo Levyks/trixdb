@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <None Include="../../../../crates/trixdb-ffi/tests/data/packed-v1.hex" Link="packed-v1.hex" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../../src/TrixDB/TrixDB.csproj" />
     <None Include="$(TrixDbNativePath)" CopyToOutputDirectory="PreserveNewest" Condition="'$(TrixDbNativePath)' != ''" />
   </ItemGroup>

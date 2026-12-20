@@ -1,6 +1,8 @@
 using System.Data;
 using TrixDB;
 
+PackedRowsGolden.Check();
+
 static void Check(bool ok, string message)
 {
     if (!ok) throw new Exception(message);
@@ -202,8 +204,3 @@ foreach (var dialect in new[] { TrixDbDialect.MySql, TrixDbDialect.Oracle })
     }
     Console.WriteLine($"{dialect} passed");
 }
-
-
-
-
-
