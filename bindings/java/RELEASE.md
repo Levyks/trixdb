@@ -16,6 +16,7 @@ source revision as the generated bindings. Stage the four libraries from
 ```sh
 python scripts/stage-release-native.py /absolute/path/to/artifacts
 mvn -B -Prelease-artifacts -pl trixdb-jdbc,trixdb-flyway,trixdb-migrations -am install
+python scripts/collect-maven-release.py /absolute/path/to/empty/maven-bundle
 ```
 
 Run from `bindings/java`. The staging script checks the PE/ELF machine type
@@ -24,6 +25,10 @@ missing platforms. Generated Java sources are copied to the build directory
 and the Windows x86 resource mapping is added to the copy. The pinned
 generator currently omits that mapping. A change to its loader format must
 be reviewed when upgrading BoltFFI.
+
+The collection script verifies the JNI resource hashes and copies the POMs,
+main JARs, source JARs and Javadocs into the specified empty directory.
+The resulting files are local release inputs for a later publication process.
 
 For an isolated consumer check, install into a new local repository with
 `-Dmaven.repo.local=/absolute/path/to/repository` on both Maven commands.
