@@ -345,6 +345,13 @@ impl Drop for ActiveWorkerGuard {
 
 /// What running one statement produced, ready to be written.
 enum Reply {
+    Point {
+        columns: Vec<Column>,
+        batch: Result<Option<(Vec<Cell>, Vec<u8>)>, DbError>,
+        claim: Claim,
+        status: SessionStatus,
+        diagnostics: Arc<Diagnostics>,
+    },
     Rows {
         columns: Vec<Column>,
         rx: mpsc::Receiver<StreamEvent>,
@@ -369,6 +376,7 @@ struct ResultSet {
 }
 
 struct Executed {
+    point: Option<PointBatch>,
     outcome: Outcome,
     status: SessionStatus,
     /// The character set results are sent in.
@@ -381,6 +389,72 @@ struct Executed {
     release: bool,
 }
 
+struct PointBatch {
+    columns: Vec<Column>,
+    batch: Result<Option<(Vec<Cell>, Vec<u8>)>, DbError>,
+}
+
+#[derive(Clone, Copy)]
+struct RowLimits {
+    fetch_rows: usize,
+    max_batch_bytes: usize,
+    max_single_row_bytes: usize,
+    max_packet_bytes: usize,
+}
+
+impl RowLimits {
+    fn new(options: &crate::MysqlOptions) -> Self {
+        Self {
+            fetch_rows: options.fetch_rows,
+            max_batch_bytes: options.max_batch_bytes,
+            max_single_row_bytes: options.max_single_row_bytes,
+            max_packet_bytes: options.max_packet_bytes,
+        }
+    }
+
+    fn fetch(self) -> FetchLimits {
+        let rows = std::num::NonZeroUsize::new(self.fetch_rows.max(1)).expect("nonzero fetch rows");
+        let mut limits = FetchLimits::new(rows, self.max_batch_bytes.max(1024));
+        limits.hard_value_cap_bytes = self
+            .max_single_row_bytes
+            .clamp(1, self.max_packet_bytes.max(1));
+        limits
+    }
+}
+
+/// Drain an already materialized point result on the execution worker. Errors
+/// are retained until after the result metadata has been sent.
+fn prefetch_point(mut executed: Executed, bounds: RowLimits, mode: ResultMode) -> Executed {
+    let Outcome::Rows(cursor) = &mut executed.outcome else {
+        return executed;
+    };
+    if !cursor.is_point() {
+        return executed;
+    }
+    let Ok(encoder) = RowEncoder::new(cursor.schema()) else {
+        return executed; // The normal path reports descriptor errors.
+    };
+    let encoder = encoder.with_results(executed.results);
+    let columns = encoder.columns().to_vec();
+    let mut cells = Vec::new();
+    let mut arena = Vec::new();
+    let packet_limit = bounds.max_packet_bytes.max(1);
+    let batch = cursor
+        .fetch_bounded_with(bounds.fetch(), |values| {
+            encoder.encode_row_ref(values, &mut arena, &mut cells)?;
+            let bytes = encoder.wire_row_bytes(&cells, &arena, mode);
+            if bytes > packet_limit {
+                return Err(DbError::ResourceExceeded(format!(
+                    "result row of {bytes} bytes exceeds MySQL packet limit {packet_limit}"
+                )));
+            }
+            Ok(())
+        })
+        .map(|fetched| (fetched.rows != 0).then_some((cells, arena)));
+    executed.point = Some(PointBatch { columns, batch });
+    executed
+}
+
 /// Keep the result sets a call sent before it failed: the client has to see
 /// them before the error.
 fn executed(session: &mut Session, ran: Result<Execution, DbError>) -> Result<Executed, DbError> {
@@ -389,6 +463,7 @@ fn executed(session: &mut Session, ran: Result<Execution, DbError>) -> Result<Ex
     let diagnostics = Arc::clone(&language.diagnostics);
     match ran {
         Ok(execution) => Ok(Executed {
+            point: None,
             outcome: execution.outcome,
             status: execution.status,
             results,
@@ -403,6 +478,7 @@ fn executed(session: &mut Session, ran: Result<Execution, DbError>) -> Result<Ex
             }
             let context = session.last_fault_context();
             Ok(Executed {
+                point: None,
                 outcome: Outcome::Call(CallResult {
                     results: sent,
                     affected: 0,
@@ -704,6 +780,7 @@ async fn stream_outcome(
     found_rows: bool,
 ) -> Result<Reply, Fault> {
     let Executed {
+        point,
         outcome,
         status,
         results,
@@ -711,6 +788,22 @@ async fn stream_outcome(
         failure,
         release: _,
     } = executed;
+    if let Some(PointBatch { columns, batch }) = point {
+        if let Outcome::Rows(cursor) = outcome {
+            let _ = cursor.close();
+        }
+        if token.is_cancelled() {
+            claim.finish();
+            return Err(unlocated(DbError::Cancelled));
+        }
+        return Ok(Reply::Point {
+            columns,
+            batch,
+            claim,
+            status,
+            diagnostics,
+        });
+    }
     match outcome {
         Outcome::Rows(mut cursor) => {
             let schema = cursor.schema().to_vec();
@@ -746,13 +839,16 @@ async fn stream_outcome(
             let credits = CreditGate::new(STREAM_MAX_PENDING_BATCHES);
             let consumer = CreditConsumer(Arc::clone(&credits));
             let (tx, rx) = mpsc::channel::<StreamEvent>(STREAM_CHANNEL_CAPACITY);
-            let batch_rows =
-                std::num::NonZeroUsize::new(fetch_rows.max(1)).expect("nonzero fetch rows");
-            let mut limits = FetchLimits::new(batch_rows, max_batch_bytes.max(1024));
+            let limits = RowLimits {
+                fetch_rows,
+                max_batch_bytes,
+                max_single_row_bytes,
+                max_packet_bytes,
+            }
+            .fetch();
             // The wire writer splits large logical packets and emits the
             // required empty terminator for exact multiples.
             let max_packet_bytes = max_packet_bytes.max(1);
-            limits.hard_value_cap_bytes = max_single_row_bytes.clamp(1, max_packet_bytes);
             let worker_token = token;
             tokio::task::spawn_blocking(move || {
                 let _active = guard;
@@ -892,6 +988,54 @@ async fn send<W: AsyncWrite + Send + Unpin>(
                     results.error(kind, &text).await
                 }
             }
+        }
+        Ok(Reply::Point {
+            columns,
+            batch,
+            mut claim,
+            status,
+            diagnostics,
+        }) => {
+            let mut writer = match results
+                .start_with_status(&columns, status_flags(status), warning_count(status))
+                .await
+            {
+                Ok(writer) => writer,
+                Err(error) => {
+                    claim.cancel();
+                    return Err(error);
+                }
+            };
+            match batch {
+                Ok(Some((cells, arena))) => {
+                    for cell in &cells {
+                        if let Err(error) = writer.write_col(crate::convert::WireCell {
+                            cell,
+                            arena: &arena,
+                        }) {
+                            claim.cancel();
+                            return Err(error);
+                        }
+                    }
+                    if let Err(error) = writer.end_row().await {
+                        claim.cancel();
+                        return Err(error);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    claim.finish();
+                    let (kind, text) = wire_error(&error, trixdb_core::Phase::Fetch);
+                    return writer.finish_error(kind, &text).await;
+                }
+            }
+            claim.finish();
+            writer
+                .finish_with(
+                    status_flags(status),
+                    u16::try_from(diagnostics.total()).unwrap_or(u16::MAX),
+                )
+                .await
         }
         Ok(Reply::Rows {
             columns,
@@ -1135,9 +1279,13 @@ impl TrixdbShim {
                 Err(unlocated(error))
             }
             Ok(binds) => {
+                let bounds = RowLimits::new(&self.options);
                 let executed = run_worker(&limiter, &accounting, &token, session, move |s| {
                     let (execution, refreshed) = execute_current(s, &sql, &prepared, &binds)?;
-                    Ok((executed(s, Ok(execution))?, refreshed))
+                    Ok((
+                        prefetch_point(executed(s, Ok(execution))?, bounds, ResultMode::Binary),
+                        refreshed,
+                    ))
                 })
                 .await;
                 match executed {
@@ -1214,9 +1362,10 @@ impl TrixdbShim {
         };
         let accounting = Arc::clone(&self.accounting);
         let sql = query.to_string();
+        let bounds = RowLimits::new(&self.options);
         let executed = run_worker(&limiter, &accounting, &token, session, move |s| {
             let ran = s.execute(&sql, &[]);
-            executed(s, ran)
+            executed(s, ran).map(|result| prefetch_point(result, bounds, ResultMode::Text))
         })
         .await;
         let release = executed.as_ref().is_ok_and(|executed| executed.release);
@@ -1365,6 +1514,56 @@ mod tests {
     fn runs(shim: &mut TrixdbShim, sql: &str) -> bool {
         let session = shim.session().unwrap();
         lock(&session).execute(sql, &[]).is_ok()
+    }
+
+    #[test]
+    fn point_prefetch_preserves_empty_results_limits_and_stream_fallback() {
+        let engine = Engine::in_memory().unwrap();
+        let mut session = engine.session(SessionConfig::mysql());
+        session
+            .execute(
+                "CREATE TABLE p (id INT PRIMARY KEY, body VARCHAR(2000))",
+                &[],
+            )
+            .unwrap();
+        session
+            .execute("INSERT INTO p VALUES (1, 'hello'), (2, 'world')", &[])
+            .unwrap();
+        let options = crate::MysqlOptions::default();
+        let bounds = RowLimits::new(&options);
+        let result = session.execute("SELECT id, body FROM p WHERE id = 1", &[]);
+        let result = executed(&mut session, result).unwrap();
+        let result = prefetch_point(result, bounds, ResultMode::Text);
+        let point = result.point.expect("key lookup must use a point cursor");
+        assert_eq!(point.columns.len(), 2);
+        assert_eq!(point.batch.unwrap().unwrap().0.len(), 2);
+
+        let result = session.execute("SELECT id, body FROM p WHERE id = 9", &[]);
+        let result = executed(&mut session, result).unwrap();
+        let point = prefetch_point(result, bounds, ResultMode::Binary)
+            .point
+            .unwrap();
+        assert_eq!(point.columns.len(), 2);
+        assert!(point.batch.unwrap().is_none());
+
+        let result = session.execute("SELECT id, body FROM p WHERE id = 1", &[]);
+        let result = executed(&mut session, result).unwrap();
+        let limited = RowLimits {
+            max_single_row_bytes: 1,
+            ..bounds
+        };
+        let point = prefetch_point(result, limited, ResultMode::Binary)
+            .point
+            .unwrap();
+        assert!(matches!(point.batch, Err(DbError::ResourceExceeded(_))));
+
+        let result = session.execute("SELECT id, body FROM p ORDER BY id", &[]);
+        let result = executed(&mut session, result).unwrap();
+        assert!(
+            prefetch_point(result, bounds, ResultMode::Text)
+                .point
+                .is_none()
+        );
     }
 
     #[test]

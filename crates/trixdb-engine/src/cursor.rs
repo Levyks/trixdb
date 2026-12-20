@@ -284,6 +284,12 @@ impl QueryCursor {
         self
     }
 
+    /// Whether execution already materialized a zero-or-one-row point result.
+    /// Such cursors can be drained without starting a streaming worker.
+    pub fn is_point(&self) -> bool {
+        matches!(self.source, CursorSource::Point(_))
+    }
+
     pub fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
