@@ -24,16 +24,54 @@
     <build>
         <resources>
             <resource>
-                <directory>generated/native</directory>
+                <directory>${project.basedir}/..</directory>
+                <targetPath>META-INF</targetPath>
+                <includes><include>LICENSE</include></includes>
+            </resource>
+            <resource>
+                <directory>${trixdb.native.resources}</directory>
                 <targetPath>native</targetPath>
                 <includes>
                     <include>**/*.dll</include>
                     <include>**/*.so</include>
                     <include>**/*.dylib</include>
+                    <include>native-manifest.json</include>
                 </includes>
             </resource>
         </resources>
         <plugins>
+            <!-- Extend the pinned generator's desktop platform table for Windows x86.
+                 Patch a build-directory copy so regeneration never changes tracked sources. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.1.0</version>
+                <executions>
+                    <execution>
+                        <id>prepare-boltffi-java</id>
+                        <phase>generate-sources</phase>
+                        <goals><goal>run</goal></goals>
+                        <configuration>
+                            <target>
+                                <copy todir="${project.build.directory}/generated-sources/boltffi" overwrite="true">
+                                    <fileset dir="${project.basedir}/generated" includes="**/*.java"/>
+                                </copy>
+                                <replace file="${project.build.directory}/generated-sources/boltffi/io/trixdb/nativeffi/BoltFFINativeRuntime.java"
+                                         failOnNoReplacements="true">
+                                    <replacetoken><![CDATA[        return Collections.emptyList();]]></replacetoken>
+                                    <replacevalue><![CDATA[        if (operatingSystem.contains("windows")
+            && (architecture.equals("x86") || architecture.equals("i386")
+                || architecture.equals("i486") || architecture.equals("i586")
+                || architecture.equals("i686"))) {
+            return Arrays.asList("windows-x86");
+        }
+        return Collections.emptyList();]]></replacevalue>
+                                </replace>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>build-helper-maven-plugin</artifactId>
@@ -47,7 +85,7 @@
                         </goals>
                         <configuration>
                             <sources>
-                                <source>${project.basedir}/generated</source>
+                                <source>${project.build.directory}/generated-sources/boltffi</source>
                             </sources>
                         </configuration>
                     </execution>
@@ -55,4 +93,41 @@
             </plugin>
         </plugins>
     </build>
+    <profiles>
+        <profile>
+            <id>release-artifacts</id>
+            <properties>
+                <trixdb.native.resources>${project.build.directory}/release-native</trixdb.native.resources>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-antrun-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>require-release-platforms</id>
+                                <phase>validate</phase>
+                                <goals><goal>run</goal></goals>
+                                <configuration>
+                                    <target>
+                                        <fail message="Release JNI bundle is incomplete. Run scripts/stage-release-native.py first.">
+                                            <condition>
+                                                <not><and>
+                                                    <available file="${trixdb.native.resources}/windows-x86/trixdb_ffi_jni.dll"/>
+                                                    <available file="${trixdb.native.resources}/windows-x86_64/trixdb_ffi_jni.dll"/>
+                                                    <available file="${trixdb.native.resources}/linux-x86_64/libtrixdb_ffi_jni.so"/>
+                                                    <available file="${trixdb.native.resources}/linux-aarch64/libtrixdb_ffi_jni.so"/>
+                                                </and></not>
+                                            </condition>
+                                        </fail>
+                                    </target>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

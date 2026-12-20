@@ -23,7 +23,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 /**
- * Lossless JDBC <-> BoltFFI value and type conversions.
+ * Lossless JDBC and BoltFFI value and type conversions.
  */
 public final class TrixTypeCodec {
     private static final long MICROS_PER_SECOND = 1_000_000L;
