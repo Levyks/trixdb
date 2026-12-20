@@ -28,9 +28,11 @@ fn run(config: SessionConfig, keyed: bool) -> Vec<Vec<Value>> {
     };
     session.execute(move_key, &[]).unwrap();
     session.execute(update, &[]).unwrap();
-    assert!(session
-        .execute("UPDATE t SET id=2 WHERE id=4", &[])
-        .is_err());
+    assert!(
+        session
+            .execute("UPDATE t SET id=2 WHERE id=4", &[])
+            .is_err()
+    );
     session
         .execute("UPDATE t SET v=v+100 WHERE v>=20", &[])
         .unwrap();

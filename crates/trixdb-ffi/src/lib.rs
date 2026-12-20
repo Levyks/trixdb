@@ -414,33 +414,49 @@ impl TrixCursor {
     ) -> Result<Vec<u8>, TrixError> {
         let rows = NonZeroUsize::new(max_rows as usize)
             .ok_or_else(|| TrixError::invalid_argument("zero row limit"))?;
-        let mut guard = self.inner.lock()
+        let mut guard = self
+            .inner
+            .lock()
             .map_err(|_| TrixError::internal("cursor lock poisoned"))?;
-        let cursor = guard.as_mut().ok_or_else(|| TrixError::handle_closed("cursor"))?;
+        let cursor = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("cursor"))?;
         let limits = FetchLimits::new(rows, max_bytes as usize);
         if let Some(inline) = inline_bytes {
-            let batch = cursor.fetch_with_lobs(limits, inline as usize)
+            let batch = cursor
+                .fetch_with_lobs(limits, inline as usize)
                 .map_err(|e| TrixError::from_db_error(e, self.dialect, None, ErrorPhase::Fetch))?;
             let width = batch.rows.first().map_or(0, Vec::len);
-            let mut packed = packed::PackedBatch::new(batch.rows.len(), width, batch.bytes, batch.eof)?;
+            let mut packed =
+                packed::PackedBatch::new(batch.rows.len(), width, batch.bytes, batch.eof)?;
             for row in &batch.rows {
-                if row.len() != width { return Err(TrixError::internal("inconsistent packed row width")); }
+                if row.len() != width {
+                    return Err(TrixError::internal("inconsistent packed row width"));
+                }
                 for cell in row {
                     match cell {
                         trixdb::CursorCell::Inline(value) => packed.value(value)?,
-                        trixdb::CursorCell::Lob { id, length, text } => packed.lob(*id, *length, *text)?,
+                        trixdb::CursorCell::Lob { id, length, text } => {
+                            packed.lob(*id, *length, *text)?
+                        }
                     }
                 }
             }
             packed.finish()
         } else {
-            let batch = cursor.fetch_bounded(limits)
+            let batch = cursor
+                .fetch_bounded(limits)
                 .map_err(|e| TrixError::from_db_error(e, self.dialect, None, ErrorPhase::Fetch))?;
             let width = batch.rows.first().map_or(0, |row| row.values.len());
-            let mut packed = packed::PackedBatch::new(batch.rows.len(), width, batch.bytes, batch.eof)?;
+            let mut packed =
+                packed::PackedBatch::new(batch.rows.len(), width, batch.bytes, batch.eof)?;
             for row in &batch.rows {
-                if row.values.len() != width { return Err(TrixError::internal("inconsistent packed row width")); }
-                for value in &row.values { packed.value(value)?; }
+                if row.values.len() != width {
+                    return Err(TrixError::internal("inconsistent packed row width"));
+                }
+                for value in &row.values {
+                    packed.value(value)?;
+                }
             }
             packed.finish()
         }

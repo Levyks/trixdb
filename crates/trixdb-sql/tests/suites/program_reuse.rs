@@ -479,7 +479,10 @@ fn direct_plans_match_the_generic_program() {
         ),
         ("SELECT id, id FROM a WHERE id = ?", vec![Value::Int64(9)]),
         ("SELECT name FROM a WHERE id = ?", vec![Value::Null]),
-        ("SELECT id, name, grp FROM a WHERE id = ?", vec![Value::Int64(7)]),
+        (
+            "SELECT id, name, grp FROM a WHERE id = ?",
+            vec![Value::Int64(7)],
+        ),
         ("SELECT name, id FROM a WHERE id = ?", vec![Value::Int64(7)]),
         ("SELECT id, grp FROM a WHERE id = ?", vec![Value::Int64(7)]),
         ("SELECT name FROM a WHERE id = ?", vec![Value::Int64(999)]),
@@ -533,14 +536,36 @@ fn point_keys_and_projection_match_generic_across_storage_and_reopen() {
                 ..PlanControls::default()
             });
             for (sql, binds) in [
-                ("SELECT a FROM scalar_key WHERE id = ?", vec![Value::Int64(-7)]),
-                ("SELECT id,b FROM scalar_key WHERE id = ?", vec![Value::Int64(-7)]),
-                ("SELECT b,id FROM scalar_key WHERE id = ?", vec![Value::Int64(-7)]),
-                ("SELECT a,a FROM scalar_key WHERE id = ?", vec![Value::Int64(-7)]),
-                ("SELECT a FROM scalar_key WHERE id = ?", vec![Value::Int64(999)]),
-                ("SELECT v FROM compound_key WHERE id = ? AND code = ?", vec![Value::Int64(-7), Value::Varchar("ab".into())]),
+                (
+                    "SELECT a FROM scalar_key WHERE id = ?",
+                    vec![Value::Int64(-7)],
+                ),
+                (
+                    "SELECT id,b FROM scalar_key WHERE id = ?",
+                    vec![Value::Int64(-7)],
+                ),
+                (
+                    "SELECT b,id FROM scalar_key WHERE id = ?",
+                    vec![Value::Int64(-7)],
+                ),
+                (
+                    "SELECT a,a FROM scalar_key WHERE id = ?",
+                    vec![Value::Int64(-7)],
+                ),
+                (
+                    "SELECT a FROM scalar_key WHERE id = ?",
+                    vec![Value::Int64(999)],
+                ),
+                (
+                    "SELECT v FROM compound_key WHERE id = ? AND code = ?",
+                    vec![Value::Int64(-7), Value::Varchar("ab".into())],
+                ),
             ] {
-                assert_eq!(rows(&mut direct, sql, &binds), rows(&mut generic, sql, &binds), "{sql}");
+                assert_eq!(
+                    rows(&mut direct, sql, &binds),
+                    rows(&mut generic, sql, &binds),
+                    "{sql}"
+                );
             }
         }
     }
@@ -569,16 +594,28 @@ fn ordered_correlated_scalar_plans_do_not_grow_with_outer_rows() {
             session.execute(sql, &[]).unwrap();
         }
         for id in 1..=32i64 {
-            session.execute("INSERT INTO a VALUES(?)", &[Value::Int64(id)]).unwrap();
+            session
+                .execute("INSERT INTO a VALUES(?)", &[Value::Int64(id)])
+                .unwrap();
             for offset in [0, 1] {
-                session.execute(
-                    "INSERT INTO b VALUES(?, ?, ?)",
-                    &[Value::Int64(id * 2 + offset), Value::Int64(id), Value::Int64(id * 10 + offset)],
-                ).unwrap();
+                session
+                    .execute(
+                        "INSERT INTO b VALUES(?, ?, ?)",
+                        &[
+                            Value::Int64(id * 2 + offset),
+                            Value::Int64(id),
+                            Value::Int64(id * 10 + offset),
+                        ],
+                    )
+                    .unwrap();
             }
         }
         session.execute("COMMIT", &[]).unwrap();
-        let limit = if oracle { "FETCH FIRST 1 ROW ONLY" } else { "LIMIT 1" };
+        let limit = if oracle {
+            "FETCH FIRST 1 ROW ONLY"
+        } else {
+            "LIMIT 1"
+        };
         let sql = format!(
             "SELECT a.id, (SELECT b.n + a.id FROM b WHERE b.aid = a.id ORDER BY b.id DESC {limit}) FROM a WHERE a.id <= ? ORDER BY a.id"
         );
@@ -586,17 +623,31 @@ fn ordered_correlated_scalar_plans_do_not_grow_with_outer_rows() {
         let mut lowering_counts = Vec::new();
         for upper in [2i64, 32] {
             session.reset_plan_stats();
-            let result = session.execute_prepared(&statement, &[Value::Int64(upper)]).unwrap();
-            let Outcome::Rows(cursor) = result.outcome else { panic!("expected rows") };
-            let actual: Vec<_> = cursor.into_rows().unwrap().into_iter().map(|r| r.values).collect();
-            let expected: Vec<_> = (1..=upper).map(|id| vec![Value::Int64(id), Value::Int64(id * 11 + 1)]).collect();
+            let result = session
+                .execute_prepared(&statement, &[Value::Int64(upper)])
+                .unwrap();
+            let Outcome::Rows(cursor) = result.outcome else {
+                panic!("expected rows")
+            };
+            let actual: Vec<_> = cursor
+                .into_rows()
+                .unwrap()
+                .into_iter()
+                .map(|r| r.values)
+                .collect();
+            let expected: Vec<_> = (1..=upper)
+                .map(|id| vec![Value::Int64(id), Value::Int64(id * 11 + 1)])
+                .collect();
             assert_eq!(actual, expected, "{sql}");
             let stats = session.plan_stats();
             assert_eq!(stats.subquery_fallback_plans, 0, "{sql}: {stats:?}");
             assert_eq!(stats.program_opens, upper as u64 + 1, "{sql}: {stats:?}");
             lowering_counts.push(stats.plan_lowerings);
         }
-        assert!(lowering_counts[1] <= lowering_counts[0], "{sql}: {lowering_counts:?}");
+        assert!(
+            lowering_counts[1] <= lowering_counts[0],
+            "{sql}: {lowering_counts:?}"
+        );
     }
 }
 
@@ -628,14 +679,23 @@ fn correlated_exists_rebinds_and_observes_transaction_changes() {
         let statement = session.prepare(sql).unwrap();
         let check = |session: &mut Session, threshold, expected: Vec<Vec<Value>>| {
             let result = session.execute_prepared(&statement, &[threshold]).unwrap();
-            let Outcome::Rows(cursor) = result.outcome else { panic!("expected rows") };
-            let actual: Vec<_> = cursor.into_rows().unwrap().into_iter().map(|r| r.values).collect();
+            let Outcome::Rows(cursor) = result.outcome else {
+                panic!("expected rows")
+            };
+            let actual: Vec<_> = cursor
+                .into_rows()
+                .unwrap()
+                .into_iter()
+                .map(|r| r.values)
+                .collect();
             assert_eq!(actual, expected);
         };
         check(&mut session, Value::Int64(0), vec![vec![Value::Int64(1)]]);
         check(&mut session, Value::Int64(10), vec![]);
         check(&mut session, Value::Null, vec![]);
-        session.execute("UPDATE b SET n = 20 WHERE aid = 2", &[]).unwrap();
+        session
+            .execute("UPDATE b SET n = 20 WHERE aid = 2", &[])
+            .unwrap();
         check(&mut session, Value::Int64(10), vec![vec![Value::Int64(2)]]);
         session.execute("ROLLBACK", &[]).unwrap();
         check(&mut session, Value::Int64(10), vec![]);
@@ -666,16 +726,31 @@ fn correlated_scalar_rechecks_cardinality_after_data_changes() {
         let sql = "SELECT a.id, (SELECT b.n + a.id FROM b WHERE b.aid = a.id) FROM a ORDER BY a.id";
         let statement = session.prepare(sql).unwrap();
         let result = session.execute_prepared(&statement, &[]).unwrap();
-        let Outcome::Rows(cursor) = result.outcome else { panic!("expected rows") };
-        let actual: Vec<_> = cursor.into_rows().unwrap().into_iter().map(|r| r.values).collect();
-        assert_eq!(actual, vec![vec![Value::Int64(1), Value::Int64(8)], vec![Value::Int64(2), Value::Null]]);
-        session.execute("INSERT INTO b VALUES(2, 1, 9)", &[]).unwrap();
-        let failed = session.execute_prepared(&statement, &[]).and_then(|result| {
-            match result.outcome {
+        let Outcome::Rows(cursor) = result.outcome else {
+            panic!("expected rows")
+        };
+        let actual: Vec<_> = cursor
+            .into_rows()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                vec![Value::Int64(1), Value::Int64(8)],
+                vec![Value::Int64(2), Value::Null]
+            ]
+        );
+        session
+            .execute("INSERT INTO b VALUES(2, 1, 9)", &[])
+            .unwrap();
+        let failed = session
+            .execute_prepared(&statement, &[])
+            .and_then(|result| match result.outcome {
                 Outcome::Rows(cursor) => cursor.into_rows().map(|_| ()),
                 _ => panic!("expected rows"),
-            }
-        });
+            });
         assert!(failed.is_err());
         session.execute("ROLLBACK", &[]).unwrap();
         assert_eq!(rows(&mut session, sql, &[]), actual);

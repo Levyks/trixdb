@@ -1742,7 +1742,11 @@ fn try_execute_direct_point(
         }
     }
     let key_values = single.as_slice();
-    let key_values = if single.is_some() { key_values } else { multiple.as_slice() };
+    let key_values = if single.is_some() {
+        key_values
+    } else {
+        multiple.as_slice()
+    };
     if let Some(instr) = instr {
         instr.stats.count(&instr.stats.program_executions, 1);
     }

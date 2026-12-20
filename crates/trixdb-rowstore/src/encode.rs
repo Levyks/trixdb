@@ -258,7 +258,9 @@ pub fn encode_pk_key(table: &TableDef, pk_values: &[Value]) -> Result<EncodedPkK
         }
         let canon = column_key(&table.columns[*pk_idx], value)?;
         if let Value::Int64(id) = &canon {
-            return Ok(EncodedPkKey::Signed(key_codec::row_key_i64_buf(table.id, *id)));
+            return Ok(EncodedPkKey::Signed(key_codec::row_key_i64_buf(
+                table.id, *id,
+            )));
         }
         let mut key = Vec::new();
         key_codec::row_key_into(table.id, std::slice::from_ref(&canon), &mut key);

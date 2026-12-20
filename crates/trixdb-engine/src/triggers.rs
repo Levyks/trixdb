@@ -497,7 +497,8 @@ impl ProceduralHost for TriggerHost<'_, '_> {
         self.conditions.clear();
         Ok(match output {
             Output::Point { schema, row } => HostOutcome::Rows(Box::new(MaterializedCursor::new(
-                schema.to_vec(), row.into_iter().collect(),
+                schema.to_vec(),
+                row.into_iter().collect(),
             ))),
             Output::Rows { schema, rows } => {
                 HostOutcome::Rows(Box::new(MaterializedCursor::new(schema.to_vec(), rows)))

@@ -768,7 +768,10 @@ fn value_type(value: &Value) -> Option<DataType> {
 }
 
 fn retype_bound_columns(program: &dyn QueryProgram, binds: &[Value], output: &mut Output) {
-    let (Output::Point { schema, .. } | Output::Rows { schema, .. } | Output::Stream { schema, .. }) = output else {
+    let (Output::Point { schema, .. }
+    | Output::Rows { schema, .. }
+    | Output::Stream { schema, .. }) = output
+    else {
         return;
     };
     if program.bound_columns().is_empty() {
