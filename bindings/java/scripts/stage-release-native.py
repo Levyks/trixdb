@@ -1,4 +1,4 @@
-"""Stage the four JNI libraries for the Maven release JAR.
+"""Stage JNI libraries for the Maven release JAR.
 
 Usage: python stage-release-native.py <artifact-root>
 The input layout is native/<rid>/<library>. No compiler or network is used.
@@ -36,10 +36,15 @@ def machine(path, kind):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifact_root", type=Path)
+    parser.add_argument("--windows-x64-only", action="store_true",
+                        help="Stage a local Windows x64 bundle, not a universal release")
     args = parser.parse_args()
     destination = Path(__file__).resolve().parent.parent / "trixdb-native/target/release-native"
     inputs = []
-    for rid, (directory, name, kind, expected) in PLATFORMS.items():
+    platforms = {"win-x64": PLATFORMS["win-x64"]} if args.windows_x64_only else PLATFORMS
+    if destination.exists() and any(destination.iterdir()):
+        raise FileExistsError(f"Stage into an empty directory: {destination}")
+    for rid, (directory, name, kind, expected) in platforms.items():
         source = args.artifact_root / "native" / rid / name
         actual = machine(source, kind)
         if actual != expected:

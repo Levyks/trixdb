@@ -30,6 +30,27 @@ The collection script verifies the JNI resource hashes and copies the POMs,
 main JARs, source JARs and Javadocs into the specified empty directory.
 The resulting files are local release inputs for a later publication process.
 
+For a Windows x64-only local build, use the explicit staging option below.
+This bundle is restricted to Windows x64 and must not be published as the
+universal release. Build the matching JNI DLL with the `listeners` feature
+first. The local Maven repository can be supplied to consumers with
+`-Dmaven.repo.local=<repository>`.
+
+```powershell
+python -B scripts/stage-release-native.py --windows-x64-only C:/path/to/artifacts
+python -B scripts/stage-maven-version.py 0.1.1 C:/path/to/new-release-tree
+# Run from new-release-tree/bindings/java
+mvn -B -Dmaven.test.skip=true -Dmaven.repo.local=C:/path/to/local-repository `
+  -Dtrixdb.native.resources=C:/path/to/new-release-tree/bindings/java/trixdb-native/target/release-native `
+  -pl trixdb-jdbc,trixdb-flyway -am install
+python -B scripts/collect-maven-release.py --windows-x64-only C:/path/to/jars
+```
+
+The input DLL belongs at `native/win-x64/trixdb_ffi_jni.dll` beneath the
+artifact root. See [Java network listeners](LISTENERS.md) for usage and
+security considerations. The local build skips test execution and creates
+unsigned artifacts only.
+
 To build a fixed release version without changing development POMs, create
 an isolated tree after staging the native libraries:
 

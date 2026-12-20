@@ -72,15 +72,16 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 Push-Location $crateDir
 try {
     Write-Host "Generating Java bindings with pinned BoltFFI..."
-    & boltffi generate java --deny-skipped
+    & boltffi generate java --cargo-arg=--features --cargo-arg=listeners --deny-skipped
     if ($LASTEXITCODE -ne 0) { throw "boltffi generate failed with exit code $LASTEXITCODE" }
 
     Write-Host "Building Rust staticlib ($profileDir)..."
     $previousErrorAction = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    $cargoArgs = @("rustc", "--manifest-path", (Join-Path $crateDir "Cargo.toml"),
-        "--lib", "--target", $target, "--features", "native-allocator") + $profileArgs + @("--", "--print", "native-static-libs")
-    $cargoOutput = & cargo @cargoArgs 2>&1
+    $cargoArgs = @("-B", (Join-Path $repoRoot "review/roadmap/check.py"), "root", "1800", "rustc",
+        "--manifest-path", (Join-Path $crateDir "Cargo.toml"), "--lib", "--target", $target,
+        "--features", "native-allocator,listeners") + $profileArgs + @("--", "--print", "native-static-libs")
+    $cargoOutput = & python @cargoArgs 2>&1
     $cargoExit = $LASTEXITCODE
     $ErrorActionPreference = $previousErrorAction
     $cargoOutput = $cargoOutput | ForEach-Object { "$_" }

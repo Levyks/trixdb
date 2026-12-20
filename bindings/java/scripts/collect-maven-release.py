@@ -31,6 +31,8 @@ def sha256(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--windows-x64-only", action="store_true",
+                        help="Collect local main JARs for a Windows x64-only bundle")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     version = ET.parse(root / "pom.xml").findtext("m:version", namespaces=NS)
@@ -42,7 +44,8 @@ def main():
     for module in MODULES:
         base = f"{module}-{version}"
         files.append((root / module / "pom.xml", base + ".pom"))
-        for suffix in (".jar", "-sources.jar", "-javadoc.jar"):
+        suffixes = (".jar",) if args.windows_x64_only else (".jar", "-sources.jar", "-javadoc.jar")
+        for suffix in suffixes:
             files.append((root / module / "target" / (base + suffix), base + suffix))
     for source, _ in files:
         if not source.is_file():
@@ -51,10 +54,11 @@ def main():
     with zipfile.ZipFile(native_jar) as jar:
         actual = {name for name in jar.namelist()
                   if name.startswith("native/") and name.endswith((".dll", ".so", ".dylib"))}
-        if actual != {"native/" + name for name in NATIVE_FILES}:
+        expected = ("windows-x86_64/trixdb_ffi_jni.dll",) if args.windows_x64_only else NATIVE_FILES
+        if actual != {"native/" + name for name in expected}:
             raise ValueError(f"Unexpected JNI resources: {actual}")
         manifest = json.loads(jar.read("native/native-manifest.json"))
-        for name in NATIVE_FILES:
+        for name in expected:
             entry = "native/" + name
             digest = hashlib.sha256(jar.read(entry)).hexdigest()
             matches = [v for v in manifest.values() if v["resource"] == name]
