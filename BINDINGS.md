@@ -1,6 +1,8 @@
 # Embedded JDBC and reusable fixtures
 
-The bindings are integrated with the engine using ABI 3. This file describes the durable design and application acceptance criteria. Platform qualification is [Campaign 4](ROADMAP.md). Managed loaders reject mismatched native ABI versions before opening a database. ABI 3 adds bounded TRB1 packed row batches to the cursor alongside the existing row fetch APIs. Packed batches own their bytes and validate their version, bounds and cell tags before use.
+The bindings are integrated with the engine using ABI 3. This file describes the durable design and application acceptance criteria. Platform qualification is [Campaign 4](ROADMAP.md).
+
+Deploy the managed binding and its matching ABI-3 native library together. Both loaders reject mismatched versions before opening a database. ABI 3 retains `TrixCursor.fetch` for typed low-level rows and adds `fetch_packed` for bounded TRB1 batches. The former `fetch_with_lobs` entry point was removed. Pass an inline threshold to `fetch_packed` to obtain cursor-owned LOB handles, or omit it to return values inline. Packed batches own their bytes and validate their version, bounds and cell tags before use.
 
 Use the public synchronous Rust facade. Keep the optional Flyway plugin separate from JDBC and reuse Flyway's MySQL and Oracle parsers. Provision Oracle accounts explicitly outside migrations. Never embed account credentials or infer identity by matching a sequence name. Preserve independent metadata, diagnostic and transaction checks.
 

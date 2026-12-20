@@ -21,7 +21,12 @@ def metric(rows):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('files', nargs='+', type=Path)
+    parser.add_argument('--trials', type=int, default=3)
+    parser.add_argument('--new-version', default='new')
     args = parser.parse_args()
+    if args.trials < 1:
+        parser.error('trials must be positive')
+    trials = range(1, args.trials + 1)
     for file in args.files:
         if file != args.files[0]:
             print()
@@ -34,8 +39,8 @@ def main():
             groups[key][row['trial']] = row
         expected = {(lang, mode, work, version) for lang in ('java', 'csharp')
                     for mode in ('memory', 'file') for work in COUNTS
-                    for version in ('old', 'new', 'sqlite')}
-        if set(groups) != expected or any(set(rows) != {1, 2, 3} for rows in groups.values()):
+                    for version in ('old', args.new_version, 'sqlite')}
+        if set(groups) != expected or any(set(rows) != set(trials) for rows in groups.values()):
             raise ValueError(f'incomplete trials in {file}')
         print(f'## {file.stem}\n')
         print('Each cell shows median ops/s [minimum–maximum], then median process p50/p95/p99 in µs. A batch is one operation. Speedup is the median of paired trial rates.\n')
@@ -44,10 +49,10 @@ def main():
         for lang in ('java', 'csharp'):
             for mode in ('memory', 'file'):
                 for work in COUNTS:
-                    versions = [groups[lang, mode, work, v] for v in ('old', 'new', 'sqlite')]
+                    versions = [groups[lang, mode, work, v] for v in ('old', args.new_version, 'sqlite')]
                     if len({row['checksum'] for rows in versions for row in rows.values()}) != 1:
                         raise ValueError(f'checksum mismatch {lang} {mode} {work}')
-                    ratios = [rate(versions[1][i]) / rate(versions[0][i]) for i in (1, 2, 3)]
+                    ratios = [rate(versions[1][i]) / rate(versions[0][i]) for i in trials]
                     print(f'| {lang} | {mode} | {work} | ' + ' | '.join(metric(list(v.values())) for v in versions)
                           + f' | {median(ratios):.2f}× [{min(ratios):.2f}–{max(ratios):.2f}] |')
         print('\nOptimized TrixDB memory versus SQLite file uses paired trial rates.\n')
@@ -55,9 +60,9 @@ def main():
         print('|---|---|---:|---:|---:|')
         for lang in ('java', 'csharp'):
             for work in COUNTS:
-                trix = groups[lang, 'memory', work, 'new']
+                trix = groups[lang, 'memory', work, args.new_version]
                 sqlite = groups[lang, 'file', work, 'sqlite']
-                ratios = [rate(trix[i]) / rate(sqlite[i]) for i in (1, 2, 3)]
+                ratios = [rate(trix[i]) / rate(sqlite[i]) for i in trials]
                 print(f'| {lang} | {work} | {median(map(rate, trix.values())):.0f} | '
                       f'{median(map(rate, sqlite.values())):.0f} | '
                       f'{median(ratios):.2f}× [{min(ratios):.2f}–{max(ratios):.2f}] |')
