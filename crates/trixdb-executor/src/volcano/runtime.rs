@@ -164,6 +164,13 @@ pub trait Executor: Send {
     /// produced, `Ok(false)` at EOF. Reuses `out`'s existing capacity.
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError>;
 
+    /// Optionally consume up to `count` rows without producing their values.
+    /// `None` leaves the executor untouched and asks the caller to pull rows.
+    /// Implementations may only skip work that cannot change query semantics.
+    fn skip_rows(&mut self, _count: u64) -> Result<Option<u64>, DbError> {
+        Ok(None)
+    }
+
     fn next_row(&mut self) -> Result<Option<Row>, DbError> {
         let mut buf = RowBuf::with_capacity(self.schema().len());
         if self.next_into(&mut buf)? {

@@ -163,6 +163,20 @@ impl Executor for ProjectExec {
         self.input.count_output_exact()
     }
 
+    fn skip_rows(&mut self, count: u64) -> Result<Option<u64>, DbError> {
+        // Expressions can fail or have observable effects. Only a validated
+        // direct column projection can be omitted for discarded rows.
+        // ORDER BY may carry the input row alongside the projected columns.
+        // Carrying or repeating columns is also safe when discarding a row.
+        if self.expressions.iter().all(|expr| {
+            matches!(expr.node(), ExprKind::Column { index, .. } if *index < self.input.schema().len())
+        }) {
+            self.input.skip_rows(count)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         if !self.input.next_into(&mut self.scratch)? {
             return Ok(false);
@@ -418,11 +432,21 @@ impl Executor for LimitExec {
         if self.remaining == 0 {
             return Ok(false);
         }
-        while self.offset > 0 {
-            self.offset -= 1;
-            if !self.input.next_into(out)? {
-                self.remaining = 0;
-                return Ok(false);
+        if self.offset > 0 {
+            if let Some(skipped) = self.input.skip_rows(self.offset)? {
+                self.offset -= skipped;
+                if self.offset > 0 {
+                    self.remaining = 0;
+                    return Ok(false);
+                }
+            } else {
+                while self.offset > 0 {
+                    self.offset -= 1;
+                    if !self.input.next_into(out)? {
+                        self.remaining = 0;
+                        return Ok(false);
+                    }
+                }
             }
         }
         if self.input.next_into(out)? {

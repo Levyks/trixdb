@@ -1438,6 +1438,34 @@ impl LazyScan {
         }
     }
 
+    /// Consume buffered base rows without decoding them. Only called for an
+    /// unfiltered row-range scan, where each visible entry is one output row.
+    fn skip_unfiltered_rows(&mut self, count: u64) -> Result<u64, DbError> {
+        let mut skipped = 0;
+        while skipped < count {
+            if self.row_chunk.pop().is_some() {
+                skipped += 1;
+                continue;
+            }
+            match self.phase {
+                ScanPhase::PartitionDone => {
+                    let Some(partition) = self
+                        .partition_list
+                        .get(self.partition_pos)
+                        .map(|partition| partition.id)
+                    else {
+                        break;
+                    };
+                    self.partition_pos += 1;
+                    self.begin_partition(partition)?;
+                }
+                ScanPhase::Rows => self.refill_rows()?,
+                ScanPhase::IndexEntries => unreachable!("base row range cannot enter index scan"),
+            }
+        }
+        Ok(skipped)
+    }
+
     fn begin_partition(&mut self, partition: PartitionId) -> Result<(), DbError> {
         self.current_partition = Some(partition);
         self.resume = None;
@@ -2299,6 +2327,27 @@ impl Executor for ScanExec {
             self.cancel.check()?;
         }
         self.scan.next_row_into(out.values_mut())
+    }
+
+    fn skip_rows(&mut self, count: u64) -> Result<Option<u64>, DbError> {
+        if self.scan.has_filter() || !matches!(self.scan.access, KeyAccess::RowRange { .. }) {
+            return Ok(None);
+        }
+        let mut skipped = 0;
+        while skipped < count {
+            // Keep cancellation polling bounded just as in the pull path.
+            let batch = (count - skipped).min(256 - self.examined % 256);
+            let n = self.scan.skip_unfiltered_rows(batch)?;
+            self.examined += n;
+            skipped += n;
+            if self.examined.is_multiple_of(256) {
+                self.cancel.check()?;
+            }
+            if n < batch {
+                break;
+            }
+        }
+        Ok(Some(skipped))
     }
 
     fn drain(

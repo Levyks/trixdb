@@ -45,6 +45,51 @@ fn run(session: &mut Session, sql: &str) {
     session.execute(sql, &[]).unwrap();
 }
 
+#[test]
+fn offset_skips_decoding_only_for_plain_unfiltered_columns() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    run(&mut session, "CREATE TABLE page_items (id INT PRIMARY KEY, v INT, extra INT)");
+    for id in 1..=40 {
+        run(&mut session, &format!("INSERT INTO page_items VALUES ({id}, {id}, 0)"));
+    }
+
+    session.reset_plan_stats();
+    assert_eq!(
+        ids(&mut session, "SELECT id, v FROM page_items m WHERE 1=1 ORDER BY m.id LIMIT 3 OFFSET 12"),
+        vec![13, 14, 15]
+    );
+    let stats = session.plan_stats();
+    assert_eq!(stats.projected_row_decodes + stats.full_row_decodes, 3, "{stats:?}");
+
+    assert_eq!(
+        ids(&mut session, "SELECT id FROM page_items ORDER BY id DESC LIMIT 3 OFFSET 12"),
+        vec![28, 27, 26]
+    );
+    assert_eq!(
+        ids(&mut session, "SELECT id FROM page_items WHERE id % 2 = 0 ORDER BY id LIMIT 3 OFFSET 12"),
+        vec![26, 28, 30]
+    );
+    assert_eq!(
+        query(&mut session, "SELECT id, id + 1 FROM page_items ORDER BY id LIMIT 2 OFFSET 12"),
+        vec![vec!["13".to_owned(), "14".to_owned()], vec!["14".to_owned(), "15".to_owned()]]
+    );
+    assert!(ids(&mut session, "SELECT id FROM page_items ORDER BY id LIMIT 3 OFFSET 100").is_empty());
+
+    run(&mut session, "START TRANSACTION");
+    run(&mut session, "DELETE FROM page_items WHERE id = 13");
+    run(&mut session, "INSERT INTO page_items VALUES (41, 41, 0)");
+    assert_eq!(
+        ids(&mut session, "SELECT id FROM page_items ORDER BY id LIMIT 3 OFFSET 12"),
+        vec![14, 15, 16]
+    );
+    run(&mut session, "ROLLBACK");
+    assert_eq!(
+        ids(&mut session, "SELECT id FROM page_items ORDER BY id LIMIT 3 OFFSET 12"),
+        vec![13, 14, 15]
+    );
+}
+
 fn sql_number(value: Option<i64>) -> String {
     value.map_or_else(|| "NULL".to_string(), |v| v.to_string())
 }
