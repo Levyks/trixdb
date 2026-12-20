@@ -99,6 +99,16 @@ impl<'a> Frame<'a> {
             .fill_slots(&mut &*self)
     }
 
+    /// Attach this execution's environment while leaving proven plain binds
+    /// in the expression for evaluation through `EvalCtx`.
+    pub fn expr_with_runtime_binds(&self, expr: &BoundExpr) -> BoundExpr {
+        if self.config.dialect() == Dialect::MySql {
+            expr.clone().with_env(self.slots().env.clone())
+        } else {
+            expr.clone()
+        }
+    }
+
     /// The value of an expression that is only a bind needing no conversion,
     /// read without building the filled expression; `None` for any other
     /// expression. Evaluating [`Self::expr`] of it gives the same value.

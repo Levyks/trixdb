@@ -13,9 +13,10 @@ use trixdb_catalog::{CatalogState, CompiledSlot};
 use trixdb_compiler_port::dml::*;
 use trixdb_compiler_port::frame::Frame;
 use trixdb_compiler_port::{BindConfig, BindInputs, Compiler, DefinitionNotes};
-use trixdb_core::{ColumnMeta, DbError};
+use trixdb_core::{ColumnMeta, DataType, DbError, Value};
 use trixdb_ir::access::AccessPath;
-use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, ScalarFunc};
+use trixdb_ir::{BinaryOp, CompareOp};
 use trixdb_planner::access::{AccessTemplate, choose_access, partition_bounds};
 
 use crate::dml::{CompiledTarget, InsertProgram, strip_subquery_conjuncts};
@@ -67,6 +68,51 @@ pub struct CompiledWrite {
     /// MySQL `IGNORE`: row errors become warnings and the row is skipped.
     pub ignore: bool,
     pub body: CompiledWriteBody,
+    /// A single integer primary-key equality whose bind can remain a slot
+    /// when the execution supplies an exact integer value.
+    point_bind: Option<usize>,
+}
+
+fn point_bind(table: &trixdb_catalog::TableDef, predicate: &BoundExpr) -> Option<usize> {
+    let (left, right) = match predicate.node() {
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => (left, right),
+        ExprKind::Scalar {
+            func: ScalarFunc::MySql(call),
+            args,
+        } if matches!(call.func, trixdb_ir::mysql::Func::Compare(CompareOp::Eq, _))
+            && args.len() == 2 =>
+        {
+            (args.at(0), args.at(1))
+        }
+        _ => return None,
+    };
+    let match_side = |column: ExprRef<'_>, operand: ExprRef<'_>| {
+        let ExprKind::Column {
+            index,
+            data_type: DataType::Int64,
+            declared,
+        } = column.node()
+        else {
+            return None;
+        };
+        // YEAR has special literal normalization even when represented as an integer.
+        if table.primary_key.as_slice() != [*index] || declared.starts_with("year") {
+            return None;
+        }
+        let operand = operand.typed_bind().unwrap_or(operand);
+        match operand.node() {
+            ExprKind::BindSlot {
+                index,
+                data_type: DataType::Int64,
+            } => Some(*index),
+            _ => None,
+        }
+    };
+    match_side(left, right).or_else(|| match_side(right, left))
 }
 
 #[allow(
@@ -143,6 +189,11 @@ impl CompiledWrite {
                 Ok(Self {
                     ignore: plan.ignore,
                     captures: plan.captures,
+                    point_bind: plan
+                        .exprs
+                        .predicate
+                        .as_ref()
+                        .and_then(|predicate| point_bind(&target.table, predicate)),
                     body: CompiledWriteBody::Single {
                         access: AccessTemplate::compile(&target.table, predicate.as_ref(), false),
                         target,
@@ -169,6 +220,7 @@ impl CompiledWrite {
                 Ok(Self {
                     ignore: plan.ignore,
                     captures: plan.captures,
+                    point_bind: None,
                     body: CompiledWriteBody::Join {
                         source: plan.source,
                         targets,
@@ -179,7 +231,16 @@ impl CompiledWrite {
     }
 
     /// The expressions with this execution's parameters and session values.
-    pub fn instantiate(&self, frame: &Frame<'_>) -> Result<Cow<'_, WriteExprs>, DbError> {
+    pub fn runtime_point_bind(&self, binds: &[Value]) -> bool {
+        self.point_bind
+            .is_some_and(|index| matches!(binds.get(index), Some(Value::Int64(_))))
+    }
+
+    pub fn instantiate(
+        &self,
+        frame: &Frame<'_>,
+        runtime_point: bool,
+    ) -> Result<Cow<'_, WriteExprs>, DbError> {
         let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Instantiation);
         let CompiledWriteBody::Single { exprs, .. } = &self.body else {
             return Err(DbError::Internal(
@@ -200,7 +261,14 @@ impl CompiledWrite {
         }
         Ok(Cow::Owned(WriteExprs {
             assignments: fill_assignments(frame, &exprs.assignments)?,
-            predicate: frame.option(&exprs.predicate)?,
+            predicate: if runtime_point {
+                exprs
+                    .predicate
+                    .as_ref()
+                    .map(|expr| frame.expr_with_runtime_binds(expr))
+            } else {
+                frame.option(&exprs.predicate)?
+            },
             order_keys: exprs
                 .order_keys
                 .iter()
