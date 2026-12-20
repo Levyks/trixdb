@@ -14,7 +14,8 @@ public sealed class TrixDbDataReader : DbDataReader
     private readonly TrixDbConnection connection;
     private readonly int affected;
     private readonly TrixDbCommand.ExecutionScope? scope;
-    private RowBatch batch;
+    private PackedRows? batch;
+    private bool eof;
     private int index = -1;
     private bool closed, hasRows, started, current;
     internal TrixDbDataReader(ColumnDescriptor[] columns, TrixCursor? cursor, CommandBehavior behavior,
@@ -22,24 +23,26 @@ public sealed class TrixDbDataReader : DbDataReader
     {
         this.columns = columns; this.cursor = cursor; this.behavior = behavior;
         this.connection = connection; this.affected = affected; this.scope = scope;
-        batch = new RowBatch([], 0, cursor is null);
+        eof = cursor is null;
     }
     private void Fill()
     {
         if (closed) throw new InvalidOperationException("Reader is closed.");
-        if (cursor is null || batch.Eof) return;
-        try { batch = cursor.Fetch(256, 1024 * 1024); index = -1; }
+        if (cursor is null || eof) return;
+        try { batch = new PackedRows(cursor.FetchPacked(256, 1024 * 1024, null)); index = -1; }
         catch (TrixErrorException e) { throw scope?.Map(e) ?? TrixDbException.From(e); }
-        if (batch.Rows.Length == 0 && !batch.Eof) throw new InvalidOperationException("Native fetch made no progress.");
-        hasRows |= batch.Rows.Length > 0;
+        if (batch.Rows > 0 && batch.Columns != columns.Length) throw new InvalidOperationException("Packed column count mismatch.");
+        eof = batch.Eof;
+        if (batch.Rows == 0 && !eof) throw new InvalidOperationException("Native fetch made no progress.");
+        hasRows |= (batch?.Rows ?? 0) > 0;
     }
     public override bool Read()
     {
         if (closed) throw new InvalidOperationException("Reader is closed.");
         if (started && behavior.HasFlag(CommandBehavior.SingleRow)) { current = false; return false; }
         started = true;
-        if (index + 1 >= batch.Rows.Length && !batch.Eof) Fill();
-        current = ++index < batch.Rows.Length;
+        if (index + 1 >= (batch?.Rows ?? 0) && !eof) Fill();
+        current = ++index < (batch?.Rows ?? 0);
         return current;
     }
     public override Task<bool> ReadAsync(CancellationToken cancellationToken) =>
@@ -52,7 +55,7 @@ public sealed class TrixDbDataReader : DbDataReader
         }, CancellationToken.None);
     public override bool HasRows
     {
-        get { if (!started && batch.Rows.Length == 0 && !batch.Eof) Fill(); return hasRows; }
+        get { if (!started && (batch?.Rows ?? 0) == 0 && !eof) Fill(); return hasRows; }
     }
     private void EnsureOpen() { if (closed) throw new InvalidOperationException("Reader is closed."); }
     private ColumnDescriptor Column(int ordinal)
@@ -81,7 +84,7 @@ public sealed class TrixDbDataReader : DbDataReader
     {
         if (!current || closed) throw new InvalidOperationException("Reader is not on a row.");
         _ = Column(ordinal);
-        object value = Values.Decode(batch.Rows[index].Values[ordinal]);
+        object value = batch!.Value(index, ordinal);
         if (value is DBNull) return value;
         return columns[ordinal].TypeTag switch
         {
@@ -114,9 +117,8 @@ public sealed class TrixDbDataReader : DbDataReader
         if (!current || closed) throw new InvalidOperationException("Reader is not on a row.");
         // Other column types may require unsigned or decimal conversion in GetValue.
         if (Column(ordinal).TypeTag == SqlTypeTag.Int64 &&
-            batch.Rows[index].Values[ordinal] is FfiValue.Int64 number)
+            batch!.TryInt64(index, ordinal, out value))
         {
-            value = number.Value;
             return true;
         }
         value = default;

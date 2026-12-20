@@ -3,7 +3,6 @@ package io.trixdb.jdbc;
 import io.trixdb.nativeffi.ColumnDescriptor;
 import io.trixdb.nativeffi.FfiRow;
 import io.trixdb.nativeffi.FfiValue;
-import io.trixdb.nativeffi.RowBatch;
 import io.trixdb.nativeffi.SqlTypeTag;
 import io.trixdb.nativeffi.TrixCursor;
 import io.trixdb.nativeffi.TrixError;
@@ -46,7 +45,7 @@ import java.util.UUID;
 
 /**
  * Forward-only streaming JDBC {@link ResultSet} over either a native {@link TrixCursor}
- * (fetching bounded {@link RowBatch}es with zero per-cell JNI calls) or an in-memory
+ * (fetching bounded packed batches with zero per-cell JNI calls) or an in-memory
  * list of {@link FfiRow}s (for generated keys and metadata results).
  */
 public final class TrixResultSet implements ResultSet {
@@ -62,6 +61,9 @@ public final class TrixResultSet implements ResultSet {
 
     private int fetchSize;
     private List<FfiRow> currentBatch;
+    private PackedRows packed;
+    private boolean onRow;
+    private long rowGeneration;
     private int batchIndex = -1;
     private boolean eof;
     private int totalRowsRead;
@@ -127,15 +129,20 @@ public final class TrixResultSet implements ResultSet {
         }
     }
 
-    private FfiValue cell(int columnIndex) throws SQLException {
+    private void checkCell(int columnIndex) throws SQLException {
         ensureOpen();
-        if (currentRow == null) {
+        if (!onRow) {
             throw new SQLException("ResultSet is not positioned on a row", "24000");
         }
         if (columnIndex < 1 || columnIndex > columns.size()) {
             throw new SQLException("Column index out of range: " + columnIndex, "07009");
         }
-        FfiValue val = currentRow.values().get(columnIndex - 1);
+    }
+
+    private FfiValue cell(int columnIndex) throws SQLException {
+        checkCell(columnIndex);
+        FfiValue val = packed != null ? packed.value(batchIndex, columnIndex - 1)
+                : currentRow.values().get(columnIndex - 1);
         lastWasNull = (val == null || val instanceof FfiValue.Null);
         return val;
     }
@@ -151,9 +158,10 @@ public final class TrixResultSet implements ResultSet {
         }
         while (true) {
             int nextIdx = batchIndex + 1;
-            if (nextIdx < currentBatch.size()) {
+            if (nextIdx < (packed != null ? packed.rows : currentBatch.size())) {
                 batchIndex = nextIdx;
-                currentRow = currentBatch.get(batchIndex);
+                currentRow = packed == null ? currentBatch.get(batchIndex) : null;
+                onRow = true;
                 totalRowsRead++;
                 return true;
             }
@@ -166,20 +174,30 @@ public final class TrixResultSet implements ResultSet {
             }
             int remaining = maxRows > 0 ? Math.min(fetchSize, maxRows - totalRowsRead) : fetchSize;
             try {
-                RowBatch batch = cursor.fetchWithLobs(
-                        Math.max(1, remaining), DEFAULT_MAX_BATCH_BYTES, TrixLobSupport.CHUNK_BYTES);
-                TrixTransportMetrics.fetchCall(batch.rows().size(), batch.bytes());
-                currentBatch = batch.rows();
+                packed = new PackedRows(cursor.fetchPacked(
+                        Math.max(1, remaining), DEFAULT_MAX_BATCH_BYTES,
+                        java.util.Optional.of(TrixLobSupport.CHUNK_BYTES)));
+                if (packed.rows > 0 && packed.columns != columns.size()) {
+                    throw new SQLException("Packed column count mismatch", "XX000");
+                }
+                TrixTransportMetrics.fetchCall(packed.rows, packed.logicalBytes);
                 batchIndex = -1;
-                eof = batch.eof();
-                if (currentBatch.isEmpty() && eof) {
+                eof = packed.eof;
+                if (packed.rows == 0 && !eof) throw new SQLException("Native fetch made no progress", "XX000");
+                if (packed.rows == 0 && eof) {
                     currentRow = null;
                     releaseNative(false);
                     return false;
                 }
+            } catch (SQLException err) {
+                currentRow = null;
+                packed = null;
+                releaseNative(false);
+                throw err;
             } catch (TrixError err) {
                 currentRow = null;
                 currentBatch = List.of();
+                packed = null;
                 releaseNative(true);
                 if (statement instanceof TrixStatement ts) {
                     ts.connection.handleError(err);
@@ -191,15 +209,29 @@ public final class TrixResultSet implements ResultSet {
 
     private void releaseCurrentLobs() throws SQLException {
         FfiRow row = currentRow;
+        boolean wasOnRow = onRow;
+        onRow = false;
+        rowGeneration++;
         currentRow = null;
-        if (row == null || cursor == null) {
+        if (!wasOnRow || cursor == null) {
             return;
         }
         try {
-            for (FfiValue value : row.values()) {
-                if (value instanceof FfiValue.Lob lob) {
-                    TrixTransportMetrics.nativeCall();
-                    cursor.releaseLob(lob.id);
+            if (packed != null) {
+                for (int col = 0; col < packed.columns; col++) {
+                    int tag = packed.tag(batchIndex, col);
+                    if (tag == 13 || tag == 14) {
+                        FfiValue.Lob lob = (FfiValue.Lob) packed.value(batchIndex, col);
+                        TrixTransportMetrics.nativeCall();
+                        cursor.releaseLob(lob.id);
+                    }
+                }
+            } else if (row != null) {
+                for (FfiValue value : row.values()) {
+                    if (value instanceof FfiValue.Lob lob) {
+                        TrixTransportMetrics.nativeCall();
+                        cursor.releaseLob(lob.id);
+                    }
                 }
             }
         } catch (TrixError error) {
@@ -212,7 +244,7 @@ public final class TrixResultSet implements ResultSet {
     // Native LOBs are row-scoped. An already opened stream must fail even when
     // its next bytes are buffered after the result set advances or closes.
     private TrixLobSupport.Source lobSource(FfiValue.Lob lob) {
-        FfiRow row = currentRow;
+        long generation = rowGeneration;
         return new TrixLobSupport.Source() {
             @Override
             public long byteLength() {
@@ -221,7 +253,7 @@ public final class TrixResultSet implements ResultSet {
 
             @Override
             public void checkOpen() throws SQLException {
-                if (cursor == null || currentRow != row) {
+                if (cursor == null || rowGeneration != generation || !onRow) {
                     throw TrixErrorMapper.closed("LOB");
                 }
             }
@@ -281,6 +313,9 @@ public final class TrixResultSet implements ResultSet {
         }
         closed = true;
         currentRow = null;
+        onRow = false;
+        rowGeneration++;
+        packed = null;
         currentBatch = List.of();
         SQLException failure = null;
         TrixCursor current = cursor;
@@ -419,6 +454,14 @@ public final class TrixResultSet implements ResultSet {
 
     @Override
     public long getLong(int columnIndex) throws SQLException {
+        if (packed != null) {
+            checkCell(columnIndex);
+            int tag = packed.tag(batchIndex, columnIndex - 1);
+            if (tag == 2 || tag == 0) {
+                lastWasNull = tag == 0;
+                return lastWasNull ? 0 : packed.integer(batchIndex, columnIndex - 1);
+            }
+        }
         FfiValue val = cell(columnIndex);
         if (lastWasNull) return 0L;
         if (val instanceof FfiValue.Int64 i) return i.value;
@@ -744,10 +787,10 @@ public final class TrixResultSet implements ResultSet {
     @Override public int getType() throws SQLException { ensureOpen(); return TYPE_FORWARD_ONLY; }
     @Override public int getConcurrency() throws SQLException { ensureOpen(); return CONCUR_READ_ONLY; }
     @Override public int getHoldability() throws SQLException { ensureOpen(); return HOLD_CURSORS_OVER_COMMIT; }
-    @Override public int getRow() throws SQLException { ensureOpen(); return currentRow == null ? 0 : totalRowsRead; }
-    @Override public boolean isBeforeFirst() throws SQLException { ensureOpen(); return totalRowsRead == 0 && currentRow == null; }
-    @Override public boolean isAfterLast() throws SQLException { ensureOpen(); return eof && currentRow == null && totalRowsRead > 0; }
-    @Override public boolean isFirst() throws SQLException { ensureOpen(); return totalRowsRead == 1 && currentRow != null; }
+    @Override public int getRow() throws SQLException { ensureOpen(); return !onRow ? 0 : totalRowsRead; }
+    @Override public boolean isBeforeFirst() throws SQLException { ensureOpen(); return totalRowsRead == 0 && !onRow; }
+    @Override public boolean isAfterLast() throws SQLException { ensureOpen(); return eof && !onRow && totalRowsRead > 0; }
+    @Override public boolean isFirst() throws SQLException { ensureOpen(); return totalRowsRead == 1 && onRow; }
     @Override public boolean isLast() throws SQLException { throw TrixErrorMapper.unsupported("isLast on TYPE_FORWARD_ONLY"); }
 
     @Override
