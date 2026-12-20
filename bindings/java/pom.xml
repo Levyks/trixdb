@@ -11,6 +11,13 @@
     <name>TrixDB Embedded Java Bindings</name>
     <description>Embedded TrixDB Java bindings</description>
     <url>https://github.com/Levyks/trixdb</url>
+    <developers>
+        <developer>
+            <id>Levyks</id>
+            <name>Levy Barbosa</name>
+            <url>https://github.com/Levyks</url>
+        </developer>
+    </developers>
     <licenses>
         <license>
             <name>Apache License, Version 2.0</name>
