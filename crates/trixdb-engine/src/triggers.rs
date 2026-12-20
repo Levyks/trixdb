@@ -496,6 +496,9 @@ impl ProceduralHost for TriggerHost<'_, '_> {
             .map_or(-1, |rows| i64::try_from(rows).unwrap_or(i64::MAX));
         self.conditions.clear();
         Ok(match output {
+            Output::Point { schema, row } => HostOutcome::Rows(Box::new(MaterializedCursor::new(
+                schema.to_vec(), row.into_iter().collect(),
+            ))),
             Output::Rows { schema, rows } => {
                 HostOutcome::Rows(Box::new(MaterializedCursor::new(schema.to_vec(), rows)))
             }
@@ -506,6 +509,9 @@ impl ProceduralHost for TriggerHost<'_, '_> {
     fn evaluate(&mut self, query: &Arc<Statement>, binds: &[Value]) -> Result<Value, DbError> {
         let config = self.frames.config(self.env.config).into_owned();
         match self.run_statement(query, config, binds)?.materialize()? {
+            Output::Point { row, .. } => Ok(row
+                .and_then(|row| row.values.into_iter().next())
+                .unwrap_or(Value::Null)),
             Output::Rows { rows, .. } => Ok(rows
                 .into_iter()
                 .next()
@@ -586,6 +592,7 @@ impl ProceduralHost for TriggerHost<'_, '_> {
         binds: &[Value],
     ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
         Ok(match self.run(sql, binds)?.materialize()? {
+            Output::Point { schema, row } => (schema.to_vec(), row.into_iter().collect()),
             Output::Rows { schema, rows } => (schema.to_vec(), rows),
             _ => (Vec::new(), Vec::new()),
         })
@@ -593,6 +600,7 @@ impl ProceduralHost for TriggerHost<'_, '_> {
 
     fn execute_sql(&mut self, sql: &str, binds: &[Value]) -> Result<u64, DbError> {
         Ok(match self.run(sql, binds)?.materialize()? {
+            Output::Point { row, .. } => u64::from(row.is_some()),
             Output::Rows { rows, .. } => rows.len() as u64,
             output => output.affected().unwrap_or(0),
         })

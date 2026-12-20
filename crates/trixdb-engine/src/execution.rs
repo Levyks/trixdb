@@ -85,6 +85,10 @@ pub(crate) struct Call<'a> {
 
 /// What a statement produced, before the session wraps it.
 pub(crate) enum Output {
+    Point {
+        schema: Arc<[ColumnMeta]>,
+        row: Option<Row>,
+    },
     Rows {
         schema: Arc<[ColumnMeta]>,
         rows: Vec<Row>,
@@ -399,6 +403,7 @@ impl StatementEnv<'_> {
         sequences: &mut SequenceCurrval,
     ) -> Result<Output, DbError> {
         match output {
+            QueryOutput::Point { schema, row } => Ok(Output::Point { schema, row }),
             QueryOutput::Rows { schema, rows } => Ok(Output::Rows { schema, rows }),
             QueryOutput::Stream { schema, exec } => Ok(Output::Stream {
                 schema,
@@ -763,7 +768,7 @@ fn value_type(value: &Value) -> Option<DataType> {
 }
 
 fn retype_bound_columns(program: &dyn QueryProgram, binds: &[Value], output: &mut Output) {
-    let (Output::Rows { schema, .. } | Output::Stream { schema, .. }) = output else {
+    let (Output::Point { schema, .. } | Output::Rows { schema, .. } | Output::Stream { schema, .. }) = output else {
         return;
     };
     if program.bound_columns().is_empty() {
@@ -1244,6 +1249,7 @@ impl Session {
         };
         let mut output = match query.open_snapshot(&read)? {
             None => return Ok(None),
+            Some(QueryOutput::Point { schema, row }) => Output::Point { schema, row },
             Some(QueryOutput::Rows { schema, rows }) => Output::Rows { schema, rows },
             Some(QueryOutput::Stream { schema, exec }) => Output::Stream {
                 schema,
@@ -1823,6 +1829,7 @@ impl Session {
                     .tracked(&self.core.cursor_registry)
                     .owned_by(self.engine.clone()),
             ),
+            Output::Point { schema, row } => Outcome::Rows(QueryCursor::from_point(schema, row)),
             Output::Rows { schema, rows } => Outcome::Rows(QueryCursor::from_parts(schema, rows)),
             Output::Write {
                 affected,

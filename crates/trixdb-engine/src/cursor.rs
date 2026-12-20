@@ -115,6 +115,7 @@ pub struct QueryCursor {
 }
 
 enum CursorSource {
+    Point(Option<Row>),
     Materialized(VecDeque<Row>),
     Streaming {
         exec: Box<dyn trixdb_executor::operators::Executor>,
@@ -217,6 +218,7 @@ impl std::fmt::Debug for CursorCancelGuard {
 impl std::fmt::Debug for CursorSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Point(row) => f.debug_tuple("Point").field(row).finish(),
             Self::Materialized(rows) => f.debug_tuple("Materialized").field(rows).finish(),
             Self::Streaming { pending, .. } => f
                 .debug_struct("Streaming")
@@ -227,6 +229,17 @@ impl std::fmt::Debug for CursorSource {
 }
 
 impl QueryCursor {
+    pub fn from_point(schema: impl Into<std::sync::Arc<[ColumnMeta]>>, row: Option<Row>) -> Self {
+        Self {
+            lobs: Default::default(),
+            schema: schema.into(),
+            source: CursorSource::Point(row),
+            pending_error: None,
+            owner: None,
+            registration: None,
+        }
+    }
+
     pub fn from_parts(schema: impl Into<std::sync::Arc<[ColumnMeta]>>, rows: Vec<Row>) -> Self {
         Self {
             lobs: Default::default(),
@@ -320,6 +333,7 @@ impl QueryCursor {
             return Err(err);
         }
         match &mut self.source {
+            CursorSource::Point(row) => Ok(row.take()),
             CursorSource::Materialized(rows) => Ok(rows.pop_front()),
             CursorSource::Streaming { exec, pending, .. } => match pending.take() {
                 Some(row) => Ok(Some(row)),
@@ -347,6 +361,7 @@ impl QueryCursor {
             return Err(err);
         }
         match source {
+            CursorSource::Point(row) => Ok(row.into_iter().collect()),
             CursorSource::Materialized(rows) => Ok(rows.into()),
             CursorSource::Streaming {
                 mut exec, pending, ..
@@ -426,6 +441,22 @@ impl QueryCursor {
         let mut eof = false;
 
         match &mut self.source {
+            CursorSource::Point(row) => {
+                if let Some(value) = row.as_ref() {
+                    let size = row_size(&value.values);
+                    if size > limits.hard_value_cap_bytes {
+                        return Err(DbError::ResourceExceeded(format!(
+                            "row size {size} exceeds hard value cap {}",
+                            limits.hard_value_cap_bytes
+                        )));
+                    }
+                    let mut value = row.take().expect("present point row");
+                    visit(&mut value.values)?;
+                    admitted = 1;
+                    bytes = size;
+                }
+                eof = true;
+            }
             CursorSource::Materialized(rows) => {
                 while admitted < max_rows {
                     let Some(row) = rows.front() else {

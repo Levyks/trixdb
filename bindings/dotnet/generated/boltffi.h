@@ -253,6 +253,7 @@ FfiStatus boltffi_method_class_10trixdb_ffi15TrixCancelToken6cancel(uint64_t rec
 bool boltffi_method_class_10trixdb_ffi15TrixCancelToken12is_cancelled(uint64_t receiver);
 void boltffi_release_class_10trixdb_ffi10TrixCursor(uint64_t handle);
 FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor7columns(uint64_t receiver);
+FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor12fetch_packed(uint64_t receiver, uint32_t max_rows, uint64_t max_bytes, const uint8_t *inline_bytes_ptr, uintptr_t inline_bytes_len, FfiBuf_u8 *return_out);
 FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor15fetch_with_lobs(uint64_t receiver, uint32_t max_rows, uint64_t max_bytes, uint32_t inline_bytes, FfiBuf_u8 *return_out);
 FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor8read_lob(uint64_t receiver, uint64_t id, uint64_t offset, uint32_t max_bytes, FfiBuf_u8 *return_out);
 FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor11release_lob(uint64_t receiver, uint64_t id);

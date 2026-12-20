@@ -67,6 +67,11 @@ pub struct SnapshotRead<'a> {
 
 /// What one open of a query program produced.
 pub enum QueryOutput {
+    /// A point lookup produces at most one row without a result-list allocation.
+    Point {
+        schema: Arc<[ColumnMeta]>,
+        row: Option<Row>,
+    },
     /// Rows already read.
     Rows {
         schema: Arc<[ColumnMeta]>,

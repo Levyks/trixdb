@@ -39,6 +39,50 @@ namespace TrixDB.Native
         }
 
 
+        /// <summary>
+        /// Fetch an owned packed batch. `inline_bytes` enables row-scoped LOB
+        /// handles for large strings and bytes; None returns values inline.
+        /// </summary>
+        public byte[] FetchPacked(uint maxRows, ulong maxBytes, uint? inlineBytes)
+        {
+            using var receiverLease = AcquireLease();
+            ThrowIfDisposed();
+            WireWriter inlineBytesWriter = new WireWriter();
+            if (inlineBytes.HasValue)
+            {
+                inlineBytesWriter.WriteU8(1);
+                inlineBytesWriter.WriteU32(inlineBytes.Value);
+            }
+            else
+            {
+                inlineBytesWriter.WriteU8(0);
+            }
+            byte[] inlineBytesBytes = inlineBytesWriter.ToArray();
+            FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixCursorFetchPacked(this.Handle, maxRows, maxBytes, inlineBytesBytes, (nuint)inlineBytesBytes.Length, out FfiBuf boltffiResultBuffer);
+            if (boltffiErrorBuffer.ptr != 0)
+            {
+                try
+                {
+                    WireReader boltffiErrorReader = new WireReader(boltffiErrorBuffer);
+                    throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
+                }
+                finally
+                {
+                    NativeMethods.FreeBuf(boltffiErrorBuffer);
+                }
+            }
+            try
+            {
+                WireReader resultReader = new WireReader(boltffiResultBuffer);
+                return resultReader.ReadBytes();
+            }
+            finally
+            {
+                NativeMethods.FreeBuf(boltffiResultBuffer);
+            }
+        }
+
+
         public global::TrixDB.Native.RowBatch FetchWithLobs(uint maxRows, ulong maxBytes, uint inlineBytes)
         {
             using var receiverLease = AcquireLease();

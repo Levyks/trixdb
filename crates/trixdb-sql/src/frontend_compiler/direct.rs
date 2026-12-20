@@ -30,6 +30,7 @@ const MAX_MATERIALIZED_LIMIT: usize = 1024;
 use trixdb_ir::spec::{FetchCount, RowWindow};
 
 pub(crate) enum DirectOutput {
+    Point(Arc<[ColumnMeta]>, Option<Row>),
     Rows(Arc<[ColumnMeta]>, Vec<Row>),
     Stream(Box<dyn Executor>, Arc<[ColumnMeta]>),
 }
@@ -1537,7 +1538,7 @@ pub(crate) fn execute_snapshot(
             cancel,
         )?
     {
-        return Ok(Some(DirectOutput::Rows(schema, rows)));
+        return Ok(Some(DirectOutput::Point(schema, rows)));
     }
     if let Some(spec) = &plan.direct_index_range {
         return try_execute_direct_index_range(
@@ -1605,7 +1606,7 @@ pub(crate) fn execute_txn(
             cancel,
         )?
     {
-        return Ok(Some(DirectOutput::Rows(schema, rows)));
+        return Ok(Some(DirectOutput::Point(schema, rows)));
     }
     if let Some(spec) = &plan.direct_index_range {
         return try_execute_direct_index_range(
@@ -1720,7 +1721,7 @@ fn try_execute_direct_point(
     binds: &[Value],
     instr: Option<&PlanInstrumentation>,
     cancel: &trixdb_core::cancel::Cancel,
-) -> Result<Option<DirectQueryRows>, DbError> {
+) -> Result<Option<(Arc<[ColumnMeta]>, Option<Row>)>, DbError> {
     let keys = match &direct.target {
         PointTarget::PrimaryKey { keys } | PointTarget::UniqueIndex { keys, .. } => keys,
     };
@@ -1729,7 +1730,7 @@ fn try_execute_direct_point(
     for (data_type, domain, operand) in keys {
         let raw = eval_operand(operand, None, binds, config)?;
         if raw.is_null() {
-            return Ok(Some((plan.output_schema.clone(), Vec::new())));
+            return Ok(Some((plan.output_schema.clone(), None)));
         }
         let Some(canon) = trixdb_core::probe_domain_key(data_type, domain, &raw) else {
             return Ok(None);
@@ -1770,7 +1771,7 @@ fn try_execute_direct_point(
                 .map(trixdb_rowstore::encode::EncodedPkKey::Other)
         }
     };
-    let mut rows = Vec::new();
+    let mut row = None;
     if let Some(row_key) = row_key {
         let mut row_values = Vec::new();
         let mut matched = false;
@@ -1788,8 +1789,8 @@ fn try_execute_direct_point(
             Ok(())
         })?;
         if matched {
-            rows.push(project_owned_point(plan, row_values)?);
+            row = Some(project_owned_point(plan, row_values)?);
         }
     }
-    Ok(Some((plan.output_schema.clone(), rows)))
+    Ok(Some((plan.output_schema.clone(), row)))
 }

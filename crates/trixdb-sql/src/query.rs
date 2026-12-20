@@ -362,6 +362,7 @@ impl QueryPort for SqlQuery {
 impl From<DirectOutput> for QueryOutput {
     fn from(output: DirectOutput) -> Self {
         match output {
+            DirectOutput::Point(schema, row) => Self::Point { schema, row },
             DirectOutput::Rows(schema, rows) => Self::Rows { schema, rows },
             DirectOutput::Stream(exec, schema) => Self::Stream { schema, exec },
         }

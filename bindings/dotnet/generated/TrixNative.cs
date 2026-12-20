@@ -509,6 +509,9 @@ namespace TrixDB.Native
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi10TrixCursor11release_lob", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         internal static extern FfiBuf NativeTrixCursorReleaseLob(ulong receiver, ulong id);
 
+        [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi10TrixCursor12fetch_packed", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
+        internal static extern FfiBuf NativeTrixCursorFetchPacked(ulong receiver, uint maxRows, ulong maxBytes, [In] byte[] inlineBytesBytes, nuint inlineBytesLength, out FfiBuf boltffiResultBuffer);
+
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi10TrixCursor13close_checked", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         internal static extern FfiBuf NativeTrixCursorCloseChecked(ulong receiver);
 

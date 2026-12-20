@@ -418,6 +418,7 @@ impl ReadOnlyHost<'_> {
             routine_host: None,
         })?;
         match output {
+            QueryOutput::Point { schema, row } => Ok((schema.to_vec(), row.into_iter().collect())),
             QueryOutput::Rows { schema, rows } => Ok((schema.to_vec(), rows)),
             QueryOutput::Stream { exec, .. } => trixdb_executor::operators::collect(exec),
             QueryOutput::Planned(planned) if planned.deferred.is_none() => {
