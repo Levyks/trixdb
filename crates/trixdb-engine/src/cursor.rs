@@ -785,6 +785,22 @@ mod tests {
     }
 
     #[test]
+    fn point_cursor_preserves_row_after_hard_cap_and_reports_eof() {
+        let limits = FetchLimits::new(NonZeroUsize::MIN, 1).with_hard_value_cap(4);
+        let mut cursor = QueryCursor::from_point(int_schema(), Some(int_row(42)));
+        assert!(matches!(cursor.fetch_bounded(limits), Err(DbError::ResourceExceeded(_))));
+        let batch = cursor.fetch_bounded(limits.with_hard_value_cap(8)).unwrap();
+        assert_eq!(row_ints(&batch.rows), [42]);
+        assert!(batch.eof);
+        assert!(cursor.next_row().unwrap().is_none());
+        let mut empty = QueryCursor::from_point(int_schema(), None);
+        assert!(empty.fetch_bounded(limits).unwrap().eof);
+        let mut cursor = QueryCursor::from_point(int_schema(), Some(int_row(7)));
+        assert_eq!(cursor.next_row().unwrap().unwrap().values, [Value::Int64(7)]);
+        assert!(cursor.into_rows().unwrap().is_empty());
+    }
+
+    #[test]
     fn deferred_row_survives_short_and_tiny_byte_batches() {
         let mut cursor = scripted(vec![Ok(int_row(1)), Ok(int_row(2)), Ok(int_row(3))]);
         let first = cursor
