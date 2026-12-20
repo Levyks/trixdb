@@ -1,7 +1,7 @@
 # Maven release assembly
 
-The Maven coordinates are `io.trixdb:trixdb-jdbc` and its transitive
-`io.trixdb:trixdb-native` dependency. The parent POM is also required.
+The Maven coordinates are `com.levyks:trixdb-jdbc` and its transitive
+`com.levyks:trixdb-native` dependency. The parent POM is also required.
 The current version is `0.1.0-SNAPSHOT`. Select a release version before
 publishing and update the parent references and consumer version together.
 The release profile attaches source and Javadoc JARs. It does not sign or
@@ -15,7 +15,7 @@ source revision as the generated bindings. Stage the four libraries from
 
 ```sh
 python scripts/stage-release-native.py /absolute/path/to/artifacts
-mvn -B -Prelease-artifacts -pl trixdb-jdbc,trixdb-flyway,trixdb-migrations -am install
+mvn -B -Prelease-artifacts -pl trixdb-jdbc,trixdb-flyway -am install
 python scripts/collect-maven-release.py /absolute/path/to/empty/maven-bundle
 ```
 
@@ -47,10 +47,9 @@ Build `release-consumer` separately with `package
 org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath
 -Dmdep.outputFile=target/classpath.txt`, then run `ReleaseConsumer` with
 `target/classes` and the generated classpath. Use the platform's classpath
-separator. Repeat with a matching 32-bit or 64-bit JDK 21 on Windows and
-matching x64 or arm64 JDK 21 on Linux. OpenJDK removed its Windows 32-bit
-port after JDK 21, so use a distributor that supplies JDK 21 x86, such as
-BellSoft Liberica.
+separator. The minimum Java version is 17. Repeat with matching Windows x86/x64 and
+Linux x64/arm64 JVMs. OpenJDK removed its Windows 32-bit port after Java 21,
+so use a distributor such as BellSoft Liberica 21 for Windows x86.
 
 Maven Central publication additionally requires ownership of the group ID,
 release credentials, signatures, and a non-snapshot version. Review

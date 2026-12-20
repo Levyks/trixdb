@@ -7,13 +7,13 @@
     <artifactId>release-consumer</artifactId>
     <version>1</version>
     <properties>
-        <maven.compiler.release>21</maven.compiler.release>
+        <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <trixdb.version>0.1.0-SNAPSHOT</trixdb.version>
     </properties>
     <dependencies>
         <dependency>
-            <groupId>io.trixdb</groupId>
+            <groupId>com.levyks</groupId>
             <artifactId>trixdb-jdbc</artifactId>
             <version>${trixdb.version}</version>
         </dependency>

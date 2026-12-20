@@ -10,7 +10,7 @@ import re
 import shutil
 
 
-MODULES = ("trixdb-native", "trixdb-jdbc", "trixdb-flyway", "trixdb-migrations")
+MODULES = ("trixdb-native", "trixdb-jdbc", "trixdb-flyway")
 DEV_VERSION = "0.1.0-SNAPSHOT"
 
 
@@ -47,6 +47,7 @@ def main():
 
     pom(source / "pom.xml", dest / "pom.xml", parent=True)
     shutil.copyfile(source / "LICENSE", dest / "LICENSE")
+    shutil.copyfile(source / "NOTICE", dest / "NOTICE")
     for module in (*MODULES, "release-consumer"):
         target = dest / module
         target.mkdir()
