@@ -35,6 +35,10 @@ File update latency is dominated by durable commit and varies considerably with 
 
 These results indicate a practical stopping point for the measured low-risk changes. They do not establish an absolute ceiling. A faster bulk API or relaxed synchronization would change the workload or durability contract. Neither was substituted in the main matrix.
 
+## Verification
+
+The Windows release workspace test passed 1,959 tests across 104 result groups with no failures. It ran through the Cargo queue wrapper with `--locked --release --workspace --features trixdb-sql/test-support`. The targeted cache tests covered type separation, stale schema, raw SQL reuse, eviction and oversized entries. The Java JDBC suites and the C# MySQL and Oracle acceptance programs passed on both hosts using the optimized native artifacts.
+
 ## Reproduction
 
 Build the original and optimized native artifacts and C# providers from the revisions above, using the [binding build guide](../README.md). Install the Java JDBC artifacts and supply each matching JNI jar on the classpath. Set each C# application's native library beside its managed output. Configure the executable arrays under `java` and `csharp` with `old`, `new` and `sqlite` entries in a local JSON file. `sqlite` can use the `new` executable because the engine is selected by the harness argument.
