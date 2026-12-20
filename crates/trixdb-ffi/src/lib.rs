@@ -36,8 +36,8 @@ pub use types::{
 
 boltffi::scaffolding!();
 
-/// Monotonic ABI version checked by the Java loader to detect mismatched native binaries.
-pub const TRIXDB_FFI_ABI_VERSION: u32 = 2;
+/// Checked by managed loaders before any database operation.
+pub const TRIXDB_FFI_ABI_VERSION: u32 = 3;
 
 #[export]
 pub fn trixdb_abi_version() -> u32 {
@@ -460,48 +460,6 @@ impl TrixCursor {
             }
             packed.finish()
         }
-    }
-
-    pub fn fetch_with_lobs(
-        &self,
-        max_rows: u32,
-        max_bytes: u64,
-        inline_bytes: u32,
-    ) -> Result<RowBatch, TrixError> {
-        let rows = NonZeroUsize::new(max_rows as usize)
-            .ok_or_else(|| TrixError::invalid_argument("zero row limit"))?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| TrixError::internal("cursor lock poisoned"))?;
-        let cursor = guard
-            .as_mut()
-            .ok_or_else(|| TrixError::handle_closed("cursor"))?;
-        let batch = cursor
-            .fetch_with_lobs(
-                FetchLimits::new(rows, max_bytes as usize),
-                inline_bytes as usize,
-            )
-            .map_err(|e| TrixError::from_db_error(e, self.dialect, None, ErrorPhase::Fetch))?;
-        Ok(RowBatch {
-            rows: batch
-                .rows
-                .into_iter()
-                .map(|row| FfiRow {
-                    values: row
-                        .into_iter()
-                        .map(|cell| match cell {
-                            trixdb::CursorCell::Inline(v) => v.into(),
-                            trixdb::CursorCell::Lob { id, length, text } => {
-                                FfiValue::Lob { id, length, text }
-                            }
-                        })
-                        .collect(),
-                })
-                .collect(),
-            bytes: batch.bytes as u64,
-            eof: batch.eof,
-        })
     }
 
     pub fn read_lob(&self, id: u64, offset: u64, max_bytes: u32) -> Result<Vec<u8>, TrixError> {

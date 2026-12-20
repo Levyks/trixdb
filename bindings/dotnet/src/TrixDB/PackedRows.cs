@@ -5,7 +5,7 @@ using System.Text;
 namespace TrixDB;
 
 // Owned TRB1 batch. The fixed slots can be read without allocating per-cell objects.
-internal sealed class PackedRows
+internal readonly struct PackedRows
 {
     private const int Header = 24, Cell = 16;
     private static readonly UTF8Encoding Utf8 = new(false, true);
@@ -58,22 +58,23 @@ internal sealed class PackedRows
         uint tag = U32(pos), aux = U32(pos + 4);
         ulong raw = U64(pos + 8);
         long signed = unchecked((long)raw);
-        ReadOnlySpan<byte> Payload() => bytes.AsSpan(checked((int)raw), checked((int)aux));
+        ReadOnlySpan<byte> payload = tag is 4 or 5 or 7 or 12
+            ? bytes.AsSpan(checked((int)raw), checked((int)aux)) : default;
         return tag switch
         {
             0 => DBNull.Value,
             1 => raw != 0,
             2 => signed,
             3 => BitConverter.Int64BitsToDouble(signed),
-            4 => decimal.Parse(Utf8.GetString(Payload()), NumberStyles.Float, CultureInfo.InvariantCulture),
-            5 => Utf8.GetString(Payload()),
+            4 => decimal.Parse(Utf8.GetString(payload), NumberStyles.Float, CultureInfo.InvariantCulture),
+            5 => Utf8.GetString(payload),
             6 => DateTime.UnixEpoch.AddTicks(checked(signed * 10)),
-            7 => Payload().ToArray(),
+            7 => payload.ToArray(),
             8 => new DateTimeOffset(DateTime.UnixEpoch.AddTicks(checked(signed * 10)))
                 .ToOffset(TimeSpan.FromMinutes(unchecked((int)aux))),
             9 or 11 => TimeSpan.FromTicks(checked(signed * 10)),
             10 => new TrixDbYearMonthInterval(unchecked((int)signed)),
-            12 => new Guid(Payload(), bigEndian: true),
+            12 => new Guid(payload, bigEndian: true),
             _ => throw Invalid()
         };
     }

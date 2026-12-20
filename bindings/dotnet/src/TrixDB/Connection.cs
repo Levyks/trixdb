@@ -7,6 +7,7 @@ namespace TrixDB;
 
 internal static class DatabaseRegistry
 {
+    private const uint ExpectedAbiVersion = 3;
     internal sealed class Entry(TrixDatabase database)
     {
         internal readonly TrixDatabase Database = database;
@@ -28,7 +29,8 @@ internal static class DatabaseRegistry
             {
                 try
                 {
-                    if (TrixNative.TrixdbAbiVersion() != 2) throw new InvalidOperationException("TrixDB native ABI mismatch.");
+                    if (TrixNative.TrixdbAbiVersion() != ExpectedAbiVersion)
+                        throw new InvalidOperationException("TrixDB native ABI mismatch.");
                     entry = new Entry(memory ? TrixNative.OpenInMemory() : TrixNative.OpenFile(name));
                 }
                 catch (TrixErrorException e) { throw TrixDbException.From(e); }

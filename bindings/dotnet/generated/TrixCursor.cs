@@ -83,35 +83,6 @@ namespace TrixDB.Native
         }
 
 
-        public global::TrixDB.Native.RowBatch FetchWithLobs(uint maxRows, ulong maxBytes, uint inlineBytes)
-        {
-            using var receiverLease = AcquireLease();
-            ThrowIfDisposed();
-            FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixCursorFetchWithLobs(this.Handle, maxRows, maxBytes, inlineBytes, out FfiBuf boltffiResultBuffer);
-            if (boltffiErrorBuffer.ptr != 0)
-            {
-                try
-                {
-                    WireReader boltffiErrorReader = new WireReader(boltffiErrorBuffer);
-                    throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
-                }
-                finally
-                {
-                    NativeMethods.FreeBuf(boltffiErrorBuffer);
-                }
-            }
-            try
-            {
-                WireReader resultReader = new WireReader(boltffiResultBuffer);
-                return global::TrixDB.Native.RowBatch.Decode(resultReader);
-            }
-            finally
-            {
-                NativeMethods.FreeBuf(boltffiResultBuffer);
-            }
-        }
-
-
         public byte[] ReadLob(ulong id, ulong offset, uint maxBytes)
         {
             using var receiverLease = AcquireLease();

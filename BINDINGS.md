@@ -1,6 +1,6 @@
 # Embedded JDBC and reusable fixtures
 
-The bindings are integrated with the engine and pass their suites on Windows with ABI 2. This file describes the durable design and application acceptance criteria. Platform qualification is [Campaign 4](ROADMAP.md).
+The bindings are integrated with the engine using ABI 3. This file describes the durable design and application acceptance criteria. Platform qualification is [Campaign 4](ROADMAP.md). Managed loaders reject mismatched native ABI versions before opening a database. ABI 3 adds bounded TRB1 packed row batches to the cursor alongside the existing row fetch APIs. Packed batches own their bytes and validate their version, bounds and cell tags before use.
 
 Use the public synchronous Rust facade. Keep the optional Flyway plugin separate from JDBC and reuse Flyway's MySQL and Oracle parsers. Provision Oracle accounts explicitly outside migrations. Never embed account credentials or infer identity by matching a sequence name. Preserve independent metadata, diagnostic and transaction checks.
 

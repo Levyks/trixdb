@@ -10,7 +10,7 @@ import java.util.Objects;
  * native artifacts fail fast with a clear diagnostic.</p>
  */
 public final class TrixNative {
-    public static final int EXPECTED_ABI_VERSION = 2;
+    public static final int EXPECTED_ABI_VERSION = 3;
 
     private static volatile boolean verified;
 
