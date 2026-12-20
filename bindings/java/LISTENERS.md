@@ -4,7 +4,8 @@
 share that engine and its committed data. Each `TrixServer` is closeable and
 reports its actual bound address. Closing the database stops its listeners
 before closing the engine. Use `shutdown(Duration)` to select a grace period;
-`close()` uses five seconds. A shutdown error is reported as `SQLException`.
+`close()` uses five seconds. The grace period must be between zero and 30
+seconds. A shutdown error is reported as `SQLException`.
 
 The no-argument methods bind to `127.0.0.1` on an available port. Supply a
 resolved `InetSocketAddress` to choose another address or port. The Oracle

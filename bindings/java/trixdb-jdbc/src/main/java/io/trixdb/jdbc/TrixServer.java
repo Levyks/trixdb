@@ -44,12 +44,12 @@ public final class TrixServer implements AutoCloseable {
         return localAddress;
     }
 
-    /** Stops this listener, allowing existing work up to the supplied grace period. */
+    /** Stops this listener, allowing up to 30 seconds for existing work. */
     public void shutdown(Duration grace) throws SQLException {
         Objects.requireNonNull(grace, "grace");
-        if (grace.isNegative()) throw new IllegalArgumentException("grace must be nonnegative");
-        // Validate conversion before the owner removes the listener from its set.
-        grace.toMillis();
+        if (grace.isNegative() || grace.compareTo(Duration.ofSeconds(30)) > 0) {
+            throw new IllegalArgumentException("grace must be between zero and 30 seconds");
+        }
         owner.closeServer(this, grace);
     }
 
