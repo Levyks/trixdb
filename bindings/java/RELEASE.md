@@ -44,4 +44,6 @@ BellSoft Liberica.
 Maven Central publication additionally requires ownership of the group ID,
 release credentials, signatures, and a non-snapshot version. Review
 third-party license notices and native library dependencies for each
-platform before publication. Linux libraries target glibc.
+platform before publication. The Windows JNI libraries import the Microsoft
+Visual C++ runtime, so install the matching x86 or x64 redistributable.
+Linux libraries target glibc.

@@ -107,7 +107,7 @@
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-source-plugin</artifactId>
-                        <configuration><includeResources>false</includeResources></configuration>
+                        <configuration><excludeResources>true</excludeResources></configuration>
                         <executions>
                             <execution>
                                 <id>attach-sources</id>
