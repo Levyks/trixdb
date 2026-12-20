@@ -504,6 +504,48 @@ fn direct_plans_match_the_generic_program() {
     );
 }
 
+#[test]
+fn point_keys_and_projection_match_generic_across_storage_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("point.db");
+    for file in [false, true] {
+        for reopened in 0..=usize::from(file) {
+            let engine = if file {
+                Engine::open(&path).unwrap()
+            } else {
+                Engine::in_memory().unwrap()
+            };
+            let mut direct = engine.session(SessionConfig::mysql());
+            if reopened == 0 {
+                for sql in [
+                    "CREATE TABLE scalar_key(id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+                    "CREATE TABLE compound_key(id BIGINT, code VARCHAR(20), v BIGINT, PRIMARY KEY(id, code))",
+                    "INSERT INTO scalar_key VALUES (-7, 12, 34)",
+                    "INSERT INTO compound_key VALUES (-7, 'ab', 56)",
+                ] {
+                    direct.execute(sql, &[]).unwrap();
+                }
+                direct.commit().unwrap();
+            }
+            let mut generic = engine.session(SessionConfig::mysql());
+            generic.set_plan_controls(PlanControls {
+                generic_only: true,
+                ..PlanControls::default()
+            });
+            for (sql, binds) in [
+                ("SELECT a FROM scalar_key WHERE id = ?", vec![Value::Int64(-7)]),
+                ("SELECT id,b FROM scalar_key WHERE id = ?", vec![Value::Int64(-7)]),
+                ("SELECT b,id FROM scalar_key WHERE id = ?", vec![Value::Int64(-7)]),
+                ("SELECT a,a FROM scalar_key WHERE id = ?", vec![Value::Int64(-7)]),
+                ("SELECT a FROM scalar_key WHERE id = ?", vec![Value::Int64(999)]),
+                ("SELECT v FROM compound_key WHERE id = ? AND code = ?", vec![Value::Int64(-7), Value::Varchar("ab".into())]),
+            ] {
+                assert_eq!(rows(&mut direct, sql, &binds), rows(&mut generic, sql, &binds), "{sql}");
+            }
+        }
+    }
+}
+
 use trixdb_sql::EngineExt as _;
 
 /// Ordered scalar bodies must keep their physical plan as the outer range grows.
