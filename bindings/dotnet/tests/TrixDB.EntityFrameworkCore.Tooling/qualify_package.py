@@ -1,59 +1,89 @@
-"""Qualify a locally packed EF provider with a fresh NuGet cache and native asset."""
+"""Restore and publish the actual local packages into isolated consumers."""
 import argparse
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from xml.sax.saxutils import escape
+import hashlib
 import os
+from pathlib import Path
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
+import xml.etree.ElementTree as ET
+import zipfile
 
+ROOT = Path(__file__).resolve().parents[2]
+VERSION = "0.1.0"
+RIDS = ("win-x86", "win-x64", "linux-x64", "linux-arm64")
 parser = argparse.ArgumentParser()
-parser.add_argument("--native", required=True, type=Path)
-parser.add_argument("--rid", required=True, choices=["win-x64", "linux-x64"])
-parser.add_argument("--source", type=Path, help="Alternate bindings/dotnet source directory")
+parser.add_argument("--packages", required=True, type=Path)
+parser.add_argument("--run-rid", choices=RIDS, help="Run the published consumers on a matching host")
+parser.add_argument("--dotnet", default="dotnet", help="Runtime executable matching --run-rid")
 args = parser.parse_args()
-native = args.native.resolve(strict=True)
-root = args.source.resolve() if args.source else Path(__file__).resolve().parents[2]
+feed = args.packages.resolve(strict=True)
+with zipfile.ZipFile(feed / f"TrixDB.{VERSION}.nupkg") as package:
+    hashes = {rid: hashlib.sha256(package.read(
+        f"runtimes/{rid}/native/" + ("trixdb_ffi.dll" if rid.startswith("win-") else "libtrixdb_ffi.so")
+    )).hexdigest() for rid in RIDS}
 
-with TemporaryDirectory(prefix="trixdb-ef-package-") as directory:
+ADO = '''using TrixDB;
+foreach (var dialect in new[] { "MySql", "Oracle" })
+{
+    using var source = TrixDbDataSource.Create($"Data Source=package_{Guid.NewGuid():N};Mode=Memory;Dialect={dialect}");
+    using var connection = source.OpenConnection();
+    using var command = connection.CreateCommand();
+    command.CommandText = "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)";
+    command.ExecuteNonQuery();
+    command.CommandText = "INSERT INTO t VALUES (1, 42)";
+    if (command.ExecuteNonQuery() != 1) throw new Exception("insert count");
+    command.CommandText = "SELECT v FROM t WHERE id=1";
+    if (Convert.ToInt64(command.ExecuteScalar()) != 42) throw new Exception("read value");
+    Console.WriteLine($"{dialect}: ADO package passed");
+}
+'''
+
+with TemporaryDirectory(prefix="trixdb-nuget-qualification-") as directory:
     temp = Path(directory)
-    source = temp / "source"
-    source.mkdir()
-    for name in ("src", "generated"):
-        shutil.copytree(root / name, source / name, ignore=shutil.ignore_patterns("bin", "obj"))
-    shutil.copy(root / "global.json", source)
-    feed = temp / "feed"
-    feed.mkdir()
     env = os.environ.copy()
-    def run(command, cwd, environment=env):
-        subprocess.run(command, cwd=cwd, env=environment, check=True)
-    run(["dotnet", "pack", "src/TrixDB", "-c", "Release", "-o", str(feed),
-         f"-p:TrixDbNativePath={native}", f"-p:TrixDbRuntimeIdentifier={args.rid}"], source)
-    run(["dotnet", "pack", "src/TrixDB.EntityFrameworkCore", "-c", "Release", "-o", str(feed)], source)
+    env["NUGET_PACKAGES"] = str(temp / "packages")
+    env["DOTNET_CLI_HOME"] = str(temp / "cli")
+    env["DOTNET_NOLOGO"] = "1"
+    config = ET.Element("configuration")
+    sources = ET.SubElement(config, "packageSources")
+    ET.SubElement(sources, "clear")
+    ET.SubElement(sources, "add", key="local", value=str(feed))
+    ET.SubElement(sources, "add", key="nuget", value="https://api.nuget.org/v3/index.json")
+    mapping = ET.SubElement(config, "packageSourceMapping")
+    local = ET.SubElement(mapping, "packageSource", key="local")
+    for package in ("TrixDB", "TrixDB.EntityFrameworkCore"):
+        ET.SubElement(local, "package", pattern=package)
+    ET.SubElement(ET.SubElement(mapping, "packageSource", key="nuget"), "package", pattern="*")
+    ET.ElementTree(config).write(temp / "NuGet.Config", encoding="utf-8", xml_declaration=True)
 
-    consumer = temp / "consumer"
-    consumer.mkdir()
-    shutil.copy(root / "global.json", consumer)
-    shutil.copy(root / "tests/TrixDB.EntityFrameworkCore.Tests/Program.cs", consumer)
-    (consumer / "Consumer.csproj").write_text(
-        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
-        '<TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings>'
-        '<Nullable>enable</Nullable></PropertyGroup><ItemGroup>'
-        '<PackageReference Include="TrixDB.EntityFrameworkCore" Version="0.1.0" />'
-        '</ItemGroup></Project>', encoding="utf-8")
-    (consumer / "NuGet.Config").write_text(
-        '<configuration><packageSources><clear />'
-        f'<add key="local" value="{escape(str(feed))}" />'
-        '<add key="nuget" value="https://api.nuget.org/v3/index.json" />'
-        '</packageSources><packageSourceMapping>'
-        '<packageSource key="local"><package pattern="TrixDB" />'
-        '<package pattern="TrixDB.EntityFrameworkCore" /></packageSource>'
-        '<packageSource key="nuget"><package pattern="*" /></packageSource>'
-        '</packageSourceMapping></configuration>', encoding="utf-8")
-    isolated = env.copy()
-    isolated["NUGET_PACKAGES"] = str(temp / "packages")
-    run(["dotnet", "restore", "--configfile", "NuGet.Config"], consumer, isolated)
-    run(["dotnet", "build", "--no-restore"], consumer, isolated)
-    for check in ([], ["--derived"], ["--migrations"], ["--metadata"]):
-        run(["dotnet", "run", "--no-build", "--", *check], consumer, isolated)
-    print(f"{args.rid}: packed EF consumer checks passed")
+    def run(command, cwd):
+        subprocess.run(command, cwd=cwd, env=env, check=True)
+
+    for kind, package in (("ado", "TrixDB"), ("ef", "TrixDB.EntityFrameworkCore")):
+        consumer = temp / kind
+        consumer.mkdir()
+        shutil.copy(ROOT / "global.json", consumer)
+        if kind == "ado":
+            (consumer / "Program.cs").write_text(ADO, encoding="utf-8")
+        else:
+            shutil.copy(ROOT / "tests/TrixDB.EntityFrameworkCore.Tests/Program.cs", consumer)
+        (consumer / "Consumer.csproj").write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
+            '<TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings>'
+            '<Nullable>enable</Nullable></PropertyGroup><ItemGroup>'
+            f'<PackageReference Include="{package}" Version="{VERSION}" />'
+            '</ItemGroup></Project>', encoding="utf-8")
+        for rid in RIDS:
+            run(["dotnet", "restore", "--configfile", str(temp / "NuGet.Config"), "-r", rid], consumer)
+            output = temp / f"{kind}-{rid}"
+            run(["dotnet", "publish", "--no-restore", "-c", "Release", "-r", rid,
+                 "--no-self-contained", "-p:UseAppHost=false", "-o", str(output)], consumer)
+            native = output / ("trixdb_ffi.dll" if rid.startswith("win-") else "libtrixdb_ffi.so")
+            if hashlib.sha256(native.read_bytes()).hexdigest() != hashes[rid]:
+                raise RuntimeError(f"Incorrect native asset selected for {kind}/{rid}")
+            if rid == args.run_rid:
+                checks = ([],) if kind == "ado" else ([], ["--derived"], ["--migrations"], ["--metadata"])
+                for check in checks:
+                    run([args.dotnet, str(output / "Consumer.dll"), *check], output)
+            print(f"{kind}/{rid}: package restore and native selection verified", flush=True)

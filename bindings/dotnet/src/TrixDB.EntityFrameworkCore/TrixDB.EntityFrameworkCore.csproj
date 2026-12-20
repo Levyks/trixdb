@@ -3,6 +3,8 @@
     <TargetFramework>net10.0</TargetFramework>
     <PackageId>TrixDB.EntityFrameworkCore</PackageId>
     <Version>0.1.0</Version>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <Authors>TrixDB</Authors>
     <Description>EF Core relational provider for embedded TrixDB</Description>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <ImplicitUsings>enable</ImplicitUsings>

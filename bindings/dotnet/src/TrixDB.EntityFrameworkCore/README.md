@@ -25,10 +25,13 @@ pass the same data source explicitly.
 
 ## Local packages
 
-Build the ADO package on the target x64 host with
-`python -B scripts/pack.py --output <local-feed>` from bindings/dotnet. This
-uses the repository Cargo queue and builds the native release library. Then run
-`dotnet pack src/TrixDB.EntityFrameworkCore -c Release -o <local-feed>`.
+From bindings/dotnet, run
+`python -B scripts/pack.py --native-root <native-directory> --output <local-feed>`.
+The native directory must contain ABI-3 release libraries for win-x86,
+win-x64, linux-x64 and linux-arm64 in RID subdirectories. The script validates
+binary architecture and verifies the packed assets and metadata. Build native
+libraries separately using the repository Cargo queue. Both packages use
+version 0.1.0.
 Add that feed to the consuming project and reference
 `TrixDB.EntityFrameworkCore` version 0.1.0. For CLI tooling also reference
 `Microsoft.EntityFrameworkCore.Design` 10.0.4 with PrivateAssets=all and use
@@ -64,7 +67,7 @@ dotnet run --project tests/TrixDB.EntityFrameworkCore.Tests -- --metadata
 dotnet run --project tests/TrixDB.EntityFrameworkCore.Tests -- --offline
 dotnet run --project tests/TrixDB.EntityFrameworkCore.Tests -- --derived
 python -B tests/TrixDB.EntityFrameworkCore.Tooling/qualify.py
-python -B tests/TrixDB.EntityFrameworkCore.Tooling/qualify_package.py --native <native-library> --rid win-x64
+python -B tests/TrixDB.EntityFrameworkCore.Tooling/qualify_package.py --packages <local-feed> --run-rid win-x64
 ```
 
 The tooling check uses dotnet-ef from PATH or the executable in
@@ -72,3 +75,6 @@ The tooling check uses dotnet-ef from PATH or the executable in
 databases. The derived-query check exercises paginated includes explicitly.
 
 The package check uses an isolated NuGet cache and maps TrixDB packages to its local feed.
+It publishes both consumers for all four RIDs and checks native selection.
+Run on each matching host to verify execution. For a separate x86 .NET runtime,
+pass its `dotnet` executable with `--dotnet` and use `--run-rid win-x86`.

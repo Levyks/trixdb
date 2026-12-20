@@ -6,17 +6,22 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <PackageId>TrixDB</PackageId>
     <Version>0.1.0</Version>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <Authors>TrixDB</Authors>
     <Description>Embedded TrixDB ADO.NET provider</Description>
   </PropertyGroup>
   <ItemGroup><InternalsVisibleTo Include="TrixDB.Acceptance" /></ItemGroup>
   <ItemGroup><Compile Include="../../generated/*.cs" Link="Native/%(Filename)%(Extension)" /></ItemGroup>
-  <ItemGroup Condition="'$(TrixDbNativePath)' != '' and '$(TrixDbRuntimeIdentifier)' != ''">
-    <None Include="$(TrixDbNativePath)" Pack="true"
-          PackagePath="runtimes/$(TrixDbRuntimeIdentifier)/native/" />
+  <ItemGroup Condition="'$(TrixDbNativeRoot)' != ''">
+    <None Include="$(TrixDbNativeRoot)/win-x86/trixdb_ffi.dll" Pack="true" PackagePath="runtimes/win-x86/native/" />
+    <None Include="$(TrixDbNativeRoot)/win-x64/trixdb_ffi.dll" Pack="true" PackagePath="runtimes/win-x64/native/" />
+    <None Include="$(TrixDbNativeRoot)/linux-x64/libtrixdb_ffi.so" Pack="true" PackagePath="runtimes/linux-x64/native/" />
+    <None Include="$(TrixDbNativeRoot)/linux-arm64/libtrixdb_ffi.so" Pack="true" PackagePath="runtimes/linux-arm64/native/" />
   </ItemGroup>
   <Target Name="RequireNativeAsset" BeforeTargets="GenerateNuspec">
-    <Error Condition="'$(TrixDbNativePath)' == '' or !Exists('$(TrixDbNativePath)') or '$(TrixDbRuntimeIdentifier)' == ''"
-           Text="Set TrixDbNativePath and TrixDbRuntimeIdentifier when packing TrixDB." />
+    <Error Condition="'$(TrixDbNativeRoot)' == ''" Text="Set TrixDbNativeRoot when packing TrixDB." />
+    <Error Condition="!Exists('$(TrixDbNativeRoot)/win-x86/trixdb_ffi.dll') or !Exists('$(TrixDbNativeRoot)/win-x64/trixdb_ffi.dll') or !Exists('$(TrixDbNativeRoot)/linux-x64/libtrixdb_ffi.so') or !Exists('$(TrixDbNativeRoot)/linux-arm64/libtrixdb_ffi.so')"
+           Text="Packing TrixDB requires native assets for win-x86, win-x64, linux-x64 and linux-arm64." />
   </Target>
 </Project>
 
