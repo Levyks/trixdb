@@ -137,33 +137,54 @@ pub fn row_and_index_keys(table: &TableDef, row: &[Value]) -> Result<RowAndIndex
     let mut idx_values = Vec::new();
     let mut desc = Vec::new();
     for index in table.physical_indexes() {
-        if let [col] = index.columns.as_slice() {
-            let canon = column_key(&table.columns[col.column_idx], &row[col.column_idx])?;
-            let key = key_codec::index_key(
-                table.id,
-                index.id,
-                std::slice::from_ref(&canon),
-                std::slice::from_ref(&col.desc),
-                pk_values,
-            );
-            indexes.push((key, index.unique));
-            continue;
-        }
-        idx_values.clear();
-        desc.clear();
-        for column in &index.columns {
-            idx_values.push(column_key(
-                &table.columns[column.column_idx],
-                &row[column.column_idx],
-            )?);
-            desc.push(column.desc);
-        }
         indexes.push((
-            key_codec::index_key(table.id, index.id, &idx_values, &desc, pk_values),
+            encode_index_key(table, index, row, pk_values, &mut idx_values, &mut desc)?,
             index.unique,
         ));
     }
     Ok((row_key, indexes))
+}
+
+fn encode_index_key(
+    table: &TableDef,
+    index: &trixdb_catalog::IndexDef,
+    row: &[Value],
+    pk_values: &[Value],
+    values: &mut Vec<Value>,
+    desc: &mut Vec<bool>,
+) -> Result<Vec<u8>, DbError> {
+    if let [col] = index.columns.as_slice() {
+        let canon = column_key(&table.columns[col.column_idx], &row[col.column_idx])?;
+        return Ok(key_codec::index_key(
+            table.id,
+            index.id,
+            std::slice::from_ref(&canon),
+            std::slice::from_ref(&col.desc),
+            pk_values,
+        ));
+    }
+    values.clear();
+    desc.clear();
+    for column in &index.columns {
+        values.push(column_key(
+            &table.columns[column.column_idx],
+            &row[column.column_idx],
+        )?);
+        desc.push(column.desc);
+    }
+    Ok(key_codec::index_key(
+        table.id, index.id, values, desc, pk_values,
+    ))
+}
+
+/// Encode one secondary entry using the same canonical keys as insertion.
+pub fn index_key_for_row(
+    table: &TableDef,
+    index: &trixdb_catalog::IndexDef,
+    row: &[Value],
+) -> Result<Vec<u8>, DbError> {
+    let pk = table.canonical_pk(&table.pk_values(row))?;
+    encode_index_key(table, index, row, &pk, &mut Vec::new(), &mut Vec::new())
 }
 
 /// Reusable scratch buffers for batch row & key encoding.

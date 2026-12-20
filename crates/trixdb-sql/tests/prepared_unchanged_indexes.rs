@@ -118,5 +118,67 @@ fn full_row_updates_keep_unchanged_keys_without_losing_changed_keys() {
             rows(&mut session, "SELECT payload FROM items WHERE id=1"),
             vec![vec![Value::Int64(4)]]
         );
+        session.set_autocommit(true);
+        for sql in [
+            "CREATE TABLE meters (id BIGINT UNSIGNED PRIMARY KEY, asset VARCHAR(32) UNIQUE, data_id VARCHAR(32) UNIQUE, model INT, protocol INT, class INT, org INT, watched INT, KEY by_model(model,id), KEY by_protocol(protocol,id), KEY by_class(class,id), KEY by_org(org,id), KEY by_watched(watched,id))",
+            "INSERT INTO meters VALUES (1,'a','d',2,3,4,5,0),(2,'b',NULL,2,3,4,5,0)",
+        ] {
+            session.execute(sql, &[]).unwrap();
+        }
+        let full = session.prepare("UPDATE meters SET id=?, asset=?, data_id=?, model=?, protocol=?, class=?, org=?, watched=? WHERE id=?").unwrap();
+        let values = |asset: &str, data: Value, watched| {
+            vec![
+                Value::Int64(1),
+                Value::Varchar(asset.into()),
+                data,
+                Value::Int64(2),
+                Value::Int64(3),
+                Value::Int64(4),
+                Value::Int64(5),
+                Value::Int64(watched),
+                Value::Int64(1),
+            ]
+        };
+        stage::reset();
+        session
+            .execute_prepared(&full, &values("a", Value::Varchar("d".into()), 1))
+            .unwrap();
+        let watched = key_bytes();
+        stage::reset();
+        session
+            .execute_prepared(&full, &values("new", Value::Varchar("d".into()), 1))
+            .unwrap();
+        let unique = key_bytes();
+        if stage::ENABLED {
+            eprintln!("watched delta key bytes: {watched}, unique replacement: {unique}");
+            assert!(watched > 0 && unique > 3 * watched);
+        }
+        // Unique changes still validate guards and roll back on failure.
+        assert!(
+            session
+                .execute_prepared(&full, &values("b", Value::Varchar("d".into()), 0))
+                .is_err()
+        );
+        session.set_autocommit(false);
+        session
+            .execute_prepared(&full, &values("new", Value::Null, 0))
+            .unwrap();
+        assert!(
+            rows(
+                &mut session,
+                "SELECT id FROM meters WHERE watched=0 ORDER BY id"
+            )
+            .len()
+                == 2
+        );
+        session.rollback().unwrap();
+        assert_eq!(
+            rows(&mut session, "SELECT id FROM meters WHERE watched=1"),
+            vec![vec![Value::Int64(1)]]
+        );
+        assert_eq!(
+            rows(&mut session, "SELECT id FROM meters WHERE data_id='d'"),
+            vec![vec![Value::Int64(1)]]
+        );
     }
 }

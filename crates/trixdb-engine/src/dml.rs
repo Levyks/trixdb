@@ -312,7 +312,7 @@ fn update_row_effects(
     key: &[u8],
     old_values: &[Value],
     new_values: &[Value],
-    in_place: bool,
+    secondary: Option<&[&trixdb_catalog::IndexDef]>,
     constraints: &mut crate::constraints::Statement<'_>,
     deferred: Option<&mut Vec<DeferredImage>>,
 ) -> Result<(), DbError> {
@@ -326,7 +326,7 @@ fn update_row_effects(
         .catalog
         .table_extras(table.id)
         .is_none_or(|extras| !extras.options.contains_key("ROW_MOVEMENT"));
-    if !in_place
+    if secondary.is_none()
         && table.partition.is_some()
         && !legacy_interval
         && !env.catalog.table_extras(table.id).map_or(
@@ -348,7 +348,10 @@ fn update_row_effects(
     }
     constraints.row_written(new_values)?;
     constraints.row_replaced(old_values, new_values);
-    if in_place {
+    if let Some(indexes) = secondary {
+        trixdb_rowstore::mutate::replace_secondary_entries(
+            txn, table, partition, old_values, new_values, indexes,
+        )?;
         trixdb_executor::rewrite_visible_payload(txn, table, partition, key.to_vec(), new_values)?;
         return Ok(());
     }
@@ -387,6 +390,19 @@ fn update_dependency_columns(table: &TableDef) -> std::collections::HashSet<usiz
         }
     }
     dependencies
+}
+
+/// Columns that can change row identity, routing, or uniqueness. A change to
+/// any of these retains the full replacement path and its guard validation.
+fn protected_update_columns(table: &TableDef) -> std::collections::HashSet<usize> {
+    let mut columns: std::collections::HashSet<_> = table.primary_key.iter().copied().collect();
+    if let Some(spec) = &table.partition {
+        columns.extend(spec.key_columns());
+    }
+    for index in table.physical_indexes().filter(|index| index.unique) {
+        columns.extend(index.columns.iter().map(|column| column.column_idx));
+    }
+    columns
 }
 
 /// Compare stored representations, including the sign of floating-point zero.
@@ -428,6 +444,8 @@ pub struct CompiledTarget {
     virtuals: std::sync::Arc<VirtualColumns>,
     /// Columns whose assignment rules out an in-place payload rewrite.
     dependencies: std::sync::Arc<std::collections::HashSet<usize>>,
+    protected: std::sync::Arc<std::collections::HashSet<usize>>,
+    nonunique_indexes: std::sync::Arc<Vec<usize>>,
 }
 
 impl CompiledTarget {
@@ -445,6 +463,16 @@ impl CompiledTarget {
                 catalog, &table, output, compiler,
             )?),
             dependencies: std::sync::Arc::new(update_dependency_columns(&table)),
+            protected: std::sync::Arc::new(protected_update_columns(&table)),
+            nonunique_indexes: std::sync::Arc::new(
+                table
+                    .indexes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, index)| index.is_physical_secondary() && !index.unique)
+                    .map(|(position, _)| position)
+                    .collect(),
+            ),
             table,
         })
     }
@@ -696,8 +724,8 @@ impl<'a> TableWriter<'a> {
         self.target
             .virtuals
             .apply(&self.table, &mut new, env.mysql())?;
-        // A BEFORE trigger may rewrite any column, so a triggered table never
-        // takes the in-place path.
+        // A BEFORE trigger may rewrite any column, so triggered tables retain
+        // the full replacement path.
         let dependencies_untouched = assigned
             .iter()
             .all(|column| !self.target.dependencies.contains(column))
@@ -707,15 +735,40 @@ impl<'a> TableWriter<'a> {
                 .0
                 .iter()
                 .any(|(column, _)| self.target.dependencies.contains(column));
-        // Full-row updates often assign indexed columns their existing values.
-        // The physical keys and partition route remain valid when every
-        // dependency has the same stored representation. Constraint hooks still
-        // run in update_row_effects. Triggered tables retain the full path.
-        let in_place = self.triggers.is_none()
-            && (dependencies_untouched
-                || self.target.dependencies.iter().all(|&column| {
-                    same_dependency_value(&old[column], &new[column])
-                }));
+        let secondary = if self.triggers.is_some() {
+            None
+        } else if dependencies_untouched {
+            Some(Vec::new())
+        } else if self
+            .target
+            .protected
+            .iter()
+            .all(|&column| same_dependency_value(&old[column], &new[column]))
+        {
+            // Only non-unique secondary entries can differ. The unchanged
+            // unique guards, row identity and partition remain valid.
+            Some(
+                self.target
+                    .nonunique_indexes
+                    .iter()
+                    .filter_map(|&position| {
+                        let index = &self.table.indexes[position];
+                        index
+                            .columns
+                            .iter()
+                            .any(|column| {
+                                !same_dependency_value(
+                                    &old[column.column_idx],
+                                    &new[column.column_idx],
+                                )
+                            })
+                            .then_some(index)
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
         update_row_effects(
             txn,
             env,
@@ -724,7 +777,7 @@ impl<'a> TableWriter<'a> {
             key,
             old,
             &new,
-            in_place,
+            secondary.as_deref(),
             &mut self.constraints,
             self.deferred.as_mut(),
         )?;

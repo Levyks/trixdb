@@ -554,6 +554,33 @@ pub fn delete_row_and_indexes(
     Ok(())
 }
 
+/// Replace only changed non-unique entries while the row identity and all
+/// uniqueness keys remain fixed. Unique changes require the full write path.
+pub fn replace_secondary_entries(
+    txn: &mut Transaction,
+    table: &TableDef,
+    partition: PartitionId,
+    old: &[Value],
+    new: &[Value],
+    indexes: &[&IndexDef],
+) -> Result<(), DbError> {
+    if indexes
+        .iter()
+        .any(|index| index.unique || !index.is_physical_secondary())
+    {
+        return Err(DbError::Internal("invalid secondary replacement".into()));
+    }
+    for index in indexes {
+        let before = crate::encode::index_key_for_row(table, index, old)?;
+        let after = crate::encode::index_key_for_row(table, index, new)?;
+        if before != after {
+            txn.delete(partition, before);
+            txn.put(partition, after, Vec::new());
+        }
+    }
+    Ok(())
+}
+
 /// Remove partition-zero uniqueness guards belonging to one row. Whole-partition
 /// retention/drop operations must call this before physically discarding the
 /// partition because these guard keys intentionally live outside it.
