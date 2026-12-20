@@ -389,6 +389,15 @@ fn update_dependency_columns(table: &TableDef) -> std::collections::HashSet<usiz
     dependencies
 }
 
+/// Compare stored representations, including the sign of floating-point zero.
+/// SQL equality can equate values with different encoded keys or payloads.
+fn same_dependency_value(old: &Value, new: &Value) -> bool {
+    match (old, new) {
+        (Value::Float64(a), Value::Float64(b)) => a.to_bits() == b.to_bits(),
+        _ => old == new,
+    }
+}
+
 /// A replaced row's new image and the statement row that produced it.
 type DeferredImage = (Option<u64>, Vec<Value>);
 
@@ -689,16 +698,24 @@ impl<'a> TableWriter<'a> {
             .apply(&self.table, &mut new, env.mysql())?;
         // A BEFORE trigger may rewrite any column, so a triggered table never
         // takes the in-place path.
-        let in_place = self.triggers.is_none()
-            && assigned
-                .iter()
-                .all(|column| !self.target.dependencies.contains(column))
+        let dependencies_untouched = assigned
+            .iter()
+            .all(|column| !self.target.dependencies.contains(column))
             && !self
                 .target
                 .virtuals
                 .0
                 .iter()
                 .any(|(column, _)| self.target.dependencies.contains(column));
+        // Full-row updates often assign indexed columns their existing values.
+        // The physical keys and partition route remain valid when every
+        // dependency has the same stored representation. Constraint hooks still
+        // run in update_row_effects. Triggered tables retain the full path.
+        let in_place = self.triggers.is_none()
+            && (dependencies_untouched
+                || self.target.dependencies.iter().all(|&column| {
+                    same_dependency_value(&old[column], &new[column])
+                }));
         update_row_effects(
             txn,
             env,

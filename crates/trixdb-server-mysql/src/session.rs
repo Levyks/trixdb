@@ -52,7 +52,7 @@ pub struct TrixdbShim {
     claims: Arc<CancelClaims>,
     /// Statement text kept beside each handle so a catalog change can
     /// prepare it again.
-    prepared: HashMap<u32, (String, Prepared)>,
+    prepared: HashMap<u32, (Arc<str>, Prepared)>,
     /// What `prepared` retains, held under `max_statement_bytes` (G05.C).
     /// Handles are held by the client, so a statement over the ceiling is
     /// refused, not evicted.
@@ -1046,8 +1046,10 @@ impl TrixdbShim {
         let token = claim.token();
         let limiter = self.limiter.clone();
         let accounting = Arc::clone(&self.accounting);
-        let sql = query.to_string();
-        let text = sql.clone();
+        // The original text is needed for a stale-handle reprepare. Share it
+        // across executions instead of allocating a copy for every command.
+        let text: Arc<str> = Arc::from(query);
+        let sql = Arc::clone(&text);
         let prepared = run_worker(&limiter, &accounting, &token, session, move |s| {
             s.prepare(&sql)
         })
