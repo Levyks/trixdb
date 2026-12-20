@@ -4038,6 +4038,41 @@ pub struct FrozenReadView {
 }
 
 impl FrozenReadView {
+    /// Count the keys visible in this cut, including this transaction's writes.
+    pub fn count_range(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        cancel: &trixdb_core::cancel::Cancel,
+    ) -> Result<u64, DbError> {
+        if start >= end {
+            cancel.check()?;
+            return Ok(0);
+        }
+        let has_overlay = self.overlay.get(&partition).is_some_and(|part| {
+            part.range::<[u8], _>((
+                std::ops::Bound::Included(start),
+                std::ops::Bound::Excluded(end),
+            ))
+            .next()
+            .is_some()
+        });
+        if !has_overlay && let Some(snapshot) = &self.snapshot {
+            return snapshot.count_range(partition, start, end, cancel);
+        }
+        let mut count = 0u64;
+        self.scan_visit(partition, start, end, &mut |_, _| {
+            count += 1;
+            if count.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            Ok(crate::kv::Visit::Continue)
+        })?;
+        cancel.check()?;
+        Ok(count)
+    }
+
     /// Freeze a transaction's read position: the same snapshot Arc (no copy)
     /// and the overlay as it is now.
     pub fn capture(txn: &Transaction) -> Self {

@@ -15,6 +15,7 @@
 type VisitFn<'a, E> = dyn FnMut(&[u8], &[u8]) -> Result<(), E> + 'a;
 
 use std::sync::Arc;
+use trixdb_core::DbError;
 
 pub type Bytes = Arc<[u8]>;
 
@@ -162,6 +163,46 @@ impl Tree {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Count a key range by leaf boundaries, without visiting individual values.
+    pub fn count_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        cancel: &trixdb_core::cancel::Cancel,
+    ) -> Result<u64, DbError> {
+        fn count_node(
+            node: &Node,
+            start: &[u8],
+            end: &[u8],
+            cancel: &trixdb_core::cancel::Cancel,
+        ) -> Result<u64, DbError> {
+            match node {
+                Node::Leaf(entries) => {
+                    cancel.check()?;
+                    let from = entries.partition_point(|entry| entry.key() < start);
+                    let to = entries.partition_point(|entry| entry.key() < end);
+                    Ok((to - from) as u64)
+                }
+                Node::Branch(children) => {
+                    let first = child_index(children, start);
+                    let mut count = 0;
+                    for child in &children[first..] {
+                        count += count_node(&child.ptr, start, end, cancel)?;
+                        if child.high.key() >= end {
+                            break;
+                        }
+                    }
+                    Ok(count)
+                }
+            }
+        }
+        if start >= end {
+            cancel.check()?;
+            return Ok(0);
+        }
+        count_node(&self.root, start, end, cancel)
     }
 
     /// Point lookup. Descends to the first child with `high >= key` at every

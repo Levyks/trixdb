@@ -53,6 +53,26 @@ pub(crate) type KvVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), DbError> +
 pub trait KvSnapshot: Send + Sync {
     fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError>;
 
+    /// Count visible keys in the half-open range on this snapshot.
+    fn count_range(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        cancel: &trixdb_core::cancel::Cancel,
+    ) -> Result<u64, DbError> {
+        let mut count = 0u64;
+        self.visit(partition, start, end, &mut |_, _| {
+            count += 1;
+            if count.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            Ok(Visit::Continue)
+        })?;
+        cancel.check()?;
+        Ok(count)
+    }
+
     /// Zero-copy point lookup invoking `f` with the raw value slice if present.
     /// Returns `Ok(true)` if the key existed and `f` ran, `Ok(false)` otherwise.
     fn get_with(
@@ -266,6 +286,21 @@ struct InMemorySnapshot {
 }
 
 impl KvSnapshot for InMemorySnapshot {
+    fn count_range(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        cancel: &trixdb_core::cancel::Cancel,
+    ) -> Result<u64, DbError> {
+        let count = match self.partitions.get(&partition) {
+            Some(tree) => tree.count_range(start, end, cancel)?,
+            None => 0,
+        };
+        cancel.check()?;
+        Ok(count)
+    }
+
     fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
         Ok(self
             .partitions

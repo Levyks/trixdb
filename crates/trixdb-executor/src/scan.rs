@@ -2187,30 +2187,23 @@ impl LazyScan {
 
     /// Count exactly the rows this scan would yield, without decoding any
     /// of them (J2 scan count). Visibility is identical to row production
-    /// because the same merged-view visitors walk the same ranges — entries
-    /// are counted as they arrive instead of decoded. Secondary-index scans
-    /// replicate the pull path's base-row existence probe unless the scan
-    /// is covering, where the atomic index/base commit invariant makes the
-    /// entry count exactly the row count.
-    fn count_rows_exact(&mut self) -> Result<u64, DbError> {
+    /// because the same merged-view ranges are counted. Index entries commit
+    /// atomically with their base rows, so their count needs no base-row probe.
+    fn count_rows_exact(&mut self, cancel: &trixdb_core::cancel::Cancel) -> Result<u64, DbError> {
         enum AccessShape {
             Point(Vec<Vec<u8>>),
             RowRange(Vec<u8>, Vec<u8>),
-            IndexRange(Vec<u8>, Vec<u8>, Vec<(trixdb_core::DataType, bool)>),
+            IndexRange(Vec<u8>, Vec<u8>),
         }
         let shape = match &self.access {
             KeyAccess::Point { key } => AccessShape::Point(vec![key.clone()]),
             KeyAccess::Points { keys } => AccessShape::Point(keys.clone()),
             KeyAccess::RowRange { start, end } => AccessShape::RowRange(start.clone(), end.clone()),
-            KeyAccess::IndexRange {
-                start,
-                end,
-                index_columns,
-                ..
-            } => AccessShape::IndexRange(start.clone(), end.clone(), index_columns.clone()),
+            KeyAccess::IndexRange { start, end, .. } => {
+                AccessShape::IndexRange(start.clone(), end.clone())
+            }
         };
         let instr = self.instr.clone();
-        let desc = self.desc;
         let mut total: u64 = 0;
         while let Some(partition) = self
             .partition_list
@@ -2221,44 +2214,22 @@ impl LazyScan {
             let partition_id = partition;
             match &shape {
                 AccessShape::Point(keys) => {
-                    for key in keys.iter() {
+                    for (i, key) in keys.iter().enumerate() {
+                        if i.is_multiple_of(256) {
+                            cancel.check()?;
+                        }
                         if self.read.get(partition_id, key)?.is_some() {
                             total += 1;
                         }
                     }
                 }
-                AccessShape::RowRange(start, end) => {
-                    let mut visitor = |_key: &[u8], _value: &[u8]| {
-                        total += 1;
-                        Ok(trixdb_storage::Visit::Continue)
-                    };
+                AccessShape::RowRange(start, end) | AccessShape::IndexRange(start, end) => {
+                    // Index entries and their base rows are committed atomically.
+                    // Counting either range therefore needs only visible keys.
                     if let Some(instr) = instr.as_deref() {
                         instr.stats.count(&instr.stats.scan_visit_calls, 1);
                     }
-                    if desc {
-                        self.read
-                            .scan_visit_reverse(partition_id, start, end, &mut visitor)?;
-                    } else {
-                        self.read
-                            .scan_visit(partition_id, start, end, &mut visitor)?;
-                    }
-                }
-                AccessShape::IndexRange(start, end, _index_columns) => {
-                    // Counting needs neither values nor existence probes:
-                    // index entries commit atomically with their base rows
-                    // (the same invariant covering reconstruction depends
-                    // on), so an entry inside the scanned range exists in
-                    // this snapshot exactly when its row does. The base-row
-                    // probe this replaces cost ~250ns per entry — several
-                    // times the scan iteration itself.
-                    if let Some(instr) = instr.as_deref() {
-                        instr.stats.count(&instr.stats.scan_visit_calls, 1);
-                    }
-                    self.read
-                        .scan_visit(partition_id, start, end, &mut |_index_key, _value| {
-                            total += 1;
-                            Ok(trixdb_storage::Visit::Continue)
-                        })?;
+                    total += self.read.count_range(partition_id, start, end, cancel)?;
                 }
             }
         }
@@ -2381,7 +2352,7 @@ impl Executor for ScanExec {
         if self.scan.has_filter() {
             return Ok(None);
         }
-        let count = self.scan.count_rows_exact()?;
+        let count = self.scan.count_rows_exact(&self.cancel)?;
         self.examined = self.examined.saturating_add(count);
         self.cancel.check()?;
         Ok(Some(count))

@@ -357,6 +357,39 @@ impl GroupedSnapshot {
 }
 
 impl KvSnapshot for GroupedSnapshot {
+    fn count_range(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        cancel: &trixdb_core::cancel::Cancel,
+    ) -> Result<u64, DbError> {
+        if start >= end {
+            cancel.check()?;
+            return Ok(0);
+        }
+        let Some(file) = self.file(partition) else {
+            cancel.check()?;
+            return Ok(0);
+        };
+        let lower = data_key(partition, start);
+        let upper = data_key(partition, end);
+        let table = file.table()?;
+        let mut count = 0u64;
+        for item in table
+            .range(lower.as_slice()..upper.as_slice())
+            .map_err(storage_error)?
+        {
+            item.map_err(storage_error)?;
+            count += 1;
+            if count.is_multiple_of(256) {
+                cancel.check()?;
+            }
+        }
+        cancel.check()?;
+        Ok(count)
+    }
+
     fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
         let Some(file) = self.file(partition) else {
             return Ok(None);
