@@ -1813,7 +1813,10 @@ impl Session {
 
     pub(crate) fn status(&self) -> SessionStatus {
         SessionStatus {
-            in_transaction: self.txn_manager.txn.is_some(),
+            // BEGIN enters an explicit scope before storage needs a snapshot.
+            // Clients must see the transaction as active during that interval.
+            in_transaction: self.txn_manager.txn.is_some()
+                || self.txn_manager.txn_scope.is_explicit(),
             autocommit: self.core.effective_autocommit(&self.txn_manager),
             warning_count: u32::try_from(self.core.language.diagnostics.total())
                 .unwrap_or(u32::MAX),

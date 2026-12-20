@@ -6,6 +6,29 @@ use trixdb_core::Value;
 use trixdb_sql::Outcome;
 use trixdb_sql::{Engine, SessionConfig};
 
+#[test]
+fn mysql_reports_explicit_transaction_before_storage_is_opened() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    let execute = |session: &mut trixdb_sql::Session, sql: &str| {
+        let execution = session.execute(sql, &[]).unwrap();
+        execution.status.in_transaction
+    };
+    assert!(!execute(&mut session, "CREATE TABLE t (id INT PRIMARY KEY)"));
+    assert!(!execute(&mut session, "SELECT 1"));
+    assert!(execute(&mut session, "BEGIN"));
+    assert!(execute(&mut session, "SELECT 1"));
+    assert!(execute(&mut session, "INSERT INTO t VALUES (1)"));
+    assert!(!execute(&mut session, "ROLLBACK"));
+    assert!(execute(&mut session, "START TRANSACTION"));
+    assert!(execute(&mut session, "INSERT INTO t VALUES (2)"));
+    assert!(!execute(&mut session, "COMMIT"));
+    let mut rows = session.query("SELECT id FROM t", &[]).unwrap();
+    let values = rows.fetch(10, 1 << 20).unwrap();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].values[0], Value::Int64(2));
+}
+
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
