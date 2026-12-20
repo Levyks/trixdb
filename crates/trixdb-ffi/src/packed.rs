@@ -112,3 +112,53 @@ impl PackedBatch {
         Ok(self.bytes)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_batch_matches_shared_golden() {
+        let mut batch = PackedBatch::new(1, 15, 123, true).unwrap();
+        for value in [
+            Value::Null,
+            Value::Bool(true),
+            Value::Int64(-2),
+            Value::Float64(1.5),
+            Value::Decimal("123.45".parse().unwrap()),
+            Value::Varchar("héllo".into()),
+            Value::Timestamp(-100),
+            Value::Bytes(vec![0, 255]),
+            Value::TimestampTz {
+                utc_micros: -123,
+                offset_minutes: -60,
+            },
+            Value::Time(456),
+            Value::IntervalYm(-12),
+            Value::IntervalDs(-789),
+            Value::Uuid(std::array::from_fn(|i| i as u8)),
+        ] {
+            batch.value(&value).unwrap();
+        }
+        batch.lob(42, 70000, true).unwrap();
+        batch.lob(43, 90000, false).unwrap();
+        let expected = include_str!("../tests/data/packed-v1.hex").trim();
+        let actual: String = batch
+            .finish()
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn rejects_incomplete_and_excess_cells() {
+        assert!(PackedBatch::new(usize::MAX, 2, 0, false).is_err());
+        let batch = PackedBatch::new(1, 1, 0, false).unwrap();
+        assert!(batch.finish().is_err());
+        let mut batch = PackedBatch::new(1, 1, 0, false).unwrap();
+        batch.value(&Value::Null).unwrap();
+        assert!(batch.value(&Value::Null).is_err());
+    }
+}
