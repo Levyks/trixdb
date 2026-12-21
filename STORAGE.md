@@ -1,6 +1,6 @@
 # Storage, recovery and migration
 
-[Roadmap](ROADMAP.md#storage-and-recovery) · [Execution](ARCHITECTURE.md) · [Experiment policy](PERFORMANCE.md)
+[Roadmap](ROADMAP.md#storage-and-recovery) Â· [Execution](ARCHITECTURE.md) Â· [Experiment policy](PERFORMANCE.md)
 
 The memory tree and every persistent layout share the same logical contracts. Durability depends on the selected backend and policy. Record it in the open configuration, receipts and benchmark manifest. Never infer a safe retry from a transport error.
 
@@ -89,9 +89,39 @@ Maintain an independent pre-kill acknowledgement log and verify permitted outcom
 
 ## Layout and backend decision
 
-The [Windows sample](review/roadmap/storage-layout-measurements.json) is one observation per configuration. With 1,000 partitions and 10,000 total rows, snapshot time fell from 1,529.2 to 9.3 µs and batch commit from 136,153.5 to 3,333.9 µs moving from file-per-partition to single-file. Raw point mean rose from 0.70 to 2.24 µs. This motivates a release comparison. It establishes neither tail performance nor a backend ceiling.
+The [Windows sample](review/roadmap/storage-layout-measurements.json) is one observation per configuration. With 1,000 partitions and 10,000 total rows, snapshot time fell from 1,529.2 to 9.3 Âµs and batch commit from 136,153.5 to 3,333.9 Âµs moving from file-per-partition to single-file. Raw point mean rose from 0.70 to 2.24 Âµs. This motivates a release comparison. It establishes neither tail performance nor a backend ceiling.
 
 1. Compare file per partition, single-file and groups of 4/16/64 behind `grouped-layouts`. Persist the layout ID. Check big-endian partition namespaces, a reserved metadata range, empty keys, adjacent ranges, reverse visits, final-prefix overflow and deleted namespaces.
 2. Sweep 1/10/100/1,000 partitions at fixed total rows and fixed rows per partition. Vary touched files, batch size, long readers, churn, retention, cold reopen and durable sync. Include space after repeated retire/recreate cycles. Measure snapshot and point CPU, commit tails, handles, peak space, write amplification, journal bytes, recovery time and reclamation lag.
 3. Implement the same bounded forward/reverse visit, owned snapshot, atomic batch, lifecycle, durability and close contract in an isolated alternative pure Rust ordered backend. Review licensing, transitive native code, target and format constraints. If none qualifies, measure a durable snapshot prototype over the memory tree and document failed contracts.
 4. Run the history and fault matrices on viable alternatives. Apply [performance decision rules](PERFORMANCE.md#decision-rules) including maintenance costs. Replace redb only for a demonstrated backend bottleneck and reproducible end-to-end improvement. Preserve a verified migration or export path. Remove losing experiments from normal builds and retain reproducible evidence.
+
+## Inspecting storage usage
+
+`Database::storage_usage()` walks a committed snapshot and reports the logical
+key and value bytes of each SQL table and secondary index. It is an explicit,
+potentially expensive operation and does not run as part of normal queries.
+
+```rust
+let usage = db.storage_usage()?;
+for object in &usage.objects {
+    println!("{}.{} {:?}: {} entries, {} key bytes, {} value bytes",
+        object.schema, object.table, object.index, object.entries,
+        object.key_bytes, object.value_bytes);
+}
+if let Some(physical) = usage.physical {
+    println!("shared KV files: {} bytes, {} stored bytes, {} fragmented bytes",
+        physical.file_bytes, physical.stored_bytes, physical.fragmented_bytes);
+}
+```
+
+The physical figures describe shared backend trees, including non-row data.
+File length includes space beyond stored values. Physical statistics are
+collected separately and can reflect a later commit than `snapshot_sequence`.
+They do not attribute pages or fragmentation to individual SQL objects. Memory
+backends do not report physical figures.
+
+Use `EXPLAIN ANALYZE SELECT ...` to execute a query and inspect its chosen
+access paths, bounds and aggregate `SCAN ENTRIES examined` count. The count
+includes storage entries visited by scans, including prefetched entries and
+repeated probes. It is not the number of result rows or physical pages read.
