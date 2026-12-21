@@ -13,11 +13,19 @@ SOURCE_SHA256 = "7d91787728ab990bf57334e3f9502d3ba0f744bd431608732f3fa48176b4ca7
 OUTPUT = Path(__file__).resolve().parents[2] / "crates/trixdb-ir/src/zone-offsets.bin"
 
 
-def encode(t, base, dst):
-    offset = int(base) + int(dst)
-    if not -(1 << 17) <= offset < (1 << 17):
-        raise ValueError("offset exceeds signed 18-bit field")
-    return struct.pack("<q", (int(t) << 18) | (offset & 0x3ffff))
+def encode(initial, changes):
+    # Each half of the timeline fits in unsigned 32-bit seconds relative
+    # to 1970. Keep the search keys contiguous and the offsets separate.
+    times = bytearray()
+    indices = bytearray()
+    offsets = {}
+    for t, base, dst in [(0, *initial), *changes]:
+        t = int(t)
+        if not -(1 << 32) <= t < (1 << 32):
+            raise ValueError("transition outside the two timestamp ranges")
+        times.extend(struct.pack("<I", t & 0xffffffff))
+        indices.append(offsets.setdefault(int(base) + int(dst), len(offsets)))
+    return times + indices + b"".join(struct.pack("<i", offset) for offset in offsets)
 
 
 def project(source):
@@ -37,13 +45,13 @@ def project(source):
         changes = re.findall(r"\((-?\d+), FixedTimespan \{ utc_offset: (-?\d+), dst_offset: (-?\d+),", block)
         if not initial or len(changes) + 1 != block.count("FixedTimespan {"):
             raise ValueError("incomplete transition data")
-        # A sentinel makes the first interval cover all earlier instants.
-        rows = [(-(1 << 45), *initial.groups()), *changes]
-        packed = b"".join(encode(t, base, dst) for t, base, dst in rows)
-        if packed not in ranges:
-            ranges[packed] = (len(data), len(packed))
+        packed = bytes(encode(initial.groups(), changes))
+        split = 1 + sum(int(t) < 0 for t, _, _ in changes)
+        key = (packed, split, len(changes))
+        if key not in ranges:
+            ranges[key] = (len(data), len(changes) + 1, split)
             data.extend(packed)
-        index.extend(struct.pack("<II", *ranges[packed]))
+        index.extend(struct.pack("<IHH", *ranges[key]))
     return index + data
 
 
