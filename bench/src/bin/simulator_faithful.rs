@@ -26,66 +26,68 @@ fn main() {
     let mut delete_s = 0.0;
     let mut insert_s = 0.0;
     let mut total = 0usize;
-    for day in 0..days {
-        let t = Instant::now();
-        let mut rows = Vec::with_capacity(meters * 96);
-        for meter in 0..meters {
-            for slot in 0..96 {
-                let tv = START + day as i64 * DAY + slot as i64 * DAY / 96;
-                rows.push([
-                    Value::Varchar(format!("B{meter}")),
-                    Value::Timestamp(tv),
-                    Value::Timestamp(START),
-                    Value::Int64((meter + slot) as i64),
-                    Value::Int64(slot as i64),
-                ]);
+    for pass in 0..2 {
+        for day in 0..days {
+            let t = Instant::now();
+            let mut rows = Vec::with_capacity(meters * 96);
+            for meter in 0..meters {
+                for slot in 0..96 {
+                    let tv = START + day as i64 * DAY + slot as i64 * DAY / 96;
+                    rows.push([
+                        Value::Varchar(format!("B{meter}")),
+                        Value::Timestamp(tv),
+                        Value::Timestamp(START),
+                        Value::Int64((meter + slot) as i64),
+                        Value::Int64(slot as i64),
+                    ]);
+                }
             }
-        }
-        let generation = t.elapsed().as_secs_f64();
-        gen_s += generation;
-        let t = Instant::now();
-        for ids in (0..meters).collect::<Vec<_>>().chunks(1000) {
-            let sql = format!(
-                "DELETE FROM energy WHERE data_id IN ({}) AND tv BETWEEN ? AND ?",
-                vec!["?"; ids.len()].join(",")
-            );
-            let mut binds: Vec<_> = ids
-                .iter()
-                .map(|id| Value::Varchar(format!("B{id}")))
-                .collect();
-            binds.push(Value::Timestamp(START + day as i64 * DAY));
-            binds.push(Value::Timestamp(START + (day as i64 + 1) * DAY));
-            s.execute(&sql, &binds).unwrap();
-        }
-        let delete = t.elapsed().as_secs_f64();
-        delete_s += delete;
-        let t = Instant::now();
-        for chunk in rows.chunks(1000) {
-            let stmt = statements.entry(chunk.len()).or_insert_with(|| {
+            let generation = t.elapsed().as_secs_f64();
+            gen_s += generation;
+            let t = Instant::now();
+            for ids in (0..meters).collect::<Vec<_>>().chunks(1000) {
                 let sql = format!(
-                    "INSERT INTO energy VALUES {}",
-                    vec!["(?,?,?,?,?)"; chunk.len()].join(",")
+                    "DELETE FROM energy WHERE data_id IN ({}) AND tv BETWEEN ? AND ?",
+                    vec!["?"; ids.len()].join(",")
                 );
-                s.prepare(&sql).unwrap()
-            });
-            let binds: Vec<_> = chunk.iter().flat_map(|r| r.iter().cloned()).collect();
-            s.execute_prepared(stmt, &binds).unwrap();
+                let mut binds: Vec<_> = ids
+                    .iter()
+                    .map(|id| Value::Varchar(format!("B{id}")))
+                    .collect();
+                binds.push(Value::Timestamp(START + day as i64 * DAY));
+                binds.push(Value::Timestamp(START + (day as i64 + 1) * DAY));
+                s.execute(&sql, &binds).unwrap();
+            }
+            let delete = t.elapsed().as_secs_f64();
+            delete_s += delete;
+            let t = Instant::now();
+            for chunk in rows.chunks(1000) {
+                let stmt = statements.entry(chunk.len()).or_insert_with(|| {
+                    let sql = format!(
+                        "INSERT INTO energy VALUES {}",
+                        vec!["(?,?,?,?,?)"; chunk.len()].join(",")
+                    );
+                    s.prepare(&sql).unwrap()
+                });
+                let binds: Vec<_> = chunk.iter().flat_map(|r| r.iter().cloned()).collect();
+                s.execute_prepared(stmt, &binds).unwrap();
+            }
+            s.commit().unwrap();
+            let insert = t.elapsed().as_secs_f64();
+            insert_s += insert;
+            total += rows.len();
+            println!(
+                "pass={pass} day={day} rows={} generation_s={generation:.3} delete_s={delete:.3} insert_commit_s={insert:.3}",
+                rows.len()
+            );
         }
-        s.commit().unwrap();
-        let insert = t.elapsed().as_secs_f64();
-        insert_s += insert;
-        total += rows.len();
-        println!(
-            "day={day} rows={} generation_s={generation:.3} delete_s={delete:.3} insert_commit_s={insert:.3}",
-            rows.len()
-        );
     }
     let result = s
         .query("SELECT COUNT(*) FROM energy", &[])
         .unwrap()
         .into_rows()
         .unwrap();
-    assert_eq!(result[0].values[0], Value::Int64(total as i64));
+    assert_eq!(result[0].values[0], Value::Int64((total / 2) as i64));
     println!(
         "backend={backend} meters={meters} days={days} rows={total} generation_s={gen_s:.3} delete_s={delete_s:.3} insert_commit_s={insert_s:.3} insert_rows_s={:.0}",
         total as f64 / insert_s
