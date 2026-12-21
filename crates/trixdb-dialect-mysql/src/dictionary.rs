@@ -2067,11 +2067,7 @@ pub fn execute_show(
                     values.extend([
                         v(if column.nullable { "YES" } else { "NO" }),
                         v(key),
-                        column
-                            .default_sql
-                            .as_ref()
-                            .map(|d| v(d.clone()))
-                            .unwrap_or(Value::Null),
+                        column_default(column, auto),
                         v(if auto { "auto_increment" } else { "" }),
                     ]);
                     if *full {
@@ -2157,7 +2153,16 @@ pub fn execute_show(
                 if !column.nullable || table.refuses_null(idx) {
                     line.push_str(" NOT NULL");
                 }
-                if let Some(default) = &column.default_sql {
+                let auto = catalog
+                    .column_identity(table.id, &column.name)
+                    .is_some_and(|id| {
+                        id.generation == trixdb_catalog::IdentityGeneration::AutoIncrement
+                    });
+                // Identity allocation uses an internal sequence default. Render
+                // the MySQL declaration so the DDL can be replayed.
+                if auto {
+                    line.push_str(" AUTO_INCREMENT");
+                } else if let Some(default) = &column.default_sql {
                     line.push_str(" DEFAULT ");
                     line.push_str(default);
                 }
