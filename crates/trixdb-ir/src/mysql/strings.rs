@@ -81,6 +81,25 @@ fn bounded(env: &Env, function: &str, len: u128) -> Result<bool> {
     Ok(true)
 }
 
+/// Byte length of REPLACE's result, computed before allocating it.
+pub(crate) fn replacement_size(text: &str, from: &str, to: &str) -> u128 {
+    if from.is_empty() {
+        return text.len() as u128;
+    }
+    let matches = text.matches(from).count() as u128;
+    text.len() as u128 - matches * from.len() as u128 + matches * to.len() as u128
+}
+
+/// A cheap upper bound avoids a preliminary search for ordinary replacements.
+fn replacement_fits_packet(text: &str, from: &str, to: &str, limit: u64) -> bool {
+    let extra = if from.is_empty() || to.len() <= from.len() {
+        0
+    } else {
+        (text.len() / from.len()) as u128 * (to.len() - from.len()) as u128
+    };
+    text.len() as u128 + extra <= u128::from(limit)
+}
+
 /// The text a call works on, as units that are characters or bytes.
 enum Units {
     Chars(Vec<char>),
@@ -549,6 +568,11 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             else {
                 return Ok(Value::Null);
             };
+            if !replacement_fits_packet(&text, &from, &to, env.max_allowed_packet)
+                && !bounded(env, "replace", replacement_size(&text, &from, &to))?
+            {
+                return Ok(Value::Null);
+            }
             args.out(if from.is_empty() {
                 text
             } else {

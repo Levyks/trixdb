@@ -184,6 +184,7 @@ fn fold_mysql_text(
                 func: ScalarFunc::MySql(call),
                 args,
             } if call.func == Func::Typed
+                && args.len() == 1
                 && call.ty.class == Class::Str
                 && !call.ty.is_binary_text() =>
             {
@@ -203,18 +204,17 @@ fn fold_mysql_text(
     // packet limits and diagnostics on the original evaluation path.
     const MAX_FOLDED_BYTES: usize = 1 << 20;
     let texts: Vec<_> = args.iter().map(text_literal).collect::<Option<_>>()?;
+    let input_size = texts
+        .iter()
+        .try_fold(0usize, |n, text| n.checked_add(text.len()))?;
+    if input_size > MAX_FOLDED_BYTES {
+        return None;
+    }
     let size = match call.func {
         Func::Lower | Func::Upper if texts.len() == 1 => texts[0].len().checked_mul(4)?,
         Func::Replace if texts.len() == 3 => {
             let (text, from, to) = (texts[0], texts[1], texts[2]);
-            if from.is_empty() {
-                text.len()
-            } else {
-                let matches = text.matches(from).count();
-                text.len()
-                    .checked_sub(matches.checked_mul(from.len())?)?
-                    .checked_add(matches.checked_mul(to.len())?)?
-            }
+            usize::try_from(crate::mysql::replacement_size(text, from, to)).ok()?
         }
         Func::Concat => {
             let size = texts
@@ -227,7 +227,10 @@ fn fold_mysql_text(
         }
         _ => return None,
     };
-    if size > MAX_FOLDED_BYTES {
+    if size > MAX_FOLDED_BYTES
+        || matches!(call.func, Func::Replace | Func::Concat)
+            && size as u64 > expr.env()?.max_allowed_packet
+    {
         return None;
     }
     let value @ Value::Varchar(_) = expr.eval(&Row::new(Vec::new())).ok()? else {
@@ -339,7 +342,10 @@ mod tests {
 
     #[test]
     fn fixed_calendar_models_fold_without_eager_errors() {
-        for func in [crate::expr::OracleFunc::ToDate, crate::expr::OracleFunc::ToTimestamp] {
+        for func in [
+            crate::expr::OracleFunc::ToDate,
+            crate::expr::OracleFunc::ToTimestamp,
+        ] {
             let make = |value: &str, model: &str| {
                 call(
                     ScalarFunc::Oracle(func),

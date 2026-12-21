@@ -46,6 +46,7 @@ pub use geometry::result_type as geometry_type;
 pub use json::{Json, json_text};
 pub use json_funcs::{JsonTableColumn, JsonTablePlan, json_table};
 pub use store::{Target, assign, implicit_default};
+pub(crate) use strings::replacement_size;
 pub use times::format_type;
 
 pub use trixdb_core::SqlModes;

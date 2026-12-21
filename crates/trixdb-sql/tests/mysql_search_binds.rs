@@ -43,3 +43,38 @@ fn rendered_search_rebinds_escaped_unicode_and_null_patterns() {
         );
     }
 }
+
+#[test]
+fn nested_replace_respects_packet_limit_without_folding_warnings() {
+    let engine = Engine::in_memory().unwrap();
+    let mut setup = engine.session(SessionConfig::mysql());
+    setup
+        .execute("SET GLOBAL max_allowed_packet = 1024", &[])
+        .unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    let query = session
+        .prepare("SELECT REPLACE(REPLACE(?, 'x', 'xx'), 'x', 'xx')")
+        .unwrap();
+    let read = |session: &mut trixdb_sql::Session, value: Value| {
+        let Outcome::Rows(cursor) = session.execute_prepared(&query, &[value]).unwrap().outcome
+        else {
+            panic!("expected rows");
+        };
+        cursor.into_rows().unwrap().remove(0).values.remove(0)
+    };
+    assert_eq!(
+        read(&mut session, Value::Varchar("x".repeat(256))),
+        Value::Varchar("x".repeat(1024))
+    );
+    assert_eq!(
+        read(&mut session, Value::Varchar("x".repeat(400))),
+        Value::Null
+    );
+    let Outcome::Rows(warnings) = session.execute("SHOW WARNINGS", &[]).unwrap().outcome else {
+        panic!("expected warnings");
+    };
+    let warnings = warnings.into_rows().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].values[1], Value::Int64(1301));
+    assert_eq!(read(&mut session, Value::Null), Value::Null);
+}
