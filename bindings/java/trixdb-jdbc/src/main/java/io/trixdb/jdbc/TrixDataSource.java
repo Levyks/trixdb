@@ -2,7 +2,6 @@ package io.trixdb.jdbc;
 
 import io.trixdb.nativeffi.SessionOptions;
 import io.trixdb.nativeffi.SqlDialect;
-import io.trixdb.nativeffi.TrixDatabase;
 import io.trixdb.nativeffi.TrixError;
 import io.trixdb.nativeffi.TrixSession;
 
@@ -38,7 +37,7 @@ public final class TrixDataSource implements DataSource, AutoCloseable {
     private int loginTimeout;
     private PrintWriter logWriter;
 
-    private final TrixDatabase directDatabase;
+    private final TrixEmbeddedDatabase directDatabase;
     private TrixDatabaseRegistry registry = TrixDatabaseRegistry.defaultRegistry();
     private TrixDatabaseRegistry.Lease pinnedLease;
     private volatile boolean closed;
@@ -52,14 +51,10 @@ public final class TrixDataSource implements DataSource, AutoCloseable {
         this.url = Objects.requireNonNull(url, "url");
     }
 
-    private TrixDataSource(TrixDatabase directDatabase, SqlDialect dialect) {
+    TrixDataSource(TrixEmbeddedDatabase directDatabase, SqlDialect dialect) {
         this.directDatabase = Objects.requireNonNull(directDatabase, "directDatabase");
         this.dialect = Objects.requireNonNull(dialect, "dialect");
         this.url = "jdbc:trixdb:mem:?dialect=" + (dialect == SqlDialect.ORACLE ? "oracle" : "mysql");
-    }
-
-    static TrixDataSource forDatabase(TrixDatabase database, SqlDialect dialect) {
-        return new TrixDataSource(database, dialect);
     }
 
     public String getUrl() { return url; }
@@ -174,18 +169,24 @@ public final class TrixDataSource implements DataSource, AutoCloseable {
                 Optional.empty(),
                 Optional.empty(),
                 strictVendor != null && strictVendor);
+        var lease = directDatabase.borrow();
         try {
+            var database = lease.database();
             TrixSession session;
             if (username != null && pwd != null) {
-                session = directDatabase.authenticateAndConnect(username, pwd, options);
+                session = database.authenticateAndConnect(username, pwd, options);
             } else if (username != null) {
-                session = directDatabase.login(options);
+                session = database.login(options);
             } else {
-                session = directDatabase.connect(options);
+                session = database.connect(options);
             }
-            return new TrixConnection(url, directDatabase, session, dialect, ac, ro, fetchSize, null);
+            return new TrixConnection(url, database, session, dialect, ac, ro, fetchSize, lease::close);
         } catch (TrixError err) {
+            lease.close();
             throw TrixErrorMapper.toSqlException(err);
+        } catch (RuntimeException err) {
+            lease.close();
+            throw err;
         }
     }
 

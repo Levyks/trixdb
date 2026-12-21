@@ -16,7 +16,7 @@ dialects in trixdb-sql. Linux x64 JNI is 20,390,216 bytes at O3 with both
 listeners. The merged wire restores JDBC cursors, LONG, LOB and OUT binds.
 The frontend merge passed 2,047 Windows tests and the architecture checks.
 Final diagnostics at 1fc881cf passed 1,259 SQL tests, the Wasm check and a
-Linux x64 JAR smoke test. Full release verification remains open.
+Linux x64 JAR smoke test. The [Micronaut integration](bindings/java/trixdb-micronaut/README.md) shares JDBC URL handles and starts listeners after Flyway 12 migrations.
 
 ## Campaign 1. Architecture and embedded applications
 
@@ -38,7 +38,7 @@ Freeze the candidate. Execute [qualification](QUALIFICATION.md) across platforms
 
 ## Wire dependency
 
-Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `cdbfa813b6570dfef26a002973d05d3b168f78a3`, including for embedded Cargo builds. CI checks these pins. This tnswire revision combines cached cursor prefetch with temporary LOB, LONG and output bind support. The local source and the published 0.1.6 crate have the same version but different code. Use the pinned checkout for verification. A release containing these fixes needs a new wire version and updated registry dependencies. Preserve unrelated sibling work.
+Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `fdcf368631a95b9454058410ac0c0045a2b68b36`, including for embedded Cargo builds. CI checks these pins. This tnswire revision combines cached cursor prefetch with temporary LOB, LONG and output bind support. The matching registry dependency is tnswire 0.1.8. Preserve unrelated sibling work.
 
 ## Correctness
 

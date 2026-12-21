@@ -2032,7 +2032,7 @@ dependencies = [
 
 [[package]]
 name = "tnswire"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "aes",
  "async-channel",
@@ -2170,7 +2170,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trixdb"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "mysql_async",
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-catalog"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "trixdb-core",
@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-compiler-port"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "serde",
@@ -2219,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-difftest"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2238,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-engine"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "bytes",
  "chrono",
@@ -2265,7 +2265,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-executor"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "postcard",
  "trixdb-catalog",
@@ -2277,7 +2277,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-ir"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "aes",
  "chrono",
@@ -2295,7 +2295,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-planner"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -2304,7 +2304,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-rowstore"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "trixdb-catalog",
@@ -2315,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-server-mysql"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "futures-util",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-server-tns"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2349,7 +2349,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-sql"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "sqlparser",
@@ -2368,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-storage"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "bytes",
  "postcard",

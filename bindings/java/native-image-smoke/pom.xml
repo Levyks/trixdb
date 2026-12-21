@@ -6,7 +6,7 @@
     <version>1</version>
     <properties>
         <maven.compiler.release>17</maven.compiler.release>
-        <trixdb.version>0.1.7</trixdb.version>
+        <trixdb.version>0.1.8</trixdb.version>
     </properties>
     <dependencies>
         <dependency>

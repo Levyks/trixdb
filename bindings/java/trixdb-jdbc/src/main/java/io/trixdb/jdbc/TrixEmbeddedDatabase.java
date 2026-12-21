@@ -24,10 +24,16 @@ import java.util.Set;
  */
 public final class TrixEmbeddedDatabase implements AutoCloseable {
     private final TrixDatabase database;
+    private final TrixDatabaseRegistry.Lease lease;
     private final Set<TrixServer> servers = new LinkedHashSet<>();
     private volatile boolean closed;
 
     TrixEmbeddedDatabase(TrixDatabase database) {
+        this(database, null);
+    }
+
+    private TrixEmbeddedDatabase(TrixDatabase database, TrixDatabaseRegistry.Lease lease) {
+        this.lease = lease;
         this.database = Objects.requireNonNull(database, "database");
     }
 
@@ -37,6 +43,18 @@ public final class TrixEmbeddedDatabase implements AutoCloseable {
         } catch (TrixError err) {
             throw TrixErrorMapper.toSqlException(err);
         }
+    }
+
+    /**
+     * Pins a database in the driver's default registry. Use a trusted file or named
+     * memory URL to share a pool's database. Anonymous memory URLs remain private.
+     * This administrative handle does not create an authenticated JDBC session.
+     */
+    public static TrixEmbeddedDatabase open(String jdbcUrl) throws SQLException {
+        TrixJdbcUrl url = TrixJdbcUrl.parse(jdbcUrl, null);
+        if (url.isAnonymousMemory()) return inMemory();
+        var lease = TrixDatabaseRegistry.defaultRegistry().acquire(url);
+        return new TrixEmbeddedDatabase(lease.database(), lease);
     }
 
     public static TrixEmbeddedDatabase open(Path path) throws SQLException {
@@ -56,7 +74,12 @@ public final class TrixEmbeddedDatabase implements AutoCloseable {
     }
 
     public TrixDataSource dataSource(SqlDialect dialect) {
-        return TrixDataSource.forDatabase(database, dialect);
+        return new TrixDataSource(this, dialect);
+    }
+
+    synchronized TrixDatabaseRegistry.Lease borrow() throws SQLException {
+        ensureOpen();
+        return lease == null ? new TrixDatabaseRegistry.Lease(null, database, () -> {}) : lease.retain();
     }
 
     /** Creates a DBA user if that name does not exist. Existing users are unchanged. */
@@ -204,6 +227,11 @@ public final class TrixEmbeddedDatabase implements AutoCloseable {
                 if (failure == null) failure = err;
                 else failure.addSuppressed(err);
             }
+        }
+        if (lease != null) {
+            lease.close();
+            if (failure != null) throw failure;
+            return;
         }
         try {
             database.closeChecked();

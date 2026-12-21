@@ -35,7 +35,7 @@ class B1NativeBridgeTest {
     @Test
     void abiAndEngineVersionAreReported() {
         assertEquals(TrixNative.EXPECTED_ABI_VERSION, TrixNative.abiVersion());
-        assertEquals("0.1.0", TrixNative.engineVersion());
+        assertEquals(System.getProperty("project.version").replace("-SNAPSHOT", ""), TrixNative.engineVersion());
     }
 
     @ParameterizedTest

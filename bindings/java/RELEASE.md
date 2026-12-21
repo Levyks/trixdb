@@ -2,7 +2,9 @@
 
 The Maven coordinates are `com.levyks:trixdb-jdbc` and its transitive
 `com.levyks:trixdb-native` dependency. The parent POM is also required.
-The current version is `0.1.4-SNAPSHOT`. Select a release version before
+Use JDK 25 for the complete reactor including Micronaut 5 and Flyway 12.11.
+The JDBC, native and Flyway modules still target Java 17.
+The current version is `0.1.8-SNAPSHOT`. Select a release version before
 publishing and update the parent references and consumer version together.
 The release profile attaches source and Javadoc JARs. It does not sign or
 publish artifacts.
@@ -15,7 +17,7 @@ source revision as the generated bindings. Stage the four libraries from
 
 ```sh
 python scripts/stage-release-native.py /absolute/path/to/artifacts
-mvn -B -Prelease-artifacts -pl trixdb-jdbc,trixdb-flyway -am install
+mvn -B -Prelease-artifacts -pl trixdb-micronaut -am install
 python scripts/collect-maven-release.py /absolute/path/to/empty/maven-bundle
 ```
 
@@ -42,7 +44,7 @@ python -B scripts/stage-maven-version.py 0.1.1 C:/path/to/new-release-tree
 # Run from new-release-tree/bindings/java
 mvn -B -Dmaven.test.skip=true -Dmaven.repo.local=C:/path/to/local-repository `
   -Dtrixdb.native.resources=C:/path/to/new-release-tree/bindings/java/trixdb-native/target/release-native `
-  -pl trixdb-jdbc,trixdb-flyway -am install
+  -pl trixdb-micronaut -am install
 python -B scripts/collect-maven-release.py --windows-x64-only C:/path/to/jars
 ```
 

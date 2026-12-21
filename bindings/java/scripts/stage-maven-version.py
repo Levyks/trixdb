@@ -10,8 +10,8 @@ import re
 import shutil
 
 
-MODULES = ("trixdb-native", "trixdb-jdbc", "trixdb-flyway")
-DEV_VERSION = "0.1.7-SNAPSHOT"
+MODULES = ("trixdb-native", "trixdb-jdbc", "trixdb-flyway", "trixdb-micronaut")
+DEV_VERSION = "0.1.8-SNAPSHOT"
 
 
 def main():
@@ -38,7 +38,7 @@ def main():
         text = text.replace(DEV_VERSION, args.version)
         if parent:
             modules = "    <modules>\n" + "".join(
-                f"        <module>{module}</module>\n" for module in MODULES
+                f"        <module>{module}</module>\n" for module in MODULES if module != "trixdb-micronaut"
             ) + "    </modules>"
             text, count = re.subn(r"    <modules>.*?</modules>", modules, text, count=1, flags=re.S)
             if count != 1:

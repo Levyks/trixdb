@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 
-MODULES = ("trixdb-native", "trixdb-jdbc", "trixdb-flyway")
+MODULES = ("trixdb-native", "trixdb-jdbc", "trixdb-flyway", "trixdb-micronaut")
 NS = {"m": "http://maven.apache.org/POM/4.0.0"}
 NATIVE_FILES = (
     "windows-x86/trixdb_ffi_jni.dll",

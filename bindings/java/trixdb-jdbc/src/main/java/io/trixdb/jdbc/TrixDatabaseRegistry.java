@@ -201,6 +201,12 @@ public final class TrixDatabaseRegistry {
             this.releaser = releaser;
         }
 
+        synchronized Lease retain() {
+            if (released || entry == null) throw new IllegalStateException("No shared database");
+            entry.refs.incrementAndGet();
+            return new Lease(entry, database, releaser);
+        }
+
         public TrixDatabase database() {
             return database;
         }
