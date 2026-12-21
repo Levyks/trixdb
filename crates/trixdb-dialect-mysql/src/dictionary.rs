@@ -1877,13 +1877,20 @@ fn unsupported_show(detail: &str) -> DbError {
     ))
 }
 
-fn show_table_key(name: &sqlparser::ast::ObjectName) -> String {
+fn show_name_parts(name: &sqlparser::ast::ObjectName) -> Vec<String> {
     name.0
         .iter()
         .filter_map(|part| part.as_ident())
-        .next_back()
         .map(crate::naming::normalize_ident)
-        .unwrap_or_default()
+        .collect()
+}
+
+fn show_table_key(name: &sqlparser::ast::ObjectName, current_schema: &str) -> (String, String) {
+    match show_name_parts(name).as_slice() {
+        [schema, table] => (schema.clone(), table.clone()),
+        [table] => (current_schema.to_string(), table.clone()),
+        _ => (current_schema.to_string(), String::new()),
+    }
 }
 
 /// Execute one SHOW statement against canonical catalog state. Output shapes
@@ -1924,7 +1931,12 @@ pub fn execute_show(
                 return Err(unsupported_show("TERSE/HISTORY/EXTENDED/EXTERNAL options"));
             }
             let filter = show_filter(show_options)?;
-            let schema = session_schema.to_string();
+            let schema = show_options
+                .show_in
+                .as_ref()
+                .and_then(|show| show.parent_name.as_ref())
+                .and_then(|name| show_name_parts(name).into_iter().next())
+                .unwrap_or_else(|| session_schema.to_string());
             let column_name = match filter.as_ref().and_then(ShowFilter::like_pattern) {
                 Some(pattern) => format!("Tables_in_{} ({pattern})", shown(&schema)),
                 None => format!("Tables_in_{}", shown(&schema)),
@@ -1987,8 +1999,8 @@ pub fn execute_show(
                 .show_in
                 .as_ref()
                 .and_then(|show_in| show_in.parent_name.as_ref())
-                .map(show_table_key);
-            let Some(table_key) = table_name.filter(|key| !key.is_empty()) else {
+                .map(|name| show_table_key(name, session_schema));
+            let Some((table_schema, table_key)) = table_name.filter(|(_, key)| !key.is_empty()) else {
                 return Err(DbError::Syntax("SHOW COLUMNS requires a table name".into()));
             };
             let filter = show_filter(show_options)?;
@@ -2009,7 +2021,7 @@ pub fn execute_show(
                 ]);
             }
             let mut rows = Vec::new();
-            let visible_table = catalog.table(session_schema, &table_key).filter(|table| {
+            let visible_table = catalog.table(&table_schema, &table_key).filter(|table| {
                 can_see(
                     host,
                     ObjectClass::Table,
@@ -2019,7 +2031,7 @@ pub fn execute_show(
                 )
             });
             let visible_view = catalog
-                .view(session_schema, &table_key)
+                .view(&table_schema, &table_key)
                 .filter(|view| can_see(host, ObjectClass::View, view.id, &view.schema, &view.name));
             if let Some(table) = visible_table {
                 for (idx, column) in table.columns.iter().enumerate().filter(|(_, c)| !c.hidden) {
@@ -2106,7 +2118,7 @@ pub fn execute_show(
                 }
             } else {
                 return Err(DbError::TableNotFound(format!(
-                    "{session_schema}.{table_key}"
+                    "{table_schema}.{table_key}"
                 )));
             }
             Ok((columns, rows))
@@ -2115,9 +2127,9 @@ pub fn execute_show(
             if *obj_type != ShowCreateObject::Table {
                 return Err(unsupported_show("only SHOW CREATE TABLE"));
             }
-            let table_key = show_table_key(obj_name);
+            let (table_schema, table_key) = show_table_key(obj_name, session_schema);
             let table = catalog
-                .table(session_schema, &table_key)
+                .table(&table_schema, &table_key)
                 .filter(|table| {
                     can_see(
                         host,
@@ -2127,7 +2139,7 @@ pub fn execute_show(
                         &table.name,
                     )
                 })
-                .ok_or_else(|| DbError::TableNotFound(format!("{session_schema}.{table_key}")))?;
+                .ok_or_else(|| DbError::TableNotFound(format!("{table_schema}.{table_key}")))?;
             let columns = vec![meta("Table", varchar()), meta("Create Table", varchar())];
             let temporary = if catalog.is_session_temporary(table.id) {
                 "TEMPORARY "
