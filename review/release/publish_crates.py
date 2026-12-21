@@ -1,4 +1,4 @@
-"""Publish the TrixDB 0.1.4 dependency closure through the repository Cargo queue.
+"""Publish the TrixDB and Oracle wire 0.1.6 dependency closure through the repository Cargo queue.
 
 Dry-run is the default. Publishing requires --publish and one token on stdin.
 Run only from the prepared, clean release worktrees. No token is saved.
@@ -6,7 +6,6 @@ Run only from the prepared, clean release worktrees. No token is saved.
 import argparse
 import datetime
 import email.utils
-import getpass
 import json
 import os
 from pathlib import Path
@@ -19,15 +18,16 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "0.1.4"
+VERSION = "0.1.6"
 ORDER = (
-    "trixdb-core", "trixdb-ir", "trixdb-storage",
+    "tnswire", "trixdb-core", "trixdb-ir", "trixdb-storage",
     "trixdb-catalog", "trixdb-rowstore", "trixdb-planner", "trixdb-executor",
     "trixdb-compiler-port", "trixdb-frontend-support", "trixdb-engine",
     "trixdb-dialect-oracle", "trixdb-dialect-mysql", "trixdb-sql",
-    "trixdb-server-tns", "trixdb-server-mysql", "trixdb",
+    "trixdb-server-tns", "trixdb-server-mysql", "trixdb", "trixdb-ffi",
 )
 MANIFESTS = {name: ROOT / "crates" / name / "Cargo.toml" for name in ORDER}
+MANIFESTS["tnswire"] = ROOT.parent / "tnswire" / "Cargo.toml"
 QUEUE = ROOT / "review/roadmap/check.py"
 
 
@@ -112,9 +112,8 @@ def main():
     token = None
     if args.publish:
         if sys.stdin.isatty():
-            token = getpass.getpass("crates.io token: ").strip()
-        else:
-            token = sys.stdin.readline().strip()
+            raise SystemExit("Supply the crates.io token on stdin")
+        token = sys.stdin.readline().strip()
         if not token:
             raise SystemExit("A crates.io token on stdin is required")
         for name in names:
@@ -127,8 +126,9 @@ def main():
         if args.publish and indexed(name):
             print(f"{name} {VERSION} already indexed; skipping", flush=True)
             continue
+        queue_scope = "wire" if name == "tnswire" else "root"
         command = [
-            sys.executable, "-B", str(QUEUE), "root", "1800", "publish",
+            sys.executable, "-B", str(QUEUE), queue_scope, "1800", "publish",
             "--manifest-path", str(manifest), "--locked", "--registry", "crates-io",
         ]
         if not args.publish:

@@ -1,6 +1,5 @@
 """Push verified TrixDB 0.1.6 to nuget.org. Read the API key from stdin."""
 import argparse
-import getpass
 import html
 import http.client
 from pathlib import Path
@@ -80,9 +79,8 @@ def main():
     except (OSError, ValueError, KeyError, ET.ParseError, zipfile.BadZipFile):
         sys.exit("Package validation failed; nothing uploaded.")
     if sys.stdin.isatty():
-        key = getpass.getpass("NuGet API key: ")
-    else:
-        key = sys.stdin.buffer.readline(4097).rstrip(b"\r\n").decode("ascii", errors="strict")
+        sys.exit("Supply the NuGet API key on stdin; nothing uploaded.")
+    key = sys.stdin.buffer.readline(4097).rstrip(b"\r\n").decode("ascii", errors="strict")
     if not key or len(key) > 4096 or not all(33 <= ord(c) <= 126 for c in key):
         sys.exit("Invalid API key input; nothing uploaded.")
     for path in paths:
