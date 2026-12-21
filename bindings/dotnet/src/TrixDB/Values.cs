@@ -1,4 +1,5 @@
 using System.Data;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using TrixDB.Native;
 
@@ -73,6 +74,7 @@ internal static class Values
         FfiValue.IntervalYm v => new TrixDbYearMonthInterval(v.Months),
         _ => throw new NotSupportedException($"Unsupported native value {value.GetType()}.")
     };
+    [return: DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicFields)]
     internal static Type ClrType(SqlTypeTag tag) => tag switch
     {
         SqlTypeTag.Bool => typeof(bool),

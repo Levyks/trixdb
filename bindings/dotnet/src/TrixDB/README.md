@@ -16,3 +16,13 @@ Console.WriteLine(command.ExecuteScalar());
 Keep the data source alive while using a named memory database. Memory data
 is volatile. For persistence, use `Mode=File` and a database path as the
 data source. Choose `Dialect=Oracle` for Oracle SQL.
+
+The ADO.NET package is marked AOT-compatible. To publish a NativeAOT
+application, set `PublishAot` to `true` and publish for a supported RID.
+The native library is included as a NuGet runtime asset and must remain
+available beside the published application. NativeAOT requires the platform
+linker and compiler toolchain. The separate EF Core provider is outside this
+package's AOT support.
+
+The repository's `samples/NativeAotSmoke` exercises prepared commands,
+transactions, errors and file reopening using the packaged provider.

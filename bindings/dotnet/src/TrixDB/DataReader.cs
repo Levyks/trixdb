@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Data;
 using System.Data.Common;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using TrixDB.Native;
 
@@ -78,6 +79,7 @@ public sealed class TrixDbDataReader : DbDataReader
             if (string.Equals(columns[i].Name, name, StringComparison.OrdinalIgnoreCase)) return i;
         throw new IndexOutOfRangeException(name);
     }
+    [return: DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicFields)]
     public override Type GetFieldType(int ordinal) => Values.ClrType(Column(ordinal).TypeTag);
     public override string GetDataTypeName(int ordinal) => Column(ordinal).TypeTag.ToString();
     public override object GetValue(int ordinal)
@@ -176,7 +178,7 @@ public sealed class TrixDbDataReader : DbDataReader
         var table = new DataTable("SchemaTable");
         table.Columns.Add("ColumnName", typeof(string));
         table.Columns.Add("ColumnOrdinal", typeof(int));
-        table.Columns.Add("DataType", typeof(Type));
+        AddDataTypeColumn(table);
         table.Columns.Add("DataTypeName", typeof(string));
         table.Columns.Add("AllowDBNull", typeof(bool));
         table.Columns.Add("ColumnSize", typeof(int));
@@ -196,6 +198,10 @@ public sealed class TrixDbDataReader : DbDataReader
         }
         return table;
     }
+
+    [UnconditionalSuppressMessage("Trimming", "IL2111",
+        Justification = "This schema column stores Type objects as values; it does not reflect over or serialize System.Type members.")]
+    private static void AddDataTypeColumn(DataTable table) => table.Columns.Add("DataType", typeof(Type));
     public override IEnumerator GetEnumerator() => new DbEnumerator(this, closeReader: false);
     public override void Close()
     {

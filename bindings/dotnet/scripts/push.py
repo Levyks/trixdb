@@ -13,13 +13,13 @@ PACKAGES = ("TrixDB", "TrixDB.EntityFrameworkCore")
 VERSION = "0.1.1"
 
 
-def validate(path, package):
+def validate(path, package, version=VERSION):
     with zipfile.ZipFile(path) as archive:
         root = ET.fromstring(archive.read(f"{package}.nuspec"))
     ns = {"n": root.tag.split("}")[0].lstrip("{")}
     metadata = root.find("n:metadata", ns)
     if (metadata is None or metadata.findtext("n:id", namespaces=ns) != package
-            or metadata.findtext("n:version", namespaces=ns) != VERSION):
+            or metadata.findtext("n:version", namespaces=ns) != version):
         raise ValueError("Unexpected package identity")
 
 
@@ -48,17 +48,17 @@ def push(path, key):
         connection.close()
 
 
-def main():
+def main(packages=PACKAGES, version=VERSION):
     parser = argparse.ArgumentParser()
     parser.add_argument("--packages", type=Path, required=True)
     parser.add_argument("--execute", action="store_true", help="Authorize upload")
     args = parser.parse_args()
     if not args.execute:
         parser.error("--execute is required for publication")
-    paths = [args.packages / f"{package}.{VERSION}.nupkg" for package in PACKAGES]
+    paths = [args.packages / f"{package}.{version}.nupkg" for package in packages]
     try:
-        for path, package in zip(paths, PACKAGES):
-            validate(path, package)
+        for path, package in zip(paths, packages):
+            validate(path, package, version)
     except (OSError, ValueError, KeyError, ET.ParseError, zipfile.BadZipFile):
         sys.exit("Package validation failed; nothing uploaded.")
     if sys.stdin.isatty():
