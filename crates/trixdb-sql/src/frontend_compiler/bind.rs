@@ -1373,8 +1373,26 @@ fn bind_set_branch<'t>(
 ) -> Result<Option<(LogicalPlan, Vec<ColumnMeta>, Vec<bool>)>, DbError> {
     match body {
         SetExpr::Select(select) => {
-            let Some(bound) =
-                bind_select(select, ctx, binder, column_usage, BlockOrder::default())?
+            // Each set-operation branch is an ordinary read in a MySQL
+            // SERIALIZABLE transaction. The outer set operation has no row
+            // identity of its own to lock.
+            let locks = [RowLock {
+                of: None,
+                spec: LogicalLockSpec {
+                    exclusive: false,
+                    wait: RowLockWait::Wait(std::time::Duration::from_secs(5)),
+                },
+            }];
+            let locked;
+            let ctx = if ctx.row_locks.is_empty()
+                && ctx.for_update.as_ref().is_some_and(|lock| lock.implicit_shared)
+            {
+                locked = ctx.with_row_locks(&locks);
+                &locked
+            } else {
+                ctx
+            };
+            let Some(bound) = bind_select(select, ctx, binder, column_usage, BlockOrder::default())?
             else {
                 return Ok(None);
             };

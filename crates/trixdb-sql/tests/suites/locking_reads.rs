@@ -634,6 +634,29 @@ fn mysql_serializable_join_protects_both_inputs_from_read_committed_writers() {
 }
 
 #[test]
+fn mysql_serializable_set_branches_and_views_lock_their_base_rows() {
+    let (_engine, mut reader, mut writer) = world(SessionConfig::mysql);
+    run(&mut writer, "CREATE VIEW serial_view AS SELECT id, x FROM a");
+    run(&mut writer, "SET SESSION innodb_lock_wait_timeout = 0");
+    run(&mut reader, "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    for (query, writes) in [
+        ("SELECT id FROM a WHERE id = 1 UNION ALL SELECT id FROM b WHERE id = 3",
+         vec!["UPDATE a SET x = 8 WHERE id = 1", "UPDATE b SET y = 8 WHERE id = 3"]),
+        ("SELECT id FROM serial_view WHERE id = 2", vec!["UPDATE a SET x = 8 WHERE id = 2"]),
+        ("WITH q AS (SELECT id FROM a WHERE id = 3) SELECT id FROM q", vec!["UPDATE a SET x = 8 WHERE id = 3"]),
+    ] {
+        run(&mut reader, "START TRANSACTION");
+        run(&mut reader, query);
+        for sql in &writes {
+            let error = writer.execute(sql, &[]).unwrap_err();
+            assert!(matches!(error, DbError::LockWaitTimeout), "{query}: {sql}: {error:?}");
+        }
+        run(&mut reader, "ROLLBACK");
+        for sql in writes { run(&mut writer, sql); }
+    }
+}
+
+#[test]
 fn mysql_repeatable_read_plain_select_does_not_lock() {
     let (_engine, mut reader, mut writer) = world(SessionConfig::mysql);
     run(&mut writer, "SET SESSION innodb_lock_wait_timeout = 0");
