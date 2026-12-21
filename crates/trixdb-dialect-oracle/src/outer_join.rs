@@ -4,11 +4,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
+use trixdb_frontend_support::walk;
 
 use sqlparser::ast::{
     BinaryOperator, Expr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, Query, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, TableFactor, TableWithJoins, Visit, VisitMut,
-    Visitor, VisitorMut, visit_expressions, visit_expressions_mut,
+    SelectItem, SelectItemQualifiedWildcardKind, TableFactor, TableWithJoins, Visitor, VisitorMut,
 };
 use trixdb_core::DbError;
 use trixdb_frontend_support::lower::RelationShapes;
@@ -35,7 +35,7 @@ pub fn lower_query<'a>(
         shapes,
         error: None,
     };
-    let _ = VisitMut::visit(&mut owned, &mut lowering);
+    let _ = walk::visit_mut(&mut owned, &mut lowering);
     match lowering.error {
         Some(error) => Err(error),
         None => Ok(Cow::Owned(owned)),
@@ -53,7 +53,7 @@ fn has_operator(query: &Query) -> bool {
             ControlFlow::Continue(())
         }
     }
-    Visit::visit(query, &mut Probe).is_break()
+    walk::visit(query, &mut Probe).is_break()
 }
 
 struct Lowering<'a> {
@@ -85,7 +85,7 @@ fn factor_columns(shapes: &dyn RelationShapes, factor: &TableFactor) -> Option<V
 }
 
 fn has_marker(expr: &Expr) -> bool {
-    visit_expressions(expr, |e| {
+    walk::visit_expressions(expr, |e| {
         if matches!(e, Expr::OuterJoin(_)) {
             ControlFlow::Break(())
         } else {
@@ -169,7 +169,7 @@ fn references(expr: &Expr, factors: &[Factor]) -> Result<Refs, DbError> {
     // occurrences so only unmarked ones end up in `plain`.
     let mut under_marker: Vec<usize> = Vec::new();
     let mut all: Vec<usize> = Vec::new();
-    let _ = visit_expressions(expr, |e| {
+    let _ = walk::visit_expressions(expr, |e| {
         match e {
             Expr::OuterJoin(inner) => match owner(inner) {
                 Ok(Some(i)) => {
@@ -205,7 +205,7 @@ fn references(expr: &Expr, factors: &[Factor]) -> Result<Refs, DbError> {
 }
 
 fn strip_markers(expr: &mut Expr) {
-    let _ = visit_expressions_mut(expr, |e| {
+    let _ = walk::visit_expressions_mut(expr, |e| {
         if let Expr::OuterJoin(inner) = e {
             *e = (**inner).clone();
         }
@@ -230,7 +230,7 @@ fn or_operands_all_marked(expr: &Expr) -> bool {
 /// OR and `IN (subquery)` may not be applied to an outer-joined column.
 fn reject_marked_shape(expr: &Expr) -> Result<(), DbError> {
     let mut error = None;
-    let _ = visit_expressions(expr, |e| {
+    let _ = walk::visit_expressions(expr, |e| {
         match e {
             // Oracle 23ai allows OR when every predicate in it carries a
             // (+); one without is ORA-25556 (earlier releases: ORA-01719).

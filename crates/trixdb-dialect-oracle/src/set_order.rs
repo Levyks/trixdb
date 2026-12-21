@@ -2,10 +2,9 @@
 //! parser follows the standard, where `INTERSECT` binds tighter.
 
 use std::ops::ControlFlow;
+use trixdb_frontend_support::walk;
 
-use sqlparser::ast::{
-    Query, SetExpr, SetOperator, SetQuantifier, Statement, Values, VisitMut, VisitorMut,
-};
+use sqlparser::ast::{Query, SetExpr, SetOperator, SetQuantifier, Statement, Values, VisitorMut};
 
 /// The statements with every chain of set operations grouped as written.
 /// Parentheses are a query of their own and keep what they hold together.
@@ -21,7 +20,7 @@ pub fn as_written(mut statements: Vec<Statement>) -> Vec<Statement> {
             ControlFlow::Continue(())
         }
     }
-    let _ = statements.visit(&mut Regroup);
+    let _ = walk::visit_mut(&mut statements, &mut Regroup);
     statements
 }
 

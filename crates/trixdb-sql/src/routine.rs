@@ -9,10 +9,11 @@
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
+use trixdb_frontend_support::walk;
 
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, SelectItem,
-    SetExpr, Value as AstValue, Visit, VisitMut, VisitorMut, visit_expressions,
+    SetExpr, Value as AstValue, Visit, VisitorMut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -61,7 +62,7 @@ pub fn mentions_stored_function(
     schema: &str,
     package: Option<&str>,
 ) -> bool {
-    visit_expressions(query, |expr| match function_name(expr, dialect) {
+    walk::visit_expressions(query, |expr| match function_name(expr, dialect) {
         Some(parts) if function_target(catalog, schema, package, &parts).is_some() => {
             ControlFlow::Break(())
         }
@@ -82,7 +83,7 @@ pub fn mentions_mysql_function<V: Visit>(
     if dialect != Dialect::MySql {
         return false;
     }
-    visit_expressions(node, |expr| match function_name(expr, Dialect::MySql) {
+    walk::visit_expressions(node, |expr| match function_name(expr, Dialect::MySql) {
         Some(parts) => match function_target(catalog, schema, package, &parts)
             .and_then(|name| resolve_function(catalog, schema, &name))
         {
@@ -111,7 +112,7 @@ pub fn lower_query<'a>(
         schema,
         package,
     };
-    let _ = VisitMut::visit(&mut owned, &mut lowering);
+    let _ = walk::visit_mut(&mut owned, &mut lowering);
     Ok(Cow::Owned(owned))
 }
 
@@ -124,7 +125,7 @@ pub fn lower_expr<'a>(
     schema: &str,
     package: Option<&str>,
 ) -> Cow<'a, Expr> {
-    let mentions = visit_expressions(expr, |node| match function_name(node, dialect) {
+    let mentions = walk::visit_expressions(expr, |node| match function_name(node, dialect) {
         Some(parts) if function_target(catalog, schema, package, &parts).is_some() => {
             ControlFlow::Break(())
         }
@@ -141,7 +142,7 @@ pub fn lower_expr<'a>(
         schema,
         package,
     };
-    let _ = VisitMut::visit(&mut owned, &mut lowering);
+    let _ = walk::visit_mut(&mut owned, &mut lowering);
     Cow::Owned(owned)
 }
 
@@ -303,7 +304,7 @@ pub fn called_units<V: sqlparser::ast::Visit>(
     package: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut found = Vec::new();
-    let _ = visit_expressions(tree, |expr| {
+    let _ = walk::visit_expressions(tree, |expr| {
         if let Some(parts) = function_name(expr, dialect)
             && let Some(name) = function_target(catalog, schema, package, &parts)
             && name != GET_DDL

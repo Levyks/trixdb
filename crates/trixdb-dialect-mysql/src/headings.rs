@@ -2,6 +2,7 @@
 
 use sqlparser::ast::{Expr, Statement};
 use trixdb_core::sqltext::select_item_sources;
+use trixdb_frontend_support::walk;
 
 /// MySQL heads a result column with the text the client wrote: a column
 /// reference keeps its spelling, an expression is its source text. The
@@ -29,7 +30,7 @@ fn pin_query_headings(query: &mut sqlparser::ast::Query, sources: Option<Vec<Str
     pin_current_headings(query, sources);
     // Derived tables, CTEs and expression subqueries head their columns the
     // same way, from the text they hold (or their column names).
-    use sqlparser::ast::{Query, VisitMut, VisitorMut};
+    use sqlparser::ast::{Query, VisitorMut};
     struct Nested;
     impl VisitorMut for Nested {
         type Break = ();
@@ -38,7 +39,7 @@ fn pin_query_headings(query: &mut sqlparser::ast::Query, sources: Option<Vec<Str
             std::ops::ControlFlow::Continue(())
         }
     }
-    let _ = query.visit(&mut Nested);
+    let _ = walk::visit_mut(query, &mut Nested);
 }
 
 /// MySQL keeps result headings in utf8mb3 metadata, so characters outside the
@@ -255,7 +256,7 @@ fn strip_trailing_comment(item: &str) -> String {
 /// column list does not need one (`SELECT * FROM DUAL` is still an error), so
 /// the clause is dropped from every select whose only source is `DUAL`.
 fn drop_from_dual(statement: &mut Statement) {
-    use sqlparser::ast::{SetExpr, TableFactor, VisitMut, VisitorMut};
+    use sqlparser::ast::{SetExpr, TableFactor, VisitorMut};
     struct Dual;
     impl VisitorMut for Dual {
         type Break = ();
@@ -295,5 +296,5 @@ fn drop_from_dual(statement: &mut Statement) {
             std::ops::ControlFlow::Continue(())
         }
     }
-    let _ = statement.visit(&mut Dual);
+    let _ = walk::visit_mut(statement, &mut Dual);
 }

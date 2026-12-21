@@ -5,6 +5,7 @@
 //! takes, is the engine's.
 
 use std::ops::ControlFlow;
+use trixdb_frontend_support::walk;
 
 use sqlparser::ast::{
     self, AlterColumnOperation, AlterTable as AstAlterTable, AlterTableOperation,
@@ -12,7 +13,7 @@ use sqlparser::ast::{
     CreateTableLikeKind, CreateTableOptions, CreateView as AstCreateView,
     CreateViewAlgorithm as AstViewAlgorithm, CreateViewSecurity as AstViewSecurity, DropBehavior,
     Expr, ForeignKeyConstraint, GranteeName, Ident, IndexOption, ObjectName, ObjectType, OnCommit,
-    ReferentialAction, RenameTableNameKind, SequenceOptions, Statement, visit_expressions,
+    ReferentialAction, RenameTableNameKind, SequenceOptions, Statement,
 };
 use trixdb_catalog::{
     ColumnDef, DeleteRule, FUNCTION_INDEX_PREFIX, IdentityGeneration, IndexKind, Label,
@@ -371,7 +372,7 @@ impl Lowering<'_> {
             })
         };
         let mut failure = None;
-        let _ = visit_expressions(expr, |node| {
+        let _ = walk::visit_expressions(expr, |node| {
             match node {
                 Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
                     failure = Some(DbError::Rule(Rule::CheckSubquery));

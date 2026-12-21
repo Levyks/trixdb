@@ -13,6 +13,7 @@ pub mod origin;
 pub mod script;
 pub mod shape;
 pub mod stored_text;
+pub mod walk;
 pub use catalog_scope::CatalogScope;
 pub use origin::DefinitionNotes;
 pub use trixdb_compiler_port::Effects as PortEffects;

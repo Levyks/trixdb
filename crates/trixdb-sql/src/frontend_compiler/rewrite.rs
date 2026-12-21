@@ -4,8 +4,9 @@
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
+use trixdb_frontend_support::walk;
 
-use sqlparser::ast::{Ident, Query, TableAlias, TableFactor, Visit, VisitMut, Visitor, VisitorMut};
+use sqlparser::ast::{Ident, Query, TableAlias, TableFactor, Visitor, VisitorMut};
 use trixdb_core::{DbError, Dialect};
 
 pub(crate) fn lower_query<'a>(
@@ -21,7 +22,7 @@ pub(crate) fn lower_query<'a>(
         frames: Vec::new(),
         error: None,
     };
-    let _ = VisitMut::visit(&mut owned, &mut lowering);
+    let _ = walk::visit_mut(&mut owned, &mut lowering);
     match lowering.error {
         Some(error) => Err(error),
         None => Ok(Cow::Owned(owned)),
@@ -39,7 +40,7 @@ fn needs_lowering(query: &Query) -> bool {
             ControlFlow::Continue(())
         }
     }
-    Visit::visit(query, &mut Probe).is_break()
+    walk::visit(query, &mut Probe).is_break()
 }
 
 struct Cte {
@@ -85,7 +86,7 @@ impl VisitorMut for Lowering {
         if let Some(mut with) = query.with.take() {
             for mut cte in std::mem::take(&mut with.cte_tables) {
                 let name = self.name(&cte.alias.name);
-                let self_referencing = sqlparser::ast::visit_relations(&cte.query, |relation| {
+                let self_referencing = walk::visit_relations(&cte.query, |relation| {
                     let matches = relation.0.len() == 1
                         && relation.0[0]
                             .as_ident()
@@ -103,7 +104,7 @@ impl VisitorMut for Lowering {
                 }
                 // Earlier names of the same list are visible to later bodies.
                 self.frames.push(std::mem::take(&mut frame));
-                let flow = VisitMut::visit(cte.query.as_mut(), self);
+                let flow = walk::visit_mut(cte.query.as_mut(), self);
                 frame = self.frames.pop().unwrap_or_default();
                 flow?;
                 if frame.iter().any(|c: &Cte| c.name == name) {

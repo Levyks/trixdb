@@ -2,8 +2,9 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use trixdb_frontend_support::walk;
 
-use sqlparser::ast::{Expr, ObjectName, Query, Visit, Visitor, visit_expressions};
+use sqlparser::ast::{Expr, ObjectName, Query, Visit, Visitor};
 use trixdb_catalog::CatalogState;
 use trixdb_core::DbError;
 use trixdb_ir::{ObjectKind, ObjectVersion};
@@ -107,14 +108,14 @@ pub(crate) fn relations<V: Visit>(tree: &V, config: &dyn BindConfig) -> Vec<Obje
         frames: Vec::new(),
         found: Vec::new(),
     };
-    let _ = tree.visit(&mut relations);
+    let _ = walk::visit(tree, &mut relations);
     relations.found
 }
 
 /// The sequences whose pseudocolumns `tree` reads, before synonyms.
 pub(crate) fn sequences<V: Visit>(tree: &V, config: &dyn BindConfig) -> Vec<(String, String)> {
     let mut found = Vec::new();
-    let _ = visit_expressions(tree, |expr| {
+    let _ = walk::visit_expressions(tree, |expr| {
         if let Expr::CompoundIdentifier(parts) = expr
             && let [prefix @ .., last] = parts.as_slice()
             && (last.value.eq_ignore_ascii_case("nextval")

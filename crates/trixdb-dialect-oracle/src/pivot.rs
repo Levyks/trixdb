@@ -2,11 +2,12 @@
 //! conditional aggregates, UNPIVOT to a `UNION ALL` of one branch per column.
 
 use std::ops::ControlFlow;
+use trixdb_frontend_support::walk;
 
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
     NullInclusion, PivotValueSource, Query, SelectItem, SetExpr, SetOperator, SetQuantifier,
-    Statement, TableFactor, TableWithJoins, Value, visit_expressions,
+    Statement, TableFactor, TableWithJoins, Value,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -115,7 +116,7 @@ pub fn lower(
             // Every source column that the clause does not consume groups.
             let mut consumed = Vec::new();
             let mut note = |expr: &Expr| {
-                let _ = visit_expressions(expr, |expr| {
+                let _ = walk::visit_expressions(expr, |expr| {
                     match expr {
                         Expr::Identifier(ident) => consumed.push(normalize_ident(ident)),
                         Expr::CompoundIdentifier(parts) => {

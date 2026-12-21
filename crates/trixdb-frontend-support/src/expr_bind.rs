@@ -1,9 +1,10 @@
 //! AST-to-BoundExpr binding, parameter/sequence/subquery capture, and dialect normalization.
 
+use crate::walk;
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, CeilFloorKind, DataType as AstDataType, DateTimeField,
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, OrderByExpr, TrimWhereField,
-    Value as AstValue, visit_expressions,
+    Value as AstValue,
 };
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -177,7 +178,7 @@ fn variable_values(
     if !config.semantics().variables {
         return Ok(values);
     }
-    let failed = visit_expressions(expr, |node| {
+    let failed = walk::visit_expressions(expr, |node| {
         let Expr::Identifier(ident) = node else {
             return ControlFlow::Continue(());
         };
@@ -2288,7 +2289,7 @@ fn function_arg_is_wildcard(function: &sqlparser::ast::Function) -> bool {
 /// optimization, never correctness.
 pub fn ast_contains_function_call(expr: &Expr) -> bool {
     let mut found = false;
-    let _ = sqlparser::ast::visit_expressions(expr, |e| {
+    let _ = walk::visit_expressions(expr, |e| {
         if matches!(e, Expr::Function(_)) {
             found = true;
         }

@@ -3,12 +3,13 @@
 
 use sqlparser::ast::{
     BinaryOperator, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, Select, Statement,
-    TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
+    TableFactor, TableWithJoins, Value, VisitorMut,
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
 use trixdb_core::DbError;
+use trixdb_frontend_support::walk;
 use trixdb_ir::mysql::SqlModes;
 
 use crate::lexical::form;
@@ -20,11 +21,10 @@ pub fn parse_statements<L>(
 ) -> Result<(Vec<Statement>, L), DbError> {
     let (mut statements, layout) = parse_with(sql)?;
     if sql.contains("->") {
-        let _: std::ops::ControlFlow<()> =
-            sqlparser::ast::visit_expressions_mut(&mut statements, |expr| {
-                regroup_json_arrow(expr);
-                std::ops::ControlFlow::Continue(())
-            });
+        let _: std::ops::ControlFlow<()> = walk::visit_expressions_mut(&mut statements, |expr| {
+            regroup_json_arrow(expr);
+            std::ops::ControlFlow::Continue(())
+        });
     }
     Ok((statements, layout))
 }
@@ -60,17 +60,16 @@ pub fn lower_operator(
         .and_then(|mut parser| parser.parse_expr());
     Some(match parsed {
         Ok(mut expr) => {
-            let _: std::ops::ControlFlow<()> =
-                sqlparser::ast::visit_expressions_mut(&mut expr, |node| {
-                    if let Expr::Identifier(ident) = node {
-                        if ident.value == LEFT {
-                            *node = left.clone();
-                        } else if ident.value == RIGHT {
-                            *node = right.clone();
-                        }
+            let _: std::ops::ControlFlow<()> = walk::visit_expressions_mut(&mut expr, |node| {
+                if let Expr::Identifier(ident) = node {
+                    if ident.value == LEFT {
+                        *node = left.clone();
+                    } else if ident.value == RIGHT {
+                        *node = right.clone();
                     }
-                    std::ops::ControlFlow::Continue(())
-                });
+                }
+                std::ops::ControlFlow::Continue(())
+            });
             Ok(expr)
         }
         Err(error) => Err(DbError::Internal(error.to_string())),
@@ -167,7 +166,7 @@ pub fn adjust(statement: &mut Statement, modes: SqlModes) {
         }
         _ => {}
     }
-    let _ = statement.visit(&mut Conditions);
+    let _ = walk::visit_mut(statement, &mut Conditions);
 }
 
 /// A name in double quotes is compared as any other name: the binder gives an
@@ -226,7 +225,7 @@ fn respell_quoted_names(statement: &mut Statement) {
             ControlFlow::Continue(())
         }
     }
-    let _ = statement.visit(&mut Names);
+    let _ = walk::visit_mut(statement, &mut Names);
     if let Statement::CreateTable(create) = statement {
         create
             .columns

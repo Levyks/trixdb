@@ -44,7 +44,6 @@ mod staged {
     use sqlparser::ast::{
         Expr as AstExpr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart,
         SelectItem, SetExpr, Statement as AstStatement, TableFactor, Value as AstValue,
-        visit_expressions,
     };
     use sqlparser::dialect::OracleDialect;
     use sqlparser::parser::Parser as SqlParser;
@@ -8154,7 +8153,7 @@ mod staged {
             let mut unplaced = false;
             let mut failure: Option<ExecSignal> = None;
 
-            let _ = visit_expressions(&stmt, |expr| {
+            let _ = trixdb_frontend_support::walk::visit_expressions(&stmt, |expr| {
                 if failure.is_some() {
                     return std::ops::ControlFlow::<()>::Continue(());
                 }

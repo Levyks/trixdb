@@ -1,7 +1,7 @@
 //! One Oracle statement, from client text to tree, extensions, bind layout and
 //! classification (G14.B).
 
-use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement, VisitMut};
+use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement};
 use sqlparser::dialect::OracleDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Span, Token, TokenWithSpan};
@@ -10,6 +10,7 @@ use trixdb_frontend_support::bind::{BindLayout, reject_reserved_markers, scan_st
 use trixdb_frontend_support::classify::{Classification, Effects};
 use trixdb_frontend_support::origin::relocate_message;
 use trixdb_frontend_support::shape;
+use trixdb_frontend_support::walk;
 
 use crate::account::AccountStatement;
 use crate::ddl::{OracleCreateHints, OracleDdlCommand};
@@ -519,7 +520,7 @@ pub fn parse(sql: &str, release: Release) -> Result<OracleStatement, DbError> {
                     quantities: fetch_quantities.into_iter().collect(),
                 };
                 for statement in &mut statements {
-                    let _ = statement.visit(&mut restore);
+                    let _ = walk::visit_mut(statement, &mut restore);
                 }
             }
             Ok(statements)

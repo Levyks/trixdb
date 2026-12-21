@@ -7,11 +7,12 @@
 //! chain whose operator is associative becomes a balanced tree, with the same
 //! terms in the same order, and any other tree that is too deep is refused.
 
+use crate::walk;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     BinaryOperator, Expr, Query, Select, SetExpr, SetOperator, SetQuantifier, Statement, Value,
-    ValueWithSpan, Values, VisitMut, VisitorMut,
+    ValueWithSpan, Values, VisitorMut,
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Span, Token, TokenWithSpan};
@@ -198,7 +199,7 @@ pub fn refuse_long_chains(tokens: &[TokenWithSpan]) -> Result<(), DbError> {
 /// too deep.
 pub fn bound(statement: &mut Statement) -> Result<(), DbError> {
     let mut bounder = Bounder { depth: 0 };
-    match VisitMut::visit(statement, &mut bounder) {
+    match walk::visit_mut(statement, &mut bounder) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => Err(too_deep()),
     }

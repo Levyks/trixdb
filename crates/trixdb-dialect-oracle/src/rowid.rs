@@ -14,11 +14,9 @@
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
+use trixdb_frontend_support::walk;
 
-use sqlparser::ast::{
-    BinaryOperator, Expr, Ident, Query, SetExpr, TableFactor, VisitMut, VisitorMut,
-    visit_expressions, visit_expressions_mut,
-};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, SetExpr, TableFactor, VisitorMut};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use trixdb_core::DbError;
@@ -32,7 +30,7 @@ fn is_rowid(ident: &Ident) -> bool {
 }
 
 fn mentions_rowid(query: &Query) -> bool {
-    visit_expressions(query, |expr| match expr {
+    walk::visit_expressions(query, |expr| match expr {
         Expr::Identifier(ident) if is_rowid(ident) => ControlFlow::Break(()),
         Expr::CompoundIdentifier(parts) if parts.last().is_some_and(is_rowid) => {
             ControlFlow::Break(())
@@ -43,7 +41,7 @@ fn mentions_rowid(query: &Query) -> bool {
 }
 
 fn has_call(query: &Query) -> bool {
-    visit_expressions(query, |expr| match expr {
+    walk::visit_expressions(query, |expr| match expr {
         Expr::Function(_) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     })
@@ -74,7 +72,7 @@ pub fn lower_table_expr<'a>(
     address: RowAddress,
     alias: Option<&str>,
 ) -> Cow<'a, Expr> {
-    let mentions = visit_expressions(expr, |node| match node {
+    let mentions = walk::visit_expressions(expr, |node| match node {
         Expr::Identifier(ident) if is_rowid(ident) => ControlFlow::Break(()),
         Expr::CompoundIdentifier(parts) if parts.last().is_some_and(is_rowid) => {
             ControlFlow::Break(())
@@ -102,7 +100,7 @@ pub fn lower_table_expr<'a>(
         frames: vec![vec![frame]],
     };
     let mut owned = expr.clone();
-    let _ = VisitMut::visit(&mut owned, &mut lowering);
+    let _ = walk::visit_mut(&mut owned, &mut lowering);
     Cow::Owned(owned)
 }
 
@@ -120,7 +118,7 @@ pub fn lower_query<'a>(
         shapes,
         frames: Vec::new(),
     };
-    let _ = VisitMut::visit(&mut owned, &mut lowering);
+    let _ = walk::visit_mut(&mut owned, &mut lowering);
     Ok(Cow::Owned(owned))
 }
 
@@ -295,7 +293,7 @@ impl VisitorMut for Lowering<'_> {
                     .map(|(i, k)| format!("{k} = ROWID_DEC(__ROWID_ARG, {i})"))
                     .collect();
                 let mut lowered = parse(&terms.join(" AND "));
-                let _ = visit_expressions_mut(&mut lowered, |e| {
+                let _ = walk::visit_expressions_mut(&mut lowered, |e| {
                     if matches!(e, Expr::Identifier(id) if id.value == "__ROWID_ARG") {
                         *e = other.clone();
                     }

@@ -5,6 +5,7 @@
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use trixdb_frontend_support::walk;
 
 use sqlparser::ast::{Cte, Query, SetExpr, SetOperator, SetQuantifier};
 use trixdb_core::{ColumnMeta, DbError, Row, Rule, Value};
@@ -190,7 +191,7 @@ pub(super) fn compile(
     let mut all = Vec::new();
     let distinct = branches(&cte.query.body, bounded, &mut all)?;
     let (recursive, anchors): (Vec<_>, Vec<_>) = all.into_iter().partition(|branch| {
-        sqlparser::ast::visit_relations(*branch, |relation| {
+        walk::visit_relations(*branch, |relation| {
             let found = relation.0.len() == 1
                 && relation.0[0]
                     .as_ident()

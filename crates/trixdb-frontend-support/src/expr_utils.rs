@@ -1,11 +1,12 @@
 //! Pure AST and exact-type helpers shared by the SQL frontends and planner.
 
+use crate::walk;
 use sqlparser::ast::Expr;
 use trixdb_core::DataType;
 
 /// Whether an AST expression contains a subquery anywhere.
 pub fn expr_has_subquery_syntax(expr: &Expr) -> bool {
-    sqlparser::ast::visit_expressions(expr, |expr| match expr {
+    walk::visit_expressions(expr, |expr| match expr {
         Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::Subquery(_) => {
             std::ops::ControlFlow::Break(())
         }

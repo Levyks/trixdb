@@ -7,8 +7,9 @@
 
 use crate::dialect::BindConfigExt as _;
 use std::sync::Arc;
+use trixdb_frontend_support::walk;
 
-use sqlparser::ast::{Expr, visit_expressions};
+use sqlparser::ast::Expr;
 use trixdb_catalog::{
     CatalogState, CheckDef, ObjectRef, ProgramUnitDef, RelationCursor, RelationHost,
     RelationRequest, RelationSubject, TableDef, TriggerSummary, ViewDef, VirtualRelation,
@@ -155,7 +156,7 @@ impl RelationHost for Host<'_, '_> {
             return Vec::new();
         };
         let mut columns = Vec::new();
-        let _ = visit_expressions(&expr, |node| {
+        let _ = walk::visit_expressions(&expr, |node| {
             let ident = match node {
                 Expr::Identifier(ident) => Some(ident),
                 Expr::CompoundIdentifier(parts) => parts.last(),

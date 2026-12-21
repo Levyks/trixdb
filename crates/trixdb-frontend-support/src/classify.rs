@@ -6,9 +6,10 @@
 //! The classification is conservative: whatever it does not recognize counts
 //! as a write.
 
+use crate::walk;
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, Query, Select, Set, Statement, Visit, Visitor};
+use sqlparser::ast::{Expr, Query, Select, Set, Statement, Visitor};
 
 pub use trixdb_compiler_port::Effects;
 
@@ -162,7 +163,7 @@ fn scan(statement: &Statement) -> Effects {
             ..Effects::NONE
         },
     };
-    let _ = statement.visit(&mut scan);
+    let _ = walk::visit(statement, &mut scan);
     scan.effects
 }
 

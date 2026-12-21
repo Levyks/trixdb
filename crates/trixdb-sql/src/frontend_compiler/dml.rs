@@ -6,7 +6,7 @@ use crate::dialect::BindConfigExt as _;
 use sqlparser::ast::{
     AssignmentTarget, Delete, Expr, FromTable, Insert, JoinConstraint, JoinOperator, Merge,
     MergeAction, MergeClauseKind, MergeInsertKind, ObjectName, OutputClause, SelectItem, SetExpr,
-    TableFactor, TableObject, TableWithJoins, Update, visit_expressions,
+    TableFactor, TableObject, TableWithJoins, Update,
 };
 use trixdb_catalog::{CatalogState, TableDef};
 use trixdb_compiler_port::BindConfig;
@@ -21,6 +21,7 @@ use trixdb_compiler_port::dml::{
 use trixdb_core::{DbError, Dialect};
 use trixdb_frontend_support::CatalogScope;
 use trixdb_frontend_support::expr_bind::{Binder, bind_order_limit};
+use trixdb_frontend_support::walk;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::spec::JoinType;
@@ -1826,7 +1827,7 @@ impl MergePlanSource for MergeLowering {
         )?;
         let on_columns: std::collections::HashSet<usize> = {
             let mut columns = std::collections::HashSet::new();
-            let _ = visit_expressions(&merge.on, |expr| {
+            let _ = walk::visit_expressions(&merge.on, |expr| {
                 let parts = match expr {
                     Expr::Identifier(ident) => std::slice::from_ref(ident),
                     Expr::CompoundIdentifier(parts) => parts.as_slice(),

@@ -6,10 +6,11 @@
 //! headings and diagnostics still come from what the author wrote.
 
 use std::ops::ControlFlow;
+use trixdb_frontend_support::walk;
 
 use sqlparser::ast::{
     Expr as Ast, Function, FunctionArguments, Statement as AstStatement, Value as AstValue,
-    VisitMut, VisitorMut,
+    VisitorMut,
 };
 use sqlparser::tokenizer::Token;
 use trixdb_compiler_port::bind::{BindLabel, BindLayout, Occurrence};
@@ -132,7 +133,7 @@ fn substitute(
         failed: None,
         values_call: 0,
     };
-    let _ = VisitMut::visit(&mut parsed.statement, &mut pass);
+    let _ = walk::visit_mut(&mut parsed.statement, &mut pass);
     if let Some(error) = pass.failed {
         return Err(error);
     }

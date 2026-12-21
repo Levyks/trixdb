@@ -1,6 +1,7 @@
 //! The programs of statements that return rows: queries, `EXPLAIN` and `SHOW`.
 
 use std::sync::{Arc, Mutex};
+use trixdb_frontend_support::walk;
 
 use sqlparser::ast::{
     AnalyzeFormat, AnalyzeFormatKind, Expr, Query, SelectItem, SetExpr, Statement as Ast,
@@ -432,7 +433,7 @@ fn compared_slots(query: &Query, layout: &BindLayout) -> Vec<bool> {
     let column = |expr: &Expr| matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
     let mut total = vec![0usize; layout.arity];
     let mut compared = vec![0usize; layout.arity];
-    let _ = sqlparser::ast::visit_expressions(query, |expr| {
+    let _ = walk::visit_expressions(query, |expr| {
         if let Some(at) = slot(expr).filter(|at| *at < total.len()) {
             total[at] += 1;
         }

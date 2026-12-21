@@ -29,10 +29,9 @@ pub(crate) mod subquery;
 use crate::dialect::BindConfigExt as _;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
+use trixdb_frontend_support::walk;
 
-use sqlparser::ast::{
-    Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, visit_expressions,
-};
+use sqlparser::ast::{Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr};
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
@@ -591,7 +590,7 @@ pub(crate) fn analyze_query_column_usage(
             }
         }
     }
-    let _ = visit_expressions(query, |expr| {
+    let _ = walk::visit_expressions(query, |expr| {
         match expr {
             // Oracle expands `JSON_OBJECT(*)` in the frontend, after this
             // syntactic usage pass. Its wildcard reads the row just as a
@@ -688,7 +687,7 @@ pub(crate) fn analyze_query_column_usage(
     } else {
         query
     };
-    let _ = visit_expressions(output_tree, |expr| {
+    let _ = walk::visit_expressions(output_tree, |expr| {
         match expr {
             Expr::Identifier(ident) => {
                 usage

@@ -7,6 +7,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 use trixdb_core::DbError;
 use trixdb_frontend_support::bind::{BindLayout, scan_statement};
+use trixdb_frontend_support::walk;
 
 #[derive(Debug, Clone)]
 pub struct MultiTableIntoAst {
@@ -203,7 +204,7 @@ pub fn objects(ast: &MultiTableInsertAst) -> (Vec<ObjectName>, Vec<ObjectName>) 
             source,
         } => {
             targets.extend(into_clauses.iter().map(|into| into.table.clone()));
-            let _ = sqlparser::ast::visit_relations(source, &mut read);
+            let _ = walk::visit_relations(source, &mut read);
         }
         MultiTableInsertAst::Conditional {
             when_clauses,
@@ -214,9 +215,9 @@ pub fn objects(ast: &MultiTableInsertAst) -> (Vec<ObjectName>, Vec<ObjectName>) 
             targets.extend(else_clauses.iter().map(|into| into.table.clone()));
             for when in when_clauses {
                 targets.extend(when.into_clauses.iter().map(|into| into.table.clone()));
-                let _ = sqlparser::ast::visit_relations(&when.condition, &mut read);
+                let _ = walk::visit_relations(&when.condition, &mut read);
             }
-            let _ = sqlparser::ast::visit_relations(source, &mut read);
+            let _ = walk::visit_relations(source, &mut read);
         }
     }
     (targets, sources)

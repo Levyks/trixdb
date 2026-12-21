@@ -3,11 +3,12 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use trixdb_frontend_support::walk;
 
 use sqlparser::ast::{
     AssignmentTarget, FromTable, GroupByExpr, Insert, ObjectName, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, Statement as Ast, TableFactor, TableObject,
-    TableWithJoins, Update, WildcardAdditionalOptions, visit_expressions,
+    TableWithJoins, Update, WildcardAdditionalOptions,
 };
 use trixdb_catalog::{CatalogState, TableDef, ViewCheckOption, ViewDef};
 use trixdb_compiler_port::dml::{ViewRow, ViewRowSource, ViewWrite, insert_arity_error};
@@ -481,7 +482,7 @@ fn reject_non_updatable_expr(
     view: &ViewDef,
     event: ViewDmlEvent,
 ) -> Result<(), DbError> {
-    let rejected = visit_expressions(expr, |node| match node {
+    let rejected = walk::visit_expressions(expr, |node| match node {
         sqlparser::ast::Expr::Subquery(_)
         | sqlparser::ast::Expr::Exists { .. }
         | sqlparser::ast::Expr::InSubquery { .. } => ControlFlow::Break(()),

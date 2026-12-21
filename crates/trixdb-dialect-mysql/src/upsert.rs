@@ -1,10 +1,11 @@
 //! The conflict clauses of a MySQL `INSERT`.
 
 use std::ops::ControlFlow;
+use trixdb_frontend_support::walk;
 
 use sqlparser::ast::{
     AssignmentTarget, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Insert,
-    OnInsert, visit_expressions_mut,
+    OnInsert,
 };
 use trixdb_core::DbError;
 
@@ -76,7 +77,7 @@ pub fn upsert_syntax(insert: &Insert, allow: bool) -> Result<Option<UpsertSyntax
 /// `VALUES(c)` in `ON DUPLICATE KEY UPDATE` reads column `c` of the rejected
 /// row, which the engine exposes under `rejected_row`.
 pub fn rejected_row_values(mut expr: Expr, rejected_row: &str) -> Expr {
-    let _ = visit_expressions_mut(&mut expr, |node| {
+    let _ = walk::visit_expressions_mut(&mut expr, |node| {
         if let Expr::Function(function) = node
             && function.name.to_string().eq_ignore_ascii_case("VALUES")
             && let FunctionArguments::List(list) = &function.args

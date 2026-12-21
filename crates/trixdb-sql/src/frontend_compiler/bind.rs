@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use trixdb_frontend_support::CatalogScope;
 use trixdb_frontend_support::expr_utils::expr_has_subquery_syntax;
+use trixdb_frontend_support::walk;
 use trixdb_ir::expr::HierarchyExtras;
 use trixdb_ir::expr::{
     ExprKind, ExprRef, HierarchyPath, NullabilityInput, NullabilityRule, ScalarFunc, WindowFunc,
@@ -16,7 +17,7 @@ use trixdb_ir::spec::RowLimit;
 use sqlparser::ast::{
     BinaryOperator, ConnectByKind, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator,
     LimitClause, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    SetOperator, SetQuantifier, TableFactor, TableWithJoins, Value as AstValue, visit_expressions,
+    SetOperator, SetQuantifier, TableFactor, TableWithJoins, Value as AstValue,
 };
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
@@ -741,7 +742,7 @@ fn computed_order_keys<'q>(
     use std::borrow::Cow;
     let frontend = ctx.config.frontend();
     let computed = |key: &Expr| {
-        visit_expressions(key, |expr| {
+        walk::visit_expressions(key, |expr| {
             let found = match expr {
                 Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
                 Expr::Function(function) => {
@@ -836,7 +837,7 @@ fn computed_order_keys<'q>(
             }
             None => {
                 let mut expr = key.expr.clone();
-                let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |expr| {
+                let _ = walk::visit_expressions_mut(&mut expr, |expr| {
                     if let Expr::Identifier(ident) = expr {
                         let name = normalize_ident(ident, dialect);
                         if let Some((_, aliased)) = aliases.iter().find(|(alias, _)| *alias == name)
@@ -2889,7 +2890,7 @@ fn wrap_connect_by(
     let condition = bound_result?;
 
     let mut has_prior = false;
-    let _ = visit_expressions(&combined, |expr| {
+    let _ = walk::visit_expressions(&combined, |expr| {
         if matches!(expr, Expr::Prior(_)) {
             has_prior = true;
         }
@@ -2920,7 +2921,7 @@ fn wrap_connect_by(
         .iter()
         .any(|name| name.starts_with("CONNECT_BY_IS"));
     let mut path_error = None;
-    let _ = visit_expressions(select, |expr| {
+    let _ = walk::visit_expressions(select, |expr| {
         let found = match expr {
             Expr::Prefixed { prefix, value }
                 if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
@@ -5100,11 +5101,11 @@ fn expand_projection(
 /// wrote, not the rewritten form. Give those columns the heading as an alias
 /// before the rewrite so the heading survives it.
 fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow::Cow<'a, Query> {
-    use sqlparser::ast::{VisitMut, VisitorMut};
+    use sqlparser::ast::VisitorMut;
     if !ctx.config.semantics().source_text_headings {
         return std::borrow::Cow::Borrowed(query);
     }
-    let mentions_rowid = sqlparser::ast::visit_expressions(query, |expr| {
+    let mentions_rowid = walk::visit_expressions(query, |expr| {
         let is_rowid = match expr {
             Expr::Identifier(ident) => {
                 ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID")
@@ -5134,7 +5135,7 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
             }
         }
     }
-    let mentions_with = sqlparser::ast::Visit::visit(query, &mut FindWith).is_break();
+    let mentions_with = walk::visit(query, &mut FindWith).is_break();
     if !mentions_rowid
         && !mentions_with
         && !crate::routine::mentions_stored_function(
@@ -5187,7 +5188,7 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
         layout: ctx.layout,
         frontend: crate::dialect::Frontend::for_dialect(ctx.config.dialect()),
     };
-    let _ = VisitMut::visit(&mut owned, &mut pin);
+    let _ = walk::visit_mut(&mut owned, &mut pin);
     std::borrow::Cow::Owned(owned)
 }
 
