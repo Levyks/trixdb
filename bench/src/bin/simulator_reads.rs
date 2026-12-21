@@ -120,7 +120,7 @@ fn main() {
     s.commit().unwrap();
     probe(&mut s, "day_count_time_index", count, &bounds, runs);
     let join = "SELECT m.id, i.id, b.id FROM meters m JOIN installations i ON i.meter=m.id LEFT JOIN boxes b ON b.id=m.box_id";
-    for term in ["%absent%", "%meter%", "%meter17%"] {
+    for term in ["%absent%", "%meter%", "%meter17%", "%consumer%", "%consumer17%"] {
         let binds = [Value::Varchar(term.into())];
         probe(
             &mut s,
