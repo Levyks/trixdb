@@ -8,9 +8,9 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 java_root="$(cd "$script_dir/.." && pwd)"
 java_bin="${JAVA_HOME:+${JAVA_HOME}/bin/}java"
 javac_bin="${JAVA_HOME:+${JAVA_HOME}/bin/}javac"
-native_jar="$java_root/trixdb-native/target/trixdb-native-0.1.0-SNAPSHOT.jar"
-jdbc_jar="$java_root/trixdb-jdbc/target/trixdb-jdbc-0.1.0-SNAPSHOT.jar"
-app_jar="$java_root/trixdb-qualification-app/target/trixdb-qualification-app-0.1.0-SNAPSHOT.jar"
+native_jar="$java_root/trixdb-native/target/trixdb-native-0.1.4-SNAPSHOT.jar"
+jdbc_jar="$java_root/trixdb-jdbc/target/trixdb-jdbc-0.1.4-SNAPSHOT.jar"
+app_jar="$java_root/trixdb-qualification-app/target/trixdb-qualification-app-0.1.4-SNAPSHOT.jar"
 
 for jar in "$native_jar" "$jdbc_jar" "$app_jar"; do
     if [[ ! -f "$jar" ]]; then

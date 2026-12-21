@@ -7,9 +7,9 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $javaRoot = Resolve-Path (Join-Path $scriptDir "..")
 $repoRoot = Resolve-Path (Join-Path $javaRoot "..\..")
 if (-not $JdbcJar) {
-    $JdbcJar = Join-Path $javaRoot "trixdb-jdbc\target\trixdb-jdbc-0.1.0-SNAPSHOT.jar"
+    $JdbcJar = Join-Path $javaRoot "trixdb-jdbc\target\trixdb-jdbc-0.1.4-SNAPSHOT.jar"
 }
-$appJar = Join-Path $javaRoot "trixdb-qualification-app\target\trixdb-qualification-app-0.1.0-SNAPSHOT.jar"
+$appJar = Join-Path $javaRoot "trixdb-qualification-app\target\trixdb-qualification-app-0.1.4-SNAPSHOT.jar"
 if (-not (Test-Path $appJar)) { throw "qualification app jar not built: $appJar; run mvn package -DskipTests" }
 if (-not $env:JAVA_HOME) { throw "JAVA_HOME must point at a JDK 21 installation" }
 $java = Join-Path $env:JAVA_HOME "bin\java.exe"

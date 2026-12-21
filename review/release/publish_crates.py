@@ -1,4 +1,4 @@
-"""Publish the TrixDB 0.1.3 dependency closure through the repository Cargo queue.
+"""Publish the TrixDB 0.1.4 dependency closure through the repository Cargo queue.
 
 Dry-run is the default. Publishing requires --publish and one token on stdin.
 Run only from the prepared, clean release worktrees. No token is saved.
@@ -19,16 +19,15 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 ORDER = (
-    "tnswire", "mysqlwire", "trixdb-core", "trixdb-ir", "trixdb-storage",
+    "trixdb-core", "trixdb-ir", "trixdb-storage",
     "trixdb-catalog", "trixdb-rowstore", "trixdb-planner", "trixdb-executor",
     "trixdb-compiler-port", "trixdb-frontend-support", "trixdb-engine",
     "trixdb-dialect-oracle", "trixdb-dialect-mysql", "trixdb-sql",
     "trixdb-server-tns", "trixdb-server-mysql", "trixdb",
 )
-MANIFESTS = {name: ROOT / "crates" / name / "Cargo.toml" for name in ORDER[2:]}
-MANIFESTS.update({name: ROOT.parent / name / "Cargo.toml" for name in ORDER[:2]})
+MANIFESTS = {name: ROOT / "crates" / name / "Cargo.toml" for name in ORDER}
 QUEUE = ROOT / "review/roadmap/check.py"
 
 

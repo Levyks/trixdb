@@ -1,4 +1,4 @@
-"""Pack and verify TrixDB ADO.NET 0.1.2 with four prebuilt native assets."""
+"""Pack and verify TrixDB ADO.NET 0.1.4 with four prebuilt native assets."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -9,7 +9,7 @@ import zipfile
 
 from pack import ASSETS, ROOT, validate_native
 
-VERSION = "0.1.2"
+VERSION = "0.1.4"
 
 
 def verify(output, native):

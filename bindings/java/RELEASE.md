@@ -2,7 +2,7 @@
 
 The Maven coordinates are `com.levyks:trixdb-jdbc` and its transitive
 `com.levyks:trixdb-native` dependency. The parent POM is also required.
-The current version is `0.1.0-SNAPSHOT`. Select a release version before
+The current version is `0.1.4-SNAPSHOT`. Select a release version before
 publishing and update the parent references and consumer version together.
 The release profile attaches source and Javadoc JARs. It does not sign or
 publish artifacts.

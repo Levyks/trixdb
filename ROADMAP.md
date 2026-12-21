@@ -33,7 +33,7 @@ Freeze the candidate. Execute [qualification](QUALIFICATION.md) across platforms
 
 ## Wire dependency
 
-Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `4ec411c2e53f840b3caa36dd949d8ea02e515e62`, including for embedded Cargo builds. CI checks this pin. The JDBC LOB acceptance requires the paired wire implementation at this revision. Fix library defects in that repository and update the pin after verification and authorized publication. Preserve unrelated sibling work. Use an isolated paired checkout where necessary.
+Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `33139cdb7e4b8ec5771bea8f571221b96620e2f0`, including for embedded Cargo builds. CI checks this pin. The JDBC LOB acceptance requires the paired wire implementation at this revision. Fix library defects in that repository and update the pin after verification and authorized publication. Preserve unrelated sibling work. Use an isolated paired checkout where necessary.
 
 ## Correctness
 

@@ -9,7 +9,7 @@
     <properties>
         <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <trixdb.version>0.1.0-SNAPSHOT</trixdb.version>
+        <trixdb.version>0.1.4-SNAPSHOT</trixdb.version>
     </properties>
     <dependencies>
         <dependency>
