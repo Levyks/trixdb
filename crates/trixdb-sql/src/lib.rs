@@ -87,6 +87,7 @@ pub use trixdb_engine::{
     StatementRef, SweepReport, VarValue, is_literal_loopback, upgrade_database_catalog,
     validate_bound_params, validate_listener_bind, value_cost,
 };
+pub use trixdb_engine::engine::{ObjectUsage, StorageUsage};
 pub use trixdb_engine::{
     access, admission, auth, config, constraints, db_upgrade, dml, password, prepared, rights,
     rowstore, session, trigger, upsert,

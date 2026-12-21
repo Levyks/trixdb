@@ -118,7 +118,7 @@ pub use trixdb_core::{
     ColumnMeta, DataType, DbError, Decimal, DefinitionFrame, Diagnostic, Dialect, Domain, Fault,
     FaultContext, OwnedBind, Phase, Retry, Row, Value, Vendor,
 };
-pub use trixdb_engine::engine::{ObjectUsage, StorageUsage};
+pub use trixdb_sql::{ObjectUsage, StorageUsage};
 #[cfg(feature = "mysql")]
 pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
 #[cfg(any(feature = "tns", feature = "tns-smol"))]
