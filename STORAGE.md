@@ -1,6 +1,6 @@
 # Storage, recovery and migration
 
-[Roadmap](ROADMAP.md#storage-and-recovery) Â· [Execution](ARCHITECTURE.md) Â· [Experiment policy](PERFORMANCE.md)
+[Roadmap](ROADMAP.md#storage-and-recovery) · [Execution](ARCHITECTURE.md) · [Experiment policy](PERFORMANCE.md)
 
 The memory tree and every persistent layout share the same logical contracts. Durability depends on the selected backend and policy. Record it in the open configuration, receipts and benchmark manifest. Never infer a safe retry from a transport error.
 
@@ -89,7 +89,7 @@ Maintain an independent pre-kill acknowledgement log and verify permitted outcom
 
 ## Layout and backend decision
 
-The [Windows sample](review/roadmap/storage-layout-measurements.json) is one observation per configuration. With 1,000 partitions and 10,000 total rows, snapshot time fell from 1,529.2 to 9.3 Âµs and batch commit from 136,153.5 to 3,333.9 Âµs moving from file-per-partition to single-file. Raw point mean rose from 0.70 to 2.24 Âµs. This motivates a release comparison. It establishes neither tail performance nor a backend ceiling.
+The [Windows sample](review/roadmap/storage-layout-measurements.json) is one observation per configuration. With 1,000 partitions and 10,000 total rows, snapshot time fell from 1,529.2 to 9.3 µs and batch commit from 136,153.5 to 3,333.9 µs moving from file-per-partition to single-file. Raw point mean rose from 0.70 to 2.24 µs. This motivates a release comparison. It establishes neither tail performance nor a backend ceiling.
 
 1. Compare file per partition, single-file and groups of 4/16/64 behind `grouped-layouts`. Persist the layout ID. Check big-endian partition namespaces, a reserved metadata range, empty keys, adjacent ranges, reverse visits, final-prefix overflow and deleted namespaces.
 2. Sweep 1/10/100/1,000 partitions at fixed total rows and fixed rows per partition. Vary touched files, batch size, long readers, churn, retention, cold reopen and durable sync. Include space after repeated retire/recreate cycles. Measure snapshot and point CPU, commit tails, handles, peak space, write amplification, journal bytes, recovery time and reclamation lag.
