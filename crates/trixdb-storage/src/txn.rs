@@ -4217,6 +4217,11 @@ impl FrozenReadView {
         }
     }
 
+    /// Whether this statement's overlay contains a write, including a deletion.
+    pub fn has_write(&self, partition: PartitionId, key: &[u8]) -> bool {
+        self.overlay.get(&partition).is_some_and(|part| part.contains_key(key))
+    }
+
     pub fn snapshot_seq(&self) -> u64 {
         self.snapshot_seq
     }

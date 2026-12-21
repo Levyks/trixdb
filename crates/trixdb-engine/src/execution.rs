@@ -361,26 +361,12 @@ impl StatementEnv<'_> {
             }
         }
         let handle = txn.lock_handle();
-        let own_write_keys = if txn.is_empty() {
-            Arc::default()
-        } else {
-            Arc::new(
-                txn.context()
-                    .write_buf
-                    .iter()
-                    .flat_map(|(partition, writes)| {
-                        writes.keys().map(move |key| (*partition, key.clone()))
-                    })
-                    .collect(),
-            )
-        };
         let for_update = ForUpdateRuntime {
             wait_secs,
             lock_handle: handle.clone(),
             snapshot_seq: self.snapshot_seq,
             storage: self.engine.inner.storage.clone(),
             retry_flag: Arc::clone(&self.retry),
-            own_write_keys,
             range_locks: self.range_locks,
             implicit_shared: self.serializable_reads,
             cancel: self.cancel.clone(),
@@ -473,19 +459,12 @@ impl StatementEnv<'_> {
             && matches!(mutation, Mutation::Update(_) | Mutation::Delete(_));
         let lock_handle = (write_scan || self.serializable_reads).then(|| txn.lock_handle());
         let locking = lock_handle.as_ref().map(|handle| {
-            let own_write_keys = txn
-                .context()
-                .write_buf
-                .iter()
-                .flat_map(|(partition, writes)| writes.keys().map(|key| (*partition, key.clone())))
-                .collect();
             ForUpdateRuntime {
                 wait_secs: Some(txn.lock_wait().as_secs()),
                 lock_handle: handle.clone(),
                 snapshot_seq: self.snapshot_seq,
                 storage: self.engine.inner.storage.clone(),
                 retry_flag: Arc::clone(&self.retry),
-                own_write_keys: Arc::new(own_write_keys),
                 range_locks: true,
                 implicit_shared: self.serializable_reads,
                 cancel: self.cancel.clone(),

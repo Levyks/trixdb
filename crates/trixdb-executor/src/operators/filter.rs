@@ -1143,7 +1143,7 @@ impl ScanLocks<'_> {
     ) -> Result<(), DbError> {
         let runtime = &self.runtime;
         if runtime.storage.current_seq() <= runtime.snapshot_seq
-            || runtime.own_write_keys.contains(&(partition, key.to_vec()))
+            || self.frozen.has_write(partition, key)
         {
             return Ok(());
         }

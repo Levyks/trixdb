@@ -41,7 +41,6 @@ pub struct ForUpdateRuntime {
     pub snapshot_seq: u64,
     pub storage: trixdb_storage::Storage,
     pub retry_flag: Arc<std::sync::atomic::AtomicBool>,
-    pub own_write_keys: Arc<std::collections::HashSet<(u64, Vec<u8>)>>,
     /// Take gap/next-key interval locks for eligible key scans.
     pub range_locks: bool,
     /// MySQL SERIALIZABLE makes ordinary reads shared locking reads.
