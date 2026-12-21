@@ -636,7 +636,7 @@ pub(crate) struct DmlSubqueryEvaluator<'a> {
     routine_host: Option<std::sync::Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
     for_update: Option<trixdb_executor::ForUpdateRuntime>,
     scalar_cache: Vec<Option<Value>>,
-    list_cache: Vec<Option<Vec<Value>>>,
+    list_cache: Vec<Option<std::sync::Arc<trixdb_ir::expr::MaterializedList>>>,
 }
 
 impl<'a> DmlSubqueryEvaluator<'a> {
@@ -813,7 +813,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         txn: &Transaction,
         slot: usize,
         row: &Row,
-    ) -> Result<Vec<Value>, DbError> {
+    ) -> Result<std::sync::Arc<trixdb_ir::expr::MaterializedList>, DbError> {
         let spec = &self.specs[slot];
         if !spec.correlated
             && let Some(cached) = &self.list_cache[slot]
@@ -840,6 +840,14 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             )?;
             values.push(r.values.into_iter().next().unwrap_or(Value::Null));
         }
+        let values = std::sync::Arc::new(trixdb_ir::expr::MaterializedList::new(
+            values,
+            if spec.correlated {
+                0
+            } else {
+                self.config.operator_budget_bytes()
+            },
+        ));
         if !self.specs[slot].correlated {
             self.list_cache[slot] = Some(values.clone());
         }
@@ -876,13 +884,27 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                     return Err(DbError::Internal("IN subquery marker expected".into()));
                 };
                 let candidates = self.eval_list(txn, *slot, row)?;
-                let needle = if candidates.is_empty() {
+                let needle = if candidates.values().is_empty() {
                     Value::Null
                 } else {
                     self.eval(txn, needle_expr, row)?
                 };
+                // DML's general value comparison orders two strings by their
+                // bytes. Other types continue through the normal comparison.
+                if *test == trixdb_ir::Quantified::IN
+                    && let Some(holds) = candidates.int_contains(&needle)
+                {
+                    return Ok(holds.map_or(Value::Null, |holds| Value::Bool(holds != *negated)));
+                }
+                if *test == trixdb_ir::Quantified::IN
+                    && let Some(holds) = candidates
+                        .text_contains(trixdb_core::CollationId::UTF8MB4_0900_BIN, &needle)
+                {
+                    return Ok(holds.map_or(Value::Null, |holds| Value::Bool(holds != *negated)));
+                }
                 let holds = test.holds(
                     candidates
+                        .values()
                         .iter()
                         .map(|candidate| trixdb_ir::expr::compare_sql_values(&needle, candidate)),
                 )?;

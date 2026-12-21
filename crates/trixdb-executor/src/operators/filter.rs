@@ -317,7 +317,7 @@ pub struct ScalarSubqueryEvaluator {
     cancel: trixdb_core::cancel::Cancel,
     operator_budget_bytes: u64,
     cache: Vec<std::sync::Mutex<Option<Value>>>,
-    lists: Vec<std::sync::Mutex<Option<std::sync::Arc<Vec<Value>>>>>,
+    lists: Vec<std::sync::Mutex<Option<std::sync::Arc<trixdb_ir::expr::MaterializedList>>>>,
 }
 
 impl ScalarSubqueryEvaluator {
@@ -375,7 +375,11 @@ impl SubqueryValues for ScalarSubqueryEvaluator {
     }
 
     /// The single-column result of an `IN` subquery for the current row.
-    fn eval_list(&self, slot: usize, row: &Row) -> Result<std::sync::Arc<Vec<Value>>, DbError> {
+    fn eval_list(
+        &self,
+        slot: usize,
+        row: &Row,
+    ) -> Result<std::sync::Arc<trixdb_ir::expr::MaterializedList>, DbError> {
         let shape = self
             .shapes
             .get(slot)
@@ -386,7 +390,14 @@ impl SubqueryValues for ScalarSubqueryEvaluator {
         {
             return Ok(values.clone());
         }
-        let values = std::sync::Arc::new(self.collect_list(slot, row)?);
+        let values = std::sync::Arc::new(trixdb_ir::expr::MaterializedList::new(
+            self.collect_list(slot, row)?,
+            if shape.correlated {
+                0
+            } else {
+                self.operator_budget_bytes
+            },
+        ));
         if !shape.correlated {
             *self.lists[slot].lock().unwrap() = Some(values.clone());
         }

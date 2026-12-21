@@ -602,6 +602,15 @@ impl CollationId {
                 _ => false,
             },
             Rule::Uca { table, levels } => {
+                // Simple ASCII characters have a single primary weight in
+                // collations for which the table was constructed.
+                if *levels == 1
+                    && a.is_ascii()
+                    && b.is_ascii()
+                    && let Some(weights) = &self.rules().ascii
+                {
+                    return weights[a as usize] == weights[b as usize];
+                }
                 let (mut x, mut y) = (Levels::default(), Levels::default());
                 table.character(a as u32, &mut x);
                 table.character(b as u32, &mut y);
@@ -796,6 +805,32 @@ impl Collation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ascii_character_comparison_matches_weights() {
+        use super::{CollationId, Levels, Rule};
+        for name in [
+            "utf8mb4_0900_ai_ci",
+            "utf8mb4_unicode_ci",
+            "utf8mb4_0900_as_cs",
+        ] {
+            let id = CollationId::from_name(name).unwrap();
+            let Rule::Uca { table, levels } = &id.rules().rule else {
+                panic!("expected UCA")
+            };
+            for a in 0..128u8 {
+                for b in 0..128u8 {
+                    let (mut x, mut y) = (Levels::default(), Levels::default());
+                    table.character(u32::from(a), &mut x);
+                    table.character(u32::from(b), &mut y);
+                    assert_eq!(
+                        id.same_character(a as char, b as char),
+                        x[..*levels] == y[..*levels],
+                        "{name} {a} {b}"
+                    );
+                }
+            }
+        }
+    }
     use super::*;
 
     fn collation(name: &str) -> CollationId {

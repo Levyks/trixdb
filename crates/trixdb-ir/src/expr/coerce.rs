@@ -49,6 +49,14 @@ impl<'a> Comparer<'a> {
         }
     }
 
+    /// The text domain used by compare, when both values are text.
+    pub(super) fn text_collation(&self) -> Option<trixdb_core::CollationId> {
+        match self.domain.as_ref()? {
+            Domain::Text { collation, .. } => Some(*collation),
+            _ => None,
+        }
+    }
+
     /// Order the value `a` of the operand and the value `b` of `right`. Values
     /// of unlike types are converted by the rules of the statement's language.
     pub(super) fn compare(

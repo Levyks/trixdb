@@ -313,6 +313,30 @@ pub fn compare_texts(
 
 /// Match `text` against a `LIKE` pattern, character by character.
 pub fn like(text: &str, pattern: &str, escape: Option<char>, collation: CollationId) -> bool {
+    // The common contains predicate needs no pattern or character buffers.
+    // Keep character-wise collation equality, including for case-insensitive
+    // collations. Escapes and other wildcards use the general matcher.
+    if escape != Some('%')
+        && text.is_ascii()
+        && pattern.is_ascii()
+        && let Some(literal) = pattern.strip_prefix('%').and_then(|p| p.strip_suffix('%'))
+        && !literal.contains(['%', '_'])
+        && !escape.is_some_and(|c| literal.contains(c))
+    {
+        if literal.is_empty() {
+            return true;
+        }
+        return text.as_bytes().windows(literal.len()).any(|window| {
+            window
+                .iter()
+                .zip(literal.bytes())
+                .all(|(a, b)| collation.same_character(*a as char, b as char))
+        });
+    }
+    like_general(text, pattern, escape, collation)
+}
+
+fn like_general(text: &str, pattern: &str, escape: Option<char>, collation: CollationId) -> bool {
     #[derive(Clone, Copy)]
     enum Item {
         One(char),
@@ -369,6 +393,33 @@ mod tests {
     use super::*;
 
     const DEFAULT: CollationId = CollationId::UTF8MB4_0900_AI_CI;
+
+    #[test]
+    fn contains_fast_path_matches_general_like() {
+        for collation in [
+            DEFAULT,
+            CollationId::UTF8MB4_BIN,
+            CollationId::UTF8MB4_GENERAL_CI,
+        ] {
+            for text in [
+                "", "ABC", "abc ", "a\0b", "a%b", "a_b", "ábc", "ß", "abcabc",
+            ] {
+                for pattern in [
+                    "%", "%%", "%a%", "%AB%", "%bc %", "%a\0b%", "%a_b%", "%a\\%b%", "%á%", "%ß%",
+                    "%abc%%",
+                ] {
+                    for escape in [None, Some('\\'), Some('%'), Some('_'), Some('a')] {
+                        assert_eq!(
+                            like(text, pattern, escape, collation),
+                            like_general(text, pattern, escape, collation),
+                            "{text:?} {pattern:?} {escape:?} {}",
+                            collation.name()
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn like_matches_by_weight() {

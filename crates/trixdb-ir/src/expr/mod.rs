@@ -42,7 +42,214 @@ pub trait SubqueryValues: Send + Sync + std::fmt::Debug {
     /// The single value of slot `slot` for one outer row.
     fn eval_slot(&self, slot: usize, row: &Row) -> Result<Value, DbError>;
     /// The single-column result of an `IN` slot for one outer row.
-    fn eval_list(&self, slot: usize, row: &Row) -> Result<Arc<Vec<Value>>, DbError>;
+    fn eval_list(&self, slot: usize, row: &Row) -> Result<Arc<MaterializedList>, DbError>;
+}
+
+/// A demand-driven subquery result. The optional text index is built only
+/// for an equality comparison with a resolved column collation.
+#[derive(Debug)]
+pub struct MaterializedList {
+    pub(crate) values: Vec<Value>,
+    budget: u64,
+    text_index: std::sync::Mutex<Option<TextIndex>>,
+    int_index: std::sync::Mutex<Option<IntIndex>>,
+}
+
+#[derive(Debug)]
+struct TextIndex {
+    collation: trixdb_core::CollationId,
+    keys: Option<std::collections::HashSet<Vec<u8>>>,
+    has_null: bool,
+}
+
+#[derive(Debug)]
+struct IntIndex {
+    keys: Option<std::collections::HashSet<i64>>,
+    has_null: bool,
+}
+
+impl MaterializedList {
+    pub fn new(values: Vec<Value>, budget: u64) -> Self {
+        Self {
+            values,
+            budget,
+            text_index: std::sync::Mutex::new(None),
+            int_index: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// Integer equality has the same semantics in every comparison domain.
+    pub fn int_contains(&self, needle: &Value) -> Option<Option<bool>> {
+        let Value::Int64(needle) = needle else {
+            return None;
+        };
+        if self.budget == 0 || self.values.len() < 8 {
+            return None;
+        }
+        let mut cached = self.int_index.lock().unwrap_or_else(|e| e.into_inner());
+        if cached.is_none() {
+            let mut keys = std::collections::HashSet::new();
+            let mut has_null = false;
+            let mut bytes = 0u64;
+            for value in &self.values {
+                match value {
+                    Value::Null => has_null = true,
+                    Value::Int64(n) => {
+                        bytes = bytes.saturating_add(32);
+                        if bytes > self.budget {
+                            *cached = Some(IntIndex {
+                                keys: None,
+                                has_null: false,
+                            });
+                            return None;
+                        }
+                        keys.insert(*n);
+                    }
+                    _ => {
+                        *cached = Some(IntIndex {
+                            keys: None,
+                            has_null: false,
+                        });
+                        return None;
+                    }
+                }
+            }
+            *cached = Some(IntIndex {
+                keys: Some(keys),
+                has_null,
+            });
+        }
+        let index = cached.as_ref()?;
+        Some(if index.keys.as_ref()?.contains(needle) {
+            Some(true)
+        } else if index.has_null {
+            None
+        } else {
+            Some(false)
+        })
+    }
+
+    /// Returns None when comparison needs the general evaluator. Only
+    /// homogeneous text and NULL values admit this index without coercion.
+    pub fn text_contains(
+        &self,
+        collation: trixdb_core::CollationId,
+        needle: &Value,
+    ) -> Option<Option<bool>> {
+        let Value::Varchar(needle) = needle else {
+            return None;
+        };
+        if self.budget == 0 || self.values.len() < 8 {
+            return None;
+        }
+        let mut cached = self.text_index.lock().unwrap_or_else(|e| e.into_inner());
+        if cached
+            .as_ref()
+            .is_none_or(|index| index.collation != collation)
+        {
+            let mut keys = std::collections::HashSet::new();
+            let mut has_null = false;
+            let mut bytes = 0u64;
+            for value in &self.values {
+                match value {
+                    Value::Null => has_null = true,
+                    Value::Varchar(text) => {
+                        let key = collation.group_key(text).into_owned();
+                        bytes = bytes.saturating_add(48 + key.len() as u64);
+                        if bytes > self.budget {
+                            *cached = Some(TextIndex {
+                                collation,
+                                keys: None,
+                                has_null: false,
+                            });
+                            return None;
+                        }
+                        keys.insert(key);
+                    }
+                    _ => {
+                        *cached = Some(TextIndex {
+                            collation,
+                            keys: None,
+                            has_null: false,
+                        });
+                        return None;
+                    }
+                }
+            }
+            *cached = Some(TextIndex {
+                collation,
+                keys: Some(keys),
+                has_null,
+            });
+        }
+        let index = cached.as_ref()?;
+        Some(
+            if index
+                .keys
+                .as_ref()?
+                .contains(collation.group_key(needle).as_ref())
+            {
+                Some(true)
+            } else if index.has_null {
+                None
+            } else {
+                Some(false)
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod materialized_tests {
+    use super::MaterializedList;
+    use trixdb_core::{CollationId, Value};
+
+    #[test]
+    fn indexes_preserve_null_and_reject_mixed_or_over_budget_values() {
+        let mut ints: Vec<_> = (0..8).map(Value::Int64).collect();
+        ints.push(Value::Null);
+        let list = MaterializedList::new(ints.clone(), 4096);
+        assert_eq!(list.int_contains(&Value::Int64(3)), Some(Some(true)));
+        assert_eq!(list.int_contains(&Value::Int64(99)), Some(None));
+        assert_eq!(list.int_contains(&Value::Null), None);
+        assert_eq!(
+            MaterializedList::new(ints.clone(), 1).int_contains(&Value::Int64(3)),
+            None
+        );
+        ints.push(Value::Bytes(vec![1]));
+        assert_eq!(
+            MaterializedList::new(ints, 4096).int_contains(&Value::Int64(3)),
+            None
+        );
+
+        let mut texts: Vec<_> = (0..8).map(|i| Value::Varchar(format!("café{i}"))).collect();
+        texts.push(Value::Null);
+        let list = MaterializedList::new(texts.clone(), 4096);
+        let collation = CollationId::UTF8MB4_0900_AI_CI;
+        assert_eq!(
+            list.text_contains(collation, &Value::Varchar("CAFE3".into())),
+            Some(Some(true))
+        );
+        assert_eq!(
+            list.text_contains(collation, &Value::Varchar("absent".into())),
+            Some(None)
+        );
+        assert_eq!(
+            MaterializedList::new(texts.clone(), 1)
+                .text_contains(collation, &Value::Varchar("café3".into())),
+            None
+        );
+        texts.push(Value::Bytes(vec![1]));
+        assert_eq!(
+            MaterializedList::new(texts, 4096)
+                .text_contains(collation, &Value::Varchar("café3".into())),
+            None
+        );
+    }
 }
 
 /// The evaluator shared by the planned subquery nodes of one expression set.

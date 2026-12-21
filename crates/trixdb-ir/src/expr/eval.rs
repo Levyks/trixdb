@@ -180,14 +180,26 @@ impl<'a> ExprRef<'a> {
                     return Err(DbError::Internal("IN subquery was not planned".into()));
                 };
                 let candidates = evaluator.0.eval_list(*slot, row)?;
-                let needle = if candidates.is_empty() {
+                let needle = if candidates.values().is_empty() {
                     Value::Null
                 } else {
                     expr.eval_ctx(row, ctx)?
                 };
                 let comparer = Comparer::of(expr);
+                if *test == crate::Quantified::IN
+                    && let Some(holds) = candidates.int_contains(&needle)
+                {
+                    return Ok(holds.map_or(Value::Null, |holds| Value::Bool(holds != *negated)));
+                }
+                if *test == crate::Quantified::IN
+                    && let Some(collation) = comparer.text_collation()
+                    && let Some(holds) = candidates.text_contains(collation, &needle)
+                {
+                    return Ok(holds.map_or(Value::Null, |holds| Value::Bool(holds != *negated)));
+                }
                 let holds = test.holds(
                     candidates
+                        .values()
                         .iter()
                         .map(|candidate| comparer.compare(&needle, list, candidate)),
                 )?;
