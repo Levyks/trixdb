@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "mysqlwire"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "futures-util",
 ]
@@ -3835,7 +3835,7 @@ dependencies = [
 
 [[package]]
 name = "tnswire"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "aes",
  "async-channel",
@@ -4020,7 +4020,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "trixdb-core",
  "trixdb-engine",
@@ -4063,7 +4063,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-catalog"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "serde",
  "trixdb-core",
@@ -4072,7 +4072,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-compiler-port"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -4083,7 +4083,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-core"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "serde",
@@ -4094,7 +4094,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-dialect-mysql"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "sqlparser 0.62.0",
  "trixdb-catalog",
@@ -4106,7 +4106,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-dialect-oracle"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "sqlparser 0.62.0",
  "trixdb-catalog",
@@ -4118,7 +4118,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-engine"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -4144,7 +4144,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-executor"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "postcard",
  "trixdb-catalog",
@@ -4156,7 +4156,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-frontend-support"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "sqlparser 0.62.0",
  "stacker",
@@ -4168,7 +4168,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-ir"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "aes",
  "chrono",
@@ -4186,7 +4186,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-planner"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -4195,7 +4195,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-rowstore"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "trixdb-catalog",
@@ -4206,7 +4206,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-server-mysql"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "futures-util",
@@ -4222,7 +4222,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-server-tns"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4237,7 +4237,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-sql"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "sqlparser 0.62.0",
  "trixdb-catalog",
@@ -4256,7 +4256,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-storage"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "bytes",
  "postcard",
