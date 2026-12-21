@@ -33,7 +33,7 @@ Freeze the candidate. Execute [qualification](QUALIFICATION.md) across platforms
 
 ## Wire dependency
 
-Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `33139cdb7e4b8ec5771bea8f571221b96620e2f0`, including for embedded Cargo builds. CI checks this pin. The JDBC LOB acceptance requires the paired wire implementation at this revision. Fix library defects in that repository and update the pin after verification and authorized publication. Preserve unrelated sibling work. Use an isolated paired checkout where necessary.
+Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `8fb11b0dd7f677068e55f1b88c6d4c35acaa888e`, including for embedded Cargo builds. CI checks these pins. The tnswire revision preserves fetch prefetch on cached Oracle executes. Its package version remains 0.1.3, so the published registry package does not yet contain this fix. Use the paired source checkout for verification and update the registry dependency only after an authorized wire release. Preserve unrelated sibling work.
 
 ## Correctness
 
