@@ -37,29 +37,45 @@ public class FetchReuseProbe {
                 }
             }
             connection.commit();
-            try (var select = connection.prepareStatement(
-                    "SELECT TV, FA, FA_INTERVAL FROM fetch_reuse_view WHERE DATA_ID = ? AND TV BETWEEN ? AND ?")) {
-                select.setFetchSize(10);
-                for (var c : cases) {
-                    select.setString(1, "B" + c[0]);
-                    var from = START.plusDays(c[1]);
-                    select.setTimestamp(2, Timestamp.valueOf(from));
-                    select.setTimestamp(3, Timestamp.valueOf(from.plusDays(1)));
-                    boolean[] seen = new boolean[12];
-                    int count = 0;
-                    try (var rows = select.executeQuery()) {
-                        while (rows.next()) {
-                            int row = rows.getInt(2);
-                            if (row < 0 || row >= 12 || seen[row] || rows.getInt(3) != row + 1
-                                    || !rows.getTimestamp(1).toLocalDateTime().equals(from.plusMinutes(row * 15L))) {
-                                throw new AssertionError("invalid row " + row);
-                            }
-                            seen[row] = true;
-                            count++;
+            for (boolean changingFetch : new boolean[]{false, true}) {
+              for (boolean inclusive : new boolean[]{true, false}) {
+                String bounds = inclusive ? "TV BETWEEN ? AND ?" : "TV >= ? AND TV < ?";
+                try (var select = connection.prepareStatement(
+                        "SELECT TV, FA, FA_INTERVAL FROM fetch_reuse_view WHERE DATA_ID = ? AND " + bounds)) {
+                    select.setFetchSize(10);
+                    int iteration = 0;
+                    for (var c : cases) {
+                        if (changingFetch) {
+                            int[] sizes = {10, 1, 0, 5, 11, 50};
+                            select.setFetchSize(sizes[iteration++ % sizes.length]);
                         }
+                        select.setString(1, "B" + c[0]);
+                        var from = START.plusDays(c[1]);
+                        select.setTimestamp(2, Timestamp.valueOf(from));
+                        select.setTimestamp(3, Timestamp.valueOf(from.plusDays(1)));
+                        boolean[] seen = new boolean[13];
+                        boolean nextDay = inclusive && c[1] < 5 && distinct.contains(c[0] * 6 + c[1] + 1);
+                        int count = 0;
+                        try (var rows = select.executeQuery()) {
+                            if (!"DATE".equalsIgnoreCase(rows.getMetaData().getColumnTypeName(1)))
+                                throw new AssertionError("date metadata");
+                            while (rows.next()) {
+                                int row = rows.getInt(2);
+                                var timestamp = rows.getTimestamp(1).toLocalDateTime();
+                                int index = nextDay && row == 0 && timestamp.equals(from.plusDays(1)) ? 12 : row;
+                                var expected = index == 12 ? from.plusDays(1) : from.plusMinutes(row * 15L);
+                                if (row < 0 || row >= 12 || seen[index] || rows.getInt(3) != row + 1
+                                        || !timestamp.equals(expected)) {
+                                    throw new AssertionError("invalid row " + row + " at " + timestamp);
+                                }
+                                seen[index] = true;
+                                count++;
+                            }
+                        }
+                        if (count != (nextDay ? 13 : 12)) throw new AssertionError("row count " + count);
                     }
-                    if (count != 12) throw new AssertionError("row count " + count);
                 }
+            }
             }
             try (var statement = connection.createStatement(); var rows = statement.executeQuery("SELECT 1 FROM DUAL")) {
                 if (!rows.next() || rows.getInt(1) != 1 || rows.next()) throw new AssertionError("connection reuse");
