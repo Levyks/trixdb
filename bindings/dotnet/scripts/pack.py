@@ -97,7 +97,8 @@ def main():
             for project in ("TrixDB", "TrixDB.EntityFrameworkCore"):
                 subprocess.run(["dotnet", "pack", str(ROOT / "src" / project), "-c", "Release", "-o", str(output),
                                 "--no-restore", f"-p:TrixDbNativeRoot={native}", "-p:ContinuousIntegrationBuild=true",
-                                "-p:DebugType=None", "-p:DebugSymbols=false"], cwd=ROOT, check=True)
+                                "-p:DebugType=None", "-p:DebugSymbols=false",
+                                "-p:RepositoryCommit=" + subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()], cwd=ROOT, check=True)
     verify_packages(output, native)
 
 

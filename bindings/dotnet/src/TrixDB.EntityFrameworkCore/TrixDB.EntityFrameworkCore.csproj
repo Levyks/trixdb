@@ -20,4 +20,8 @@
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.16" PrivateAssets="all" />
     <ProjectReference Include="../TrixDB/TrixDB.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
+    <None Include="../../NOTICE" Pack="true" PackagePath="/" />
+  </ItemGroup>
 </Project>

@@ -27,6 +27,10 @@
     <Error Condition="!Exists('$(TrixDbNativeRoot)/win-x86/trixdb_ffi.dll') or !Exists('$(TrixDbNativeRoot)/win-x64/trixdb_ffi.dll') or !Exists('$(TrixDbNativeRoot)/linux-x64/libtrixdb_ffi.so') or !Exists('$(TrixDbNativeRoot)/linux-arm64/libtrixdb_ffi.so')"
            Text="Packing TrixDB requires native assets for win-x86, win-x64, linux-x64 and linux-arm64." />
   </Target>
+  <ItemGroup>
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
+    <None Include="../../NOTICE" Pack="true" PackagePath="/" />
+  </ItemGroup>
 </Project>
 
 
