@@ -212,6 +212,11 @@ async fn jdbc_thin_connects_and_executes_over_tns() {
     run_probe("JdbcProbe", &[], &[], "JDBC_OK").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jdbc_thin_reuses_cursor_with_zero_prefetch_and_fetches_all_rows() {
+    run_probe("FetchReuseProbe", &[], &["TRIXDB"], "FETCH_REUSE_OK").await;
+}
+
 /// CLOB, NCLOB and BLOB columns through ojdbc: described as LOBs, written
 /// with plain binds, read through LOB prefetch and locator reads. The same
 /// probe passes against Oracle 23.
