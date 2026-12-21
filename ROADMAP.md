@@ -4,13 +4,16 @@ Build one embedded OLTP engine for applications using MySQL 8.4 or Oracle 11g an
 
 ## Current position
 
-**0.1.7 candidate is integrated.** Qualified subquery predicates and explicit-schema MySQL SHOW lookups are corrected, with interval write and case-folded join improvements. The Windows workspace test ran 2,021 passing and 4 failing tests. The four JDBC failures are the known 0.1.6 baseline failures. Release verification remains open.
+**0.1.8 candidate is integrated.** Composite range selection and partitioned
+join probes use bound values and available statistics. Safe calendar and
+case-folded predicates can reach scans, materialized membership uses bounded
+indexes, and bounded MySQL text folding accelerates repeated search patterns.
+MySQL AUTO_INCREMENT metadata preserves identity on replay. Opt-in scan and
+storage diagnostics are documented in [Storage](STORAGE.md#inspecting-storage-usage).
 
-The MySQL transaction candidate adds secondary range and gap locking and
-opt-in SERIALIZABLE shared reads. MySQL defaults and Oracle snapshot semantics
-remain unchanged. Focused SQL, wire and isolated MySQL reference histories
-cover the supported paths. Locking can be more conservative than InnoDB for
-joins and residual predicates. See [MySQL](MYSQL.md) and the wire pin below.
+The Windows workspace test at 6c7485ac passed 2,041 tests and failed the four
+known baseline JDBC cases covering cached cursors, callable OUT parameters,
+partition HIGH_VALUE and temporary LOBs. Release verification remains open.
 
 ## Campaign 1. Architecture and embedded applications
 
