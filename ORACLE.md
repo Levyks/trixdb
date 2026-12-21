@@ -88,3 +88,23 @@ ojdbc thin reads CLOB, NCLOB and BLOB through locators framed from a live Oracle
 Capture a known good and failing exchange per protocol family with credentials removed. Pair each with the exact driver version, flags, SQL, bind types and API observations. For INTERVAL and parenthesized UNION, distinguish server encoding from client decoder limitations by replay and a second client. Keep inaccessible clients open. Report TrixDB's actual identity in version views. Record a deliberate identity difference explicitly. Never forge a vendor banner.
 
 **Exit.** Run the same application fixture before and after reopen, grants, schema changes, backup and migration. Execute the [shared database matrix](ARCHITECTURE.md#shared-database-contract). A real reference must judge every in-scope native observation for its version. Keep unsupported edition features, harness limitations, intended identity differences and engine bugs separate in the [claim index](COMPATIBILITY.md).
+
+
+## UUIDv7 interval partitions
+
+TrixDB supports automatic time buckets on native UUIDv7 keys. For example
+
+```sql
+CREATE TABLE events (id UUID PRIMARY KEY, payload VARCHAR2(100))
+PARTITION BY RANGE (id)
+INTERVAL (NUMTODSINTERVAL(1, 'DAY'))
+RETENTION (NUMTODSINTERVAL(30, 'DAY'));
+
+SELECT * FROM events
+WHERE id >= UUID_V7_MIN(TIMESTAMP '2025-03-01 00:00:00')
+  AND id <  UUID_V7_MIN(TIMESTAMP '2025-03-02 00:00:00');
+```
+
+The UTC millisecond, validation, retention and boundary rules are
+documented in the [MySQL guide](MYSQL.md#uuidv7-time-partitions). Native
+UUIDv7 keys are required. Initial explicit partitions are unsupported.

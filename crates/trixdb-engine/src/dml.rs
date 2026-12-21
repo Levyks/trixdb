@@ -2318,11 +2318,12 @@ fn existing_row_partition(
     let parts = crate::catalog::scan_partitions_visible(txn, catalog, table.id)?;
     match spec {
         trixdb_core::PartitionSpec::Interval { column_idx, .. } => {
-            let Some(Value::Timestamp(timestamp)) = row.get(*column_idx) else {
+            let Some(value) = row.get(*column_idx) else {
                 return Ok(None);
             };
+            let timestamp = trixdb_core::uuid_v7::interval_micros(value)?;
             Ok(
-                trixdb_core::PartitionMeta::containing_timestamp(&parts, *timestamp)
+                trixdb_core::PartitionMeta::containing_timestamp(&parts, timestamp)
                     .map(|part| part.id),
             )
         }

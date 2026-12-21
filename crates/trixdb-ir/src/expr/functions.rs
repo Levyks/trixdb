@@ -51,7 +51,9 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
         ScalarFunc::LocalTimestamp(_) => DataType::timestamp(),
         ScalarFunc::EnumOrdinal => DataType::Int64,
         ScalarFunc::Grouping | ScalarFunc::GroupingBits => DataType::Unsigned { bits: 64 },
-        ScalarFunc::UuidV4 | ScalarFunc::UuidV7 => DataType::Uuid,
+        ScalarFunc::UuidV4 | ScalarFunc::UuidV7 | ScalarFunc::UuidV7Min | ScalarFunc::UuidV7Max => {
+            DataType::Uuid
+        }
         ScalarFunc::Json(func) => match func {
             JsonFunc::Exists => DataType::Bool,
             JsonFunc::Valid => DataType::Int64,
@@ -328,6 +330,17 @@ pub(super) fn eval_scalar(
         ScalarFunc::MySql(call) => crate::mysql::eval(call, args, row, ctx),
         ScalarFunc::UuidV4 => Ok(Value::Uuid(trixdb_core::Uuid::new_v4().into_bytes())),
         ScalarFunc::UuidV7 => Ok(Value::Uuid(trixdb_core::Uuid::now_v7().into_bytes())),
+        ScalarFunc::UuidV7Min | ScalarFunc::UuidV7Max => {
+            let value = args.at(0).eval_ctx(row, ctx)?;
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            let micros = value_to_timestamp_micros(&value, "UUID_V7 boundary")?;
+            Ok(Value::Uuid(trixdb_core::uuid_v7::boundary(
+                micros,
+                matches!(func, ScalarFunc::UuidV7Max),
+            )?))
+        }
         ScalarFunc::Grouping => Err(DbError::Internal(
             "GROUPING placeholder reached evaluation".into(),
         )),

@@ -174,7 +174,28 @@ impl<'a> Frame<'a> {
             // A typed bind may fill to CAST(literal AS type). Evaluate only
             // this constant cast, and fall back to the predicate on failure.
             // In particular, an empty scan must not raise a conversion error.
-            ExprKind::Cast { expr, .. } if matches!(expr.node(), ExprKind::Literal(_)) => {
+            ExprKind::Cast { .. } => {
+                // AccessTemplate admits only execution-constant operands. The
+                // filled cast can therefore be tried without a row, and an
+                // error leaves evaluation to the residual predicate.
+                operand.eval(&trixdb_core::Row::new(Vec::new())).ok()
+            }
+            // UUID boundaries are deterministic and admitted as key operands
+            // only when their input is execution-constant. A failed conversion
+            // leaves evaluation to the residual predicate.
+            ExprKind::Scalar {
+                func:
+                    trixdb_ir::expr::ScalarFunc::UuidV7Min | trixdb_ir::expr::ScalarFunc::UuidV7Max,
+                ..
+            } => operand.eval(&trixdb_core::Row::new(Vec::new())).ok(),
+            ExprKind::Scalar {
+                func: trixdb_ir::expr::ScalarFunc::MySql(call),
+                ..
+            } if matches!(
+                call.func,
+                trixdb_ir::mysql::Func::Typed | trixdb_ir::mysql::Func::SystemVariable
+            ) =>
+            {
                 operand.eval(&trixdb_core::Row::new(Vec::new())).ok()
             }
             _ => None,

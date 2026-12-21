@@ -881,14 +881,10 @@ pub fn locate_partition(
             ..
         } => {
             let key = spec.key_values(row)?;
-            let ts = match key.first() {
-                Some(Value::Timestamp(ts)) => *ts,
-                other => {
-                    return Err(DbError::Partition(format!(
-                        "interval partition key requires a non-null TIMESTAMP/DATE value, got {other:?}"
-                    )));
-                }
-            };
+            let ts = trixdb_core::uuid_v7::interval_micros(
+                key.first()
+                    .ok_or_else(|| DbError::Internal("missing interval key".into()))?,
+            )?;
             if let Some(part) = PartitionMeta::containing_timestamp(parts, ts) {
                 return Ok(PartitionRoute::Existing(part.clone()));
             }
@@ -907,4 +903,35 @@ pub fn locate_partition(
             },
         ),
     }
+}
+
+/// Convert UUID comparisons into conservative UTC bucket bounds. Stored keys
+/// are validated UUIDv7 values, but comparison operands need not be v7.
+/// A partial millisecond remains selected whenever any valid v7 can match.
+pub fn bounds_from_uuid_comparisons(comparisons: &[(CompareOp, [u8; 16])]) -> RangeBounds {
+    let mut bounds = RangeBounds::unbounded();
+    for (op, value) in comparisons {
+        let ms = trixdb_core::uuid_v7::prefix_millis(value);
+        let start = ms * 1_000;
+        let next = (ms + 1) * 1_000;
+        // Prefix is necessarily within the 48-bit field.
+        let min = trixdb_core::uuid_v7::boundary(start, false).expect("48-bit prefix");
+        let max = trixdb_core::uuid_v7::boundary(start, true).expect("48-bit prefix");
+        match op {
+            CompareOp::Eq => {
+                if *value < min || *value > max {
+                    bounds.make_empty();
+                } else {
+                    bounds.tighten_min_incl(start);
+                    bounds.tighten_max_excl(next);
+                }
+            }
+            CompareOp::Gt => bounds.tighten_min_incl(if *value >= max { next } else { start }),
+            CompareOp::GtEq => bounds.tighten_min_incl(if *value > max { next } else { start }),
+            CompareOp::Lt => bounds.tighten_max_excl(if *value > min { next } else { start }),
+            CompareOp::LtEq => bounds.tighten_max_excl(if *value >= min { next } else { start }),
+            CompareOp::NotEq => {}
+        }
+    }
+    bounds
 }

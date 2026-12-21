@@ -123,7 +123,8 @@ fn fold_call(func: ScalarFunc, call: ExprRef<'_>) -> Option<BoundExpr> {
     }
     if admitted
         && all_literal
-        && let Ok(value @ (Value::Int64(_) | Value::Varchar(_))) = call.eval(&Row::new(Vec::new()))
+        && let Ok(value @ (Value::Int64(_) | Value::Varchar(_) | Value::Uuid(_))) =
+            call.eval(&Row::new(Vec::new()))
     {
         let literal = BoundExpr::literal(value);
         // The description of the call is the description of the result.

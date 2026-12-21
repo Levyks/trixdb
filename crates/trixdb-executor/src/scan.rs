@@ -12,8 +12,8 @@ use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_rowstore::encode::{decode_scanned_row, decode_scanned_row_into};
 use trixdb_rowstore::keyutil::{index_key_pk_suffix_slice, row_key_for_pk_suffix};
 use trixdb_rowstore::partition_runtime::{
-    TimestampComparison, bounds_from_comparisons, prune_fixed_partitions,
-    prune_sorted_timestamp_partitions,
+    TimestampComparison, bounds_from_comparisons, bounds_from_uuid_comparisons,
+    prune_fixed_partitions, prune_sorted_timestamp_partitions,
 };
 use trixdb_storage::key_codec;
 use trixdb_storage::{FrozenReadView, Transaction};
@@ -45,6 +45,18 @@ pub fn partitions_for_scan(
         return Ok(parts.into_owned());
     }
     let pruned = match spec {
+        trixdb_core::PartitionSpec::Interval { column_idx, .. }
+            if table.columns[*column_idx].data_type == DataType::Uuid =>
+        {
+            let comparisons: Vec<_> = bounds
+                .iter()
+                .filter_map(|(column, op, value)| match value {
+                    Value::Uuid(bytes) if column == column_idx => Some((*op, *bytes)),
+                    _ => None,
+                })
+                .collect();
+            prune_sorted_timestamp_partitions(&parts, &bounds_from_uuid_comparisons(&comparisons))
+        }
         trixdb_core::PartitionSpec::Interval { column_idx, .. } => {
             let comparisons: Vec<TimestampComparison> = bounds
                 .iter()

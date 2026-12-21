@@ -5,9 +5,9 @@
 use std::collections::BTreeSet;
 
 use trixdb_catalog::{IndexDef, TableDef};
-use trixdb_core::Value;
+use trixdb_core::{DataType, Row, Value};
 use trixdb_ir::access::{AccessPath, KeyBound, ProbeShape};
-use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, ScalarFunc};
 use trixdb_ir::{BinaryOp, CompareOp};
 
 /// The column comparisons of a predicate's conjuncts. `V` is what a key is
@@ -84,9 +84,21 @@ fn literal_comparisons(predicate: Option<&BoundExpr>, table: &TableDef) -> Compa
     let mut out = Comparisons::default();
     if let Some(predicate) = predicate {
         visit_comparisons(predicate.as_ref(), &mut |column, _, operand, op| {
-            if let ExprKind::Literal(value) = operand.node()
-                && let Some(key) = literal_key(table, column, value)
-            {
+            // Filled UUID boundaries can include MySQL typing wrappers.
+            // Failed conversions remain in the residual predicate.
+            let evaluated;
+            let value = match operand.node() {
+                ExprKind::Literal(value) => value,
+                _ if operand.data_type() == DataType::Uuid && is_key_operand(operand) => {
+                    let Ok(value) = operand.eval(&Row::new(Vec::new())) else {
+                        return;
+                    };
+                    evaluated = value;
+                    &evaluated
+                }
+                _ => return,
+            };
+            if let Some(key) = literal_key(table, column, value) {
                 out.record(column, key, op);
             }
         });
@@ -149,7 +161,21 @@ fn is_key_operand(expr: ExprRef<'_>) -> bool {
         | ExprKind::BindSlot { .. }
         | ExprKind::Outer { .. }
         | ExprKind::RuntimeSlot { .. } => true,
-        ExprKind::Unary { expr, .. } => is_key_operand(expr),
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => is_key_operand(expr),
+        ExprKind::Scalar {
+            func: trixdb_ir::expr::ScalarFunc::UuidV7Min | trixdb_ir::expr::ScalarFunc::UuidV7Max,
+            args,
+        } => args.iter().all(is_key_operand),
+        ExprKind::Scalar {
+            func: ScalarFunc::MySql(call),
+            args,
+        } if matches!(
+            call.func,
+            trixdb_ir::mysql::Func::Typed | trixdb_ir::mysql::Func::SystemVariable
+        ) && args.len() == 1 =>
+        {
+            is_key_operand(args.at(0))
+        }
         ExprKind::Scalar { .. } => expr.typed_bind().is_some(),
         ExprKind::Binary { left, op, right } => {
             op.comparison().is_none()

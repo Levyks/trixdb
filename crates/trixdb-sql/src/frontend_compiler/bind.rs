@@ -4168,6 +4168,20 @@ fn constant_ast_expr(expr: &Expr) -> bool {
         Expr::Value(_) | Expr::TypedString(_) => true,
         Expr::Nested(inner) => constant_ast_expr(inner),
         Expr::UnaryOp { expr, .. } => constant_ast_expr(expr),
+        Expr::Function(function)
+            if function.over.is_none()
+                && matches!(
+                    function.name.to_string().to_ascii_uppercase().as_str(),
+                    "UUID_V7_MIN" | "UUID_V7_MAX"
+                ) =>
+        {
+            let sqlparser::ast::FunctionArguments::List(list) = &function.args else {
+                return false;
+            };
+            matches!(list.args.as_slice(),
+                [sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(arg))]
+                    if constant_ast_expr(arg))
+        }
         _ => false,
     }
 }

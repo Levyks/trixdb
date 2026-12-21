@@ -4,9 +4,12 @@ Build one embedded OLTP engine for applications using MySQL 8.4 or Oracle 11g an
 
 ## Current position
 
-MySQL automatic time partitions and ordered partition-directory routing are
-under verification. The [MySQL guide](MYSQL.md#automatic-time-partitions)
-documents interval creation, retention and key semantics.
+Automatic time and native UUIDv7 interval partitions use ordered directory
+seeks in both dialects. The [MySQL guide](MYSQL.md#automatic-time-partitions)
+and [Oracle guide](ORACLE.md#uuidv7-interval-partitions) document retention,
+UTC boundaries and limitations. Focused regressions and partition-directory
+measurements are recorded in the corresponding test suites and
+[probe evidence](review/evidence/partition-directory/README.md).
 
 ## Campaign 1. Architecture and embedded applications
 

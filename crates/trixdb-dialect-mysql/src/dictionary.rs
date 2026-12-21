@@ -515,11 +515,11 @@ fn partition_value_text(value: &Value, column: Option<&trixdb_catalog::ColumnDef
             }
             format!("X'{hex}'")
         }
+        Value::Uuid(bytes) => quoted_string(&trixdb_core::Uuid::from_bytes(*bytes).to_string()),
         Value::TimestampTz { .. }
         | Value::Time(_)
         | Value::IntervalYm(_)
-        | Value::IntervalDs(_)
-        | Value::Uuid(_) => format!("{value:?}"),
+        | Value::IntervalDs(_) => format!("{value:?}"),
     }
 }
 
@@ -582,10 +582,14 @@ fn partition_description(
         return partition
             .timestamp_bounds()
             .map_or(Value::Null, |(_, high)| {
-                v(partition_value_text(
-                    &Value::Timestamp(high),
-                    table.columns.get(*column_idx),
-                ))
+                let column = table.columns.get(*column_idx);
+                if column.is_some_and(|column| column.data_type == DataType::Uuid) {
+                    return match trixdb_core::uuid_v7::boundary(high, false) {
+                        Ok(bytes) => v(partition_value_text(&Value::Uuid(bytes), column)),
+                        Err(_) => v("MAXVALUE"),
+                    };
+                }
+                v(partition_value_text(&Value::Timestamp(high), column))
             });
     }
     let PartitionSpec::Fixed { method, key, .. } = spec else {

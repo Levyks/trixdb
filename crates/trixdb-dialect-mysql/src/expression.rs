@@ -1377,23 +1377,33 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         if let Some(result) = self.session_call(&name, &args)? {
             return Ok(Some(result));
         }
-        if qualifier.is_none() && matches!(name.as_str(), "UUID_V4" | "UUID_V7") {
+        if qualifier.is_none()
+            && matches!(
+                name.as_str(),
+                "UUID_V4" | "UUID_V7" | "UUID_V7_MIN" | "UUID_V7_MAX"
+            )
+        {
             if self.host.strict_vendor() {
                 return Err(DbError::Unsupported(format!(
                     "unsupported scalar function `{name}`"
                 )));
             }
-            if written != 0 {
+            let (func, arity) = match name.as_str() {
+                "UUID_V4" => (ScalarFunc::UuidV4, 0),
+                "UUID_V7" => (ScalarFunc::UuidV7, 0),
+                "UUID_V7_MIN" => (ScalarFunc::UuidV7Min, 1),
+                _ => (ScalarFunc::UuidV7Max, 1),
+            };
+            if written != arity {
                 return Err(DbError::TypeMismatch(format!(
                     "wrong number of arguments to `{name}`"
                 )));
             }
-            let func = if name == "UUID_V4" {
-                ScalarFunc::UuidV4
-            } else {
-                ScalarFunc::UuidV7
-            };
-            return Ok(Some(BoundExpr::scalar(func, Vec::new())));
+            let bound = args
+                .iter()
+                .map(|arg| self.bind(arg))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(Some(BoundExpr::scalar(func, bound)));
         }
         let wrong_count = || {
             my(

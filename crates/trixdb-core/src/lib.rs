@@ -16,6 +16,7 @@ pub mod sqltext;
 pub mod stage;
 pub mod txn_state;
 mod types;
+pub mod uuid_v7;
 
 pub use collation::{CharsetId, CollationId};
 pub use constraint::ConstraintState;

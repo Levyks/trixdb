@@ -113,6 +113,8 @@ impl ScalarFunc {
             | Self::Power
             | Self::Sqrt(_)
             | Self::TimestampDiff
+            | Self::UuidV7Min
+            | Self::UuidV7Max
             | Self::Concat(ConcatMode::MysqlPropagateNull) => NullBehavior::Strict,
             _ => NullBehavior::CalledOnNull,
         }

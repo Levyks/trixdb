@@ -86,6 +86,8 @@ fn oracle_only(name: &str) -> Option<BuiltinDef> {
         }
         "UUID_V4" => Some(BuiltinDef::scalar(ScalarFunc::UuidV4, 0, 0)),
         "UUID_V7" => Some(BuiltinDef::scalar(ScalarFunc::UuidV7, 0, 0)),
+        "UUID_V7_MIN" => Some(BuiltinDef::scalar(ScalarFunc::UuidV7Min, 1, 1)),
+        "UUID_V7_MAX" => Some(BuiltinDef::scalar(ScalarFunc::UuidV7Max, 1, 1)),
         _ => None,
     }
 }

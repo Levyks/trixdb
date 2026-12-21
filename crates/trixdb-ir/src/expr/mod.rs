@@ -128,6 +128,8 @@ pub enum ScalarFunc {
     Oracle(OracleFunc),
     UuidV4,
     UuidV7,
+    UuidV7Min,
+    UuidV7Max,
     /// Bound `GROUPING(expr, ...)` before grouping input slots are assigned.
     /// Its arguments are literal ordinals into the query's GROUP BY list.
     Grouping,

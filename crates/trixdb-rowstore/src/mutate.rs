@@ -45,13 +45,7 @@ pub fn find_or_create_partition(
         let value = row
             .get(column_idx)
             .ok_or_else(|| DbError::Internal("partition column index outside row".into()))?;
-        let Value::Timestamp(ts) = value else {
-            return Err(DbError::Partition(format!(
-                "partition column {} requires a non-null TIMESTAMP, got {value:?}",
-                table.columns[column_idx].name
-            )));
-        };
-        Some(*ts)
+        Some(trixdb_core::uuid_v7::interval_micros(value)?)
     } else {
         None
     };

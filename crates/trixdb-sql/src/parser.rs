@@ -256,7 +256,9 @@ impl Frontend {
 
     /// Resolve an upper-cased builtin function name of this frontend.
     pub fn builtin(&self, name: &str) -> Option<BuiltinDef> {
-        if self.strict_vendor() && matches!(name, "UUID_V4" | "UUID_V7") {
+        if self.strict_vendor()
+            && matches!(name, "UUID_V4" | "UUID_V7" | "UUID_V7_MIN" | "UUID_V7_MAX")
+        {
             return None;
         }
         match self {

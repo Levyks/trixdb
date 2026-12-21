@@ -166,3 +166,34 @@ the ordered partition directory; predicates without a usable time bound
 may visit every partition. Creating or retiring a bucket publishes updated
 catalog metadata, so workloads with very frequent bucket creation still
 pay a cost proportional to directory size.
+
+
+### UUIDv7 time partitions
+
+A native `UUID` column can be the interval key. Only RFC 9562 version 7,
+RFC-variant values are accepted for this key. The UUID's first 48 bits are
+Unix milliseconds in network byte order. Ordinary binary and text columns
+are not interpreted as UUIDs.
+
+```sql
+CREATE TABLE events (id UUID PRIMARY KEY, payload VARCHAR(100))
+PARTITION BY RANGE COLUMNS (id) INTERVAL 1 DAY RETENTION 30 DAY;
+
+SELECT * FROM events
+WHERE id >= UUID_V7_MIN(TIMESTAMP '2025-03-01 00:00:00')
+  AND id <  UUID_V7_MIN(TIMESTAMP '2025-03-02 00:00:00');
+```
+
+`UUID_V7_MIN(ts)` and `UUID_V7_MAX(ts)` produce the smallest and largest
+valid UUIDv7 in the containing UTC millisecond. Sub-millisecond fractions
+are floored for both functions. NULL produces NULL. Timestamps before the
+Unix epoch or beyond the 48-bit millisecond range are rejected. Use MIN
+for half-open time ranges. MAX is inclusive when used with `<=`.
+
+The same functions work with Oracle sessions, whose interval syntax uses
+`PARTITION BY RANGE (id) INTERVAL (NUMTODSINTERVAL(1, 'DAY'))` and optional
+`RETENTION (NUMTODSINTERVAL(30, 'DAY'))`. These functions and UUID
+partitioning are TrixDB extensions. Explicit initial partitions for UUID
+intervals are unsupported. Bounds on the UUID column can prune partitions,
+including prepared parameters. Predicates that do not supply a usable bound
+may scan all partitions.

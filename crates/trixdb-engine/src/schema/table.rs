@@ -1473,9 +1473,17 @@ fn plan_partitions(
                     "DATE partition keys cannot use an HOUR interval".into(),
                 ));
             }
-            if !partition_column_supported(&columns[slot], true) {
+            if columns[slot].data_type == DataType::Uuid && !initial.is_empty() {
+                return Err(DbError::Unsupported(
+                    "explicit initial partitions are not supported for UUIDv7 intervals".into(),
+                ));
+            }
+            if columns[slot].data_type != DataType::Uuid
+                && !partition_column_supported(&columns[slot], true)
+            {
                 return Err(DbError::TypeMismatch(
-                    "partition column must have TIMESTAMP/DATE type".into(),
+                    "interval partition column must have DATE, DATETIME, TIMESTAMP, or UUID type"
+                        .into(),
                 ));
             }
             columns[slot].nullable = false;

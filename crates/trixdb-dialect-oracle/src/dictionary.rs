@@ -1419,10 +1419,16 @@ fn partition_high_value(table: &TableDef, partition: &PartitionMeta) -> Value {
     let key_types = partition_key_types(table);
     let type_at = |index: usize| key_types.get(index).copied();
     match &partition.bounds {
-        PartitionBounds::Timestamp { high_bound, .. } => Value::Varchar(temporal_partition_text(
-            *high_bound,
-            key_types.first().copied(),
-        )),
+        PartitionBounds::Timestamp { high_bound, .. } => {
+            if key_types.first().is_some_and(|ty| **ty == DataType::Uuid) {
+                return Value::Varchar(if trixdb_core::uuid_v7::boundary(*high_bound, false).is_ok() {
+                    format!("UUID_V7_MIN(TIMESTAMP'{}')", signed_timestamp_text(*high_bound))
+                } else {
+                    "MAXVALUE".into()
+                });
+            }
+            Value::Varchar(temporal_partition_text(*high_bound, key_types.first().copied()))
+        }
         PartitionBounds::RangeUpper(values) => Value::Varchar(
             values
                 .iter()
