@@ -152,7 +152,9 @@ fn catalogue_join_uses_indexed_probes() {
         let v = |prefix| Value::Varchar(format!("{prefix}{i}"));
         s.execute_prepared(&a, &[v("d")]).unwrap();
         if i % 2 == 0 {
-            s.execute_prepared(&m, &[v("m"), v("d"), v("a"), v("b")])
+            // Default MySQL text collation equates these keys with the
+            // lower-case installation identifiers.
+            s.execute_prepared(&m, &[v("m"), v("D"), v("a"), v("b")])
                 .unwrap();
             if i % 4 == 0 {
                 s.execute_prepared(&b, &[v("b"), v("z")]).unwrap();
@@ -167,6 +169,8 @@ fn catalogue_join_uses_indexed_probes() {
         &[],
     );
     assert_eq!(result.len(), 100);
+    assert_eq!(result.iter().filter(|r| r[1] != Value::Null).count(), 50);
+    assert_eq!(result.iter().filter(|r| r[2] != Value::Null).count(), 25);
     assert!(
         result
             .iter()
