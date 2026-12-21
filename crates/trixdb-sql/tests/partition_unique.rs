@@ -108,6 +108,37 @@ fn interval_primary_key_remains_unique_after_delete_and_rollback() {
     s.commit().unwrap();
 }
 
+#[test]
+fn interval_primary_key_survives_reopen_and_concurrent_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("interval.redb");
+    {
+        let engine = Engine::open(&path).unwrap();
+        let mut s = engine.session(SessionConfig::mysql());
+        run(&mut s, "CREATE TABLE t (id INTEGER NOT NULL, ts DATETIME NOT NULL, PRIMARY KEY(id,ts)) PARTITION BY RANGE COLUMNS(ts) INTERVAL 1 DAY");
+        s.commit().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let workers: Vec<_> = (0..4).map(|_| {
+            let engine = engine.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let mut s = engine.session(SessionConfig::mysql());
+                barrier.wait();
+                s.execute("INSERT INTO t VALUES (1, '2025-03-01 00:00:00')", &[])
+                    .and_then(|_| s.commit()).is_ok()
+            })
+        }).collect();
+        assert_eq!(workers.into_iter().map(|w| w.join().unwrap()).filter(|won| *won).count(), 1);
+    }
+    let engine = Engine::open(&path).unwrap();
+    let mut s = engine.session(SessionConfig::mysql());
+    fails(&mut s, "INSERT INTO t VALUES (1, '2025-03-01 00:00:00')");
+    run(&mut s, "UPDATE t SET ts='2025-03-02 00:00:00' WHERE id=1 AND ts='2025-03-01 00:00:00'");
+    s.commit().unwrap();
+    run(&mut s, "INSERT INTO t VALUES (1, '2025-03-01 00:00:00')");
+    s.commit().unwrap();
+}
+
 #[cfg(feature = "test-support")]
 #[test]
 fn covering_keys_probe_one_partition_and_oracle_keeps_global_checks() {
