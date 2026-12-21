@@ -247,6 +247,7 @@ fn mysql_counter_updates_and_locking_reads_do_not_lose_increments() {
                 let mut session = engine.session(SessionConfig::mysql());
                 start.wait();
                 for _ in 0..25 {
+                    session.execute("START TRANSACTION", &[]).unwrap();
                     if locking_read {
                         let n = count(&mut session, "SELECT n FROM counter_updates WHERE id = 1 FOR UPDATE");
                         session.execute(&format!("UPDATE counter_updates SET n = {} WHERE id = 1", n + 1), &[]).unwrap();
