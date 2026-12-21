@@ -141,6 +141,77 @@ fn case_filter_preserves_discarded_unmatched_and_duplicate_rows() {
 }
 
 #[test]
+fn partitioned_join_probes_preserve_ranges_and_outer_rows() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session().unwrap();
+    for sql in [
+        "CREATE TABLE drivers (id NUMBER PRIMARY KEY, meter NUMBER, tv TIMESTAMP)",
+        "CREATE TABLE facts (meter NUMBER, tv TIMESTAMP, v NUMBER, PRIMARY KEY (meter, tv)) PARTITION BY RANGE (tv) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
+        "INSERT INTO drivers VALUES (1, 7, TIMESTAMP '2026-01-15 00:00:00'), (2, 7, TIMESTAMP '2026-02-15 00:00:00'), (3, 8, TIMESTAMP '2026-03-15 00:00:00'), (4, NULL, NULL)",
+        "INSERT INTO facts VALUES (7, TIMESTAMP '2026-01-15 00:00:00', 11), (7, TIMESTAMP '2026-02-15 00:00:00', 22), (7, TIMESTAMP '2026-03-15 00:00:00', 33), (8, TIMESTAMP '2026-03-15 00:00:00', 44)",
+    ] {
+        run(&mut s, sql);
+    }
+    let jan = "SELECT d.id, f.v FROM drivers d JOIN facts f ON d.meter = f.meter WHERE f.tv BETWEEN TO_TIMESTAMP(:1, 'YYYY-MM-DD HH24:MI:SS') AND TO_TIMESTAMP(:2, 'YYYY-MM-DD HH24:MI:SS') ORDER BY d.id, f.v";
+    let text = |v: &str| Value::Varchar(v.into());
+    assert_eq!(
+        rows(
+            &mut s,
+            jan,
+            &[text("2026-01-01 00:00:00"), text("2026-01-31 23:59:59")]
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(11)],
+            vec![Value::Int64(2), Value::Int64(11)]
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            jan,
+            &[text("2026-03-01 00:00:00"), text("2026-03-31 23:59:59")]
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(33)],
+            vec![Value::Int64(2), Value::Int64(33)],
+            vec![Value::Int64(3), Value::Int64(44)]
+        ]
+    );
+    // Without a time bound the same meter may match in several partitions.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT d.id, f.v FROM drivers d LEFT JOIN facts f ON d.meter = f.meter ORDER BY d.id, f.v DESC",
+            &[]
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(33)],
+            vec![Value::Int64(1), Value::Int64(22)],
+            vec![Value::Int64(1), Value::Int64(11)],
+            vec![Value::Int64(2), Value::Int64(33)],
+            vec![Value::Int64(2), Value::Int64(22)],
+            vec![Value::Int64(2), Value::Int64(11)],
+            vec![Value::Int64(3), Value::Int64(44)],
+            vec![Value::Int64(4), Value::Null]
+        ]
+    );
+    // The partition key itself can be supplied by the outer row.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT d.id, f.v FROM drivers d LEFT JOIN facts f ON d.tv = f.tv AND d.meter = f.meter ORDER BY d.id",
+            &[]
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(11)],
+            vec![Value::Int64(2), Value::Int64(22)],
+            vec![Value::Int64(3), Value::Int64(44)],
+            vec![Value::Int64(4), Value::Null]
+        ]
+    );
+}
+
+#[test]
 fn case_join_text_filters_preserve_mysql_collation_matches() {
     let db = Database::in_memory().unwrap();
     let mut s = db.session_with(trixdb::SessionConfig::mysql()).unwrap();
@@ -169,5 +240,48 @@ fn case_join_text_filters_preserve_mysql_collation_matches() {
             &[Value::Varchar("CAFE".into())]
         ),
         vec![vec![Value::Int64(2)]]
+    );
+}
+
+#[test]
+fn view_scan_hints_do_not_bypass_failing_filters() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session().unwrap();
+    for sql in [
+        "CREATE TABLE t (id NUMBER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t VALUES (2)",
+        "CREATE VIEW guarded AS SELECT id FROM t WHERE 1 / (id - 1) > 0",
+    ] {
+        run(&mut s, sql);
+    }
+    assert!(
+        s.query("SELECT id FROM guarded WHERE id = 2", &[])
+            .and_then(|cursor| cursor.into_rows())
+            .is_err()
+    );
+}
+
+#[test]
+fn calendar_hints_do_not_raise_before_join_matches() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session().unwrap();
+    for sql in [
+        "CREATE TABLE a (id NUMBER PRIMARY KEY)",
+        "CREATE TABLE dates (id NUMBER PRIMARY KEY, tv DATE)",
+        "INSERT INTO dates VALUES (1, TO_DATE('2026-11-04', 'YYYY-MM-DD'))",
+    ] {
+        run(&mut s, sql);
+    }
+    let sql =
+        "SELECT d.id FROM dates d JOIN a ON a.id = d.id WHERE d.tv >= TO_DATE(:1, 'YYYY-MM-DD')";
+    let bad = [Value::Varchar("bad".into())];
+    run(&mut s, "INSERT INTO a VALUES (2)");
+    assert!(rows(&mut s, sql, &bad).is_empty());
+    run(&mut s, "INSERT INTO a VALUES (1)");
+    assert!(
+        s.query(sql, &bad)
+            .and_then(|cursor| cursor.into_rows())
+            .is_err()
     );
 }

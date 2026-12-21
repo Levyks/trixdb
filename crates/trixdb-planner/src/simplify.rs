@@ -274,6 +274,9 @@ fn simple_scan_filter(expr: ExprRef<'_>) -> bool {
             expr.node(),
             ExprKind::Column { .. } | ExprKind::Literal(_) | ExprKind::BindSlot { .. }
         ) || expr.typed_bind().is_some()
+            || matches!(expr.node(), ExprKind::Cast {
+                expr: child, data_type: DataType::Date | DataType::Timestamp { .. }
+            } if matches!(child.node(), ExprKind::Literal(Value::Timestamp(_))))
             || matches!(expr.node(), ExprKind::Scalar {
                 func: trixdb_ir::expr::ScalarFunc::Oracle(
                     trixdb_ir::expr::OracleFunc::ToDate | trixdb_ir::expr::OracleFunc::ToTimestamp
@@ -316,6 +319,29 @@ fn map_scan_columns(expr: ExprRef<'_>, columns: &[BoundExpr]) -> Option<BoundExp
             .ok_or_else(|| trixdb_core::DbError::Internal("unmapped scan column".into()))
     })
     .ok()
+}
+
+// A pushed filter must not suppress failures or volatile calls in the join
+// predicate. Column equality and null tests have no such effects.
+fn safe_join_predicate(expr: ExprRef<'_>) -> bool {
+    match expr.node() {
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => safe_join_predicate(left) && safe_join_predicate(right),
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => {
+            matches!(left.node(), ExprKind::Column { .. })
+                && matches!(right.node(), ExprKind::Column { .. })
+                && left.data_type() == right.data_type()
+        }
+        ExprKind::IsNull { expr, .. } => matches!(expr.node(), ExprKind::Column { .. }),
+        _ => trixdb_ir::expr::is_discardable(expr),
+    }
 }
 
 /// An equality on a CASE can restrict the nullable input of a left join when
@@ -403,29 +429,7 @@ fn case_join_filter<P: PlanPayload>(
             _ => false,
         }
     }
-    // Removing right rows must not suppress errors or volatile operations in
-    // the ON clause. Restrict this proof to plain, same-type column tests.
-    fn safe_on(expr: ExprRef<'_>) -> bool {
-        match expr.node() {
-            ExprKind::Binary {
-                left,
-                op: BinaryOp::And,
-                right,
-            } => safe_on(left) && safe_on(right),
-            ExprKind::Binary {
-                left,
-                op: BinaryOp::Eq,
-                right,
-            } => {
-                matches!(left.node(), ExprKind::Column { .. })
-                    && matches!(right.node(), ExprKind::Column { .. })
-                    && left.data_type() == right.data_type()
-            }
-            ExprKind::IsNull { expr, .. } => matches!(expr.node(), ExprKind::Column { .. }),
-            _ => false,
-        }
-    }
-    if !safe_on(on.as_ref()) || !has_test(on.as_ref(), *test_index) {
+    if !safe_join_predicate(on.as_ref()) || !has_test(on.as_ref(), *test_index) {
         return None;
     }
     let ExprKind::Column {
@@ -491,9 +495,14 @@ fn can_push_case_join_filter<P: PlanPayload>(plan: &LogicalPlan<P>, filter: Expr
         left,
         join_type: JoinType::Inner | JoinType::Cross | JoinType::Left,
         coalesce_pairs,
+        predicate,
+        subqueries: None,
         ..
     } = plan
         && coalesce_pairs.is_empty()
+        && predicate
+            .as_ref()
+            .is_none_or(|p| safe_join_predicate(p.as_ref()))
     {
         let mut used = Vec::new();
         trixdb_ir::expr::collect_expr_columns(filter, &mut used);
@@ -537,8 +546,19 @@ fn push_scan_filter<P: PlanPayload>(plan: &mut LogicalPlan<P>, filter: BoundExpr
         LogicalPlan::Selection {
             input,
             has_rownum: false,
+            direct_filter,
+            post_conjuncts,
+            subqueries: None,
             ..
-        } => push_scan_filter(input, filter),
+        } if direct_filter
+            .as_ref()
+            .is_none_or(|p| trixdb_ir::expr::is_discardable(p))
+            && post_conjuncts
+                .iter()
+                .all(|p| trixdb_ir::expr::is_discardable(&p.expr)) =>
+        {
+            push_scan_filter(input, filter)
+        }
         LogicalPlan::View(view) => {
             if view.query.row_limit.is_some()
                 || !view.query.recursion.is_empty()
@@ -594,8 +614,14 @@ fn push_scan_filter<P: PlanPayload>(plan: &mut LogicalPlan<P>, filter: BoundExpr
             right,
             join_type,
             coalesce_pairs,
+            predicate,
+            subqueries: None,
             ..
-        } if coalesce_pairs.is_empty() => {
+        } if coalesce_pairs.is_empty()
+            && predicate
+                .as_ref()
+                .is_none_or(|p| safe_join_predicate(p.as_ref())) =>
+        {
             let mut used = Vec::new();
             trixdb_ir::expr::collect_expr_columns(filter.as_ref(), &mut used);
             let width = left.output_schema().len();
