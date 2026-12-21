@@ -1556,9 +1556,10 @@ fn cannot_fail(expr: ExprRef<'_>) -> bool {
         )
     };
     let comparable = |a: ExprRef<'_>, b: ExprRef<'_>| {
-        operand(a)
-            && operand(b)
-            && super::access_path::hash_join_types_compatible(&a.data_type(), &b.data_type())
+        (text_operand(a) && text_operand(b))
+            || (operand(a)
+                && operand(b)
+                && super::access_path::hash_join_types_compatible(&a.data_type(), &b.data_type()))
     };
     match expr.node() {
         ExprKind::Binary { left, op, right } => match op {

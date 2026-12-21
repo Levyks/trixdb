@@ -141,6 +141,48 @@ fn case_filter_preserves_discarded_unmatched_and_duplicate_rows() {
 }
 
 #[test]
+fn catalogue_text_filter_drives_partitioned_fact_lookup() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session().unwrap();
+    for sql in [
+        "CREATE TABLE installations (id NUMBER PRIMARY KEY, discarded_at NUMBER, asset VARCHAR2(20))",
+        "CREATE TABLE meters (id NUMBER PRIMARY KEY, installation_id NUMBER, asset VARCHAR2(20) UNIQUE)",
+        "CREATE TABLE facts (id NUMBER, tv DATE, v NUMBER, PRIMARY KEY (id, tv)) PARTITION BY RANGE (tv) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
+        "CREATE VIEW catalogue AS SELECT i.id, CASE WHEN i.discarded_at IS NULL THEN m.asset ELSE i.asset END AS asset FROM installations i LEFT JOIN meters m ON m.installation_id = i.id AND i.discarded_at IS NULL",
+    ] {
+        run(&mut s, sql);
+    }
+    for id in 0..20 {
+        run(
+            &mut s,
+            &format!("INSERT INTO installations VALUES ({id}, NULL, 'old')"),
+        );
+        run(
+            &mut s,
+            &format!("INSERT INTO meters VALUES ({id}, {id}, 'asset{id}')"),
+        );
+        for day in 1..=20 {
+            run(
+                &mut s,
+                &format!("INSERT INTO facts VALUES ({id}, DATE '2026-11-{day:02}', {day})"),
+            );
+        }
+    }
+    let sql = "SELECT f.v FROM catalogue a JOIN facts f ON a.id = f.id WHERE a.asset = 'asset0' AND f.tv BETWEEN DATE '2026-11-01' AND DATE '2026-11-20'";
+    assert_eq!(rows(&mut s, sql, &[]).len(), 20);
+    let plan = rows(&mut s, &format!("EXPLAIN ANALYZE {sql}"), &[]);
+    let Value::Varchar(plan) = &plan[0][0] else {
+        panic!("{plan:?}")
+    };
+    let examined = plan
+        .lines()
+        .find_map(|line| line.strip_prefix("SCAN ENTRIES examined="))
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert!(examined < 200, "{plan}");
+}
+
+#[test]
 fn partitioned_join_probes_preserve_ranges_and_outer_rows() {
     let db = Database::in_memory().unwrap();
     let mut s = db.session().unwrap();
