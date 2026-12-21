@@ -154,6 +154,8 @@ impl MaterializedList {
             .as_ref()
             .is_none_or(|index| index.collation != collation)
         {
+            // Release the previous collation's keys before constructing another index.
+            *cached = None;
             let mut keys = std::collections::HashSet::new();
             let mut has_null = false;
             let mut bytes = 0u64;
@@ -161,8 +163,18 @@ impl MaterializedList {
                 match value {
                     Value::Null => has_null = true,
                     Value::Varchar(text) => {
+                        // Avoid generating a potentially large weight string when even
+                        // the source exceeds the remaining index budget.
+                        if text.len() as u64 > self.budget.saturating_sub(bytes) {
+                            *cached = Some(TextIndex {
+                                collation,
+                                keys: None,
+                                has_null: false,
+                            });
+                            return None;
+                        }
                         let key = collation.group_key(text).into_owned();
-                        bytes = bytes.saturating_add(48 + key.len() as u64);
+                        bytes = bytes.saturating_add(48).saturating_add(key.capacity() as u64);
                         if bytes > self.budget {
                             *cached = Some(TextIndex {
                                 collation,
