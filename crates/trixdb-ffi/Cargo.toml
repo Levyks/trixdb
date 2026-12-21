@@ -2,7 +2,7 @@
 
 [package]
 name = "trixdb-ffi"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 license = "Apache-2.0"
 description = "BoltFFI native bridge over the public trixdb embedded facade"
@@ -23,7 +23,7 @@ listeners = ["trixdb/mysql", "trixdb/tns", "dep:tokio"]
 
 [dependencies]
 boltffi = "=0.32.1"
-trixdb = { version = "0.1.6", path = "../trixdb" }
+trixdb = { version = "0.1.7", path = "../trixdb" }
 mimalloc = { version = "0.1", optional = true, default-features = false }
 tokio = { version = "1", optional = true, features = ["rt", "net", "time", "sync"] }
 
