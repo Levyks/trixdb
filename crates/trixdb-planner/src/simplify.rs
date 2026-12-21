@@ -283,6 +283,9 @@ fn simple_scan_filter(expr: ExprRef<'_>) -> bool {
                 ), args
             } if trixdb_ir::expr::fixed_oracle_calendar_args(args)
                 && (matches!(args.at(0).node(), ExprKind::Literal(_) | ExprKind::BindSlot { .. })
+                    || matches!(args.at(0).node(), ExprKind::Cast {
+                        expr: child, data_type: DataType::Varchar { max_len: None }
+                    } if matches!(child.node(), ExprKind::Literal(Value::Varchar(_)) | ExprKind::BindSlot { .. }))
                     || args.at(0).typed_bind().is_some()))
     };
     match expr.node() {

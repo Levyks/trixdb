@@ -112,9 +112,14 @@ fn literal_comparisons(predicate: Option<&BoundExpr>, table: &TableDef) -> Compa
                         ),
                     args,
                 } if trixdb_ir::expr::fixed_oracle_calendar_args(args)
-                    && args
-                        .iter()
-                        .all(|arg| matches!(arg.node(), ExprKind::Literal(_))) =>
+                    && args.iter().all(|arg| match arg.node() {
+                        ExprKind::Literal(_) => true,
+                        ExprKind::Cast {
+                            expr,
+                            data_type: DataType::Varchar { max_len: None },
+                        } => matches!(expr.node(), ExprKind::Literal(Value::Varchar(_))),
+                        _ => false,
+                    }) =>
                 {
                     let Ok(value) = operand.eval(&Row::new(Vec::new())) else {
                         return;
