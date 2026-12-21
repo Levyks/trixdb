@@ -31,7 +31,7 @@ Freeze the candidate. Execute [qualification](QUALIFICATION.md) across platforms
 
 ## Wire dependency
 
-Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `8e816d986d835da42831d69ba5f7c7c7bc68fc2d`, including for embedded Cargo builds. CI checks these pins. The tnswire revision preserves fetch prefetch on cached Oracle executes and emits a row header for pending zero-prefetch cursors. Its package version remains 0.1.3, so the published registry package does not yet contain this fix. Use the paired source checkout for verification and update the registry dependency only after an authorized wire release. Preserve unrelated sibling work.
+Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `dba3fe78ba89431eae253972b3e4ca544942ada8`, including for embedded Cargo builds. CI checks these pins. The tnswire revision preserves fetch prefetch on cached Oracle executes and safely reparses cached zero-prefetch executes when the cursor cannot be reused. Its package version remains 0.1.3, so the published registry package does not yet contain this fix. Use the paired source checkout for verification and update the registry dependency only after an authorized wire release. Preserve unrelated sibling work.
 
 ## Correctness
 
