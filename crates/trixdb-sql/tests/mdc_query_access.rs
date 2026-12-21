@@ -200,7 +200,7 @@ fn mysql_join_collation_composite_null_and_residual() {
         "INSERT INTO l VALUES (1,'É',1),(2,'abc ',2),(3,NULL,1),(4,'missing',1),(5,'skip',3)",
         "INSERT INTO r VALUES (11,'e',1,1),(12,'ABC',2,1),(13,NULL,1,1),(14,'skip',3,0)",
         "INSERT INTO many VALUES (21,'e'),(22,'É'),(23,'ABC'),(24,NULL)",
-        "INSERT INTO binary_keys VALUES (31,'e'),(32,'ABC'),(33,NULL)",
+        "INSERT INTO binary_keys VALUES (31,'e'),(32,'abc '),(33,NULL)",
     ] {
         s.execute(sql, &[]).unwrap();
     }
