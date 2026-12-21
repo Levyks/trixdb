@@ -616,7 +616,10 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
             return Err(read_only_error());
         }
 
-        let describe = request.describe;
+        let describe = DescribeCaps {
+            datetime_as_date: self.caps.datetime_as_date,
+            ..request.describe
+        };
         let auto_commit = request.auto_commit;
         let cancel_token = request.cancel.clone();
         // The wire armed this request's token; only a break since then counts.
