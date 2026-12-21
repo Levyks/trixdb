@@ -78,3 +78,6 @@ third-party license notices and native library dependencies for each
 platform before publication. The Windows JNI libraries import the Microsoft
 Visual C++ runtime, so install the matching x86 or x64 redistributable.
 Linux libraries target glibc.
+
+For GraalVM Native Image support and the standalone smoke project, see
+[GRAALVM.md](GRAALVM.md).

@@ -14,6 +14,13 @@
     <name>TrixDB Native BoltFFI Bindings</name>
 
     <dependencies>
+        <!-- Hosted API used only while building a Native Image. -->
+        <dependency>
+            <groupId>org.graalvm.sdk</groupId>
+            <artifactId>nativeimage</artifactId>
+            <version>23.1.2</version>
+            <scope>provided</scope>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
@@ -23,6 +30,9 @@
 
     <build>
         <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+            </resource>
             <resource>
                 <directory>${project.basedir}/..</directory>
                 <targetPath>META-INF</targetPath>

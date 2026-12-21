@@ -15,6 +15,12 @@
 
     <dependencies>
         <dependency>
+            <groupId>org.graalvm.sdk</groupId>
+            <artifactId>nativeimage</artifactId>
+            <version>23.1.2</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
             <groupId>com.levyks</groupId>
             <artifactId>trixdb-jdbc</artifactId>
             <version>${project.version}</version>
