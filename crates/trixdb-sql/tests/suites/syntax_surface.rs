@@ -277,6 +277,7 @@ fn oracle_refuses_what_is_not_its_grammar() {
     check_refused(
         SessionConfig::oracle,
         &[
+            "WITH w AS (INSERT INTO t VALUES (1) RETURNING a) SELECT * FROM w",
             "SELECT 1 FROM",
             "SELECT FROM dual",
             "SELECT 1, FROM dual",

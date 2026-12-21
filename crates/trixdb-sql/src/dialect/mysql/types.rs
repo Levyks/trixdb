@@ -190,14 +190,6 @@ mod tests {
         convert_data_type(&written(ty)).unwrap()
     }
 
-    fn custom(name: &str, mods: &[&str]) -> DataType {
-        convert_data_type(&AstDataType::Custom(Box::new((
-            ObjectName::from(Ident::new(name)),
-            mods.iter().map(|&modifier| modifier.into()).collect(),
-        ))))
-        .unwrap()
-    }
-
     #[test]
     fn mysql_type_aliases() {
         for ty in ["TINYINT", "TINYINT(1)", "MEDIUMINT(9)"] {
@@ -220,10 +212,8 @@ mod tests {
             }
         );
         assert_eq!(column("CHAR"), text(Some(1)));
-        assert_eq!(custom("tinyint", &["1"]), DataType::Int64);
-        assert_eq!(custom("longblob", &[]), DataType::Bytes);
         assert_eq!(
-            custom("point", &[]),
+            column("point"),
             DataType::Geometry {
                 shape: GeometryShape::Point,
                 srid: None

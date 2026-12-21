@@ -117,14 +117,11 @@ const KNOWN: &[(&str, &[&str])] = &[
         "not implemented yet",
         &[
             "to_date('9999-12-31','YYYY-MM-DD')+1",
-            "timestamp '2024-02-29 10:00:00 +03:00' at local",
             "'['||to_char(5,'')||']'",
             "'['||to_char(1.5d,'9.99')||']'",
             "sign(binary_double_nan)",
             "5 mod 3",
-            "trim(both from '  ab ')||'|'",
             "nosuchfn(1)",
-            "substr('abc')",
         ],
     ),
 ];

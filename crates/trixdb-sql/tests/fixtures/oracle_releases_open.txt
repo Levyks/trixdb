@@ -19,7 +19,6 @@
 11 select ceil(1.5,1) from dual
 23 select json_value('x','y') from dual
 23 select * from (values (1,2),(3,4)) t(a,b)
-23 alter table r_t modify (d invisible)
 23 create table r_vec (a vector)
 23 create table r_chk (a varchar2(100) check (a is json))
 23 create table r_dom (a number annotations (x 'y'))
@@ -43,9 +42,6 @@
 23 select json('{}') from dual
 23 select json_equal('1','1') from dual
 23 select json_dataguide(s) from r_t
-23 select true from dual
-23 select false
-23 select 1 from dual where true
 23 select to_number('a' default 1 on conversion error) from dual
 23 select cast('a' as number default 1 on conversion error) from dual
 23 select validate_conversion('a' as number) from dual
@@ -82,8 +78,6 @@
 23 update r_t a set a.s='z' from dual where a.id=1
 23 delete from r_t using dual where id=99
 23 insert into r_t by name select 5 id from dual
-23 truncate table r_t cascade
-23 alter table r_t add y number default on null 5
 23 select 1_000 from dual
 23 select cume_dist(1) within group (order by id) from r_t
 23 select xmlelement("a",1) from dual
@@ -91,12 +85,6 @@
 23 drop function if exists r_nope
 23 drop trigger if exists r_nope
 23 alter table if exists r_nope add (a number)
-23 select id from r_t where (true)
-23 select id from r_t where id=1 and true
-23 select id from r_t where not true
-23 select case when true then 1 end from dual
-23 select nvl(true,false) from dual
-23 select id from r_t where id = true
 23 insert into r_t (id) values (true)
 23 select json_table('a','b') from dual
 23 with function f return number is begin return 1; end; select f from dual
@@ -106,8 +94,6 @@
 23 select sum(id) over (order by id rows unbounded preceding exclude ties) from r_t
 23 select to_date('a' default null on conversion error,'YYYY') from dual
 23 alter table r_t add b boolean
-23 alter table r_t modify s invisible
-23 alter table r_t modify (s visible)
 23 select id from r_t for update fetch first 1 rows only
 23 delete from r_t where id=99 fetch first 1 rows only
 23 delete from r_t t from dual where t.id=99
@@ -116,7 +102,6 @@
 23 select id from r_t limit 1
 23 select id from r_t where id in (values 1)
 23 select 1 from dual union all values (2)
-23 truncate table r_t cascade
 23 create global temporary table r_gt (a number) on commit delete definition
 23 create private temporary table ora$ptt_x (a number)
 23 create blockchain table r_bl (a number) no drop until 0 days idle no delete locked hashing using "SHA2_512" version "v1"

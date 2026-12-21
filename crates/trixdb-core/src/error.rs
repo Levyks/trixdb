@@ -811,6 +811,11 @@ pub enum Rule {
     UnknownInformationSchemaTable(String),
     /// A multi-table `UPDATE` uses a clause the form does not accept.
     MultiTableUpdateClause(&'static str),
+    /// A subquery in `FROM` has no name where its dialect requires one.
+    DerivedTableWithoutAlias,
+    /// A built-in name stands apart from its parenthesis, so it names a stored
+    /// function, and there is none.
+    BuiltinNameApart(String),
     /// Two entries in a write's table list share one alias or target.
     DuplicateTableAlias(String),
     /// A table rename target is already occupied.
@@ -1089,6 +1094,8 @@ impl std::fmt::Display for Rule {
             Self::MultiTableUpdateClause(clause) => {
                 write!(f, "multi-table UPDATE cannot use {clause}")
             }
+            Self::DerivedTableWithoutAlias => f.write_str("a derived table needs an alias"),
+            Self::BuiltinNameApart(name) => write!(f, "function {name} does not exist"),
             Self::DuplicateTableAlias(name) => write!(f, "duplicate table alias {name}"),
             Self::RenameTargetExists(target) => write!(f, "rename target {target} already exists"),
             Self::ViewNotInsertable(target) => write!(f, "view {target} is not insertable"),

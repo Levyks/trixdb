@@ -1,7 +1,7 @@
 //! Expressions, by precedence climbing.
 
 use smol_str::{SmolStr, SmolStrBuilder};
-use trixdb_core::{CharsetId, DbError, SqlModes};
+use trixdb_core::{CharsetId, DbError, Rule, SqlModes};
 
 use super::{Parser, Result, balance};
 use crate::ast::*;
@@ -692,13 +692,7 @@ impl Parser<'_> {
                 "`{text}` must touch its parenthesis"
             )));
         }
-        Err(DbError::Mysql {
-            code: 1630,
-            message: format!(
-                "FUNCTION {text} does not exist. Check the 'Function Name Parsing and \
-                 Resolution' section in the Reference Manual"
-            ),
-        })
+        Err(DbError::Rule(Rule::BuiltinNameApart(text.to_string())))
     }
 
     fn case(&mut self) -> Result<Expr> {

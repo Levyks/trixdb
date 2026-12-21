@@ -205,6 +205,8 @@ fn classify(error: &DbError) -> (u32, String) {
             | Rule::NoTablesUsed
             | Rule::UnknownInformationSchemaTable(_)
             | Rule::MultiTableUpdateClause(_)
+            | Rule::DerivedTableWithoutAlias
+            | Rule::BuiltinNameApart(_)
             | Rule::DuplicateTableAlias(_) => 900,
             Rule::ViewCheckOptionFailed(_) => 1402,
             Rule::AggregateInOrderBy(_) => 934,

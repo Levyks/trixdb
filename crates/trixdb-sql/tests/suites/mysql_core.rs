@@ -69,13 +69,15 @@ fn mysql_utf8mb3_headings_and_date_text() {
 fn mysql_binary_literals_and_quoted_interval() {
     let mut s = session();
     assert_eq!(
-        rows(&mut s, "SELECT 0b1010 = b'1010', 0B1010, HEX(0b1010)"),
+        rows(&mut s, "SELECT 0b1010 = b'1010', B'1010', HEX(0b1010)"),
         vec![vec![
             Value::Bool(true),
             Value::Bytes(vec![10]),
             Value::Varchar("0A".into()),
         ]]
     );
+    // The prefix of `0b1010` is lower case; `0B1010` is a name.
+    assert_eq!(code(&mut s, "SELECT 0B1010"), 1054);
     assert_eq!(code(&mut s, "SELECT `INTERVAL`(5, 1, 3, 7)"), 1630);
 }
 

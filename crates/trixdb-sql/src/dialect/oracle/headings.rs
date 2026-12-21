@@ -2,26 +2,27 @@
 
 use trixdb_syntax::{Dialect, Tk, lexer};
 
-/// Oracle heads an unaliased expression column with its text, upper-cased and
-/// without comments and white space; only quoted identifiers keep theirs.
+/// Oracle heads an unaliased expression column with its text, comments
+/// included, upper-cased and without white space; only quoted identifiers keep
+/// theirs.
 pub fn heading(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let Ok(tokens) = lexer::lex(text, Dialect::Oracle) else {
-        return text.to_uppercase();
+    let fold = |out: &mut String, part: &str| {
+        out.extend(
+            part.chars()
+                .filter(|c| !c.is_whitespace())
+                .flat_map(char::to_uppercase),
+        );
     };
-    for token in tokens {
-        let written = token.text(text);
+    let mut folded = 0;
+    for token in lexer::lex(text, Dialect::Oracle).unwrap_or_default() {
         if token.kind == Tk::QuotedName {
-            out.push_str(written);
-        } else {
-            out.extend(
-                written
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .flat_map(char::to_uppercase),
-            );
+            fold(&mut out, &text[folded..token.start as usize]);
+            out.push_str(token.text(text));
+            folded = token.end as usize;
         }
     }
+    fold(&mut out, &text[folded..]);
     out
 }
 
@@ -32,7 +33,7 @@ mod tests {
     #[test]
     fn an_expression_is_headed_by_what_was_written() {
         for (written, headed) in [
-            ("a + /* one */ 1", "A+1"),
+            ("a + /* one */ 1", "A+/*ONE*/1"),
             ("max( \"My Col\" )", "MAX(\"My Col\")"),
             ("q'[it's]' || :b", "Q'[IT'S]'||:B"),
             ("cast(a as number(*, 2))", "CAST(AASNUMBER(*,2))"),

@@ -157,7 +157,7 @@ fn dialect_scoped_constructs_fail_with_unsupported_errors() {
     // no sequence grammar, so CREATE SEQUENCE is its syntax error 1064.
     let err = mysql.execute("CREATE SEQUENCE sq_mysql", &[]).unwrap_err();
     assert!(
-        matches!(err, trixdb_core::DbError::Mysql { code: 1064, .. }),
+        trixdb_sql::mysql::code(&err) == 1064,
         "CREATE SEQUENCE must be MySQL syntax error 1064, got {err:?}"
     );
     let err = mysql.execute("SELECT NVL(1, 2)", &[]).unwrap_err();

@@ -235,7 +235,6 @@ fn read_only_session_refuses_every_effect_and_keeps_reading() {
         "SELECT id FROM b FOR UPDATE",
         "SELECT 1 FROM dual WHERE EXISTS (SELECT 1 FROM b FOR UPDATE)",
         "SELECT sq.NEXTVAL FROM dual",
-        "WITH w AS (INSERT INTO b VALUES (1, 1) RETURNING id) SELECT * FROM w",
         "EXPLAIN PLAN FOR INSERT INTO b VALUES (1, 1)",
         "CREATE USER nobody IDENTIFIED BY secret",
     ];
@@ -2104,7 +2103,6 @@ mod recorded {
             "SELECT sq.NEXTVAL FROM dual",
             "MERGE INTO b USING dual ON (b.id = 1) WHEN MATCHED THEN UPDATE SET v = 2",
             "INSERT ALL INTO b VALUES (1, 1) SELECT * FROM dual",
-            "WITH w AS (INSERT INTO b VALUES (1, 1) RETURNING id) SELECT * FROM w",
         ] {
             ro.set_read_only(true);
             recorder.take();

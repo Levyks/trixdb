@@ -404,6 +404,18 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
                 1221,
                 format!("Incorrect usage of UPDATE and {clause}"),
             ),
+            // ER_DERIVED_MUST_HAVE_ALIAS.
+            Rule::DerivedTableWithoutAlias => {
+                (1248, "Every derived table must have its own alias".into())
+            }
+            // ER_FUNC_INEXISTENT_NAME_COLLISION.
+            Rule::BuiltinNameApart(name) => (
+                1630,
+                format!(
+                    "FUNCTION {name} does not exist. Check the 'Function Name Parsing and \
+                     Resolution' section in the Reference Manual"
+                ),
+            ),
             // ER_NONUNIQ_TABLE.
             Rule::DuplicateTableAlias(name) => {
                 (1066, format!("Not unique table/alias: '{}'", name))

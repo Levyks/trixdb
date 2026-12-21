@@ -1,7 +1,7 @@
 //! Queries and the tables they read.
 
 use smol_str::SmolStr;
-use trixdb_core::DbError;
+use trixdb_core::{DbError, Rule};
 
 use super::{Parser, Result, balance, too_deep};
 use crate::ast::*;
@@ -406,12 +406,17 @@ impl Parser<'_> {
         }
         let first = self.at;
         let expr = self.parse_expr()?;
-        let text = self.span_from(first);
+        let mut text = self.span_from(first);
+        if self.dialect.is_oracle() {
+            // Oracle heads the column with everything up to the next token,
+            // a comment included.
+            text.end = self.peek().start;
+        }
         Ok(match self.item_alias()? {
             Some(alias) => SelectItem::ExprWithAlias { expr, alias },
             None => SelectItem::UnnamedExpr {
                 expr,
-                text: SmolStr::new(text.text(self.sql)),
+                text: SmolStr::new(text.text(self.sql).trim_end()),
             },
         })
     }
@@ -685,6 +690,7 @@ impl Parser<'_> {
             self.expect(Tk::RParen)?;
             args = Some(list);
         }
+        self.sample_clause()?;
         let alias = self.table_alias()?;
         let mut index_hints = Vec::new();
         while self.dialect.is_mysql()
@@ -700,6 +706,28 @@ impl Parser<'_> {
             partitions,
             index_hints,
         })
+    }
+
+    /// Oracle's `SAMPLE [BLOCK] (percent [, blocks]) [SEED (n)]`. It is checked
+    /// and dropped: a scan reads every row.
+    fn sample_clause(&mut self) -> Result<()> {
+        let block = self.nth(1).is_word(self.sql, "BLOCK");
+        let open = if block { 2 } else { 1 };
+        if !self.dialect.is_oracle()
+            || !self.is_word("SAMPLE")
+            || self.nth(open).kind != Tk::LParen
+        {
+            return Ok(());
+        }
+        self.at += open + 1;
+        self.comma_separated(|parser| parser.expect(Tk::Number))?;
+        self.expect(Tk::RParen)?;
+        if self.eat_word("SEED") {
+            self.expect(Tk::LParen)?;
+            self.expect(Tk::Number)?;
+            self.expect(Tk::RParen)?;
+        }
+        Ok(())
     }
 
     fn index_hint(&mut self) -> Result<Option<IndexHint>> {
@@ -756,10 +784,7 @@ impl Parser<'_> {
         self.expect(Tk::RParen)?;
         let alias = self.table_alias()?;
         if alias.is_none() && self.dialect.is_mysql() {
-            return Err(DbError::Mysql {
-                code: 1248,
-                message: "Every derived table must have its own alias".into(),
-            });
+            return Err(DbError::Rule(Rule::DerivedTableWithoutAlias));
         }
         Ok(TableFactor::Derived {
             lateral,
