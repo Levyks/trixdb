@@ -30,7 +30,12 @@ fn probe(s: &mut Session, name: &str, sql: &str, binds: &[Value], runs: usize) {
         assert_eq!(rows, expected);
     }
     times.sort_by(f64::total_cmp);
-    println!("{name} rows={} p50_ms={:.3} p95_ms={:.3}", expected.len(), times[runs / 2], times[(runs * 95 / 100).min(runs - 1)]);
+    println!(
+        "{name} rows={} p50_ms={:.3} p95_ms={:.3}",
+        expected.len(),
+        times[runs / 2],
+        times[(runs * 95 / 100).min(runs - 1)]
+    );
 }
 
 fn main() {
@@ -44,7 +49,8 @@ fn main() {
         "memory" => Database::in_memory(),
         "file" => Database::open(dir.path().join("sim.trix")),
         _ => panic!("backend must be memory or file"),
-    }.unwrap();
+    }
+    .unwrap();
     let mut s = db.session_with(SessionConfig::mysql()).unwrap();
     for sql in [
         "CREATE TABLE readings (meter BIGINT NOT NULL, tv DATETIME NOT NULL, magnitude BIGINT NOT NULL, value BIGINT, PRIMARY KEY(meter,tv,magnitude)) PARTITION BY RANGE COLUMNS(tv) INTERVAL 1 MONTH",
@@ -54,8 +60,12 @@ fn main() {
         "CREATE INDEX installation_meter ON installations(meter)",
         "CREATE TABLE boxes (id BIGINT PRIMARY KEY, installation BIGINT)",
         "CREATE INDEX box_installation ON boxes(installation)",
-    ] { s.execute(sql, &[]).unwrap(); }
-    let insert = s.prepare("INSERT INTO readings VALUES (?, ?, ?, ?)").unwrap();
+    ] {
+        s.execute(sql, &[]).unwrap();
+    }
+    let insert = s
+        .prepare("INSERT INTO readings VALUES (?, ?, ?, ?)")
+        .unwrap();
     let mut generation = 0.0;
     let mut storage = 0.0;
     let mut deletion = 0.0;
@@ -71,7 +81,14 @@ fn main() {
         storage += initial;
         // Repeat the same day to measure replacement, including durable commit.
         let t = Instant::now();
-        s.execute("DELETE FROM readings WHERE tv >= ? AND tv < ?", &[Value::Timestamp(START + day as i64 * DAY), Value::Timestamp(START + (day as i64 + 1) * DAY)]).unwrap();
+        s.execute(
+            "DELETE FROM readings WHERE tv >= ? AND tv < ?",
+            &[
+                Value::Timestamp(START + day as i64 * DAY),
+                Value::Timestamp(START + (day as i64 + 1) * DAY),
+            ],
+        )
+        .unwrap();
         s.commit().unwrap();
         let delete = t.elapsed().as_secs_f64();
         deletion += delete;
@@ -80,21 +97,66 @@ fn main() {
         s.commit().unwrap();
         let replace = t.elapsed().as_secs_f64();
         total += rows.len();
-        println!("day={day} rows={} initial_s={initial:.3} delete_s={delete:.3} replace_insert_s={replace:.3}", rows.len());
+        println!(
+            "day={day} rows={} initial_s={initial:.3} delete_s={delete:.3} replace_insert_s={replace:.3}",
+            rows.len()
+        );
     }
-    println!("backend={backend} meters={meters} days={days} rows={total} generation_s={generation:.3} initial_insert_s={storage:.3} delete_s={deletion:.3} initial_rows_s={:.0}", total as f64 / storage);
+    println!(
+        "backend={backend} meters={meters} days={days} rows={total} generation_s={generation:.3} initial_insert_s={storage:.3} delete_s={deletion:.3} initial_rows_s={:.0}",
+        total as f64 / storage
+    );
     let m = s.prepare("INSERT INTO meters VALUES (?, ?)").unwrap();
-    let i = s.prepare("INSERT INTO installations VALUES (?, ?)").unwrap();
+    let i = s
+        .prepare("INSERT INTO installations VALUES (?, ?)")
+        .unwrap();
     let b = s.prepare("INSERT INTO boxes VALUES (?, ?)").unwrap();
     for id in 0..meters as i64 {
-        s.execute_prepared(&m, &[Value::Int64(id), Value::Varchar(format!("B{id}"))]).unwrap();
-        s.execute_prepared(&i, &[Value::Int64(id), Value::Int64(id)]).unwrap();
-        s.execute_prepared(&b, &[Value::Int64(id), Value::Int64(id)]).unwrap();
+        s.execute_prepared(&m, &[Value::Int64(id), Value::Varchar(format!("B{id}"))])
+            .unwrap();
+        s.execute_prepared(&i, &[Value::Int64(id), Value::Int64(id)])
+            .unwrap();
+        s.execute_prepared(&b, &[Value::Int64(id), Value::Int64(id)])
+            .unwrap();
     }
     s.commit().unwrap();
-    probe(&mut s, "day_count", "SELECT COUNT(*) FROM readings WHERE tv >= ? AND tv < ?", &[Value::Timestamp(START), Value::Timestamp(START + DAY)], 10);
-    probe(&mut s, "meter_fetch", "SELECT tv, value FROM readings WHERE meter = ? AND tv >= ? AND tv < ? ORDER BY tv, magnitude", &[Value::Int64(0), Value::Timestamp(START), Value::Timestamp(START + DAY)], 50);
-    probe(&mut s, "meter_join", "SELECT m.id, i.id, b.id FROM meters m JOIN installations i ON i.meter = m.id LEFT JOIN boxes b ON b.installation = i.id WHERE m.id = ?", &[Value::Int64(0)], 50);
-    probe(&mut s, "listing_total", "SELECT COUNT(*) FROM meters", &[], 50);
-    probe(&mut s, "listing", "SELECT id, name FROM meters ORDER BY id LIMIT 100", &[], 50);
+    probe(
+        &mut s,
+        "day_count",
+        "SELECT COUNT(*) FROM readings WHERE tv >= ? AND tv < ?",
+        &[Value::Timestamp(START), Value::Timestamp(START + DAY)],
+        10,
+    );
+    probe(
+        &mut s,
+        "meter_fetch",
+        "SELECT tv, value FROM readings WHERE meter = ? AND tv >= ? AND tv < ? ORDER BY tv, magnitude",
+        &[
+            Value::Int64(0),
+            Value::Timestamp(START),
+            Value::Timestamp(START + DAY),
+        ],
+        50,
+    );
+    probe(
+        &mut s,
+        "meter_join",
+        "SELECT m.id, i.id, b.id FROM meters m JOIN installations i ON i.meter = m.id LEFT JOIN boxes b ON b.installation = i.id WHERE m.id = ?",
+        &[Value::Int64(0)],
+        50,
+    );
+    probe(
+        &mut s,
+        "listing_total",
+        "SELECT COUNT(*) FROM meters",
+        &[],
+        50,
+    );
+    probe(
+        &mut s,
+        "listing",
+        "SELECT id, name FROM meters ORDER BY id LIMIT 100",
+        &[],
+        50,
+    );
 }
