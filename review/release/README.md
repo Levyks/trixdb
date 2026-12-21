@@ -1,8 +1,8 @@
 # Native release builds
 
 Build the C ABI and JNI libraries from the same TrixDB revision and pinned
-sibling `../tnswire`. The scripts use the release profile and
-`native-allocator` feature. ABI 3 consumers must ship with matching native
+siblings `../tnswire` and `../mysqlwire`. The scripts use the release profile and
+`native-allocator,listeners` features. ABI 3 consumers must ship with matching native
 libraries. The JNI library statically links the same Rust library used to
 produce the C ABI library.
 
@@ -18,13 +18,13 @@ python -B review/roadmap/check.py root 1800 check --locked --manifest-path crate
 
 The Windows script generates the JNI sources before building. On Linux,
 generate them once from `crates/trixdb-ffi` with
-`boltffi generate java --deny-skipped`. Supply GCC, GNU binutils, the GNU
+`boltffi generate java --cargo-arg=--features --cargo-arg=listeners --deny-skipped`. Supply GCC, GNU binutils, the GNU
 aarch64 cross compiler and sysroot, and the corresponding Rust targets.
 The Linux script uses the JDK's platform-independent JNI declarations and
 Linux JNI headers.
 
 ~~~sh
-(cd crates/trixdb-ffi && boltffi generate java --deny-skipped)
+(cd crates/trixdb-ffi && boltffi generate java --cargo-arg=--features --cargo-arg=listeners --deny-skipped)
 sh review/release/build_native_linux.sh linux-x64 /release /opt/jdk21
 sh review/release/build_native_linux.sh linux-arm64 /release /opt/jdk21
 ~~~
@@ -35,3 +35,19 @@ Linux artifacts target glibc. Verify the minimum required glibc symbol
 versions and Windows Visual C++ runtime dependencies on the intended
 deployment platforms. Rebuild against an appropriate older sysroot when
 support for older systems is required.
+
+## Library size and symbol policy
+
+Run the checked-in release scripts for packaged binaries. The FFI release
+profile uses speed optimization, one codegen unit and full LTO. Keep unwinding
+enabled for FFI panic containment. Both listeners are part of the released Java
+API. An embedded-only build of the standalone C ABI can omit `listeners`, but
+must use matching generated bindings. Do not substitute it in the full package.
+
+The Linux linker exports only JNI entry points from the JNI library and
+discards unused sections. Consumers of the C ABI use `libtrixdb_ffi.so`.
+The build keeps the original ELF files in `symbols/<rid>/` for offline
+symbolication and compares dynamic exports before and after stripping.
+Archive that directory separately. Only package files from `native/<rid>/`.
+Windows uses MSVC reference elimination and identical code folding. Keep
+debugging artifacts out of packages on both platforms.

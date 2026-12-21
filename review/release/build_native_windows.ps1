@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$env:TRIXDB_CARGO_QUEUE = "1"
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 $output = (Resolve-Path $OutputRoot).Path
 $target = if ($Rid -eq "win-x86") { "i686-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
@@ -29,19 +30,20 @@ New-Item -ItemType Directory -Force $native, $logs, $link | Out-Null
 $log = Join-Path $logs "$Rid-build.log"
 Push-Location (Join-Path $repo "crates/trixdb-ffi")
 try {
-    & boltffi generate java --deny-skipped
+    & boltffi generate java --cargo-arg=--features --cargo-arg=listeners --deny-skipped
     if ($LASTEXITCODE -ne 0) { throw "Java binding generation failed" }
 } finally { Pop-Location }
 Push-Location $repo
 try {
-    $lines = & python -B review/roadmap/check.py root 3600 rustc --locked --manifest-path crates/trixdb-ffi/Cargo.toml --lib --target $target --release --features native-allocator -- --print native-static-libs 2>&1
+    $lines = & python -B review/roadmap/check.py root 3600 rustc --locked --manifest-path crates/trixdb-ffi/Cargo.toml --lib --target $target --release --features native-allocator,listeners -- --print native-static-libs 2>&1
     $exit = $LASTEXITCODE
     $lines | ForEach-Object { "$_" } | Set-Content -Encoding utf8 $log
     if ($exit -ne 0) { throw "Rust build failed. See $log" }
     $note = $lines | ForEach-Object { "$_" } | Where-Object { $_ -match 'native-static-libs:' } | Select-Object -Last 1
     if (!$note) { throw "Rust did not report native-static-libs. See $log" }
     $libs = ($note -replace '^.*native-static-libs:\s*', '').Trim() -split '\s+'
-    $libDir = Join-Path $repo "crates/trixdb-ffi/target/$target/release"
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo "crates/trixdb-ffi/target" }
+    $libDir = Join-Path $targetDir "$target/release"
     $jni = Join-Path $repo "bindings/java/trixdb-native/generated/jni"
     $cl = (Get-Command cl.exe).Source
     & $cl /nologo /LD /O2 "/Fo$link/" "$jni/jni_glue.c" "/I$jni" "/I$env:JAVA_HOME/include" "/I$env:JAVA_HOME/include/win32" /link /INCREMENTAL:NO /OPT:REF /OPT:ICF "/OUT:$native/trixdb_ffi_jni.dll" "/IMPLIB:$link/trixdb_ffi_jni.lib" "$libDir/trixdb_ffi.lib" @libs

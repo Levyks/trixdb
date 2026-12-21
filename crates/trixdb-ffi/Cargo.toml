@@ -40,4 +40,7 @@ opt-level = 2
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+# The JNI bridge links the Rust static archive. Optimize the dependency
+# graph as a unit so duplicate parser and executor code can be eliminated.
+lto = "fat"
+codegen-units = 1
