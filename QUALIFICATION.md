@@ -24,7 +24,7 @@ The following is a conceptual example before any reference has been run. Use the
   "profile": "mysql-8.4",
   "state": "Partial",
   "contract": "Changing ANSI_QUOTES changes double-quoted token interpretation",
-  "owner": "trixdb-dialect-mysql",
+  "owner": "trixdb-sql::dialect::mysql",
   "paths": ["embedded-text", "embedded-prepared", "wire-text", "wire-prepared"],
   "case_ids": [],
   "evidence": [],

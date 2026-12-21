@@ -130,3 +130,35 @@ def facade_reexports(src_root: Path, rel_to: Path | None = None) -> list[dict]:
             continue  # facade-internal
         out.append({"path": "::".join(path), "file": file, "line": line})
     return sorted(out, key=lambda d: (d["path"], d["file"], d["line"]))
+
+def frontend_violations(repo: Path, rules: dict) -> list[dict]:
+    """Enforce the same component edges for dialects compiled inside trixdb-sql."""
+    config = rules["frontend_modules"]
+    src = repo / config["src"]
+    if not (src / "lib.rs").exists():
+        return []
+    units = config["units"]
+    external = {pkg.replace("-", "_"): name
+                for name, component in rules["components"].items()
+                for pkg in component["packages"]}
+    scan = rustscan.scan_crate(src, rel_to=repo, watch=set(external))
+    violations = []
+    for ref in scan.refs + scan.ext_refs:
+        source = unit_of(ref.module, units)
+        if source not in units:
+            continue
+        target = external.get(ref.path[0])
+        if target is None:
+            resolved = rustscan.resolve(scan, ref.path)
+            if resolved is None:
+                continue
+            target = units.get(unit_of(resolved, units), "sql-frontend")
+        if not allowed(rules, units[source], target):
+            violations.append({"category": "module-edge", "from": source, "to": target,
+                               "from_component": units[source], "to_component": target,
+                               "sites": 1, "files": [ref.file], "example": f"{ref.file}:{ref.line}"})
+    for kind, file, line in scan.gaps:
+        violations.append({"category": "scan-gap", "from": kind, "to": file,
+                           "from_component": "-", "to_component": "-", "sites": 1,
+                           "files": [file], "example": f"{file}:{line}"})
+    return violations

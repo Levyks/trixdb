@@ -1390,7 +1390,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Backtick-quoted identifiers fold to the shared upper-case key, preserve declared spelling and accept doubled backticks",
-      "owner": "trixdb-dialect-mysql::naming + trixdb-sql::parser",
+      "owner": "trixdb-sql::dialect::mysql::naming + trixdb-sql::parser",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1398,7 +1398,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/9-2-schema-object-names",
-      "source_ref": "crates/trixdb-dialect-mysql/src/naming.rs:12",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/naming.rs:12",
       "case_ids": [
         "lexical::backtick_doubled_identifier",
         "lexical::backtick_reserved_words",
@@ -1411,7 +1411,7 @@
       "implementation_trace": [
         {
           "kind": "parser",
-          "ref": "crates/trixdb-dialect-mysql/src/naming.rs:12",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/naming.rs:12",
           "note": "source trace: parser.rs normalize_ident delegates to trixdb_dialect_mysql::naming::normalize_ident; quote_style backtick folds to uppercase, catalog stores spelling"
         },
         {
@@ -1429,7 +1429,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "By default double quotes delimit strings with backslash and doubled-quote escapes; '...' escapes follow sql_mode",
-      "owner": "trixdb-dialect-mysql::headings + sqlparser tokenizer",
+      "owner": "trixdb-sql::dialect::mysql::headings + sqlparser tokenizer",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1437,7 +1437,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/9-1-1-string-literals",
-      "source_ref": "crates/trixdb-dialect-mysql/src/headings.rs:76",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:76",
       "case_ids": [
         "select::string_literals",
         "lexical::doubled_quote_strings",
@@ -1450,12 +1450,12 @@
       "implementation_trace": [
         {
           "kind": "parser",
-          "ref": "crates/trixdb-dialect-mysql/src/headings.rs:76",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:76",
           "note": "source trace: sqlparser MySqlDialect tokenizes strings; headings pin literal text; no sql_mode consumer changes escape/quote rules"
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/lower.rs:138",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:138",
           "note": "source trace: sqlparser MySqlDialect tokenizes strings; headings pin literal text; no sql_mode consumer changes escape/quote rules"
         }
       ],
@@ -1475,7 +1475,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "X'..' and 0x.. hex literals and b'..'/0b.. bit literals are typed values with MySQL length/value semantics",
-      "owner": "trixdb-dialect-mysql::statement + sqlparser tokenizer + trixdb-ir",
+      "owner": "trixdb-sql::dialect::mysql::statement + sqlparser tokenizer + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1483,7 +1483,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/11-1-6-bit-value-literals-9-1-4-hexadecimal-literals",
-      "source_ref": "crates/trixdb-dialect-mysql/src/statement.rs:55",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/statement.rs:55",
       "case_ids": [
         "lexical::hex_literals_and_bit_literals",
         "lexical::bit_literal_odd_bits_length",
@@ -1494,7 +1494,7 @@
       "implementation_trace": [
         {
           "kind": "parser",
-          "ref": "crates/trixdb-dialect-mysql/src/statement.rs:55",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/statement.rs:55",
           "note": "source trace: sqlparser parses hex/bit literals; values lower through shared literal conversion; BIT column type is separate MY07 leaf"
         }
       ],
@@ -1514,7 +1514,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "_charset'literal', _charset X'hex' and COLLATE introducers parse and apply the named character set",
-      "owner": "trixdb-dialect-mysql::statement + trixdb-sql::frontend_compiler::bind",
+      "owner": "trixdb-sql::dialect::mysql::statement + trixdb-sql::frontend_compiler::bind",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1522,7 +1522,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/10-3-8-character-set-introducers",
-      "source_ref": "crates/trixdb-dialect-mysql/src/statement.rs:55",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/statement.rs:55",
       "case_ids": [
         "charset::introducer_utf8mb4_literal",
         "charset::introducer_utf8mb4_multibyte",
@@ -1536,12 +1536,12 @@
       "implementation_trace": [
         {
           "kind": "parser",
-          "ref": "crates/trixdb-dialect-mysql/src/statement.rs:55",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/statement.rs:55",
           "note": "source trace: sqlparser preserves charset introducers in AST; shared binder handles only a subset; no charset table in engine"
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
           "note": "source trace: sqlparser preserves charset introducers in AST; shared binder handles only a subset; no charset table in engine"
         }
       ],
@@ -1554,7 +1554,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Comments (#, -- with whitespace, /* */) are ignored, version comments /*!nnnnn ... */ execute when applicable and optimizer hints are accepted",
-      "owner": "trixdb-dialect-mysql::statement + headings + sqlparser",
+      "owner": "trixdb-sql::dialect::mysql::statement + headings + sqlparser",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1562,7 +1562,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/9-6-comments-8-9-3-optimizer-hints",
-      "source_ref": "crates/trixdb-dialect-mysql/src/headings.rs:120",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:120",
       "case_ids": [
         "lexical::executable_version_comment",
         "lexical::optimizer_hint_comment",
@@ -1576,12 +1576,12 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/headings.rs:120",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:120",
           "note": "source trace: sqlparser tokenizes comments; headings strips trailing comments for headings; optimizer hints have no consumer"
         },
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/grammar.rs:13",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/grammar.rs:13",
           "note": "source trace: sqlparser tokenizes comments; headings strips trailing comments for headings; optimizer hints have no consumer"
         }
       ],
@@ -1601,7 +1601,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Each ? outside strings, identifiers and comments takes the next bind slot; :name/$name are not MySQL placeholders",
-      "owner": "trixdb-dialect-mysql::binds + trixdb-frontend-support::bind",
+      "owner": "trixdb-sql::dialect::mysql::binds + trixdb-sql::frontend::bind",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1609,7 +1609,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-5-1-prepare-statement-9-1-literal-values",
-      "source_ref": "crates/trixdb-dialect-mysql/src/binds.rs:9",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/binds.rs:9",
       "case_ids": [
         "lexical::question_mark_in_strings_not_bind_marker",
         "lexical::question_mark_in_comment_not_bind_marker",
@@ -1621,12 +1621,12 @@
       "implementation_trace": [
         {
           "kind": "parser",
-          "ref": "crates/trixdb-dialect-mysql/src/binds.rs:9",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/binds.rs:9",
           "note": "source trace: scan_statement with BindRules{colon:false,dollar:false,number}; every ? allocates next slot"
         },
         {
           "kind": "parser",
-          "ref": "crates/trixdb-dialect-mysql/src/statement.rs:57",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/statement.rs:57",
           "note": "source trace: scan_statement with BindRules{colon:false,dollar:false,number}; every ? allocates next slot"
         },
         {
@@ -1644,7 +1644,7 @@
       "state": "Unassessed",
       "disposition": "in_scope",
       "contract": "Parser errors report byte/SQL positions over multibyte input and multiple statements",
-      "owner": "trixdb-dialect-mysql::statement + trixdb-frontend-support::origin",
+      "owner": "trixdb-sql::dialect::mysql::statement + trixdb-sql::frontend::origin",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1652,14 +1652,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/9-2-1-identifier-qualifiers-9-1-1-string-literals",
-      "source_ref": "crates/trixdb-dialect-mysql/src/statement.rs:57",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/statement.rs:57",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "parser",
-          "ref": "crates/trixdb-dialect-mysql/src/statement.rs:57",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/statement.rs:57",
           "note": "source trace: parse maps sqlparser error through relocate_message to client text; parser.rs lexical test checks bind byte spans"
         }
       ],
@@ -1672,7 +1672,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "MySQL script splitting recognizes quotes, backticks, # and -- comments and keeps stored-unit bodies whole",
-      "owner": "trixdb-dialect-mysql::script + trixdb-frontend-support::script",
+      "owner": "trixdb-sql::dialect::mysql::script + trixdb-sql::frontend::script",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1680,7 +1680,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/26-1-defining-stored-programs-9-6-comments",
-      "source_ref": "crates/trixdb-dialect-mysql/src/script.rs:7",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:7",
       "case_ids": [
         "lexical::semicolon_inside_string",
         "lexical::comment_markers_inside_strings",
@@ -1691,7 +1691,7 @@
       "implementation_trace": [
         {
           "kind": "stored_call",
-          "ref": "crates/trixdb-dialect-mysql/src/script.rs:7",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:7",
           "note": "source trace: script::split_statements treats CREATE PROCEDURE/FUNCTION/TRIGGER as one unit and otherwise calls shared split with backticks/backslash/hash lexis"
         }
       ],
@@ -1704,7 +1704,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "Enabling ANSI_QUOTES changes double-quoted tokens from strings to identifiers and folds them with ANSI rules",
-      "owner": "trixdb-engine::config + trixdb-dialect-mysql::lower",
+      "owner": "trixdb-engine::config + trixdb-sql::dialect::mysql::lower",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1748,7 +1748,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "Enabling NO_BACKSLASH_ESCAPES disables backslash escapes in string literals and DDL stored defaults",
-      "owner": "trixdb-engine::config + trixdb-frontend-support::script",
+      "owner": "trixdb-engine::config + trixdb-sql::frontend::script",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1773,7 +1773,7 @@
         },
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-frontend-support/src/script.rs:1",
+          "ref": "crates/trixdb-sql/src/frontend/script.rs:1",
           "note": "source trace: No sql_mode read in tokenizer; lexical lexis hard-codes backslash_escapes:true"
         }
       ],
@@ -1786,7 +1786,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "With PIPES_AS_CONCAT, || is string concatenation instead of logical OR",
-      "owner": "trixdb-dialect-mysql::lower",
+      "owner": "trixdb-sql::dialect::mysql::lower",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1794,7 +1794,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes-pipes-as-concat",
-      "source_ref": "crates/trixdb-dialect-mysql/src/lower.rs:138",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:138",
       "case_ids": [
         "modes::pipes_as_concat_default_or",
         "modes::pipes_as_concat_enabled_concat"
@@ -1804,7 +1804,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/lower.rs:138",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:138",
           "note": "source trace: operator() unconditionally rejects BinaryOperator::StringConcat with Unsupported"
         }
       ],
@@ -1817,7 +1817,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "HIGH_NOT_PRECEDENCE changes NOT precedence relative to comparison operators",
-      "owner": "trixdb-dialect-mysql::grammar + sqlparser",
+      "owner": "trixdb-sql::dialect::mysql::grammar + sqlparser",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1848,7 +1848,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "IGNORE_SPACE allows whitespace between function names and '(' and reserves function names accordingly",
-      "owner": "trixdb-dialect-mysql::variables",
+      "owner": "trixdb-sql::dialect::mysql::variables",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1879,7 +1879,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "ONLY_FULL_GROUP_BY rejects nonaggregated select expressions not functionally dependent on GROUP BY; disabling it allows them",
-      "owner": "trixdb-sql::frontend_compiler::bind + trixdb-dialect-mysql::diagnostic",
+      "owner": "trixdb-sql::frontend_compiler::bind + trixdb-sql::dialect::mysql::diagnostic",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -1887,7 +1887,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes-only-full-group-by",
-      "source_ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:222",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:222",
       "case_ids": [
         "modes::only_full_group_by_default_rejects",
         "modes::only_full_group_by_disabled",
@@ -1899,7 +1899,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:222",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:222",
           "note": "source trace: Rule::SelectNotGrouped renders 1055; binder likely checks grouped expressions without reading sql_mode"
         },
         {
@@ -1997,7 +1997,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "ERROR_FOR_DIVISION_BY_ZERO and strict mode determine whether division by zero errors or yields NULL with warning",
-      "owner": "trixdb-dialect-mysql::diagnostic + trixdb-engine::expr",
+      "owner": "trixdb-sql::dialect::mysql::diagnostic + trixdb-engine::expr",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2005,7 +2005,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes-error-for-division-by-zero",
-      "source_ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:368",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:368",
       "case_ids": [
         "functions::division_by_zero",
         "functions::integer_division_zero",
@@ -2020,7 +2020,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:368",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:368",
           "note": "source trace: DivisionByZero exists as a condition; no sql_mode read; warning_count reset per statement"
         },
         {
@@ -2055,7 +2055,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "NO_UNSIGNED_SUBTRACTION allows signed results from unsigned subtraction; default errors on underflow",
-      "owner": "trixdb-dialect-mysql::variables + trixdb-executor",
+      "owner": "trixdb-sql::dialect::mysql::variables + trixdb-executor",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2163,7 +2163,7 @@
       "state": "Unassessed",
       "disposition": "in_scope",
       "contract": "ANSI/TRADITIONAL and other composite aliases expand, combine and interact in the documented order",
-      "owner": "trixdb-dialect-mysql::variables",
+      "owner": "trixdb-sql::dialect::mysql::variables",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2275,7 +2275,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "SET can assign multiple user variables in one statement evaluated left to right",
-      "owner": "trixdb-dialect-mysql::session + trixdb-sql::session::mysql_stmt",
+      "owner": "trixdb-sql::dialect::mysql::session + trixdb-sql::session::mysql_stmt",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2283,7 +2283,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/set-statement-9-4-user-defined-variables",
-      "source_ref": "crates/trixdb-dialect-mysql/src/session.rs:76",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:76",
       "case_ids": [
         "prepared_session::set_user_variable_multiple_assignments",
         "prepared_session::set_user_variable_expression_chain",
@@ -2294,7 +2294,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/session.rs:76",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:76",
           "note": "source trace: session_command returns None when values.len()!=1; fallback statement driver has no multi-assignment Set branch (only autocommit)"
         }
       ],
@@ -2307,7 +2307,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Known system variables return documented defaults or assigned values and are typed",
-      "owner": "trixdb-dialect-mysql::variables",
+      "owner": "trixdb-sql::dialect::mysql::variables",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2343,7 +2343,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Unknown, read-only or invalid system variable assignments fail with MySQL error 1193/1238/1231 and preserve state",
-      "owner": "trixdb-dialect-mysql::raise + trixdb-sql::session::mysql_stmt",
+      "owner": "trixdb-sql::dialect::mysql::raise + trixdb-sql::session::mysql_stmt",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2351,7 +2351,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/system-variable-privileges-set-statement",
-      "source_ref": "crates/trixdb-dialect-mysql/src/raise.rs:15",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/raise.rs:15",
       "case_ids": [
         "meta::system_var_unknown",
         "prepared_session::set_system_variable_unknown_name",
@@ -2364,7 +2364,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/raise.rs:15",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/raise.rs:15",
           "note": "source trace: Read unknown name raises ER_UNKNOWN_SYSTEM_VARIABLE 1193; assignment path stores any name without validation or privilege check"
         },
         {
@@ -2532,7 +2532,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "SET NAMES charset [COLLATE collation] changes client/connection/results encodings and validation rejects unknown names",
-      "owner": "trixdb-sql::session::mysql_stmt + trixdb-dialect-mysql::session",
+      "owner": "trixdb-sql::session::mysql_stmt + trixdb-sql::dialect::mysql::session",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2563,7 +2563,7 @@
         },
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/session.rs:90",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:90",
           "note": "source trace: SessionCommand::SetNames ignores parsed charset/collation and writes utf8mb4 to CHARACTER_SET_CLIENT/CONNECTION/RESULTS only"
         }
       ],
@@ -2576,7 +2576,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "SET CHARACTER SET charset changes client/connection/result charset rules distinct from SET NAMES",
-      "owner": "trixdb-dialect-mysql::session + mysql_stmt",
+      "owner": "trixdb-sql::dialect::mysql::session + mysql_stmt",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2584,7 +2584,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/set-character-set-statement",
-      "source_ref": "crates/trixdb-dialect-mysql/src/session.rs:71",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:71",
       "case_ids": [
         "charset::set_character_set_latin1_vars",
         "charset::set_character_set_default_resets"
@@ -2594,7 +2594,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/session.rs:71",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:71",
           "note": "source trace: session_command recognizes SET but only maps SetNames; SET CHARACTER SET falls through/refused"
         }
       ],
@@ -2607,7 +2607,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "utf8/utf8mb3/utf8mb4 aliases resolve with documented default collations and warnings",
-      "owner": "trixdb-dialect-mysql::variables + mysql_stmt",
+      "owner": "trixdb-sql::dialect::mysql::variables + mysql_stmt",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2638,7 +2638,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "CONVERT(expr USING charset) and introducers convert text according to charset repertoire and collation",
-      "owner": "trixdb-dialect-mysql::lower + trixdb-ir",
+      "owner": "trixdb-sql::dialect::mysql::lower + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2646,7 +2646,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/10-3-8-character-set-introducers-convert-function",
-      "source_ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
       "case_ids": [
         "charset::charset_convert_latin1_to_utf8mb4",
         "charset::charset_convert_utf8mb4_to_latin1",
@@ -2658,12 +2658,12 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
           "note": "source trace: Parser/binder shared CAST/CONVERT path; no charset table or conversion implementation"
         },
         {
           "kind": "builtin",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
           "note": "source trace: Parser/binder shared CAST/CONVERT path; no charset table or conversion implementation"
         }
       ],
@@ -2676,7 +2676,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "Table/column CHARACTER SET and COLLATE clauses control storage encoding, comparison and information_schema metadata",
-      "owner": "trixdb-sql::ddl + trixdb-catalog + trixdb-dialect-mysql::dictionary",
+      "owner": "trixdb-sql::ddl + trixdb-catalog + trixdb-sql::dialect::mysql::dictionary",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2684,7 +2684,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/10-3-2-database-character-set-and-collation-create-table-statement",
-      "source_ref": "crates/trixdb-dialect-mysql/src/table.rs:19",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/table.rs:19",
       "case_ids": [
         "charset::table_charset_default_information_schema",
         "charset::column_charset_collation_information_schema",
@@ -2696,12 +2696,12 @@
       "implementation_trace": [
         {
           "kind": "parsed_ignored",
-          "ref": "crates/trixdb-dialect-mysql/src/table.rs:19",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/table.rs:19",
           "note": "source trace: lower_column ignores ColumnOption::DialectSpecific collation tokens; Domain::from_data_type_and_declared uses CollationId::Binary for char/varchar; information_schema lacks CHARACTER_SET_NAME/COLLATION_NAME columns"
         },
         {
           "kind": "parsed_ignored",
-          "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:80",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:80",
           "note": "source trace: lower_column ignores ColumnOption::DialectSpecific collation tokens; Domain::from_data_type_and_declared uses CollationId::Binary for char/varchar; information_schema lacks CHARACTER_SET_NAME/COLLATION_NAME columns"
         },
         {
@@ -2745,7 +2745,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "DATABASE()/SCHEMA() reflect USE and connection init database; unset database returns NULL; USE validates schema",
-      "owner": "trixdb-dialect-mysql::lower + trixdb-sql::session::mysql_stmt",
+      "owner": "trixdb-sql::dialect::mysql::lower + trixdb-sql::session::mysql_stmt",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2753,7 +2753,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/information-schema-use-statement-database-function",
-      "source_ref": "crates/trixdb-dialect-mysql/src/lower.rs:204",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:204",
       "case_ids": [
         "meta::select_database",
         "meta::use_database",
@@ -2766,7 +2766,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/lower.rs:204",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:204",
           "note": "source trace: USE resolves last name, checks mysql_database_exists, sets language.schema and clears caches; DATABASE returns lower-case schema or NULL for DEFAULT"
         },
         {
@@ -2796,7 +2796,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "USER(), CURRENT_USER(), SESSION_USER(), SYSTEM_USER() reflect authenticated vs effective user",
-      "owner": "trixdb-dialect-mysql::lower",
+      "owner": "trixdb-sql::dialect::mysql::lower",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2804,7 +2804,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/4-3-1-account-names-user-function",
-      "source_ref": "crates/trixdb-dialect-mysql/src/lower.rs:212",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:212",
       "case_ids": [
         "meta::select_user_fn"
       ],
@@ -2813,7 +2813,7 @@
       "implementation_trace": [
         {
           "kind": "silent_default",
-          "ref": "crates/trixdb-dialect-mysql/src/lower.rs:212",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:212",
           "note": "source trace: USER family returns fixed `<user>@%` using host.user() or runtime slot; no host part/auth identity distinction"
         }
       ],
@@ -2826,7 +2826,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "CONNECTION_ID() returns the unique positive connection identifier for the current connection",
-      "owner": "trixdb-dialect-mysql::lower + server-mysql::session",
+      "owner": "trixdb-sql::dialect::mysql::lower + server-mysql::session",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -2834,7 +2834,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/connection-id-function-7-1-3-server-connection-ids",
-      "source_ref": "crates/trixdb-dialect-mysql/src/lower.rs:228",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:228",
       "case_ids": [
         "meta::connection_id"
       ],
@@ -2843,7 +2843,7 @@
       "implementation_trace": [
         {
           "kind": "silent_default",
-          "ref": "crates/trixdb-dialect-mysql/src/lower.rs:228",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:228",
           "note": "source trace: lower.rs returns literal Int64(1) for every connection; wire shim owns connect_id but SQL function does not read it"
         }
       ],
@@ -3027,7 +3027,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Engine conditions render exact MySQL error number, SQLSTATE and message for syntax, missing objects, constraints, conversion, access and lock failures",
-      "owner": "trixdb-dialect-mysql::diagnostic + raise",
+      "owner": "trixdb-sql::dialect::mysql::diagnostic + raise",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3035,7 +3035,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/26-3-1-error-codes-and-conditions-appendix-b-errors-error-codes-and-common-error-information",
-      "source_ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:47",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:47",
       "case_ids": [
         "dml::duplicate_key_error",
         "dml::not_null_error",
@@ -3069,17 +3069,17 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:47",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:47",
           "note": "source trace: classify() maps DbError variants to numeric codes and SQLSTATE; several comments explicitly mark codes needing reference evidence; EMITTED_CODES enumerates renderer outputs"
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:116",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:116",
           "note": "source trace: classify() maps DbError variants to numeric codes and SQLSTATE; several comments explicitly mark codes needing reference evidence; EMITTED_CODES enumerates renderer outputs"
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/raise.rs:15",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/raise.rs:15",
           "note": "source trace: classify() maps DbError variants to numeric codes and SQLSTATE; several comments explicitly mark codes needing reference evidence; EMITTED_CODES enumerates renderer outputs"
         }
       ],
@@ -3164,7 +3164,7 @@
       "state": "Unassessed",
       "disposition": "in_scope",
       "contract": "Diagnostic carries phase (prepare/execute/fetch/commit), row offset, statement index and condition level",
-      "owner": "trixdb-core::error + trixdb-dialect-mysql::diagnostic",
+      "owner": "trixdb-core::error + trixdb-sql::dialect::mysql::diagnostic",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3172,14 +3172,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-6-7-7-get-diagnostics-statement-error-message-elements",
-      "source_ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:25",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:25",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:25",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:25",
           "note": "source trace: FaultContext carries phase and row; render only uses row in message and definition suffix; no statement index/level fields"
         }
       ],
@@ -3192,7 +3192,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "SHOW WARNINGS/ERRORS and diagnostics area expose ordered conditions with code, level and message, including LIMIT",
-      "owner": "trixdb-sql::session::execute + trixdb-dialect-mysql::dictionary",
+      "owner": "trixdb-sql::session::execute + trixdb-sql::dialect::mysql::dictionary",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3200,7 +3200,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/show-warnings-statement-show-errors-statement-diagnostics-area",
-      "source_ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:816",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:816",
       "case_ids": [
         "metadata_advanced::show_warnings_after_cast_warning",
         "metadata_advanced::show_warnings_limit",
@@ -3212,7 +3212,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:816",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:816",
           "note": "source trace: execute_show only handles ShowTables/ShowColumns/ShowCreate; all other SHOW forms return unsupported_show"
         }
       ],
@@ -3225,7 +3225,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Unsupported syntax/features return documented MySQL refusal (1064/1235/1105 where appropriate) rather than internal errors",
-      "owner": "trixdb-dialect-mysql::diagnostic + trixdb-sql::session",
+      "owner": "trixdb-sql::dialect::mysql::diagnostic + trixdb-sql::session",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3233,7 +3233,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/26-3-1-error-codes-and-conditions",
-      "source_ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:296",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:296",
       "case_ids": [
         "writes_advanced::insert_returning_not_mysql_syntax",
         "prepared_session::session_reset_not_mysql_statement",
@@ -3248,7 +3248,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:296",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:296",
           "note": "source trace: DbError::Unsupported renders 1235; Oracle-only language errors render 1105; some parsed statements fall through generic unsupported SQL"
         },
         {
@@ -3266,20 +3266,20 @@
       "state": "Unassessed",
       "disposition": "in_scope",
       "contract": "Deadlock, lock wait timeout, disconnect, unknown command and malformed-protocol errors match 8.4 codes/messages",
-      "owner": "trixdb-dialect-mysql::diagnostic + trixdb-server-mysql::session",
+      "owner": "trixdb-sql::dialect::mysql::diagnostic + trixdb-server-mysql::session",
       "paths": [
         "wire-text",
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-error-message-reference-deadlocks-lock-wait-timeout",
-      "source_ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:282",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:282",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:282",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:282",
           "note": "source trace: SerializationConflict/DeadlockDetected -> 1213; ResourceBusy/LockWaitTimeout -> 1205; disconnect/timeout use io errors"
         },
         {
@@ -3297,7 +3297,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "TINYINT/SMALLINT/MEDIUMINT/INT/BIGINT signed widths, BOOLEAN/TINYINT(1) spelling and signed extrema are enforced on storage",
-      "owner": "trixdb-core::domain + trixdb-dialect-mysql::mysql_type + trixdb-engine::dml",
+      "owner": "trixdb-core::domain + trixdb-sql::dialect::mysql::mysql_type + trixdb-engine::dml",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3324,7 +3324,7 @@
         },
         {
           "kind": "codec",
-          "ref": "crates/trixdb-dialect-mysql/src/mysql_type.rs:30",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/mysql_type.rs:30",
           "note": "source trace: Declared type text is parsed once into Domain::signed/unsigned; mysql_type keeps COLUMN_TYPE spelling; dml checks domain"
         }
       ],
@@ -3375,7 +3375,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "DECIMAL/NUMERIC precision-scale validation, rounding, overflow and descriptor scale follow MySQL rules",
-      "owner": "trixdb-core::domain + trixdb-dialect-mysql::types + trixdb-dialect-mysql::diagnostic",
+      "owner": "trixdb-core::domain + trixdb-sql::dialect::mysql::types + trixdb-sql::dialect::mysql::diagnostic",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3402,7 +3402,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:101",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:101",
           "note": "source trace: Decimal domain checked via checked_decimal; scale bounds validated in types::decimal; wire encoder reports decimals"
         }
       ],
@@ -3452,7 +3452,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "BIT(n) column type stores/retrieves bit values and exposes numeric/binary semantics",
-      "owner": "trixdb-dialect-mysql::types + trixdb-catalog",
+      "owner": "trixdb-sql::dialect::mysql::types + trixdb-catalog",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3460,7 +3460,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/11-1-5-bit-valued-types",
-      "source_ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
       "case_ids": [
         "types_more::bit_type_roundtrip",
         "types_more::bit_type_default_length"
@@ -3470,12 +3470,12 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
           "note": "source trace: mysql_type::declared_type formats BIT, but types::convert_data_type has no Bit arm and returns Unsupported"
         },
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/mysql_type.rs:106",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/mysql_type.rs:106",
           "note": "source trace: mysql_type::declared_type formats BIT, but types::convert_data_type has no Bit arm and returns Unsupported"
         }
       ],
@@ -3488,7 +3488,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Arithmetic, /, DIV, MOD/%, bitwise and shift operators follow MySQL numeric conversion, zero handling and integer widths",
-      "owner": "trixdb-ir::expr + trixdb-dialect-mysql::grammar + lower",
+      "owner": "trixdb-ir::expr + trixdb-sql::dialect::mysql::grammar + lower",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3496,7 +3496,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/12-7-1-arithmetic-operators-12-7-2-mathematical-functions-12-13-bit-functions-and-operators",
-      "source_ref": "crates/trixdb-dialect-mysql/src/grammar.rs:43",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/grammar.rs:43",
       "case_ids": [
         "select::literal_arithmetic",
         "functions::mod_power",
@@ -3515,12 +3515,12 @@
       "implementation_trace": [
         {
           "kind": "grammar_extension",
-          "ref": "crates/trixdb-dialect-mysql/src/grammar.rs:43",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/grammar.rs:43",
           "note": "source trace: Spaceship/XOR/MyIntegerDivide lowered through templates; MOD respelled; SQL modes ignored; operator evaluator shared"
         },
         {
           "kind": "builtin",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:102",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:102",
           "note": "source trace: Spaceship/XOR/MyIntegerDivide lowered through templates; MOD respelled; SQL modes ignored; operator evaluator shared"
         }
       ],
@@ -3597,7 +3597,7 @@
       "state": "Missing",
       "disposition": "version_inapplicable",
       "contract": "MySQL 8.4 has no UUID column type; a UUID column declaration must be rejected rather than accepted from a shared vendor type map",
-      "owner": "trixdb-dialect-mysql::types",
+      "owner": "trixdb-sql::dialect::mysql::types",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3605,7 +3605,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/11-data-types-mysql-8-4-has-no-uuid-column-type",
-      "source_ref": "crates/trixdb-dialect-mysql/src/types.rs:58",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:58",
       "case_ids": [
         "types_more::uuid_column_type_rejected"
       ],
@@ -3614,12 +3614,12 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:58",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:58",
           "note": "source trace: types::convert_data_type explicitly maps Uuid/binary UUID spellings to DataType::Uuid"
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:92",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:92",
           "note": "source trace: types::convert_data_type explicitly maps Uuid/binary UUID spellings to DataType::Uuid"
         }
       ],
@@ -3641,7 +3641,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "CHAR/VARCHAR length limits in characters, CHAR padding/trailing-space retrieval and VARCHAR truncation behavior",
-      "owner": "trixdb-core::domain + trixdb-dialect-mysql::types + mysql_type",
+      "owner": "trixdb-core::domain + trixdb-sql::dialect::mysql::types + mysql_type",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3667,12 +3667,12 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:20",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:20",
           "note": "source trace: types.rs maps Character/Varchar; Domain length enforced in characters; CHARSET/COLLATE column clauses ignored; no PAD SPACE CHAR domain beyond declared length"
         },
         {
           "kind": "codec",
-          "ref": "crates/trixdb-dialect-mysql/src/mysql_type.rs:56",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/mysql_type.rs:56",
           "note": "source trace: types.rs maps Character/Varchar; Domain length enforced in characters; CHARSET/COLLATE column clauses ignored; no PAD SPACE CHAR domain beyond declared length"
         }
       ],
@@ -3685,7 +3685,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "BINARY(n)/VARBINARY(n) enforce byte lengths, zero-pad BINARY and preserve embedded zero bytes",
-      "owner": "trixdb-core::domain + trixdb-dialect-mysql::types",
+      "owner": "trixdb-core::domain + trixdb-sql::dialect::mysql::types",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3709,7 +3709,7 @@
         },
         {
           "kind": "codec",
-          "ref": "crates/trixdb-dialect-mysql/src/mysql_type.rs:64",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/mysql_type.rs:64",
           "note": "source trace: Domain::binary(limit, Pad::ZeroRight) for binary(n); varbinary Pad::None; bytes stored as Value::Bytes"
         }
       ],
@@ -3729,7 +3729,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "TINYTEXT/TEXT/MEDIUMTEXT/LONGTEXT and TINYBLOB/BLOB/MEDIUMBLOB/LONGBLOB have family byte limits and types",
-      "owner": "trixdb-core::domain + trixdb-dialect-mysql::types + dictionary",
+      "owner": "trixdb-core::domain + trixdb-sql::dialect::mysql::types + dictionary",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3753,12 +3753,12 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:28",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:28",
           "note": "source trace: Declared type text maps to Domain with family limit via lob_family_limit; canonical DataType Varchar/Bytes"
         },
         {
           "kind": "codec",
-          "ref": "crates/trixdb-dialect-mysql/src/mysql_type.rs:60",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/mysql_type.rs:60",
           "note": "source trace: Declared type text maps to Domain with family limit via lob_family_limit; canonical DataType Varchar/Bytes"
         }
       ],
@@ -3771,7 +3771,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "ENUM stores declared members with ordinal/name semantics, case-insensitive lookup and invalid-member rejection",
-      "owner": "trixdb-core::domain + trixdb-dialect-mysql::types + trixdb-dialect-mysql::mysql_type",
+      "owner": "trixdb-core::domain + trixdb-sql::dialect::mysql::types + trixdb-sql::dialect::mysql::mysql_type",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3797,12 +3797,12 @@
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:66",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:66",
           "note": "source trace: Enum domain normalizes spelling to member and rejects unknown; mysql_type formats enum(...)"
         },
         {
           "kind": "codec",
-          "ref": "crates/trixdb-dialect-mysql/src/mysql_type.rs:87",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/mysql_type.rs:87",
           "note": "source trace: Enum domain normalizes spelling to member and rejects unknown; mysql_type formats enum(...)"
         }
       ],
@@ -3815,7 +3815,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "SET type stores comma-separated member subsets with bitmask ordinal arithmetic and rejects invalid members",
-      "owner": "trixdb-dialect-mysql::types",
+      "owner": "trixdb-sql::dialect::mysql::types",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3823,7 +3823,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/11-3-6-the-set-type",
-      "source_ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
       "case_ids": [
         "types_more::set_type_roundtrip",
         "types_more::set_type_invalid_member"
@@ -3833,12 +3833,12 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
           "note": "source trace: declared_type formats SET, but convert_data_type has no Ast::Set arm -> unsupported type"
         },
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/mysql_type.rs:98",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/mysql_type.rs:98",
           "note": "source trace: declared_type formats SET, but convert_data_type has no Ast::Set arm -> unsupported type"
         }
       ],
@@ -3851,7 +3851,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Result and column descriptors expose character/byte lengths, widths, nullability and declared MySQL type names on reopen",
-      "owner": "trixdb-dialect-mysql::mysql_type + dictionary + trixdb-server-mysql::convert",
+      "owner": "trixdb-sql::dialect::mysql::mysql_type + dictionary + trixdb-server-mysql::convert",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -3859,7 +3859,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/11-3-string-types-11-7-data-type-storage-requirements",
-      "source_ref": "crates/trixdb-dialect-mysql/src/mysql_type.rs:20",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/mysql_type.rs:20",
       "case_ids": [
         "meta::show_columns",
         "meta::describe",
@@ -3874,12 +3874,12 @@
       "implementation_trace": [
         {
           "kind": "codec",
-          "ref": "crates/trixdb-dialect-mysql/src/mysql_type.rs:20",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/mysql_type.rs:20",
           "note": "source trace: declared_type preserves COLUMN_TYPE text; dictionary maps canonical types when declaration absent; embedded/wire descriptors are canonical/mapped families"
         },
         {
           "kind": "dictionary_view",
-          "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:173",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:173",
           "note": "source trace: declared_type preserves COLUMN_TYPE text; dictionary maps canonical types when declaration absent; embedded/wire descriptors are canonical/mapped families"
         }
       ],
@@ -3904,7 +3904,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "Default utf8mb4_0900_ai_ci equality/order weights (accent-insensitive, case-insensitive, NO PAD, UCA 9.0) govern comparisons",
-      "owner": "trixdb-core::domain + trixdb-dialect-mysql::variables",
+      "owner": "trixdb-core::domain + trixdb-sql::dialect::mysql::variables",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -4153,7 +4153,7 @@
       "state": "Unassessed",
       "disposition": "in_scope",
       "contract": "All other MySQL 8.4 character sets, aliases, language-specific collations (latin1_swedish_ci, utf8mb4_* language variants, binary charset) are inventoried with behavior or explicit refusal",
-      "owner": "trixdb-dialect-mysql::variables",
+      "owner": "trixdb-sql::dialect::mysql::variables",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -4209,7 +4209,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "DATE, DATETIME and TIMESTAMP storage/precision/display, fractional seconds (0-6) and range boundaries match 8.4",
-      "owner": "trixdb-dialect-mysql::types + trixdb-core::domain + trixdb-core::datetime",
+      "owner": "trixdb-sql::dialect::mysql::types + trixdb-core::domain + trixdb-core::datetime",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -4217,7 +4217,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/11-2-date-and-time-data-types-11-2-2-the-date-datetime-and-timestamp-types",
-      "source_ref": "crates/trixdb-dialect-mysql/src/types.rs:36",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:36",
       "case_ids": [
         "types::date_column",
         "types::time_column",
@@ -4234,7 +4234,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:36",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:36",
           "note": "source trace: DATE maps to DateOnly; DATETIME/TIMESTAMP map to checked_timestamp precision with range 0..6; domain parses declared precision"
         },
         {
@@ -4264,7 +4264,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "YEAR stores 1901-2155 plus zero, converts two-digit years and enforces range like MySQL",
-      "owner": "trixdb-core::domain + trixdb-dialect-mysql::types",
+      "owner": "trixdb-core::domain + trixdb-sql::dialect::mysql::types",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -4287,7 +4287,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:93",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:93",
           "note": "source trace: YEAR parsed as Custom and mapped to Int64 with declared_type year; Domain::from_data_type_and_declared returns Domain::year(1901,2155,true)"
         }
       ],
@@ -4300,7 +4300,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "TIME stores signed values up to 838:59:59 including extended hours and fractional seconds, and rejects out-of-range text",
-      "owner": "trixdb-core::domain + trixdb-dialect-mysql::types + trixdb-ir",
+      "owner": "trixdb-core::domain + trixdb-sql::dialect::mysql::types + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -4308,7 +4308,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/11-2-3-the-time-type",
-      "source_ref": "crates/trixdb-dialect-mysql/src/types.rs:43",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:43",
       "case_ids": [
         "types::time_column",
         "datetime_more::time_extended_hours_and_fraction",
@@ -4321,7 +4321,7 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:43",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:43",
           "note": "source trace: Time maps to DataType::Time precision; parser/domain time conversion; functions parse extended TIME values"
         },
         {
@@ -4398,7 +4398,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "DATE_ADD/SUB, +/- INTERVAL, DATEDIFF, TIMESTAMPADD/DIFF, LAST_DAY and month-end/leap arithmetic follow MySQL calendar rules",
-      "owner": "trixdb-ir::expr::mysql + trixdb-dialect-mysql::lower",
+      "owner": "trixdb-ir::expr::mysql + trixdb-sql::dialect::mysql::lower",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -4432,7 +4432,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/lower.rs:245",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:245",
           "note": "source trace: TimeUnit supports YEAR/QUARTER/MONTH/WEEK/DAY/HOUR/MINUTE/SECOND/MICROSECOND; DateAdd supports only single-field INTERVAL; operator + INTERVAL is not lowered in MySQL"
         }
       ],
@@ -4544,7 +4544,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "NOW/CURRENT_TIMESTAMP/SYSDATE/UTC_TIMESTAMP/CURDATE/UNIX_TIMESTAMP/FROM_UNIXTIME return statement-stable values with precision args and session zone",
-      "owner": "trixdb-dialect-mysql::lower + trixdb-ir::expr",
+      "owner": "trixdb-sql::dialect::mysql::lower + trixdb-ir::expr",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -4552,7 +4552,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/12-7-date-and-time-functions",
-      "source_ref": "crates/trixdb-dialect-mysql/src/lower.rs:193",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:193",
       "case_ids": [
         "datetime::now_shape",
         "datetime::unix_timestamp",
@@ -4567,7 +4567,7 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-dialect-mysql/src/lower.rs:193",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:193",
           "note": "source trace: CURDATE/UTC_TIMESTAMP/lower clock uses statement RuntimeSlotFrame clock; NOW clock builtin has fixed 0 args; UNIX_TIMESTAMP 0/1 supported"
         },
         {
@@ -4597,7 +4597,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "time_zone session/global settings shift TIMESTAMP conversion, CONVERT_TZ, DST gaps/folds and named zone tables",
-      "owner": "trixdb-dialect-mysql::variables + trixdb-engine::config + trixdb-ir",
+      "owner": "trixdb-sql::dialect::mysql::variables + trixdb-engine::config + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -4784,7 +4784,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "CAST/CONVERT to SIGNED/UNSIGNED/CHAR/DECIMAL/DATE/DATETIME/JSON and USING charset follow MySQL conversions and errors",
-      "owner": "trixdb-dialect-mysql::types + trixdb-sql::frontend_compiler::bind + trixdb-ir",
+      "owner": "trixdb-sql::dialect::mysql::types + trixdb-sql::frontend_compiler::bind + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -4792,7 +4792,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/14-10-cast-functions-and-operators-convert-function",
-      "source_ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
       "case_ids": [
         "functions::cast_signed",
         "functions::cast_char_decimal",
@@ -4807,12 +4807,12 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
           "note": "source trace: Type conversion parses AST DataType through frontend; binder handles Cast/Convert; JSON cast validation may be partial"
         },
         {
           "kind": "builtin",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:1",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:1",
           "note": "source trace: Type conversion parses AST DataType through frontend; binder handles Cast/Convert; JSON cast validation may be partial"
         }
       ],
@@ -4899,7 +4899,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Enumerated numeric/math functions and overloads (ABS, SIGN, ROUND, TRUNCATE, CEIL/FLOOR, MOD, POW/SQRT, EXP/LN/LOG, trig, GREATEST/LEAST) work with MySQL arg types and NULL/error behavior",
-      "owner": "trixdb-dialect-mysql::functions + trixdb-ir::expr",
+      "owner": "trixdb-sql::dialect::mysql::functions + trixdb-ir::expr",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -4907,7 +4907,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/12-7-mathematical-functions-12-4-2-comparison-functions",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:71",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:71",
       "case_ids": [
         "functions::abs_sign",
         "functions::round_trunc",
@@ -4924,7 +4924,7 @@
       "implementation_trace": [
         {
           "kind": "builtin",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:71",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:71",
           "note": "source trace: Frontend registry maps names/arity to shared ScalarFunc and MySqlFunc::Basic; evaluator uses f64/chrono implementations"
         },
         {
@@ -4942,7 +4942,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "String functions (CONCAT/WS, LENGTH/CHAR_LENGTH, UPPER/LOWER, SUBSTRING, LEFT/RIGHT, TRIM, LPAD/RPAD, REPLACE/INSTR/LOCATE, REVERSE, REPEAT, SPACE, ASCII/CHAR/ORD, HEX/UNHEX/BIN/OCT/CONV, ELT/FIELD/FIND_IN_SET, INSERT, SUBSTRING_INDEX, STRCMP, QUOTE) match 8.4 byte/character semantics",
-      "owner": "trixdb-dialect-mysql::functions + trixdb-ir",
+      "owner": "trixdb-sql::dialect::mysql::functions + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -4950,7 +4950,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/12-8-string-functions-and-operators",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:71",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:71",
       "case_ids": [
         "functions::concat",
         "functions::length_char_length",
@@ -4975,7 +4975,7 @@
       "implementation_trace": [
         {
           "kind": "builtin",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:71",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:71",
           "note": "source trace: Registry delegates to common/mySQL-only/basic functions; lowering has CONCAT/REPLACE/CHAR/INSTR/UCASE/LCASE etc"
         },
         {
@@ -5010,7 +5010,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "REGEXP/RLIKE operator, REGEXP_LIKE/INSTR/REPLACE/SUBSTR and match_type flags follow ICU/MySQL regex semantics",
-      "owner": "trixdb-dialect-mysql::functions + trixdb-sql::frontend_compiler::bind",
+      "owner": "trixdb-sql::dialect::mysql::functions + trixdb-sql::frontend_compiler::bind",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5018,7 +5018,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/12-8-2-regular-expressions",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
       "case_ids": [
         "functions::regexp",
         "select_advanced::regexp_functions_flags"
@@ -5028,7 +5028,7 @@
       "implementation_trace": [
         {
           "kind": "builtin",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
           "note": "source trace: sqlparser parses REGEXP; no mysql-only regexp entries in lookup; shared parser/binder may reject unsupported function (ledger shows 1235)"
         }
       ],
@@ -5041,7 +5041,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "MD5/SHA1/SHA2 return MySQL hex digests with documented NULL/encoding behavior",
-      "owner": "trixdb-dialect-mysql::functions + trixdb-ir",
+      "owner": "trixdb-sql::dialect::mysql::functions + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5049,7 +5049,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/12-14-encryption-and-compression-functions",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
       "case_ids": [
         "functions::md5_sha"
       ],
@@ -5058,7 +5058,7 @@
       "implementation_trace": [
         {
           "kind": "builtin",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
           "note": "source trace: No MD5/SHA entries in MySQL registry; existing ledger records functions::md5_sha fails"
         }
       ],
@@ -5078,7 +5078,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "IF, IFNULL, NULLIF, COALESCE, IS predicates and session-value functions (VERSION, USER, DATABASE, CONNECTION_ID, LAST_INSERT_ID, ROW_COUNT, NOW, CURDATE) behave as 8.4",
-      "owner": "trixdb-dialect-mysql::lower + functions",
+      "owner": "trixdb-sql::dialect::mysql::lower + functions",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5086,7 +5086,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/12-5-flow-control-functions-12-14-information-functions-12-7-date-and-time-functions",
-      "source_ref": "crates/trixdb-dialect-mysql/src/lower.rs:159",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:159",
       "case_ids": [
         "functions::if_function",
         "functions::coalesce_ifnull",
@@ -5102,12 +5102,12 @@
       "implementation_trace": [
         {
           "kind": "silent_default",
-          "ref": "crates/trixdb-dialect-mysql/src/lower.rs:159",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:159",
           "note": "source trace: lower::special_arguments handles session reads and DATE_ADD/UNIX_TIMESTAMP/TIMESTAMPDIFF; functions::is_system_value lists bare values"
         },
         {
           "kind": "silent_default",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:9",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:9",
           "note": "source trace: lower::special_arguments handles session reads and DATE_ADD/UNIX_TIMESTAMP/TIMESTAMPDIFF; functions::is_system_value lists bare values"
         }
       ],
@@ -5120,7 +5120,7 @@
       "state": "Unassessed",
       "disposition": "in_scope",
       "contract": "UUID/UUID_TO_BIN/BIN_TO_UUID and RAND/etc expose documented formats, swap_flag behavior, nondeterministic properties and prepared metadata",
-      "owner": "trixdb-ir::expr::mysql + trixdb-dialect-mysql::functions",
+      "owner": "trixdb-ir::expr::mysql + trixdb-sql::dialect::mysql::functions",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5128,14 +5128,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/12-14-encryption-and-compression-functions-14-15-miscellaneous-functions",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:99",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:99",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "builtin",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:99",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:99",
           "note": "source trace: UUID/UUID_TO_BIN/BIN_TO_UUID registered and implemented in trixdb-ir; no corpus case exists; RAND not registered"
         },
         {
@@ -5153,7 +5153,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Function arity, NULL propagation, invalid patterns/flags, multibyte offsets and error codes match 8.4",
-      "owner": "trixdb-dialect-mysql::functions + trixdb-sql::frontend_compiler::bind + diagnostic",
+      "owner": "trixdb-sql::dialect::mysql::functions + trixdb-sql::frontend_compiler::bind + diagnostic",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5161,7 +5161,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/12-1-built-in-function-and-operator-reference",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
       "case_ids": [
         "functions::lpad_null",
         "functions::division_by_zero",
@@ -5176,12 +5176,12 @@
       "implementation_trace": [
         {
           "kind": "builtin",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
           "note": "source trace: BuiltinDef min/max args enforce arity; Rule::FunctionArgumentCount renders 1582; some lowerings ignore extra args"
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:217",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:217",
           "note": "source trace: BuiltinDef min/max args enforce arity; Rule::FunctionArgumentCount renders 1582; some lowerings ignore extra args"
         }
       ],
@@ -5194,7 +5194,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "JSON columns validate documents on assignment, normalize duplicate keys/object ordering and convert to binary JSON consistently",
-      "owner": "trixdb-core::domain + trixdb-dialect-mysql::types + trixdb-ir::expr::json",
+      "owner": "trixdb-core::domain + trixdb-sql::dialect::mysql::types + trixdb-ir::expr::json",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5202,7 +5202,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/11-5-the-json-data-type-14-17-json-functions",
-      "source_ref": "crates/trixdb-dialect-mysql/src/types.rs:57",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:57",
       "case_ids": [
         "functions::json_valid_type",
         "json::json_valid_and_type",
@@ -5217,7 +5217,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:57",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:57",
           "note": "source trace: JSON data type maps to DataType::Json/Value::Json text; validation/extraction via serde_json-backed JsonFunc; no binary JSON normalization layer"
         },
         {
@@ -5242,7 +5242,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "JSON_EXTRACT, -> and ->>, JSON_VALUE parse MySQL paths (members, arrays, wildcards, quoted keys) with NULL for missing paths and unquoting escapes",
-      "owner": "trixdb-ir::expr::json + trixdb-dialect-mysql::lower + grammar",
+      "owner": "trixdb-ir::expr::json + trixdb-sql::dialect::mysql::lower + grammar",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5272,12 +5272,12 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/lower.rs:121",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:121",
           "note": "source trace: grammar regroups ->/->>; lower maps to JsonFunc::Extract/Unquote; json.rs parser supports $, .name, .\"quoted\", .*, [n], [*], filters; JsonFunc::Value supported"
         },
         {
           "kind": "grammar_extension",
-          "ref": "crates/trixdb-dialect-mysql/src/grammar.rs:85",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/grammar.rs:85",
           "note": "source trace: grammar regroups ->/->>; lower maps to JsonFunc::Extract/Unquote; json.rs parser supports $, .name, .\"quoted\", .*, [n], [*], filters; JsonFunc::Value supported"
         }
       ],
@@ -5323,7 +5323,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "JSON_OBJECT, JSON_ARRAY, JSON_QUOTE, JSON_ARRAYAGG and JSON_OBJECTAGG construct/aggregate normalized JSON values including duplicate keys and NULLs",
-      "owner": "trixdb-dialect-mysql::functions + trixdb-ir",
+      "owner": "trixdb-sql::dialect::mysql::functions + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5331,7 +5331,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/14-17-1-json-function-reference-14-19-1-aggregate-function-descriptions",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:43",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:43",
       "case_ids": [
         "functions::json_object_array",
         "json::json_object_array_constructors",
@@ -5344,7 +5344,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:43",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:43",
           "note": "source trace: functions::json_function enumerates only JSON_VALUE/EXTRACT/UNQUOTE/VALID; no JSON_OBJECT/ARRAY/QUOTE/AGG entries in MySQL registry"
         }
       ],
@@ -5364,7 +5364,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "JSON_CONTAINS, JSON_CONTAINS_PATH and JSON_SEARCH implement candidate/target path semantics and one/all flags",
-      "owner": "trixdb-dialect-mysql::functions + trixdb-ir",
+      "owner": "trixdb-sql::dialect::mysql::functions + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5372,7 +5372,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/14-17-3-functions-that-search-json-values",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:43",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:43",
       "case_ids": [
         "json::json_contains",
         "json::json_contains_path",
@@ -5383,7 +5383,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:43",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:43",
           "note": "source trace: No registry entries for these JSON functions"
         }
       ],
@@ -5396,7 +5396,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "JSON_SET/INSERT/REPLACE/REMOVE and JSON_MERGE_PATCH/PRESERVE mutate documents with MySQL merge rules",
-      "owner": "trixdb-dialect-mysql::functions + trixdb-ir",
+      "owner": "trixdb-sql::dialect::mysql::functions + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5404,7 +5404,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/14-17-4-functions-that-modify-json-values",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:43",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:43",
       "case_ids": [
         "json::json_set_insert_replace_remove",
         "json::json_merge_patch_preserve"
@@ -5414,7 +5414,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:43",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:43",
           "note": "source trace: No registry entries for mutation/merge functions"
         }
       ],
@@ -5427,7 +5427,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "JSON_KEYS, JSON_LENGTH, JSON_DEPTH, JSON_TYPE and JSON_VALID introspection functions return MySQL values for all JSON kinds",
-      "owner": "trixdb-dialect-mysql::functions + trixdb-ir",
+      "owner": "trixdb-sql::dialect::mysql::functions + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5435,7 +5435,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/14-17-3-functions-that-search-json-values",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:43",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:43",
       "case_ids": [
         "json::json_keys_length_depth",
         "json::json_arrays_and_scalars"
@@ -5445,7 +5445,7 @@
       "implementation_trace": [
         {
           "kind": "builtin",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:43",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:43",
           "note": "source trace: Only JSON_VALID mapped; JSON_TYPE/KEYS/LENGTH/DEPTH not in MySQL registry (existing ledger json_valid_type fails)"
         }
       ],
@@ -5552,7 +5552,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "GEOMETRY/POINT/LINESTRING/POLYGON etc store SRID-tagged geometry and enforce type/SRID constraints",
-      "owner": "trixdb-dialect-mysql::types + trixdb-sql::ddl",
+      "owner": "trixdb-sql::dialect::mysql::types + trixdb-sql::ddl",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5560,7 +5560,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/11-4-spatial-data-types-13-1-1-spatial-data-types",
-      "source_ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
       "case_ids": [
         "spatial::spatial_point_roundtrip",
         "spatial::spatial_geometry_type_column",
@@ -5572,7 +5572,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
           "note": "source trace: types::convert_data_type has no GEOMETRY/POINT arms; DataType enum has no spatial type; no SRID storage"
         }
       ],
@@ -5585,7 +5585,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "ST_GeomFromText/ST_GeomFromWKB/ST_AsText/ST_AsGeoJSON/ST_Buffer and constructors parse/validate WKT/WKB/GeoJSON",
-      "owner": "trixdb-dialect-mysql::functions + trixdb-ir",
+      "owner": "trixdb-sql::dialect::mysql::functions + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5593,7 +5593,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/14-18-spatial-functions-14-18-5-geometry-format-conversion-functions",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
       "case_ids": [
         "spatial::spatial_point_roundtrip",
         "spatial::spatial_invalid_wkt_rejected",
@@ -5606,7 +5606,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
           "note": "source trace: No spatial functions in builtin registry or IR"
         }
       ],
@@ -5619,7 +5619,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "ST_Distance/ST_Contains/ST_Intersects/ST_Length/ST_Area and SRID-mismatch errors follow spatial reference rules",
-      "owner": "trixdb-dialect-mysql::functions + trixdb-ir",
+      "owner": "trixdb-sql::dialect::mysql::functions + trixdb-ir",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5627,7 +5627,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/14-18-spatial-functions-14-18-6-spatial-operators",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
       "case_ids": [
         "spatial::spatial_linestring_length",
         "spatial::spatial_polygon_area",
@@ -5640,7 +5640,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
           "note": "source trace: No geometry evaluator or spatial predicate in IR"
         }
       ],
@@ -5675,7 +5675,7 @@
         },
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-frontend-support/src/ddl.rs:322",
+          "ref": "crates/trixdb-sql/src/frontend/ddl.rs:322",
           "note": "source trace: DDL index lowering only handles plain column names; no SPATIAL/R-tree index kind in catalog"
         }
       ],
@@ -5688,7 +5688,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "FULLTEXT indexes on character columns are created/altered/dropped and reported in metadata",
-      "owner": "trixdb-sql::ddl + trixdb-catalog + trixdb-dialect-mysql::dictionary",
+      "owner": "trixdb-sql::ddl + trixdb-catalog + trixdb-sql::dialect::mysql::dictionary",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5713,7 +5713,7 @@
         },
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:96",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:96",
           "note": "source trace: Constraint/index lowering has PrimaryKey/Unique/Index only; no FULLTEXT kind in catalog or dictionary INDEX_TYPE"
         }
       ],
@@ -5771,14 +5771,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/12-10-full-text-search-functions-14-9-8-ngram-full-text-parser",
-      "source_ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
           "note": "source trace: No full-text parser/plugin configuration surface"
         }
       ],
@@ -5791,7 +5791,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "CREATE/DROP/USE DATABASE validate names, existence and IF [NOT] EXISTS, and DROP refuses nonempty databases",
-      "owner": "trixdb-sql::session::mysql_stmt + trixdb-dialect-mysql::session + raise",
+      "owner": "trixdb-sql::session::mysql_stmt + trixdb-sql::dialect::mysql::session + raise",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5823,12 +5823,12 @@
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-dialect-mysql/src/session.rs:104",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:104",
           "note": "source trace: mysql_stmt create/drop namespace with precommit_for_namespace_ddl and catalog mutation; DROP only if no tables/views; DROP multiple names refused in session_command"
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-dialect-mysql/src/raise.rs:23",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/raise.rs:23",
           "note": "source trace: mysql_stmt create/drop namespace with precommit_for_namespace_ddl and catalog mutation; DROP only if no tables/views; DROP multiple names refused in session_command"
         }
       ],
@@ -5848,7 +5848,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "SHOW DATABASES [LIKE pattern] lists visible schemas including information_schema with case-insensitive filtering",
-      "owner": "trixdb-sql::session::mysql_stmt + trixdb-dialect-mysql::session",
+      "owner": "trixdb-sql::session::mysql_stmt + trixdb-sql::dialect::mysql::session",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5871,7 +5871,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/session.rs:188",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:188",
           "note": "source trace: mysql_databases collects catalog namespaces and information_schema, hides DEFAULT, sorts lower-case; LIKE matcher is binary-ish case-fold"
         }
       ],
@@ -5904,7 +5904,7 @@
         },
         {
           "kind": "parser",
-          "ref": "crates/trixdb-dialect-mysql/src/naming.rs:12",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/naming.rs:12",
           "note": "source trace: CREATE DATABASE parser branch ignores charset/collation options; catalog namespace stores only name; identifiers always uppercase-folded except double-quoted"
         }
       ],
@@ -5945,7 +5945,7 @@
       "state": "Partial",
       "disposition": "version_inapplicable",
       "contract": "MySQL 8.4 has no CREATE SEQUENCE/SYNONYM/PACKAGE or Oracle-style callable objects; MySQL frontend must reject them instead of accepting shared Oracle DDL",
-      "owner": "trixdb-sql::session::execute + trixdb-dialect-mysql::statement",
+      "owner": "trixdb-sql::session::execute + trixdb-sql::dialect::mysql::statement",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -5989,7 +5989,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "CREATE TABLE basic column definitions, defaults, nullability, primary keys and IF NOT EXISTS match MySQL behavior and errors",
-      "owner": "trixdb-sql::ddl + trixdb-dialect-mysql::table + trixdb-frontend-support::ddl",
+      "owner": "trixdb-sql::ddl + trixdb-sql::dialect::mysql::table + trixdb-sql::frontend::ddl",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -6018,7 +6018,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/table.rs:42",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/table.rs:42",
           "note": "source trace: create_table parses columns through frontend lower_column; catalog table/columns persisted; IF NOT EXISTS returns None"
         }
       ],
@@ -6146,7 +6146,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Inline/table PRIMARY KEY, UNIQUE, FOREIGN KEY (actions), CHECK and KEY/INDEX constraints enforce integrity and error codes",
-      "owner": "trixdb-sql::ddl + trixdb-engine::constraints + trixdb-frontend-support::ddl",
+      "owner": "trixdb-sql::ddl + trixdb-engine::constraints + trixdb-sql::frontend::ddl",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -6190,7 +6190,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "ENGINE, ROW_FORMAT, DEFAULT CHARSET/COLLATE, COMMENT and column COMMENT options are stored/validated and reflected in SHOW/CREATE metadata",
-      "owner": "trixdb-sql::ddl + trixdb-dialect-mysql::dictionary + trixdb-catalog",
+      "owner": "trixdb-sql::ddl + trixdb-sql::dialect::mysql::dictionary + trixdb-catalog",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -6216,7 +6216,7 @@
         },
         {
           "kind": "parsed_ignored",
-          "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:977",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:977",
           "note": "source trace: Table options are parsed by sqlparser AST but create_table ignores engine/charset/comment options; column Comment ignored; SHOW CREATE emits ENGINE=TrixDB"
         }
       ],
@@ -6229,7 +6229,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "VIRTUAL/STORED generated columns evaluate expressions, reject direct writes and preserve definitions across reopen",
-      "owner": "trixdb-sql::ddl + trixdb-engine::dml + trixdb-frontend-support::ddl",
+      "owner": "trixdb-sql::ddl + trixdb-engine::dml + trixdb-sql::frontend::ddl",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -6237,7 +6237,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-1-20-create-table-statement-generated-columns",
-      "source_ref": "crates/trixdb-frontend-support/src/ddl.rs:226",
+      "source_ref": "crates/trixdb-sql/src/frontend/ddl.rs:226",
       "case_ids": [
         "ddl::generated_column",
         "ddl_advanced::generated_stored_column",
@@ -6250,7 +6250,7 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-frontend-support/src/ddl.rs:226",
+          "ref": "crates/trixdb-sql/src/frontend/ddl.rs:226",
           "note": "source trace: lower_column handles ColumnOption::Generated; STORED explicitly rejected with Unsupported, VIRTUAL stored expression evaluated by DML"
         },
         {
@@ -6276,7 +6276,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-1-20-create-table-statement-auto-increment-handling-in-innodb",
-      "source_ref": "crates/trixdb-frontend-support/src/ddl.rs:269",
+      "source_ref": "crates/trixdb-sql/src/frontend/ddl.rs:269",
       "case_ids": [
         "dml::auto_increment",
         "dml::auto_increment_explicit",
@@ -6288,7 +6288,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-frontend-support/src/ddl.rs:269",
+          "ref": "crates/trixdb-sql/src/frontend/ddl.rs:269",
           "note": "source trace: IdentitySpec kind AutoIncrement mapped to shared identity generation; FK validation checks columns/parent"
         },
         {
@@ -6334,7 +6334,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "ALTER TABLE ADD/DROP/RENAME/MODIFY/CHANGE columns with types, nullability, defaults and positional FIRST/AFTER options",
-      "owner": "trixdb-sql::ddl + trixdb-dialect-mysql::table",
+      "owner": "trixdb-sql::ddl + trixdb-sql::dialect::mysql::table",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -6412,7 +6412,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "ALTER backfills defaults, validates CHECK constraints, supports default expressions and enforces generated/on-update rules",
-      "owner": "trixdb-sql::ddl + trixdb-frontend-support::ddl",
+      "owner": "trixdb-sql::ddl + trixdb-sql::frontend::ddl",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -6420,7 +6420,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-1-9-alter-table-statement-check-constraints",
-      "source_ref": "crates/trixdb-frontend-support/src/ddl.rs:156",
+      "source_ref": "crates/trixdb-sql/src/frontend/ddl.rs:156",
       "case_ids": [
         "ddl_advanced::alter_default_current_timestamp",
         "ddl_advanced::column_default_expression",
@@ -6433,7 +6433,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-frontend-support/src/ddl.rs:156",
+          "ref": "crates/trixdb-sql/src/frontend/ddl.rs:156",
           "note": "source trace: lower_change handles NotNull/Null/Default; OnUpdate and stored generated unsupported; validate checks on backfill"
         },
         {
@@ -6566,7 +6566,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Prefix lengths, DESC key parts, functional/expression indexes and INVISIBLE visibility are preserved and respected by plans/metadata",
-      "owner": "trixdb-sql::ddl + trixdb-frontend-support::ddl + trixdb-catalog",
+      "owner": "trixdb-sql::ddl + trixdb-sql::frontend::ddl + trixdb-catalog",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -6574,7 +6574,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-1-15-create-index-statement-13-1-13-create-index-statement-functional-key-parts-invisible-indexes",
-      "source_ref": "crates/trixdb-frontend-support/src/ddl.rs:344",
+      "source_ref": "crates/trixdb-sql/src/frontend/ddl.rs:344",
       "case_ids": [
         "ddl_advanced::create_index_prefix_descending",
         "ddl_advanced::create_index_invisible_metadata",
@@ -6585,7 +6585,7 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-frontend-support/src/ddl.rs:344",
+          "ref": "crates/trixdb-sql/src/frontend/ddl.rs:344",
           "note": "source trace: index_column_names rejects non-identifier expressions; prefix length and DESC in AST may be dropped/partially handled; no visibility field in catalog IndexDef"
         },
         {
@@ -6647,7 +6647,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "PARTITION BY RANGE/LIST/HASH/KEY clauses partition rows, prune scans, and expose partition metadata/drop semantics",
-      "owner": "trixdb-dialect-mysql::statement + trixdb-sql::ddl + trixdb-dialect-mysql::dictionary",
+      "owner": "trixdb-sql::dialect::mysql::statement + trixdb-sql::ddl + trixdb-sql::dialect::mysql::dictionary",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -6858,7 +6858,7 @@
       "state": "Unassessed",
       "disposition": "in_scope",
       "contract": "SHOW CREATE VIEW/information_schema.views report definition/check option/updatability; nested views and grants behave consistently",
-      "owner": "trixdb-dialect-mysql::dictionary + trixdb-sql::ddl",
+      "owner": "trixdb-sql::dialect::mysql::dictionary + trixdb-sql::ddl",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -6866,19 +6866,19 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-7-7-14-show-create-view-statement-information-schema-views-table",
-      "source_ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:129",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:129",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "dictionary_view",
-          "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:129",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:129",
           "note": "source trace: dictionary returns query_sql, CHECK_OPTION 'NONE', IS_UPDATABLE 'YES' for all views"
         },
         {
           "kind": "dictionary_view",
-          "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:469",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:469",
           "note": "source trace: dictionary returns query_sql, CHECK_OPTION 'NONE', IS_UPDATABLE 'YES' for all views"
         }
       ],
@@ -6891,7 +6891,7 @@
       "state": "Missing",
       "disposition": "version_inapplicable",
       "contract": "MySQL 8.4 has no materialized view statement; the MySQL frontend must reject CREATE MATERIALIZED VIEW rather than silently accept an Oracle extension",
-      "owner": "trixdb-dialect-mysql::statement + trixdb-sql::session::execute",
+      "owner": "trixdb-sql::dialect::mysql::statement + trixdb-sql::session::execute",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -6911,7 +6911,7 @@
         },
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/statement.rs:55",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/statement.rs:55",
           "note": "source trace: execute_statement accepts CreateView when create.materialized and calls create_materialized_view; Classification::schema"
         }
       ],
@@ -6966,7 +6966,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "SELECT list aliases, ordinals, qualified/unqualified wildcards, duplicate labels and ORDER BY alias/ordinal resolution match MySQL",
-      "owner": "trixdb-sql::frontend_compiler::bind + trixdb-dialect-mysql::headings",
+      "owner": "trixdb-sql::frontend_compiler::bind + trixdb-sql::dialect::mysql::headings",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -6994,7 +6994,7 @@
         },
         {
           "kind": "parser",
-          "ref": "crates/trixdb-dialect-mysql/src/headings.rs:29",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:29",
           "note": "source trace: Binder resolves aliases/ordinals/wildcards; headings pins written spelling for MySQL source; DialectSemantics folds inferred names"
         }
       ],
@@ -7153,7 +7153,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:312",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:312",
           "note": "source trace: Binder lowers SetOperation; set column mismatch 1222; MySQL type coercion differs from Oracle"
         }
       ],
@@ -7173,7 +7173,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "ORDER BY ASC/DESC NULL placement, LIMIT count/offset/comma forms and bound parameters match MySQL 8.4",
-      "owner": "trixdb-sql::frontend_compiler::bind + trixdb-dialect-mysql::lower",
+      "owner": "trixdb-sql::frontend_compiler::bind + trixdb-sql::dialect::mysql::lower",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -7181,7 +7181,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-2-15-10-order-by-clause-13-2-15-11-limit-clause",
-      "source_ref": "crates/trixdb-dialect-mysql/src/lib.rs:35",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/mod.rs:35",
       "case_ids": [
         "select::order_by_null_first",
         "select::order_by_null_desc",
@@ -7196,7 +7196,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/lib.rs:35",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/mod.rs:35",
           "note": "source trace: DialectSemantics null_ordering_ascending First/descending Last; bind_order_limit handles LIMIT/OFFSET binds"
         },
         {
@@ -7214,7 +7214,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "SELECT without FROM and FROM DUAL behave like MySQL; SELECT * FROM DUAL is an error",
-      "owner": "trixdb-dialect-mysql::headings + trixdb-sql::frontend_compiler::bind",
+      "owner": "trixdb-sql::dialect::mysql::headings + trixdb-sql::frontend_compiler::bind",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -7222,7 +7222,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-2-15-select-statement-dual",
-      "source_ref": "crates/trixdb-dialect-mysql/src/headings.rs:196",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:196",
       "case_ids": [
         "select::select_without_from",
         "select::from_dual",
@@ -7235,7 +7235,7 @@
       "implementation_trace": [
         {
           "kind": "parser",
-          "ref": "crates/trixdb-dialect-mysql/src/headings.rs:196",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:196",
           "note": "source trace: drop_from_dual clears FROM when projection has no wildcard; implicit_dual false in semantics"
         }
       ],
@@ -7287,7 +7287,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "Unnamed expression headings preserve written source text (minus trailing comments), aliases keep case/spelling and information_schema headings are canonical uppercase",
-      "owner": "trixdb-dialect-mysql::headings + naming",
+      "owner": "trixdb-sql::dialect::mysql::headings + naming",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -7295,7 +7295,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/9-2-schema-object-names-13-2-15-select-statement",
-      "source_ref": "crates/trixdb-dialect-mysql/src/headings.rs:7",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:7",
       "case_ids": [
         "select::string_literals",
         "select::literal_arithmetic",
@@ -7309,12 +7309,12 @@
       "implementation_trace": [
         {
           "kind": "parser",
-          "ref": "crates/trixdb-dialect-mysql/src/headings.rs:7",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:7",
           "note": "source trace: pin_headings rewrites unnamed projection to quoted alias from source text, strips trailing comments, preserves string literals and info_schema uppercase"
         },
         {
           "kind": "parser",
-          "ref": "crates/trixdb-dialect-mysql/src/naming.rs:10",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/naming.rs:10",
           "note": "source trace: pin_headings rewrites unnamed projection to quoted alias from source text, strips trailing comments, preserves string literals and info_schema uppercase"
         }
       ],
@@ -7369,7 +7369,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "GROUP BY expressions, NULL groups, HAVING filtering and functional dependency enforcement under ONLY_FULL_GROUP_BY match MySQL",
-      "owner": "trixdb-sql::frontend_compiler::bind + trixdb-dialect-mysql::diagnostic",
+      "owner": "trixdb-sql::frontend_compiler::bind + trixdb-sql::dialect::mysql::diagnostic",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -7377,7 +7377,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/14-19-3-mysql-handling-of-group-by-only-full-group-by",
-      "source_ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:222",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:222",
       "case_ids": [
         "select::group_by_having",
         "select::group_by_null_group",
@@ -7392,7 +7392,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:222",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:222",
           "note": "source trace: Binder groups by expressions; Rule::SelectNotGrouped renders 1055; no sql_mode toggle"
         }
       ],
@@ -7436,7 +7436,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "GROUP_CONCAT ORDER BY, SEPARATOR, DISTINCT and group_concat_max_len truncation/result type match MySQL",
-      "owner": "trixdb-dialect-mysql::lower + trixdb-ir + trixdb-executor",
+      "owner": "trixdb-sql::dialect::mysql::lower + trixdb-ir + trixdb-executor",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -7444,7 +7444,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/14-19-1-aggregate-function-descriptions-group-concat",
-      "source_ref": "crates/trixdb-dialect-mysql/src/lower.rs:286",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:286",
       "case_ids": [
         "select::group_concat",
         "select_advanced::group_concat_distinct",
@@ -7455,12 +7455,12 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/lower.rs:286",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:286",
           "note": "source trace: ordered_aggregate builds AggregateFunc::ListAgg with separator/order keys; rejects DISTINCT despite code path? (explicit args.len()!=1 || distinct Unsupported)"
         },
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/functions.rs:54",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:54",
           "note": "source trace: ordered_aggregate builds AggregateFunc::ListAgg with separator/order keys; rejects DISTINCT despite code path? (explicit args.len()!=1 || distinct Unsupported)"
         }
       ],
@@ -7537,7 +7537,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "SHOW TABLES/FULL TABLES [LIKE/WHERE], SHOW COLUMNS [LIKE], DESCRIBE/EXPLAIN table and SHOW CREATE TABLE present MySQL result shapes",
-      "owner": "trixdb-dialect-mysql::dictionary + session::mysql_stmt + trixdb-sql::session::execute",
+      "owner": "trixdb-sql::dialect::mysql::dictionary + session::mysql_stmt + trixdb-sql::session::execute",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -7545,7 +7545,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-7-7-38-show-tables-statement-13-7-7-5-show-columns-statement-13-7-7-10-show-create-table-statement",
-      "source_ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:816",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:816",
       "case_ids": [
         "meta::show_tables",
         "meta::show_columns",
@@ -7567,12 +7567,12 @@
       "implementation_trace": [
         {
           "kind": "dictionary_view",
-          "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:816",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:816",
           "note": "source trace: dictionary::execute_show handles ShowTables/ShowColumns/ShowCreate; DESCRIBE rewritten to SHOW COLUMNS by session_command; LIKE filter only; WHERE filter likely unsupported"
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-dialect-mysql/src/session.rs:144",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:144",
           "note": "source trace: dictionary::execute_show handles ShowTables/ShowColumns/ShowCreate; DESCRIBE rewritten to SHOW COLUMNS by session_command; LIKE filter only; WHERE filter likely unsupported"
         }
       ],
@@ -7592,7 +7592,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "SHOW INDEX, TABLE STATUS, VARIABLES, STATUS, GRANTS, WARNINGS, ERRORS, ENGINES, CHARACTER SET, COLLATION, TRIGGERS, EVENTS and PROCEDURE/FUNCTION STATUS are implemented over real state",
-      "owner": "trixdb-dialect-mysql::dictionary + trixdb-sql::session::execute",
+      "owner": "trixdb-sql::dialect::mysql::dictionary + trixdb-sql::session::execute",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -7600,7 +7600,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-7-7-show-statements",
-      "source_ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:797",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:797",
       "case_ids": [
         "metadata_advanced::show_index",
         "metadata_advanced::show_variables_like_version",
@@ -7623,7 +7623,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:797",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:797",
           "note": "source trace: execute_show matches only ShowTables, ShowColumns, ShowCreate; every other Show statement returns Unsupported"
         }
       ],
@@ -7636,7 +7636,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "INFORMATION_SCHEMA SCHEMATA/TABLES/COLUMNS/STATISTICS/TABLE_CONSTRAINTS/KEY_COLUMN_USAGE/VIEWS expose accurate names, types, defaults, keys and visibility",
-      "owner": "trixdb-dialect-mysql::dictionary + trixdb-dialect-mysql::relations",
+      "owner": "trixdb-sql::dialect::mysql::dictionary + trixdb-sql::dialect::mysql::relations",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -7644,7 +7644,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/28-3-information-schema-tables-28-3-8-information-schema-columns-table",
-      "source_ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:35",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:35",
       "case_ids": [
         "meta::information_schema_tables",
         "meta::information_schema_columns",
@@ -7665,12 +7665,12 @@
       "implementation_trace": [
         {
           "kind": "silent_default",
-          "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:35",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:35",
           "note": "source trace: Only 7 virtual relations with reduced column sets; types map to approximations; TABLE_ROWS/ENGINE hard-coded (TrixDB/NULL); no PARTITIONS/TRIGGERS/ROUTINES tables"
         },
         {
           "kind": "silent_default",
-          "ref": "crates/trixdb-dialect-mysql/src/relations.rs:8",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/relations.rs:8",
           "note": "source trace: Only 7 virtual relations with reduced column sets; types map to approximations; TABLE_ROWS/ENGINE hard-coded (TrixDB/NULL); no PARTITIONS/TRIGGERS/ROUTINES tables"
         }
       ],
@@ -7695,7 +7695,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "Visible performance_schema and sys schema queries return real server instrumentation where applicable or are explicitly classified",
-      "owner": "trixdb-dialect-mysql::relations + trixdb-sql::sysrel",
+      "owner": "trixdb-sql::dialect::mysql::relations + trixdb-sql::sysrel",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -7703,7 +7703,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/29-performance-schema-30-mysql-sys-schema",
-      "source_ref": "crates/trixdb-dialect-mysql/src/relations.rs:8",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/relations.rs:8",
       "case_ids": [
         "metadata_advanced::performance_schema_setup_actors",
         "metadata_advanced::sys_schema_version"
@@ -7713,7 +7713,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/relations.rs:8",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/relations.rs:8",
           "note": "source trace: Virtual relation provider only supports information_schema; no performance_schema/sys schemas"
         }
       ],
@@ -7759,7 +7759,7 @@
       "state": "Unassessed",
       "disposition": "in_scope",
       "contract": "Metadata rows are derived from real state and filtered by effective privileges, grants/revokes and object visibility per session",
-      "owner": "trixdb-dialect-mysql::dictionary + trixdb-sql::security",
+      "owner": "trixdb-sql::dialect::mysql::dictionary + trixdb-sql::security",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -7767,14 +7767,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/28-3-information-schema-tables-27-6-stored-object-access-control",
-      "source_ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:232",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:232",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "dictionary_view",
-          "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:232",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:232",
           "note": "source trace: can_see/visible_tables filter by host.sees; catalog metadata provider has no privilege test corpus"
         }
       ],
@@ -7930,7 +7930,7 @@
       "state": "Partial",
       "disposition": "in_scope",
       "contract": "INSERT ... ON DUPLICATE KEY UPDATE supports row aliases, VALUES(col), self-table references, assignment order and conflict behavior",
-      "owner": "trixdb-sql::frontend_compiler::dml + trixdb-dialect-mysql::lower + trixdb-engine::upsert",
+      "owner": "trixdb-sql::frontend_compiler::dml + trixdb-sql::dialect::mysql::lower + trixdb-engine::upsert",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -7938,7 +7938,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/15-2-7-insert-statement-on-duplicate-key-update",
-      "source_ref": "crates/trixdb-dialect-mysql/src/lower.rs:22",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:22",
       "case_ids": [
         "dml::on_duplicate_key_update",
         "writes_advanced::insert_row_alias_upsert",
@@ -7952,12 +7952,12 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-dialect-mysql/src/lower.rs:22",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:22",
           "note": "source trace: lower::upsert_syntax extracts row alias/ON DUPLICATE assignments; VALUES(c) rewritten to rejected_row column; BoundUpsert::Update executes branches"
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-dialect-mysql/src/lower.rs:266",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:266",
           "note": "source trace: lower::upsert_syntax extracts row alias/ON DUPLICATE assignments; VALUES(c) rewritten to rejected_row column; BoundUpsert::Update executes branches"
         },
         {
@@ -8302,7 +8302,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/table.rs:27",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/table.rs:27",
           "note": "source trace: IdentitySpec AutoIncrement mapped to shared identity generation; generated_id published to last_insert_id after statement; rollback/statement frames may or may not recycle ids"
         }
       ],
@@ -8315,7 +8315,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "auto_increment_increment/offset are applied per session to generated sequences with MySQL arithmetic",
-      "owner": "trixdb-engine::config + trixdb-dialect-mysql::variables",
+      "owner": "trixdb-engine::config + trixdb-sql::dialect::mysql::variables",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -8560,7 +8560,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "LOCK TABLES/UNLOCK TABLES and XA client commands are recognized and either implemented or rejected with appropriate MySQL behavior",
-      "owner": "trixdb-sql::session::execute + trixdb-frontend-support::classify",
+      "owner": "trixdb-sql::session::execute + trixdb-sql::frontend::classify",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -8568,7 +8568,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-3-5-lock-tables-and-unlock-tables-statements-13-3-8-xa-transactions",
-      "source_ref": "crates/trixdb-frontend-support/src/classify.rs:137",
+      "source_ref": "crates/trixdb-sql/src/frontend/classify.rs:137",
       "case_ids": [
         "transactions_visibility::lock_tables_read",
         "transactions_visibility::unlock_tables_noop",
@@ -8579,7 +8579,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-frontend-support/src/classify.rs:137",
+          "ref": "crates/trixdb-sql/src/frontend/classify.rs:137",
           "note": "source trace: No Statement::LockTables/Xa match in execute_statement -> unsupported SQL error"
         }
       ],
@@ -8820,7 +8820,7 @@
       "state": "Unassessed",
       "disposition": "in_scope",
       "contract": "transaction_isolation/session isolation variable reports the effective level and matches SET SESSION TRANSACTION changes",
-      "owner": "trixdb-dialect-mysql::variables + trixdb-sql::session::execute",
+      "owner": "trixdb-sql::dialect::mysql::variables + trixdb-sql::session::execute",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -8915,7 +8915,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "MySQL syntax CREATE/ALTER/DROP USER, CREATE/DROP ROLE, GRANT/REVOKE object/column/routine privileges, SET DEFAULT ROLE and SHOW GRANTS work on MySQL sessions",
-      "owner": "trixdb-sql::session::execute + trixdb-sql::account + trixdb-dialect-mysql::session",
+      "owner": "trixdb-sql::session::execute + trixdb-sql::account + trixdb-sql::dialect::mysql::session",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -8923,7 +8923,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-1-11-create-role-13-1-12-create-user-13-1-13-drop-role-13-1-24-drop-user-13-1-9-alter-user-13-7-1-6-grant-statement-13-7-2-8-show-grants",
-      "source_ref": "crates/trixdb-dialect-mysql/src/session.rs:49",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:49",
       "case_ids": [
         "prepared_session::create_role_mysql_syntax",
         "prepared_session::change_user_sql_form",
@@ -8934,7 +8934,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/session.rs:49",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:49",
           "note": "source trace: supports_account_statements() false for MySQL sessions; parse_statement MySQL doesn't set account extension; SQLParser account statements fall to unsupported SQL or generic errors"
         },
         {
@@ -9028,13 +9028,13 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "Native MySQL CREATE/DROP PROCEDURE and CALL execute parameterized SQL bodies independently of PL/SQL",
-      "owner": "trixdb-sql::session::execute + trixdb-dialect-mysql::script",
+      "owner": "trixdb-sql::session::execute + trixdb-sql::dialect::mysql::script",
       "paths": [
         "embedded-text",
         "wire-text"
       ],
       "manual_section": "mysql-8.4/15-1-17-create-procedure-13-2-1-call-statement-15-1-16-create-procedure-statement",
-      "source_ref": "crates/trixdb-dialect-mysql/src/script.rs:14",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:14",
       "case_ids": [
         "routines::create_procedure_select_resultset",
         "routines::create_procedure_begin_end",
@@ -9048,12 +9048,12 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/script.rs:14",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:14",
           "note": "source trace: script::split_statements keeps CREATE PROCEDURE body whole, but execute_statement has no CreateProcedure branch; CALL treated as Oracle PL/SQL StoredCall block only when catalog names a unit; CREATE PROCEDURE via sqlparser falls unsupported"
         },
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/script.rs:39",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:39",
           "note": "source trace: script::split_statements keeps CREATE PROCEDURE body whole, but execute_statement has no CreateProcedure branch; CALL treated as Oracle PL/SQL StoredCall block only when catalog names a unit; CREATE PROCEDURE via sqlparser falls unsupported"
         }
       ],
@@ -9066,13 +9066,13 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "IN/OUT/INOUT parameters, user variables, cursor result sets and multiple result sets from CALL match MySQL",
-      "owner": "trixdb-sql::session::execute + trixdb-dialect-mysql::script",
+      "owner": "trixdb-sql::session::execute + trixdb-sql::dialect::mysql::script",
       "paths": [
         "embedded-text",
         "wire-text"
       ],
       "manual_section": "mysql-8.4/15-1-17-create-procedure-13-2-1-call-statement",
-      "source_ref": "crates/trixdb-dialect-mysql/src/script.rs:39",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:39",
       "case_ids": [
         "routines::procedure_in_out_inout",
         "routines::procedure_cursor_fetch_loop",
@@ -9083,7 +9083,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/script.rs:39",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:39",
           "note": "source trace: CALL wraps as `BEGIN NAME(...); END;` and enters shared Oracle PL/SQL executor; no MySQL procedure metadata/result-set handling"
         }
       ],
@@ -9166,13 +9166,13 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "Native MySQL CREATE/DROP FUNCTION and deterministic/sql-data characteristics, calls in SELECT/DML and errors like MySQL",
-      "owner": "trixdb-sql::session::execute + trixdb-dialect-mysql::script",
+      "owner": "trixdb-sql::session::execute + trixdb-sql::dialect::mysql::script",
       "paths": [
         "embedded-text",
         "wire-text"
       ],
       "manual_section": "mysql-8.4/15-1-14-create-function-statement-13-1-24-drop-function-statement",
-      "source_ref": "crates/trixdb-dialect-mysql/src/script.rs:14",
+      "source_ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:14",
       "case_ids": [
         "routines::create_function_deterministic_scalar",
         "routines::function_used_in_select_table",
@@ -9185,7 +9185,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/script.rs:14",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:14",
           "note": "source trace: CREATE FUNCTION parsed by MySQL sqlparser but execute_statement falls to unsupported SQL; no MySQL stored function invocation"
         }
       ],
@@ -9224,7 +9224,7 @@
       "state": "Unassessed",
       "disposition": "in_scope",
       "contract": "Stored definitions persist creation sql_mode/character set/definer, reopen and CALL; client DELIMITER directives stay in script tooling",
-      "owner": "trixdb-sql::definitions + trixdb-catalog::creation + trixdb-dialect-mysql::script",
+      "owner": "trixdb-sql::definitions + trixdb-catalog::creation + trixdb-sql::dialect::mysql::script",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -9244,7 +9244,7 @@
         },
         {
           "kind": "stored_call",
-          "ref": "crates/trixdb-dialect-mysql/src/script.rs:31",
+          "ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:31",
           "note": "source trace: definitions persist ProgramUnitDef with CreationContext; compile/unit_is_valid uses Oracle PL/SQL compilers; no delimiter directive parser"
         }
       ],
@@ -9282,7 +9282,7 @@
         },
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-oracle/src/plsql.rs:142",
+          "ref": "crates/trixdb-sql/src/dialect/oracle/plsql.rs:142",
           "note": "source trace: Engine DML has trigger hooks but trigger header parser is Oracle PL/SQL parse_trigger; execute_statement has no Statement::CreateTrigger branch for MySQL"
         }
       ],
@@ -9328,7 +9328,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "CREATE/ALTER/DROP EVENT schedule syntax, time zone, enablement, ON COMPLETION, definer ownership and execution/restart behavior match MySQL event scheduler",
-      "owner": "trixdb-sql::session::execute + trixdb-dialect-mysql::script",
+      "owner": "trixdb-sql::session::execute + trixdb-sql::dialect::mysql::script",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -9839,7 +9839,7 @@
       "state": "Missing",
       "disposition": "in_scope",
       "contract": "LOAD DATA INFILE parses fields/lines/escaped/ignore/replace/charset clauses, streams rows into a table transactionally with error/warning semantics",
-      "owner": "trixdb-sql::session::execute + trixdb-dialect-mysql::script",
+      "owner": "trixdb-sql::session::execute + trixdb-sql::dialect::mysql::script",
       "paths": [
         "embedded-text",
         "embedded-prepared",
@@ -10096,7 +10096,7 @@
     {
       "id": "source-0001-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/naming.rs:12",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/naming.rs:12",
       "entry_ids": [
         "MY01.backtick_identifiers"
       ],
@@ -10106,7 +10106,7 @@
     {
       "id": "source-0002-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/headings.rs:76",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:76",
       "entry_ids": [
         "MY01.double_quoted_and_string_literals"
       ],
@@ -10116,7 +10116,7 @@
     {
       "id": "source-0003-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/statement.rs:55",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/statement.rs:55",
       "entry_ids": [
         "MY01.hex_bit_literals"
       ],
@@ -10126,7 +10126,7 @@
     {
       "id": "source-0004-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/statement.rs:55",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/statement.rs:55",
       "entry_ids": [
         "MY01.charset_introducers"
       ],
@@ -10136,7 +10136,7 @@
     {
       "id": "source-0005-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/headings.rs:120",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:120",
       "entry_ids": [
         "MY01.comments_and_executable_comments"
       ],
@@ -10146,7 +10146,7 @@
     {
       "id": "source-0006-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/binds.rs:9",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/binds.rs:9",
       "entry_ids": [
         "MY01.bind_placeholders"
       ],
@@ -10156,7 +10156,7 @@
     {
       "id": "source-0007-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/statement.rs:57",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/statement.rs:57",
       "entry_ids": [
         "MY01.source_positions_and_multibyte"
       ],
@@ -10166,7 +10166,7 @@
     {
       "id": "source-0008-stored_call",
       "kind": "stored_call",
-      "ref": "crates/trixdb-dialect-mysql/src/script.rs:7",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:7",
       "entry_ids": [
         "MY01.statement_boundaries_script_splitting"
       ],
@@ -10196,7 +10196,7 @@
     {
       "id": "source-0011-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-dialect-mysql/src/lower.rs:138",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:138",
       "entry_ids": [
         "MY02.pipes_as_concat"
       ],
@@ -10226,7 +10226,7 @@
     {
       "id": "source-0014-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:222",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:222",
       "entry_ids": [
         "MY02.only_full_group_by"
       ],
@@ -10256,7 +10256,7 @@
     {
       "id": "source-0017-advertised_variable_or_capability",
       "kind": "advertised_variable_or_capability",
-      "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:368",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:368",
       "entry_ids": [
         "MY02.error_for_division_by_zero"
       ],
@@ -10326,7 +10326,7 @@
     {
       "id": "source-0024-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/session.rs:76",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:76",
       "entry_ids": [
         "MY03.multi_assignment_and_expression_order"
       ],
@@ -10346,7 +10346,7 @@
     {
       "id": "source-0026-advertised_variable_or_capability",
       "kind": "advertised_variable_or_capability",
-      "ref": "crates/trixdb-dialect-mysql/src/raise.rs:15",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/raise.rs:15",
       "entry_ids": [
         "MY03.system_variable_unknown_and_validation"
       ],
@@ -10406,7 +10406,7 @@
     {
       "id": "source-0032-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/session.rs:71",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:71",
       "entry_ids": [
         "MY04.set_character_set"
       ],
@@ -10426,7 +10426,7 @@
     {
       "id": "source-0034-advertised_variable_or_capability",
       "kind": "advertised_variable_or_capability",
-      "ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
       "entry_ids": [
         "MY04.charset_conversion_functions"
       ],
@@ -10436,7 +10436,7 @@
     {
       "id": "source-0035-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/table.rs:19",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/table.rs:19",
       "entry_ids": [
         "MY04.column_and_table_charset_metadata"
       ],
@@ -10456,7 +10456,7 @@
     {
       "id": "source-0037-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/lower.rs:204",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:204",
       "entry_ids": [
         "MY05.current_database_and_use"
       ],
@@ -10466,7 +10466,7 @@
     {
       "id": "source-0038-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/lower.rs:212",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:212",
       "entry_ids": [
         "MY05.identity_functions"
       ],
@@ -10476,7 +10476,7 @@
     {
       "id": "source-0039-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/lower.rs:228",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:228",
       "entry_ids": [
         "MY05.connection_id"
       ],
@@ -10526,7 +10526,7 @@
     {
       "id": "source-0044-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:47",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:47",
       "entry_ids": [
         "MY06.error_code_and_sqlstate_mapping"
       ],
@@ -10536,7 +10536,7 @@
     {
       "id": "source-0045-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:25",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:25",
       "entry_ids": [
         "MY06.error_phase_row_and_statement_index"
       ],
@@ -10546,7 +10546,7 @@
     {
       "id": "source-0046-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:816",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:816",
       "entry_ids": [
         "MY06.show_warnings_errors_diagnostics"
       ],
@@ -10556,7 +10556,7 @@
     {
       "id": "source-0047-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:296",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:296",
       "entry_ids": [
         "MY06.unsupported_condition_classification"
       ],
@@ -10566,7 +10566,7 @@
     {
       "id": "source-0048-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:282",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:282",
       "entry_ids": [
         "MY06.message_text_and_timeout_disconnect_codes"
       ],
@@ -10616,7 +10616,7 @@
     {
       "id": "source-0053-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
       "entry_ids": [
         "MY07.bit_type"
       ],
@@ -10626,7 +10626,7 @@
     {
       "id": "source-0054-grammar_extension",
       "kind": "grammar_extension",
-      "ref": "crates/trixdb-dialect-mysql/src/grammar.rs:43",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/grammar.rs:43",
       "entry_ids": [
         "MY07.arithmetic_division_modulo_shifts"
       ],
@@ -10646,7 +10646,7 @@
     {
       "id": "source-0056-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-dialect-mysql/src/types.rs:58",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:58",
       "entry_ids": [
         "MY07.uuid_type_not_in_mysql"
       ],
@@ -10696,7 +10696,7 @@
     {
       "id": "source-0061-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
       "entry_ids": [
         "MY08.set_domain"
       ],
@@ -10706,7 +10706,7 @@
     {
       "id": "source-0062-codec",
       "kind": "codec",
-      "ref": "crates/trixdb-dialect-mysql/src/mysql_type.rs:20",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/mysql_type.rs:20",
       "entry_ids": [
         "MY08.length_and_type_descriptors"
       ],
@@ -10796,7 +10796,7 @@
     {
       "id": "source-0071-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/types.rs:36",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:36",
       "entry_ids": [
         "MY10.date_datetime_timestamp_types"
       ],
@@ -10816,7 +10816,7 @@
     {
       "id": "source-0073-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/types.rs:43",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:43",
       "entry_ids": [
         "MY10.time_type_extended_and_negative"
       ],
@@ -10856,7 +10856,7 @@
     {
       "id": "source-0077-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-dialect-mysql/src/lower.rs:193",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:193",
       "entry_ids": [
         "MY10.clocks_and_now_functions"
       ],
@@ -10916,7 +10916,7 @@
     {
       "id": "source-0083-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
       "entry_ids": [
         "MY11.cast_and_convert"
       ],
@@ -10946,7 +10946,7 @@
     {
       "id": "source-0086-builtin",
       "kind": "builtin",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:71",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:71",
       "entry_ids": [
         "MY12.numeric_and_math_functions"
       ],
@@ -10956,7 +10956,7 @@
     {
       "id": "source-0087-builtin",
       "kind": "builtin",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:71",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:71",
       "entry_ids": [
         "MY12.string_and_encoding_functions"
       ],
@@ -10966,7 +10966,7 @@
     {
       "id": "source-0088-builtin",
       "kind": "builtin",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
       "entry_ids": [
         "MY12.regexp_functions"
       ],
@@ -10976,7 +10976,7 @@
     {
       "id": "source-0089-builtin",
       "kind": "builtin",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
       "entry_ids": [
         "MY12.hash_digest_functions"
       ],
@@ -10986,7 +10986,7 @@
     {
       "id": "source-0090-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/lower.rs:159",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:159",
       "entry_ids": [
         "MY12.control_and_session_functions"
       ],
@@ -10996,7 +10996,7 @@
     {
       "id": "source-0091-builtin",
       "kind": "builtin",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:99",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:99",
       "entry_ids": [
         "MY12.uuid_random_and_determinism"
       ],
@@ -11006,7 +11006,7 @@
     {
       "id": "source-0092-builtin",
       "kind": "builtin",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
       "entry_ids": [
         "MY12.arity_null_and_invalid_arguments"
       ],
@@ -11016,7 +11016,7 @@
     {
       "id": "source-0093-builtin",
       "kind": "builtin",
-      "ref": "crates/trixdb-dialect-mysql/src/types.rs:57",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:57",
       "entry_ids": [
         "MY13.json_domain_validation"
       ],
@@ -11046,7 +11046,7 @@
     {
       "id": "source-0096-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:43",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:43",
       "entry_ids": [
         "MY13.json_constructors_and_aggregates"
       ],
@@ -11056,7 +11056,7 @@
     {
       "id": "source-0097-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:43",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:43",
       "entry_ids": [
         "MY13.json_search_contains"
       ],
@@ -11066,7 +11066,7 @@
     {
       "id": "source-0098-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:43",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:43",
       "entry_ids": [
         "MY13.json_mutation_merge"
       ],
@@ -11076,7 +11076,7 @@
     {
       "id": "source-0099-builtin",
       "kind": "builtin",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:43",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:43",
       "entry_ids": [
         "MY13.json_keys_length_depth"
       ],
@@ -11116,7 +11116,7 @@
     {
       "id": "source-0103-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/types.rs:9",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/types.rs:9",
       "entry_ids": [
         "MY14.spatial_domains_and_srid"
       ],
@@ -11126,7 +11126,7 @@
     {
       "id": "source-0104-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
       "entry_ids": [
         "MY14.spatial_constructors_and_converters"
       ],
@@ -11136,7 +11136,7 @@
     {
       "id": "source-0105-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
       "entry_ids": [
         "MY14.spatial_predicates_and_measures"
       ],
@@ -11176,7 +11176,7 @@
     {
       "id": "source-0109-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/functions.rs:37",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/functions.rs:37",
       "entry_ids": [
         "MY14.fulltext_parser_and_limits"
       ],
@@ -11296,7 +11296,7 @@
     {
       "id": "source-0121-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-frontend-support/src/ddl.rs:226",
+      "ref": "crates/trixdb-sql/src/frontend/ddl.rs:226",
       "entry_ids": [
         "MY16.generated_columns"
       ],
@@ -11306,7 +11306,7 @@
     {
       "id": "source-0122-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-frontend-support/src/ddl.rs:269",
+      "ref": "crates/trixdb-sql/src/frontend/ddl.rs:269",
       "entry_ids": [
         "MY16.identity_and_foreign_key_policy"
       ],
@@ -11346,7 +11346,7 @@
     {
       "id": "source-0126-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-frontend-support/src/ddl.rs:156",
+      "ref": "crates/trixdb-sql/src/frontend/ddl.rs:156",
       "entry_ids": [
         "MY17.defaults_generated_check_on_update"
       ],
@@ -11386,7 +11386,7 @@
     {
       "id": "source-0130-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-frontend-support/src/ddl.rs:344",
+      "ref": "crates/trixdb-sql/src/frontend/ddl.rs:344",
       "entry_ids": [
         "MY18.prefix_descending_expression_invisible"
       ],
@@ -11466,7 +11466,7 @@
     {
       "id": "source-0138-dictionary_view_or_column",
       "kind": "dictionary_view_or_column",
-      "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:129",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:129",
       "entry_ids": [
         "MY19.view_metadata_and_nested_views"
       ],
@@ -11546,7 +11546,7 @@
     {
       "id": "source-0146-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/lib.rs:35",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/mod.rs:35",
       "entry_ids": [
         "MY20.ordering_limit_offset_binds"
       ],
@@ -11556,7 +11556,7 @@
     {
       "id": "source-0147-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/headings.rs:196",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:196",
       "entry_ids": [
         "MY20.select_without_from_and_dual"
       ],
@@ -11576,7 +11576,7 @@
     {
       "id": "source-0149-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/headings.rs:7",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/headings.rs:7",
       "entry_ids": [
         "MY20.result_headings_and_column_labels"
       ],
@@ -11596,7 +11596,7 @@
     {
       "id": "source-0151-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/diagnostic.rs:222",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/diagnostic.rs:222",
       "entry_ids": [
         "MY21.group_by_having_only_full_group_by"
       ],
@@ -11616,7 +11616,7 @@
     {
       "id": "source-0153-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/lower.rs:286",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:286",
       "entry_ids": [
         "MY21.group_concat_ordered_distinct_truncation"
       ],
@@ -11646,7 +11646,7 @@
     {
       "id": "source-0156-dictionary_view_or_column",
       "kind": "dictionary_view_or_column",
-      "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:816",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:816",
       "entry_ids": [
         "MY22.show_tables_columns_describe_create"
       ],
@@ -11656,7 +11656,7 @@
     {
       "id": "source-0157-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:797",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:797",
       "entry_ids": [
         "MY22.show_variants_missing"
       ],
@@ -11666,7 +11666,7 @@
     {
       "id": "source-0158-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:35",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:35",
       "entry_ids": [
         "MY22.information_schema_relations_columns"
       ],
@@ -11676,7 +11676,7 @@
     {
       "id": "source-0159-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/relations.rs:8",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/relations.rs:8",
       "entry_ids": [
         "MY22.performance_schema_and_sys"
       ],
@@ -11696,7 +11696,7 @@
     {
       "id": "source-0161-dictionary_view_or_column",
       "kind": "dictionary_view_or_column",
-      "ref": "crates/trixdb-dialect-mysql/src/dictionary.rs:232",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/dictionary.rs:232",
       "entry_ids": [
         "MY22.metadata_grant_filtered_visibility"
       ],
@@ -11736,7 +11736,7 @@
     {
       "id": "source-0165-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-dialect-mysql/src/lower.rs:22",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/lower.rs:22",
       "entry_ids": [
         "MY23.on_duplicate_key_update"
       ],
@@ -11906,7 +11906,7 @@
     {
       "id": "source-0182-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-frontend-support/src/classify.rs:137",
+      "ref": "crates/trixdb-sql/src/frontend/classify.rs:137",
       "entry_ids": [
         "MY26.lock_tables_and_xa"
       ],
@@ -12006,7 +12006,7 @@
     {
       "id": "source-0192-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/session.rs:49",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/session.rs:49",
       "entry_ids": [
         "MY28.mysql_account_ddl_roles_grants"
       ],
@@ -12036,7 +12036,7 @@
     {
       "id": "source-0195-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/script.rs:14",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:14",
       "entry_ids": [
         "MY29.procedure_declare_call"
       ],
@@ -12046,7 +12046,7 @@
     {
       "id": "source-0196-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/script.rs:39",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:39",
       "entry_ids": [
         "MY29.procedure_parameters_and_result_sets"
       ],
@@ -12076,7 +12076,7 @@
     {
       "id": "source-0199-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/script.rs:14",
+      "ref": "crates/trixdb-sql/src/dialect/mysql/script.rs:14",
       "entry_ids": [
         "MY29.function_declare_calls"
       ],

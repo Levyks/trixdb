@@ -3,7 +3,7 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use trixdb_frontend_support::walk;
+use crate::frontend::walk;
 
 use sqlparser::ast::{
     AssignmentTarget, FromTable, GroupByExpr, Insert, ObjectName, Query, Select, SelectItem,
@@ -14,8 +14,8 @@ use trixdb_catalog::{CatalogState, TableDef, ViewCheckOption, ViewDef};
 use trixdb_compiler_port::dml::{ViewRow, ViewRowSource, ViewWrite, insert_arity_error};
 use trixdb_compiler_port::{BindLayout, CompileInput, QueryContext, TriggerEvent};
 use trixdb_core::{DbError, Dialect, Row, Value};
-use trixdb_frontend_support::CatalogScope as _;
-use trixdb_frontend_support::expr_bind::Binder;
+use crate::frontend::CatalogScope as _;
+use crate::frontend::expr_bind::Binder;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{BoundExpr, ExprKind, map_bound_children};
 use trixdb_rowstore::values::coerce_column;

@@ -100,7 +100,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
     let txn = storage.begin().unwrap();
     let cfg = trixdb_sql::LanguageState::from_config(&config());
     let state = catalog.pin();
-    let query = sqlparser::parser::Parser::parse_sql(trixdb_dialect_oracle::grammar_dialect(), sql)
+    let query = sqlparser::parser::Parser::parse_sql(trixdb_sql::dialect::oracle::grammar_dialect(), sql)
         .unwrap()
         .into_iter()
         .next()
@@ -115,7 +115,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         catalog: &state,
         config: &cfg,
         binds: &[],
-        layout: trixdb_frontend_support::bind::BindLayout::empty(),
+        layout: trixdb_sql::frontend::bind::BindLayout::empty(),
         partition_trace: None,
         explain_only: false,
         view_path: &[],

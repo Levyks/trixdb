@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
-use trixdb_frontend_support::walk;
+use crate::frontend::walk;
 
 use sqlparser::ast::{Ident, Query, TableAlias, TableFactor, Visitor, VisitorMut};
 use trixdb_core::{DbError, Dialect};

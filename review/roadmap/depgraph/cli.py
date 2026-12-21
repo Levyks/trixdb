@@ -83,6 +83,7 @@ def gather(args, repo: Path, rules: enforce.Rules, graph: dict | None,
     if not args.no_modules:
         mcfg = rules.doc["module_check"]
         report = modules.analyze(repo / mcfg["src"], mcfg, rules.doc, rel_to=repo)
+        report["violations"] += modules.frontend_violations(repo, rules.doc)
         violations += enforce.module_violations(report)
         cats |= enforce.MODULE_CATEGORIES
         extra["modules"] = {k: report[k] for k in ("label", "stats", "unit_edges", "public_modules", "unmapped", "limits")}

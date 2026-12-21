@@ -1,7 +1,7 @@
 //! The programs of statements that return rows: queries, `EXPLAIN` and `SHOW`.
 
 use std::sync::{Arc, Mutex};
-use trixdb_frontend_support::walk;
+use crate::frontend::walk;
 
 use sqlparser::ast::{
     AnalyzeFormat, AnalyzeFormatKind, Expr, Query, SelectItem, SetExpr, Statement as Ast,
@@ -891,7 +891,7 @@ impl QueryPort for Show {
             rights: crate::rights::concrete_plan_rights(&ctx.rights)?,
         };
         let (schema, rows) = crate::sysrel::with_host(&scan, |host| {
-            trixdb_dialect_mysql::dictionary::execute_show(
+            crate::dialect::mysql::dictionary::execute_show(
                 &self.parsed.statement,
                 ctx.catalog,
                 host,
@@ -910,11 +910,11 @@ impl QueryPort for Show {
 
 /// MySQL `SHOW` forms outside sqlparser's tree.
 pub(crate) struct MysqlShow {
-    command: trixdb_dialect_mysql::dictionary::ShowCommand,
+    command: crate::dialect::mysql::dictionary::ShowCommand,
 }
 
 impl MysqlShow {
-    pub(crate) fn new(command: trixdb_dialect_mysql::dictionary::ShowCommand) -> Self {
+    pub(crate) fn new(command: crate::dialect::mysql::dictionary::ShowCommand) -> Self {
         Self { command }
     }
 }
@@ -934,7 +934,7 @@ impl QueryPort for MysqlShow {
             rights: crate::rights::concrete_plan_rights(&ctx.rights)?,
         };
         let (schema, rows) = crate::sysrel::with_host(&scan, |host| {
-            trixdb_dialect_mysql::dictionary::execute_show_command(&self.command, ctx.catalog, host)
+            crate::dialect::mysql::dictionary::execute_show_command(&self.command, ctx.catalog, host)
         })?;
         Ok(QueryOutput::Rows {
             schema: schema.into(),
@@ -968,7 +968,7 @@ impl ShowCreateUnit {
                 _ => config.schema().to_string(),
             },
             name,
-            columns: trixdb_dialect_mysql::stored::show::create_columns(kind),
+            columns: crate::dialect::mysql::stored::show::create_columns(kind),
         }
     }
 }
@@ -981,7 +981,7 @@ impl QueryPort for ShowCreateUnit {
     fn open(&self, ctx: &QueryContext<'_>) -> Result<QueryOutput, DbError> {
         let own = self.name.last().map_or("", String::as_str).to_uppercase();
         let unit = ctx.catalog.program_unit(&self.schema, self.kind, &own);
-        let row = trixdb_dialect_mysql::stored::show::create_row(
+        let row = crate::dialect::mysql::stored::show::create_row(
             ctx.catalog,
             unit.as_deref(),
             self.kind,

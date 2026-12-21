@@ -6,7 +6,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::{DataType, DbError, TextKind, TextType, Value};
-use trixdb_dialect_oracle::ddl::{
+use trixdb_sql::dialect::oracle::ddl::{
     OracleDdlCommand, parse_oracle_ddl_statement, preprocess_oracle_ddl,
 };
 use trixdb_sql::Outcome;
@@ -205,7 +205,7 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
     .unwrap();
     assert_eq!(pre.hints.default_on_null_columns, vec!["V"]);
     assert!(
-        sqlparser::parser::Parser::parse_sql(trixdb_dialect_oracle::grammar_dialect(), &pre.sql)
+        sqlparser::parser::Parser::parse_sql(trixdb_sql::dialect::oracle::grammar_dialect(), &pre.sql)
             .is_ok()
     );
 
@@ -1065,7 +1065,7 @@ fn oracle_static_range_missing_values_error_is_partition_ora_14400() {
             matches!(err, DbError::Partition(_)),
             "missing-partition route must be DbError::Partition, got {err:?}"
         );
-        assert_eq!(trixdb_dialect_oracle::code(&err), 14400);
+        assert_eq!(trixdb_sql::dialect::oracle::code(&err), 14400);
     }
     let err = session
         .execute(
@@ -1074,7 +1074,7 @@ fn oracle_static_range_missing_values_error_is_partition_ora_14400() {
         )
         .expect_err("updating a key outside every partition must fail");
     assert!(matches!(err, DbError::Partition(_)), "got {err:?}");
-    assert_eq!(trixdb_dialect_oracle::code(&err), 14400);
+    assert_eq!(trixdb_sql::dialect::oracle::code(&err), 14400);
 
     // Oracle sorts NULL above every finite RANGE bound. The failed NULL insert
     // above is therefore direct evidence for high NULL ordering: low ordering
@@ -1321,7 +1321,7 @@ fn oracle_static_list_routes_explicit_null_default_and_validates_definitions() {
         .execute("INSERT INTO fp_list_closed VALUES ('CA')", &[])
         .expect_err("a closed LIST scheme must reject an unlisted value");
     assert!(matches!(err, DbError::Partition(_)), "got {err:?}");
-    assert_eq!(trixdb_dialect_oracle::code(&err), 14400);
+    assert_eq!(trixdb_sql::dialect::oracle::code(&err), 14400);
 
     assert_error_contains(
         &mut session,
@@ -1588,7 +1588,7 @@ fn oracle_partition_row_movement_is_disabled_by_default_and_explicitly() {
         let err = session
             .execute(&format!("UPDATE {name} SET id = 11 WHERE id = 2"), &[])
             .expect_err("cross-partition update must fail");
-        assert_eq!(trixdb_dialect_oracle::code(&err), 14402);
+        assert_eq!(trixdb_sql::dialect::oracle::code(&err), 14402);
         assert_eq!(
             rows(&mut session, &format!("SELECT id FROM {name}")),
             vec![vec![Value::Int64(2)]]

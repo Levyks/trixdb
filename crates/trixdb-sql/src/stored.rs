@@ -12,13 +12,13 @@ use trixdb_compiler_port::{
     StatementClass, TriggerCompiler, TriggerHeader, TriggerRun, VarValue,
 };
 use trixdb_core::{DataType, DbError, Dialect, Fault, FaultContext, Phase, SqlModes, Value};
-use trixdb_dialect_mysql::statement::MysqlStatement;
-use trixdb_dialect_mysql::stored::program::Program;
-use trixdb_dialect_mysql::stored::run::{Machine, Routines};
-use trixdb_dialect_mysql::stored::{
+use crate::dialect::mysql::statement::MysqlStatement;
+use crate::dialect::mysql::stored::program::Program;
+use crate::dialect::mysql::stored::run::{Machine, Routines};
+use crate::dialect::mysql::stored::{
     self as mysql, CompiledRoutine, Definition, Header, StatementCompiler,
 };
-use trixdb_dialect_oracle::plsql;
+use crate::dialect::oracle::plsql;
 
 use crate::parser::ParsedStatement;
 

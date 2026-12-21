@@ -4078,30 +4078,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "trixdb-dialect-mysql"
-version = "0.1.7"
-dependencies = [
- "sqlparser 0.62.0",
- "trixdb-catalog",
- "trixdb-compiler-port",
- "trixdb-core",
- "trixdb-frontend-support",
- "trixdb-ir",
-]
-
-[[package]]
-name = "trixdb-dialect-oracle"
-version = "0.1.7"
-dependencies = [
- "sqlparser 0.62.0",
- "trixdb-catalog",
- "trixdb-compiler-port",
- "trixdb-core",
- "trixdb-frontend-support",
- "trixdb-ir",
-]
-
-[[package]]
 name = "trixdb-engine"
 version = "0.1.7"
 dependencies = [
@@ -4137,18 +4113,6 @@ dependencies = [
  "trixdb-ir",
  "trixdb-rowstore",
  "trixdb-storage",
-]
-
-[[package]]
-name = "trixdb-frontend-support"
-version = "0.1.7"
-dependencies = [
- "sqlparser 0.62.0",
- "stacker",
- "trixdb-catalog",
- "trixdb-compiler-port",
- "trixdb-core",
- "trixdb-ir",
 ]
 
 [[package]]
@@ -4225,14 +4189,12 @@ name = "trixdb-sql"
 version = "0.1.7"
 dependencies = [
  "sqlparser 0.62.0",
+ "stacker",
  "trixdb-catalog",
  "trixdb-compiler-port",
  "trixdb-core",
- "trixdb-dialect-mysql",
- "trixdb-dialect-oracle",
  "trixdb-engine",
  "trixdb-executor",
- "trixdb-frontend-support",
  "trixdb-ir",
  "trixdb-planner",
  "trixdb-rowstore",

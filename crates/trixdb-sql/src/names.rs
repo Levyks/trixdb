@@ -2,7 +2,7 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use trixdb_frontend_support::walk;
+use crate::frontend::walk;
 
 use sqlparser::ast::{Expr, ObjectName, Query, Visit, Visitor};
 use trixdb_catalog::CatalogState;

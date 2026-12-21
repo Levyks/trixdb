@@ -29,7 +29,7 @@ pub(crate) mod subquery;
 use crate::dialect::BindConfigExt as _;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
-use trixdb_frontend_support::walk;
+use crate::frontend::walk;
 
 use sqlparser::ast::{Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr};
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
@@ -41,7 +41,7 @@ use trixdb_executor::{
     BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalQuery, PlannedQuery,
     build_query_executor,
 };
-use trixdb_frontend_support::CatalogScope;
+use crate::frontend::CatalogScope;
 use trixdb_planner::logical::{self, PlanPayload};
 
 pub(crate) use program::{QueryProgram, outer_values};
@@ -137,7 +137,7 @@ pub struct ReadContext<'a, 't> {
     pub config: &'a dyn BindConfig,
     pub binds: &'a [Value],
     /// Lexical bind layout fixed at parse time for the executing statement.
-    pub layout: &'a trixdb_frontend_support::bind::BindLayout,
+    pub layout: &'a crate::frontend::bind::BindLayout,
     /// Optional planner trace used by EXPLAIN. Normal execution leaves this
     /// unset; the trace records committed/MVCC-visible partition pruning
     /// decisions without executing the scan operators.
@@ -227,7 +227,7 @@ impl<'a, 't> ReadContext<'a, 't> {
         frozen: &'a std::sync::Arc<trixdb_storage::FrozenReadView>,
         catalog: &'a crate::catalog::CatalogState,
         config: &'a dyn BindConfig,
-        (binds, layout): (&'a [Value], &'a trixdb_frontend_support::bind::BindLayout),
+        (binds, layout): (&'a [Value], &'a crate::frontend::bind::BindLayout),
         rights: std::sync::Arc<dyn trixdb_ir::PlanRights>,
         cancel: trixdb_core::cancel::Cancel,
     ) -> Self {
@@ -779,7 +779,7 @@ pub(crate) fn needed_columns_for_table(
 
 /// The relations a frontend's query rewrites ask about, on the statement's
 /// catalog cut.
-impl trixdb_frontend_support::lower::RelationShapes for ReadContext<'_, '_> {
+impl crate::frontend::lower::RelationShapes for ReadContext<'_, '_> {
     fn column_names(&self, name: &sqlparser::ast::ObjectName) -> Option<Vec<String>> {
         let parts = self.config.object_name_parts(name).ok()?;
         let (schema, table) = self.config.resolve_schema_name(&parts);
@@ -800,11 +800,11 @@ impl trixdb_frontend_support::lower::RelationShapes for ReadContext<'_, '_> {
     fn row_address(
         &self,
         name: &sqlparser::ast::ObjectName,
-    ) -> Option<trixdb_frontend_support::lower::RowAddress> {
+    ) -> Option<crate::frontend::lower::RowAddress> {
         let parts = self.config.object_name_parts(name).ok()?;
         let (schema, table) = self.config.resolve_schema_name(&parts);
         let (schema, table) = self.catalog.resolve_object_name(&schema, &table);
         let def = self.catalog.table(&schema, &table)?;
-        trixdb_frontend_support::lower::table_row_address(self.catalog, &def)
+        crate::frontend::lower::table_row_address(self.catalog, &def)
     }
 }

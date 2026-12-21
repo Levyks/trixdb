@@ -14,8 +14,8 @@ use trixdb_compiler_port::{
     ScriptAnalysis, Source, Statement, TriggerCompiler, ViewAccess,
 };
 use trixdb_core::{DbError, Dialect, Fault, FaultContext, Phase, Span, SqlModes};
-use trixdb_frontend_support::CatalogScope as _;
-use trixdb_frontend_support::expr_bind::{
+use crate::frontend::CatalogScope as _;
+use crate::frontend::expr_bind::{
     Binder, bind_default, bound_default, instantiate_default,
 };
 use trixdb_ir::expr::BoundExpr;
@@ -35,7 +35,7 @@ pub struct SqlCompiler;
 impl Compiler for SqlCompiler {
     fn mysql_condition(&self, error: &DbError) -> (u16, String) {
         let fault = Fault::new(error.clone(), FaultContext::in_phase(Phase::Execute));
-        let shown = trixdb_dialect_mysql::render(&fault, &Default::default());
+        let shown = crate::dialect::mysql::render(&fault, &Default::default());
         (u16::try_from(shown.code).unwrap_or(1105), shown.text)
     }
 
@@ -208,11 +208,11 @@ fn default_config(
 fn analyze(sql: &str, dialect: Dialect, modes: SqlModes) -> ScriptAnalysis {
     let (needs_raw_binds, plsql_block) = match dialect {
         Dialect::Oracle => (
-            trixdb_dialect_oracle::script::is_program_unit_ddl(sql),
-            trixdb_dialect_oracle::script::is_plsql_block(sql),
+            crate::dialect::oracle::script::is_program_unit_ddl(sql),
+            crate::dialect::oracle::script::is_plsql_block(sql),
         ),
         Dialect::MySql => (
-            trixdb_dialect_mysql::script::is_program_unit_ddl(sql),
+            crate::dialect::mysql::script::is_program_unit_ddl(sql),
             false,
         ),
     };
@@ -273,7 +273,7 @@ impl DialectPolicy for SqlDialectPolicy {
                 DialectPolicyResult::Name(crate::dialect::fold_unquoted(&name, Dialect::Oracle))
             }
             DialectPolicyOp::DisplayParameterDefault(name) => DialectPolicyResult::Text(
-                trixdb_dialect_oracle::parameters::display_parameter_default(&name)
+                crate::dialect::oracle::parameters::display_parameter_default(&name)
                     .map(str::to_string),
             ),
             DialectPolicyOp::SystemVariableDefault(name) => DialectPolicyResult::Value(

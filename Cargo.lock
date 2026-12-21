@@ -2218,30 +2218,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "trixdb-dialect-mysql"
-version = "0.1.7"
-dependencies = [
- "sqlparser",
- "trixdb-catalog",
- "trixdb-compiler-port",
- "trixdb-core",
- "trixdb-frontend-support",
- "trixdb-ir",
-]
-
-[[package]]
-name = "trixdb-dialect-oracle"
-version = "0.1.7"
-dependencies = [
- "sqlparser",
- "trixdb-catalog",
- "trixdb-compiler-port",
- "trixdb-core",
- "trixdb-frontend-support",
- "trixdb-ir",
-]
-
-[[package]]
 name = "trixdb-difftest"
 version = "0.1.7"
 dependencies = [
@@ -2297,18 +2273,6 @@ dependencies = [
  "trixdb-ir",
  "trixdb-rowstore",
  "trixdb-storage",
-]
-
-[[package]]
-name = "trixdb-frontend-support"
-version = "0.1.7"
-dependencies = [
- "sqlparser",
- "stacker",
- "trixdb-catalog",
- "trixdb-compiler-port",
- "trixdb-core",
- "trixdb-ir",
 ]
 
 [[package]]
@@ -2389,15 +2353,13 @@ version = "0.1.7"
 dependencies = [
  "chrono",
  "sqlparser",
+ "stacker",
  "tempfile",
  "trixdb-catalog",
  "trixdb-compiler-port",
  "trixdb-core",
- "trixdb-dialect-mysql",
- "trixdb-dialect-oracle",
  "trixdb-engine",
  "trixdb-executor",
- "trixdb-frontend-support",
  "trixdb-ir",
  "trixdb-planner",
  "trixdb-rowstore",

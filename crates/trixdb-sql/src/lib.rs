@@ -15,6 +15,7 @@ mod definitions;
 pub mod dialect;
 #[cfg(test)]
 mod expr_tests;
+pub mod frontend;
 mod frontend_compiler;
 mod fulltext;
 mod mysql_ddl;
@@ -96,7 +97,7 @@ pub use trixdb_engine::{
 pub use trixdb_engine::{
     inspect_database_directory, migrate_database_layout, upgrade_database_directory,
 };
-pub use trixdb_frontend_support::bind::{BindLabel, BindLayout};
+pub use crate::frontend::bind::{BindLabel, BindLayout};
 pub use trixdb_ir as ir;
 pub use trixdb_ir::controls;
 pub use trixdb_ir::controls::{PlanControls, PlanInstrumentation, PlanStats, PlanStatsSnapshot};

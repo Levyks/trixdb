@@ -14,11 +14,11 @@ use trixdb_compiler_port::{
 };
 use trixdb_core::sqltext::skip_leading_comments;
 use trixdb_core::{DbError, Dialect, IsolationLevel, Language, SqlModes, Value};
-use trixdb_dialect_mysql::command::MysqlCommand;
-use trixdb_dialect_mysql::session::{SessionCommand, session_command, value_query};
-use trixdb_dialect_oracle::ddl::OracleDdlCommand;
+use crate::dialect::mysql::command::MysqlCommand;
+use crate::dialect::mysql::session::{SessionCommand, session_command, value_query};
+use crate::dialect::oracle::ddl::OracleDdlCommand;
 use trixdb_engine::result::ContextFingerprint;
-use trixdb_frontend_support::classify::Classification;
+use crate::frontend::classify::Classification;
 use trixdb_ir::Validity;
 
 use crate::dialect::{BindConfig, semantics_for};
@@ -38,7 +38,7 @@ pub(crate) fn parse(sql: &str, language: impl Into<Language>) -> Result<Arc<Stat
         return session_statement(sql, dialect, modes, command).map(Arc::new);
     }
     if dialect == Dialect::MySql
-        && let Some(action) = trixdb_dialect_mysql::transaction::parse(skip_leading_comments(sql))?
+        && let Some(action) = crate::dialect::mysql::transaction::parse(skip_leading_comments(sql))?
     {
         return Ok(Arc::new(Statement {
             source: Arc::from(skip_leading_comments(sql)),
@@ -490,7 +490,7 @@ fn used(
 ) -> (Vec<sqlparser::ast::ObjectName>, Vec<(String, String)>) {
     match parsed.extension.as_deref() {
         Some(StatementExtension::InsertAll(insert)) => {
-            let (mut named, sources) = trixdb_dialect_oracle::insert_all::objects(insert);
+            let (mut named, sources) = crate::dialect::oracle::insert_all::objects(insert);
             named.extend(sources);
             (named, Vec::new())
         }

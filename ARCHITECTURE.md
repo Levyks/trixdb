@@ -12,7 +12,7 @@ One driver runs text, prepared, batch, trigger and routine statements. It admits
 
 A stored definition carries a [creation context](crates/trixdb-catalog/src/creation.rs): dialect, schema, settings and whether its author had TrixDB's extensions. Its text compiles in that context for every later session.
 
-The depth of a syntax tree is bounded in [one place](crates/trixdb-frontend-support/src/shape.rs), right after the parser. Everything after it may recurse.
+The depth of a syntax tree is bounded in [one place](crates/trixdb-sql/src/frontend/shape.rs), right after the parser. Everything after it may recurse.
 
 Trace a prepared SELECT, DDL, a trigger-driven write, a failed COMMIT and a partially read result when changing this. For each, identify who acquires a snapshot, resolves names, authorizes, allocates, owns undo, runs callbacks, publishes and encodes the result. Treat a second owner or an ambient session lookup as a defect.
 
@@ -28,11 +28,13 @@ Trace a prepared SELECT, DDL, a trigger-driven write, a failed COMMIT and a part
 | `trixdb-planner` | Properties, legality, cost, compiled physical strategies | Syntax, session globals, runtime mutation |
 | `trixdb-executor` | Operator state, row visits, budget, cancellation and instrumentation | Parser, listener, transaction publication |
 | `trixdb-compiler-port` | Parser-independent compilation requests, programs, read-only ports and profile contracts | Parser, session ownership and execution |
-| `trixdb-frontend-support` | What both frontends need over the parser's trees and tokens | Vendor rules, runtime session ownership and catch-all re-exports |
-| `trixdb-dialect-*` | Native syntax extensions, builtins, settings policy, diagnostics, dictionary presentation and stored grammar | The other dialect's parser and runtime state |
+| `trixdb-sql::frontend` | What both frontends need over the parser's trees and tokens | Vendor rules, runtime session ownership and catch-all re-exports |
+| `trixdb-sql::dialect::{mysql,oracle}` | Native syntax extensions, builtins, settings policy, diagnostics, dictionary presentation and stored grammar | The other dialect's parser and runtime state |
 | `trixdb-sql` | Compile original source with the requested frontend, bind, request planning, return owned programs | Database handles, admission, execution, commit or mutable session |
 | `trixdb-engine` | Session, prepared validity, ACL, DDL application, mutation, invocation, cursor and transaction lifecycle | Direct parser, SQL implementation, dialect crate or adapter imports |
 | `trixdb` and servers | Composition, public types and transport adapters | Alternate planner, SQL rewriting or independent rights checks |
+
+The SQL compiler and both dialects share one Rust crate so the release build can share generated AST traversal, cloning and destruction code. Keep the dialect modules independent of each other and the shared frontend independent of both. The module graph checks these imports inside the compiler. Consumers of the former frontend packages can use the module paths above. Listeners use the SQL composition and diagnostic entry points only.
 
 Use dependency inversion. Define the compiler port below both compiler and engine. Compose its implementation in the facade and listener composition root. Keep parser-aware helpers separate from the port crate. A runtime request carries only immutable settings and a catalog view. Return dialect policy as typed operations, handled by the shared engine or explicit profile services. Never execute strings constructed by pretty-printing a plan.
 

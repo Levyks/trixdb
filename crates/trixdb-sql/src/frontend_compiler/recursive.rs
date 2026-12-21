@@ -5,12 +5,12 @@
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use trixdb_frontend_support::walk;
+use crate::frontend::walk;
 
 use sqlparser::ast::{Cte, Query, SetExpr, SetOperator, SetQuantifier};
 use trixdb_core::{ColumnMeta, DbError, Row, Rule, Value};
 use trixdb_executor::operators::DistinctRows;
-use trixdb_frontend_support::expr_bind::Binder;
+use crate::frontend::expr_bind::Binder;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::spec::{FetchCount, RowLimit};
 

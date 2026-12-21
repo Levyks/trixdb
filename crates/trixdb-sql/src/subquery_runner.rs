@@ -38,7 +38,7 @@ use crate::frontend_compiler::{
     QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, drain,
     plan_query_with_column_usage,
 };
-use trixdb_frontend_support::expr_bind::ScalarSubqueryCapture;
+use crate::frontend::expr_bind::ScalarSubqueryCapture;
 use trixdb_ir::SubqueryRunner;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_storage::{FrozenReadView, Storage, Transaction};
@@ -56,7 +56,7 @@ pub struct ScalarSubqueryRuntime {
     pub frozen: std::sync::Arc<trixdb_storage::FrozenReadView>,
     pub config: std::sync::Arc<dyn BindConfig>,
     pub binds: Vec<Value>,
-    pub layout: trixdb_frontend_support::bind::BindLayout,
+    pub layout: crate::frontend::bind::BindLayout,
     pub cancel: trixdb_core::cancel::Cancel,
     /// The rights stored functions this statement calls run under.
     pub(crate) rights: std::sync::Arc<crate::rights::RightsContext>,
@@ -326,7 +326,7 @@ impl ScalarSubqueryRuntime {
             let (Some(kind), Some(name)) = (text(0), text(1)) else {
                 return Ok(Value::Null);
             };
-            let ddl = trixdb_dialect_oracle::plsql::try_dbms_metadata_get_ddl(
+            let ddl = crate::dialect::oracle::plsql::try_dbms_metadata_get_ddl(
                 &mut host,
                 &kind,
                 &name,
@@ -629,7 +629,7 @@ pub(crate) struct DmlSubqueryEvaluator<'a> {
     storage: Option<&'a Storage>,
     config: &'a dyn BindConfig,
     binds: &'a [Value],
-    layout: &'a trixdb_frontend_support::bind::BindLayout,
+    layout: &'a crate::frontend::bind::BindLayout,
     cancel: &'a trixdb_core::cancel::Cancel,
     rights: std::sync::Arc<crate::rights::RightsContext>,
     slots: trixdb_ir::RuntimeSlotFrame,

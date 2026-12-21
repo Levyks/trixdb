@@ -115,6 +115,21 @@ class ModuleFixtureTests(Tmp):
         rules = json.loads((repo / "rules.json").read_text(encoding="utf-8"))
         return modules.analyze(repo / "src", rules["module_check"], rules, rel_to=repo)
 
+    def test_sql_frontends_keep_package_boundaries(self):
+        src = self.tmp / REAL_RULES["frontend_modules"]["src"]
+        (src / "dialect").mkdir(parents=True)
+        (src / "lib.rs").write_text("pub mod frontend; pub mod dialect; mod ddl;")
+        (src / "ddl.rs").write_text("use crate::dialect::oracle::Allowed;")
+        (src / "frontend.rs").write_text("use crate::dialect::mysql::Command;")
+        (src / "dialect/mod.rs").write_text("pub mod mysql; pub mod oracle;")
+        (src / "dialect/mysql.rs").write_text("use crate::frontend::Allowed; use super::oracle::Statement;")
+        (src / "dialect/oracle.rs").write_text("use trixdb_engine::Session; use crate::ddl::Definition;")
+        edges = {(v["from_component"], v["to_component"])
+                 for v in modules.frontend_violations(self.tmp, REAL_RULES)}
+        self.assertEqual(edges, {("frontend-support", "dialect-mysql"),
+                                 ("dialect-mysql", "dialect-oracle"),
+                                 ("dialect-oracle", "engine"), ("dialect-oracle", "sql-frontend")})
+
     def test_finds_nested_group_super_and_reexport_but_ignores_comments_strings_tests(self):
         rep = self.analyze(self.setup_repo())
         got = sorted((v["category"], v["from"], v["to"]) for v in rep["violations"])

@@ -19,9 +19,9 @@ use trixdb_compiler_port::dml::{
     insert_arity_error, resolve_dml_sequence_refs,
 };
 use trixdb_core::{DbError, Dialect};
-use trixdb_frontend_support::CatalogScope;
-use trixdb_frontend_support::expr_bind::{Binder, bind_order_limit};
-use trixdb_frontend_support::walk;
+use crate::frontend::CatalogScope;
+use crate::frontend::expr_bind::{Binder, bind_order_limit};
+use crate::frontend::walk;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::spec::JoinType;
@@ -31,7 +31,7 @@ const NEW_ROW: &str = "__NEW_ROW";
 use std::sync::Arc;
 
 use sqlparser::ast::Statement as Ast;
-use trixdb_dialect_oracle::insert_all::{
+use crate::dialect::oracle::insert_all::{
     MultiTableInsertAst, MultiTableIntoAst, MultiTableWhenAst,
 };
 
@@ -595,7 +595,7 @@ fn bind_dml_expr(
     scope: &Scope,
     catalog: &CatalogState,
     config: &dyn BindConfig,
-    rowid: Option<(&trixdb_frontend_support::lower::RowAddress, Option<&str>)>,
+    rowid: Option<(&crate::frontend::lower::RowAddress, Option<&str>)>,
 ) -> Result<BoundExpr, DbError> {
     let routine_lowered = crate::routine::lower_expr(
         expr,
@@ -605,7 +605,7 @@ fn bind_dml_expr(
         config.routine_package(),
     );
     let lowered = rowid.map(|(address, alias)| {
-        trixdb_dialect_oracle::rowid::lower_table_expr(
+        crate::dialect::oracle::rowid::lower_table_expr(
             routine_lowered.as_ref(),
             address.clone(),
             alias,
@@ -805,7 +805,7 @@ impl UpdatePlanSource for UpdateLowering {
                 .map(|a| config.frontend().normalize_ident(&a.name)),
             _ => None,
         };
-        let rowid_address = trixdb_frontend_support::lower::table_row_address(catalog, &table);
+        let rowid_address = crate::frontend::lower::table_row_address(catalog, &table);
         let mut binder = binder_of(context);
         binder.allow_sequence_refs = true;
         binder.allow_scalar_subqueries = true;
@@ -928,7 +928,7 @@ impl DeletePlanSource for DeleteLowering {
                 .map(|a| config.frontend().normalize_ident(&a.name)),
             _ => None,
         };
-        let rowid_address = trixdb_frontend_support::lower::table_row_address(catalog, &table);
+        let rowid_address = crate::frontend::lower::table_row_address(catalog, &table);
         let mut binder = binder_of(context);
         binder.allow_scalar_subqueries = true;
         let predicate = delete
@@ -1647,7 +1647,7 @@ impl InsertPlanSource for InsertLowering {
         context: &LowerContext<'_>,
         table: &TableDef,
     ) -> Result<Option<BoundUpsert>, DbError> {
-        let syntax = trixdb_dialect_mysql::upsert::upsert_syntax(
+        let syntax = crate::dialect::mysql::upsert::upsert_syntax(
             self.insert()?,
             context.config.semantics().upsert_syntax,
         )?;
@@ -1655,13 +1655,13 @@ impl InsertPlanSource for InsertLowering {
             return Ok(None);
         };
         let (row_alias, assignments) = match syntax {
-            trixdb_dialect_mysql::upsert::UpsertSyntax::Ignore => {
+            crate::dialect::mysql::upsert::UpsertSyntax::Ignore => {
                 return Ok(Some(BoundUpsert::Ignore));
             }
-            trixdb_dialect_mysql::upsert::UpsertSyntax::Replace => {
+            crate::dialect::mysql::upsert::UpsertSyntax::Replace => {
                 return Ok(Some(BoundUpsert::Replace));
             }
-            trixdb_dialect_mysql::upsert::UpsertSyntax::Update {
+            crate::dialect::mysql::upsert::UpsertSyntax::Update {
                 row_alias,
                 assignments,
             } => (row_alias, assignments),
@@ -1681,7 +1681,7 @@ impl InsertPlanSource for InsertLowering {
                 .filter(|index| !table.columns[*index].hidden)
                 .ok_or_else(|| DbError::ColumnNotFound(assignment.column.clone()))?;
             let value =
-                trixdb_dialect_mysql::upsert::rejected_row_values(assignment.value, NEW_ROW);
+                crate::dialect::mysql::upsert::rejected_row_values(assignment.value, NEW_ROW);
             bound.push((column, binder.bind(&value, &scope)?));
         }
         settle(context, &binder);

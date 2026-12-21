@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
-use trixdb_frontend_support::walk;
+use crate::frontend::walk;
 
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, SelectItem,
@@ -20,7 +20,7 @@ use sqlparser::parser::Parser;
 use trixdb_catalog::CatalogState;
 use trixdb_compiler_port::procedure::StoredCode;
 use trixdb_core::{DbError, Dialect};
-use trixdb_dialect_oracle::plsql;
+use crate::dialect::oracle::plsql;
 
 /// Alias of the first projection item of a lowered routine call; it carries
 /// the routine's qualified name as a string literal.
@@ -368,5 +368,5 @@ pub fn return_type(
         .try_with_sql(&text)
         .and_then(|mut parser| parser.parse_data_type())
         .map_err(|e| DbError::Syntax(format!("unsupported return type `{text}`: {e}")))?;
-    trixdb_dialect_oracle::types::convert_data_type(&ast)
+    crate::dialect::oracle::types::convert_data_type(&ast)
 }

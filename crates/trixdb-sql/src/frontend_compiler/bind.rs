@@ -4,9 +4,9 @@
 use crate::dialect::BindConfigExt as _;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
-use trixdb_frontend_support::CatalogScope;
-use trixdb_frontend_support::expr_utils::expr_has_subquery_syntax;
-use trixdb_frontend_support::walk;
+use crate::frontend::CatalogScope;
+use crate::frontend::expr_utils::expr_has_subquery_syntax;
+use crate::frontend::walk;
 use trixdb_ir::expr::HierarchyExtras;
 use trixdb_ir::expr::{
     ExprKind, ExprRef, HierarchyPath, NullabilityInput, NullabilityRule, ScalarFunc, WindowFunc,
@@ -23,7 +23,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::catalog::{TableDef, ViewDef};
 use trixdb_core::Dialect;
-use trixdb_frontend_support::expr_bind::{Binder, ScalarSubqueryCapture};
+use crate::frontend::expr_bind::{Binder, ScalarSubqueryCapture};
 use trixdb_ir::BinaryOp;
 use trixdb_ir::expr::Builtin;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
@@ -5149,12 +5149,12 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
         return std::borrow::Cow::Borrowed(query);
     }
     struct Pin<'l> {
-        layout: &'l trixdb_frontend_support::bind::BindLayout,
+        layout: &'l crate::frontend::bind::BindLayout,
         frontend: crate::dialect::Frontend,
     }
     fn pin_set(
         set: &mut SetExpr,
-        layout: &trixdb_frontend_support::bind::BindLayout,
+        layout: &crate::frontend::bind::BindLayout,
         frontend: &crate::dialect::Frontend,
     ) {
         match set {

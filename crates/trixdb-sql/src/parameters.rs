@@ -21,7 +21,7 @@ use crate::parser::ParsedStatement;
 struct Target<'a> {
     table: Arc<TableDef>,
     config: &'a dyn crate::dialect::BindConfig,
-    layout: &'a trixdb_frontend_support::bind::BindLayout,
+    layout: &'a crate::frontend::bind::BindLayout,
     parameters: &'a mut [Option<DataType>],
 }
 
@@ -169,7 +169,7 @@ impl Target<'_> {
     fn record(&mut self, column: usize, expr: &Expr) {
         if let Expr::Value(value) = expr
             && let SqlValue::Placeholder(text) = &value.value
-            && let Some(id) = trixdb_frontend_support::bind::BindLayout::decode_internal(text)
+            && let Some(id) = crate::frontend::bind::BindLayout::decode_internal(text)
             && let Some(occurrence) = self.layout.occurrence(id)
             && let Some(data_type) = self.parameters.get_mut(occurrence.slot as usize)
             && data_type.is_none()

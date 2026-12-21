@@ -3,14 +3,14 @@
 //! this module keeps the parser-facing `Frontend` wrapper over the profiles.
 
 pub use trixdb_compiler_port::{BindConfig, DialectPolicy, DialectPolicyOp, DialectPolicyResult};
-pub(crate) use trixdb_dialect_mysql as mysql;
-pub(crate) use trixdb_dialect_oracle as oracle;
+pub mod mysql;
+pub mod oracle;
 pub use trixdb_engine::dialect::{
     CreationBinding, DialectSemantics, ParamSlot, SEMANTICS_VERSION, creation_binding,
     fold_unquoted, resolve_schema_name, semantics_for,
 };
-pub use trixdb_frontend_support::expr_bind::FrontendOps;
-pub use trixdb_frontend_support::script::ProceduralEntry;
+pub use crate::frontend::expr_bind::FrontendOps;
+pub use crate::frontend::script::ProceduralEntry;
 
 use trixdb_core::{DbError, Dialect, SqlModes};
 

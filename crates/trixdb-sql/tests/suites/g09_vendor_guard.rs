@@ -7,7 +7,7 @@
 //! cross-vendor number table returns.
 //!
 //! Permitted places:
-//! - the frontend crates `trixdb-dialect-oracle` and `trixdb-dialect-mysql`
+//! - the frontend modules `trixdb-sql::dialect::oracle` and `trixdb-sql::dialect::mysql`
 //!   (unbounded);
 //! - no list of producers still to be migrated: every other module raises
 //!   structured conditions only, and only `RAISE_USERS` may call the
@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 
 /// Modules that implement Oracle- or MySQL-language statements and may call
 /// the frontend `raise` constructors. Every other module is shared and must
-/// raise a structured condition: a `raise` import from shared code would be a
-/// dependency cycle once the frontends are crates.
+/// raise a structured condition: shared code importing `raise` would
+/// couple both dialects to a vendor error code.
 /// Each carries the number of `raise::` call sites it has today; the count
 /// only goes down, so a new vendor-numbered constructor cannot be used from
 /// these modules unnoticed.
@@ -152,8 +152,8 @@ fn raw_vendor_errors_stay_in_frontends() {
         if n == 0 {
             continue;
         }
-        let in_frontend = path.starts_with("trixdb-dialect-oracle/src/")
-            || path.starts_with("trixdb-dialect-mysql/src/")
+        let in_frontend = path.starts_with("trixdb-sql/src/dialect/oracle/")
+            || path.starts_with("trixdb-sql/src/dialect/mysql/")
             // The enum definition itself.
             || path == "trixdb-core/src/error.rs";
         if in_frontend {
@@ -172,8 +172,8 @@ fn raw_vendor_errors_stay_in_frontends() {
 fn shared_modules_do_not_depend_on_the_frontend_raise_constructors() {
     let mut failures = Vec::new();
     for (path, text) in all_sources() {
-        if path.starts_with("trixdb-dialect-oracle/src/")
-            || path.starts_with("trixdb-dialect-mysql/src/")
+        if path.starts_with("trixdb-sql/src/dialect/oracle/")
+            || path.starts_with("trixdb-sql/src/dialect/mysql/")
         {
             continue;
         }
@@ -218,8 +218,8 @@ fn no_vendor_number_table_remains_in_core() {
 fn renderers_never_read_the_other_vendors_number() {
     let root = crates_dir();
     for (dir, forbidden) in [
-        ("trixdb-dialect-oracle/src", "Mysql {"),
-        ("trixdb-dialect-mysql/src", "Oracle {"),
+        ("trixdb-sql/src/dialect/oracle", "Mysql {"),
+        ("trixdb-sql/src/dialect/mysql", "Oracle {"),
     ] {
         let mut files = Vec::new();
         sources(&root.join(dir), &mut files);
@@ -244,8 +244,8 @@ fn no_string_matching_selects_a_protocol_error() {
     let root = crates_dir();
     let mut files = Vec::new();
     for dir in [
-        "trixdb-dialect-oracle/src",
-        "trixdb-dialect-mysql/src",
+        "trixdb-sql/src/dialect/oracle",
+        "trixdb-sql/src/dialect/mysql",
         "trixdb-server-tns/src",
         "trixdb-server-mysql/src",
     ] {

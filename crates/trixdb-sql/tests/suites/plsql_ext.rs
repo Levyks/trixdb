@@ -7,7 +7,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
-use trixdb_dialect_oracle::plsql::{
+use trixdb_sql::dialect::oracle::plsql::{
     OutputBuffer, PlsqlOutBind, ProceduralHost, VarValue, execute_block_with_host,
 };
 use trixdb_engine::result::Outcome;

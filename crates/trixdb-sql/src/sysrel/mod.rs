@@ -7,7 +7,7 @@
 
 use crate::dialect::BindConfigExt as _;
 use std::sync::Arc;
-use trixdb_frontend_support::walk;
+use crate::frontend::walk;
 
 use sqlparser::ast::Expr;
 use trixdb_catalog::{

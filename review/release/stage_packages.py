@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
 """Packaging verification (staged-consumer form).
 
-Publication is forbidden and the internal crates are not on crates.io, so
-`cargo package` cannot resolve rewritten manifests offline — that residue is
-the documented publish-time gate. What CAN be verified today, and what this
-script proves, is the substantive risk behind finding H: that every publishable
-crate can be staged standalone, outside the workspace, with concrete dependency
-versions, and that a clean consumer depending only on released-style
-coordinates can use the library with default features and with `tns`.
+Verify that each publishable crate can be staged outside the workspace
+with concrete dependency versions and used by a clean consumer with default
+features and with `tns`. This check does not publish anything.
 
 Method: copy each publishable crate's sources into a staging dir, rewrite the
 manifest exactly as `cargo package` does (workspace inheritance resolved to
 concrete values, workspace deps resolved to versions, internal paths dropped),
 also stage the path-patched dependencies (`tnswire`,
 `oracle-rs`), then build and run a consumer binary that depends on
-`trixdb = "0.1.0"` with `[patch.crates-io]` aimed at the staged copies.
+the workspace version of `trixdb` with `[patch.crates-io]` aimed at the staged copies.
 
 Usage: python -B review/release/stage_packages.py
 """
@@ -38,10 +34,9 @@ WORKSPACE_CRATES = [
     "trixdb-rowstore",
     "trixdb-planner",
     "trixdb-executor",
-    "trixdb-frontend-support",
-    "trixdb-dialect-oracle",
-    "trixdb-dialect-mysql",
+    "trixdb-compiler-port",
     "trixdb-engine",
+    "trixdb-sql",
     "trixdb-server-tns",
     "trixdb-server-mysql",
     "trixdb",
@@ -51,7 +46,7 @@ PATH_PACKAGES = {
     "mysqlwire": MYSQLWIRE,
     "oracle-rs": ROOT / "vendor" / "oracle-rs",
 }
-VERSION = "0.1.0"
+VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
 
 
 def run(cmd, cwd, check=True):

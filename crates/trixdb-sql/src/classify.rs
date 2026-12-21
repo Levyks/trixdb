@@ -24,7 +24,7 @@ pub fn classify_for_guard(sql: &str, dialect: Dialect) -> Result<GuardSqlClass, 
     let modes = trixdb_core::SqlModes::DEFAULT;
     if dialect == Dialect::MySql {
         let text = trixdb_core::sqltext::skip_leading_comments(sql);
-        if trixdb_dialect_mysql::transaction::parse(text)?.is_some() {
+        if crate::dialect::mysql::transaction::parse(text)?.is_some() {
             return Ok(GuardSqlClass::TxControl);
         }
         // What a called procedure commits is refused while it runs.

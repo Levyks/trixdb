@@ -7,8 +7,8 @@ mod builtin_tests {
     use sqlparser::parser::Parser;
     use trixdb_core::Dialect;
     use trixdb_core::{DbError, Decimal, Row, Value};
-    use trixdb_frontend_support::bind::BindLayout;
-    use trixdb_frontend_support::expr_bind::Binder;
+    use crate::frontend::bind::BindLayout;
+    use crate::frontend::expr_bind::Binder;
     use trixdb_ir::Scope;
 
     fn eval_sql(dialect: Dialect, sql: &str) -> Result<Value, DbError> {

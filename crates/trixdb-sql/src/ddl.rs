@@ -5,7 +5,7 @@
 //! takes, is the engine's.
 
 use std::ops::ControlFlow;
-use trixdb_frontend_support::walk;
+use crate::frontend::walk;
 
 use sqlparser::ast::{
     self, AlterColumnOperation, AlterTable as AstAlterTable, AlterTableOperation,
@@ -30,16 +30,16 @@ use trixdb_compiler_port::{
     SchemaCommand, SessionLockTables, SessionTableLock, TriggerTiming, TruncateTable,
 };
 use trixdb_core::{ConstraintState, DbError, Row, Rule, Value};
-use trixdb_dialect_oracle::ddl::{
+use crate::dialect::oracle::ddl::{
     AlterSequenceOption, OracleAlterTable, OracleAlterTableOp, OracleConstraintKind,
     OracleCreateHints, OracleDdlCommand,
 };
-use trixdb_dialect_oracle::raise;
-use trixdb_frontend_support::ddl::{
+use crate::dialect::oracle::raise;
+use crate::frontend::ddl::{
     ColumnChange as ChangeSpec, ColumnEdit as EditSpec, ColumnSpec, ConstraintSpec,
     INVISIBLE_INDEX, IdentityKind, IndexSpec, KeySpec, index_attributes,
 };
-use trixdb_frontend_support::expr_bind::Binder;
+use crate::frontend::expr_bind::Binder;
 use trixdb_ir::Scope;
 
 use crate::dialect::{BindConfig, BindConfigExt as _, FrontendOps};
@@ -1271,7 +1271,7 @@ impl Lowering<'_> {
             AlterColumnOperation::DropNotNull => edit(ColumnEdit::Null),
             AlterColumnOperation::DropDefault => edit(ColumnEdit::DropDefault),
             AlterColumnOperation::SetDefault { value } => {
-                trixdb_frontend_support::ddl::reject_parameters(value, "stored column defaults")?;
+                crate::frontend::ddl::reject_parameters(value, "stored column defaults")?;
                 edit(ColumnEdit::Default(self.text(Some(&column.value), value)))
             }
             AlterColumnOperation::SetDataType { data_type, .. } => self.modify(
@@ -1500,7 +1500,7 @@ impl Lowering<'_> {
         target: &ObjectTarget,
         source: &str,
     ) -> Result<(RightsPolicy, bool), DbError> {
-        use trixdb_dialect_oracle::plsql;
+        use crate::dialect::oracle::plsql;
         let catalog = self.input.catalog;
         match kind {
             ProgramUnitKind::PackageBody => {
@@ -1530,7 +1530,7 @@ impl Lowering<'_> {
                 "scheduled events are defined in the MySQL dialect".into(),
             )),
             ProgramUnitKind::Type => {
-                trixdb_dialect_oracle::ddl::parse_oracle_type_header(source)?;
+                crate::dialect::oracle::ddl::parse_oracle_type_header(source)?;
                 Ok((RightsPolicy::Definer, false))
             }
             ProgramUnitKind::Trigger => {

@@ -8,10 +8,7 @@ members = [
     "crates/trixdb-rowstore",
     "crates/trixdb-planner",
     "crates/trixdb-executor",
-    "crates/trixdb-frontend-support",
     "crates/trixdb-compiler-port",
-    "crates/trixdb-dialect-oracle",
-    "crates/trixdb-dialect-mysql",
     "crates/trixdb-engine",
     "crates/trixdb-sql",
     "crates/trixdb-server-tns",
@@ -34,10 +31,7 @@ trixdb-catalog = { version = "0.1.7", path = "crates/trixdb-catalog" }
 trixdb-rowstore = { version = "0.1.7", path = "crates/trixdb-rowstore" }
 trixdb-planner = { version = "0.1.7", path = "crates/trixdb-planner" }
 trixdb-executor = { version = "0.1.7", path = "crates/trixdb-executor" }
-trixdb-frontend-support = { version = "0.1.7", path = "crates/trixdb-frontend-support" }
 trixdb-compiler-port = { version = "0.1.7", path = "crates/trixdb-compiler-port" }
-trixdb-dialect-oracle = { version = "0.1.7", path = "crates/trixdb-dialect-oracle" }
-trixdb-dialect-mysql = { version = "0.1.7", path = "crates/trixdb-dialect-mysql" }
 trixdb-engine = { version = "0.1.7", path = "crates/trixdb-engine", default-features = false }
 trixdb-sql = { version = "0.1.7", path = "crates/trixdb-sql", default-features = false }
 trixdb-server-tns = { version = "0.1.7", path = "crates/trixdb-server-tns", default-features = false }

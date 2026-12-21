@@ -3,12 +3,12 @@
 use crate::dialect::BindConfigExt as _;
 use sqlparser::ast::{BinaryOperator, Expr, GroupByExpr, SelectItem, SetExpr, TableFactor};
 use trixdb_core::DataType;
-use trixdb_frontend_support::CatalogScope;
-use trixdb_frontend_support::expr_utils::{
+use crate::frontend::CatalogScope;
+use crate::frontend::expr_utils::{
     expr_has_subquery_syntax, lookup_types_exactly_compatible,
 };
 
-use trixdb_frontend_support::expr_bind::Binder;
+use crate::frontend::expr_bind::Binder;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 

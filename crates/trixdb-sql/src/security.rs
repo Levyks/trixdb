@@ -11,7 +11,7 @@ use sqlparser::ast::{
 use trixdb_catalog::{CatalogState, ProgramUnitKind, ViewDef};
 use trixdb_compiler_port::{AccessPlan, AccessRequirement, ViewAccess};
 use trixdb_core::DbError;
-use trixdb_dialect_oracle::ddl::OracleDdlCommand;
+use crate::dialect::oracle::ddl::OracleDdlCommand;
 
 pub use trixdb_catalog::{
     Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, ObjectClass, PUBLIC_ID, Principal,
@@ -46,7 +46,7 @@ pub(crate) fn access_plan(
     match parsed.extension.as_deref() {
         Some(StatementExtension::Ddl(command)) => plan.oracle_command(command)?,
         Some(StatementExtension::InsertAll(insert)) => {
-            let (targets, sources) = trixdb_dialect_oracle::insert_all::objects(insert);
+            let (targets, sources) = crate::dialect::oracle::insert_all::objects(insert);
             for target in &targets {
                 plan.relation(target, Action::Insert)?;
             }
@@ -593,7 +593,7 @@ impl Plan<'_> {
                 let (own, any, _) = unit_privileges(*kind);
                 let schema = self.schema_of(name)?;
                 let table_schema = if *kind == ProgramUnitKind::Trigger {
-                    let header = trixdb_dialect_oracle::plsql::parse_trigger(source)?;
+                    let header = crate::dialect::oracle::plsql::parse_trigger(source)?;
                     let (schema, table) = header
                         .target(self.config.schema())
                         .ok_or_else(|| DbError::Syntax("invalid trigger table name".into()))?;
@@ -628,8 +628,8 @@ impl Plan<'_> {
 }
 
 impl Plan<'_> {
-    fn mysql_command(&mut self, command: &trixdb_dialect_mysql::command::MysqlCommand) {
-        use trixdb_dialect_mysql::command::MysqlCommand;
+    fn mysql_command(&mut self, command: &crate::dialect::mysql::command::MysqlCommand) {
+        use crate::dialect::mysql::command::MysqlCommand;
         let schema_of = |name: &[String]| match name {
             [schema, _] => schema.to_uppercase(),
             _ => self.config.schema().to_string(),

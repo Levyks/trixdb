@@ -471,13 +471,23 @@
       "trixdb_sql::StatementExecution",
       "trixdb_sql::StatementKind",
       "trixdb_sql::StatementRef",
+      "trixdb_sql::ObjectUsage",
       "trixdb_sql::StorageLayout",
+      "trixdb_sql::StorageUsage",
       "trixdb_sql::SweepReport",
       "trixdb_sql::TxnState",
       "trixdb_sql::validate_bound_params",
       "trixdb_sql::value_cost"
     ],
     "comment": "public_items are the semantic value types that the facade is meant to export. Every other `pub use` of an upstream workspace item is an inventoried exception that may only shrink."
+  },
+  "frontend_modules": {
+    "src": "crates/trixdb-sql/src",
+    "units": {
+      "frontend": "frontend-support",
+      "dialect::oracle": "dialect-oracle",
+      "dialect::mysql": "dialect-mysql"
+    }
   },
   "module_check": {
     "label": "INTERIM module-boundary check for the extracted engine runtime and frontends. The Cargo package graph is the final authority.",
@@ -817,6 +827,9 @@
         "trixdb_sql::split_statements",
         "trixdb_sql::is_plsql_block",
         "trixdb_sql::is_program_unit_ddl",
+        "trixdb_sql::frontend",
+        "trixdb_sql::dialect::mysql",
+        "trixdb_sql::dialect::oracle",
         "trixdb_sql::parser",
         "trixdb_sql::classify",
         "trixdb_sql::classify_for_guard",

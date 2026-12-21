@@ -23,8 +23,8 @@ VERSION = "0.1.7"
 ORDER = (
     "trixdb-core", "trixdb-ir", "trixdb-storage",
     "trixdb-catalog", "trixdb-rowstore", "trixdb-planner", "trixdb-executor",
-    "trixdb-compiler-port", "trixdb-frontend-support", "trixdb-engine",
-    "trixdb-dialect-oracle", "trixdb-dialect-mysql", "trixdb-sql",
+    "trixdb-compiler-port", "trixdb-engine",
+    "trixdb-sql",
     "trixdb-server-tns", "trixdb-server-mysql", "trixdb",
 )
 MANIFESTS = {name: ROOT / "crates" / name / "Cargo.toml" for name in ORDER}

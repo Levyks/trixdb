@@ -1,7 +1,7 @@
 //! Parser-free dialect policy shared across the engine and compiler port.
 //!
-//! Concrete frontends live in `trixdb-dialect-oracle` and
-//! `trixdb-dialect-mysql`; the engine consumes only plain semantics values,
+//! Concrete frontends live in `trixdb-sql::dialect::oracle` and
+//! `trixdb-sql::dialect::mysql`; the engine consumes only plain semantics values,
 //! typed binding configuration and policy helpers from `trixdb-ir` and
 //! `trixdb-compiler-port`.
 

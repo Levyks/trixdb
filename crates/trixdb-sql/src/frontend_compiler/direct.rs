@@ -621,7 +621,7 @@ fn oracle_prepared_plan(
     };
     let mut predicate = Vec::with_capacity(plan.predicate.len());
     for comparison in &plan.predicate {
-        let completed = trixdb_dialect_oracle::typing::complete_runtime(
+        let completed = crate::dialect::oracle::typing::complete_runtime(
             config,
             BoundExpr::binary(
                 operand_expr(&comparison.left)?,
