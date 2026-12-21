@@ -21,27 +21,27 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.3"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/Levyks/trixdb"
 
 [workspace.dependencies]
-trixdb-core = { version = "0.1.0", path = "crates/trixdb-core" }
-trixdb-ir = { version = "0.1.0", path = "crates/trixdb-ir" }
-trixdb-storage = { version = "0.1.0", path = "crates/trixdb-storage", default-features = false }
-trixdb-catalog = { version = "0.1.0", path = "crates/trixdb-catalog" }
-trixdb-rowstore = { version = "0.1.0", path = "crates/trixdb-rowstore" }
-trixdb-planner = { version = "0.1.0", path = "crates/trixdb-planner" }
-trixdb-executor = { version = "0.1.0", path = "crates/trixdb-executor" }
-trixdb-frontend-support = { version = "0.1.0", path = "crates/trixdb-frontend-support" }
-trixdb-compiler-port = { version = "0.1.0", path = "crates/trixdb-compiler-port" }
-trixdb-dialect-oracle = { version = "0.1.0", path = "crates/trixdb-dialect-oracle" }
-trixdb-dialect-mysql = { version = "0.1.0", path = "crates/trixdb-dialect-mysql" }
-trixdb-engine = { version = "0.1.0", path = "crates/trixdb-engine", default-features = false }
-trixdb-sql = { version = "0.1.0", path = "crates/trixdb-sql", default-features = false }
-trixdb-server-tns = { version = "0.1.0", path = "crates/trixdb-server-tns", default-features = false }
-trixdb-server-mysql = { version = "0.1.0", path = "crates/trixdb-server-mysql" }
+trixdb-core = { version = "0.1.3", path = "crates/trixdb-core" }
+trixdb-ir = { version = "0.1.3", path = "crates/trixdb-ir" }
+trixdb-storage = { version = "0.1.3", path = "crates/trixdb-storage", default-features = false }
+trixdb-catalog = { version = "0.1.3", path = "crates/trixdb-catalog" }
+trixdb-rowstore = { version = "0.1.3", path = "crates/trixdb-rowstore" }
+trixdb-planner = { version = "0.1.3", path = "crates/trixdb-planner" }
+trixdb-executor = { version = "0.1.3", path = "crates/trixdb-executor" }
+trixdb-frontend-support = { version = "0.1.3", path = "crates/trixdb-frontend-support" }
+trixdb-compiler-port = { version = "0.1.3", path = "crates/trixdb-compiler-port" }
+trixdb-dialect-oracle = { version = "0.1.3", path = "crates/trixdb-dialect-oracle" }
+trixdb-dialect-mysql = { version = "0.1.3", path = "crates/trixdb-dialect-mysql" }
+trixdb-engine = { version = "0.1.3", path = "crates/trixdb-engine", default-features = false }
+trixdb-sql = { version = "0.1.3", path = "crates/trixdb-sql", default-features = false }
+trixdb-server-tns = { version = "0.1.3", path = "crates/trixdb-server-tns", default-features = false }
+trixdb-server-mysql = { version = "0.1.3", path = "crates/trixdb-server-mysql" }
 mysqlwire = { version = "0.1.3", path = "../mysqlwire", default-features = false }
 tnswire = { version = "0.1.3", path = "../tnswire", default-features = false }
 async-trait = "0.1"

@@ -53,8 +53,11 @@ def run_cargo():
     env = None
     if os.environ.get("TRIXDB_CARGO_QUEUE") == "1":
         # Release builds must not inherit credentials from the publishing shell.
+        publish = (sys.argv[3] == "publish" and "--registry" in sys.argv[4:]
+                   and sys.argv[sys.argv.index("--registry") + 1:sys.argv.index("--registry") + 2] == ["crates-io"])
         env = {key: value for key, value in os.environ.items()
-               if not any(part in key.upper() for part in
+               if (publish and key == "CARGO_REGISTRY_TOKEN")
+               or not any(part in key.upper() for part in
                           ("TOKEN", "PASSWORD", "SECRET", "CREDENTIAL", "API_KEY"))}
     proc = subprocess.Popen(["cargo", *sys.argv[3:]], cwd=DIRS[sys.argv[1]], env=env,
                             start_new_session=not windows,
