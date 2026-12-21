@@ -11,12 +11,12 @@ indexes, and bounded MySQL text folding accelerates repeated search patterns.
 MySQL AUTO_INCREMENT metadata preserves identity on replay. Opt-in scan and
 storage diagnostics are documented in [Storage](STORAGE.md#inspecting-storage-usage).
 
-The [native release](review/release/README.md) shares AST traversal and
-packs IANA offsets. Linux x64 JNI is 26.64 MB at O3 with both listeners.
-At dadba6f0 the Wasm check passed and Windows had 2,043 passes and four
-Oracle JDBC failures. The paired tnswire 79f72e0 lacks 943c9f7, 901a01d
-and 03e19f5 from codex/tns-jdbc-performance. Reconcile those fixes with
-the newer cursor handling and verify all nine network_jdbc tests before release.
+The [native release](review/release/README.md) uses shared AST traversal,
+compact time-zone and collation tables and the plaintext Oracle adapter.
+Linux x64 JNI is 24,969,560 bytes at O3 with both listeners. The merged wire
+restores cached JDBC cursors, LONG, LOB and OUT binds. At 6a2a0474 the Wasm
+check and all 36 focused network tests passed. A Windows file lock during
+reopen did not recur in five repeats. Full release verification remains open.
 
 ## Campaign 1. Architecture and embedded applications
 
@@ -38,7 +38,7 @@ Freeze the candidate. Execute [qualification](QUALIFICATION.md) across platforms
 
 ## Wire dependency
 
-Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `e18efa832cdac0d35a0263f5477cf6f75f2090c2`, including for embedded Cargo builds. CI checks these pins. The tnswire revision preserves fetch prefetch on cached Oracle executes and preserves the previous batch size for cached zero-prefetch executes. Its package version remains 0.1.3, so the published registry package does not yet contain this fix. Use the paired source checkout for verification and update the registry dependency only after an authorized wire release. Preserve unrelated sibling work.
+Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `cdbfa813b6570dfef26a002973d05d3b168f78a3`, including for embedded Cargo builds. CI checks these pins. This tnswire revision combines cached cursor prefetch with temporary LOB, LONG and output bind support. The local source and the published 0.1.6 crate have the same version but different code. Use the pinned checkout for verification. A release containing these fixes needs a new wire version and updated registry dependencies. Preserve unrelated sibling work.
 
 ## Correctness
 
