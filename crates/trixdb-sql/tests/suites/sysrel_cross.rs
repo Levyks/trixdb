@@ -75,21 +75,47 @@ fn mysql_named_locks_belong_to_connections() {
     let engine = Engine::in_memory().unwrap();
     let mut a = engine.session(SessionConfig::mysql());
     let mut b = engine.session(SessionConfig::mysql());
-    let scalar = |session: &mut trixdb_sql::Session, sql: &str| {
-        rows(session, sql).remove(0).remove(0)
-    };
-    assert_eq!(scalar(&mut a, "SELECT GET_LOCK('Flyway', 0)"), Value::Int64(1));
-    assert_eq!(scalar(&mut a, "SELECT GET_LOCK('flyway', 0)"), Value::Int64(1));
+    let scalar =
+        |session: &mut trixdb_sql::Session, sql: &str| rows(session, sql).remove(0).remove(0);
+    assert_eq!(
+        scalar(&mut a, "SELECT GET_LOCK('Flyway', 0)"),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        scalar(&mut a, "SELECT GET_LOCK('flyway', 0)"),
+        Value::Int64(1)
+    );
     a.commit().unwrap();
-    assert_eq!(scalar(&mut b, "SELECT GET_LOCK('FLYWAY', 0)"), Value::Int64(0));
-    assert_eq!(scalar(&mut b, "SELECT RELEASE_LOCK('flyway')"), Value::Int64(0));
-    assert_eq!(scalar(&mut a, "SELECT RELEASE_LOCK('flyway')"), Value::Int64(1));
-    assert_eq!(scalar(&mut b, "SELECT IS_FREE_LOCK('flyway')"), Value::Int64(0));
+    assert_eq!(
+        scalar(&mut b, "SELECT GET_LOCK('FLYWAY', 0)"),
+        Value::Int64(0)
+    );
+    assert_eq!(
+        scalar(&mut b, "SELECT RELEASE_LOCK('flyway')"),
+        Value::Int64(0)
+    );
+    assert_eq!(
+        scalar(&mut a, "SELECT RELEASE_LOCK('flyway')"),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        scalar(&mut b, "SELECT IS_FREE_LOCK('flyway')"),
+        Value::Int64(0)
+    );
     a.reset().unwrap();
-    assert_eq!(scalar(&mut b, "SELECT IS_FREE_LOCK('flyway')"), Value::Int64(1));
-    assert_eq!(scalar(&mut b, "SELECT GET_LOCK('flyway', 0)"), Value::Int64(1));
+    assert_eq!(
+        scalar(&mut b, "SELECT IS_FREE_LOCK('flyway')"),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        scalar(&mut b, "SELECT GET_LOCK('flyway', 0)"),
+        Value::Int64(1)
+    );
     drop(b);
-    assert_eq!(scalar(&mut a, "SELECT IS_FREE_LOCK('flyway')"), Value::Int64(1));
+    assert_eq!(
+        scalar(&mut a, "SELECT IS_FREE_LOCK('flyway')"),
+        Value::Int64(1)
+    );
     assert_eq!(scalar(&mut a, "SELECT RELEASE_LOCK('flyway')"), Value::Null);
     match a.execute("SELECT GET_LOCK('', 0)", &[]) {
         Err(_) => {}
@@ -1112,5 +1138,102 @@ fn mysql_referential_constraints_report_declared_actions() {
                 "rc_parent"
             ),
         ]
+    );
+}
+
+#[test]
+fn mysql_column_metadata_reports_declared_comments_and_defaults() {
+    let engine = Engine::in_memory().unwrap();
+    let mut mysql = engine.session(SessionConfig::mysql());
+    mysql
+        .execute(
+            "CREATE TABLE metadata_columns (id INT AUTO_INCREMENT PRIMARY KEY, amount INT DEFAULT 7 COMMENT 'amount note', plain VARCHAR(20), label VARCHAR(20) DEFAULT 'hello')",
+            &[],
+        )
+        .unwrap();
+    let result = rows(
+        &mut mysql,
+        "SELECT COLUMN_NAME, COLUMN_DEFAULT, EXTRA, COLUMN_COMMENT, GENERATION_EXPRESSION, SRS_ID FROM information_schema.COLUMNS WHERE TABLE_NAME = 'metadata_columns' ORDER BY ORDINAL_POSITION",
+    );
+    assert_eq!(result.len(), 4);
+    assert_eq!(varchar(&result[0][0]), "id");
+    assert_eq!(result[0][1], Value::Null);
+    assert_eq!(varchar(&result[0][2]), "auto_increment");
+    assert_eq!(varchar(&result[0][3]), "");
+    assert_eq!(varchar(&result[1][0]), "amount");
+    assert_eq!(varchar(&result[1][1]), "7");
+    assert_eq!(varchar(&result[1][3]), "amount note");
+    assert_eq!(varchar(&result[1][4]), "");
+    assert_eq!(result[1][5], Value::Null);
+    assert_eq!(varchar(&result[2][0]), "plain");
+    assert_eq!(result[2][1], Value::Null);
+    assert_eq!(varchar(&result[2][3]), "");
+    assert_eq!(varchar(&result[3][1]), "hello");
+}
+
+#[test]
+fn mysql_composite_foreign_key_metadata_preserves_column_order() {
+    let engine = Engine::in_memory().unwrap();
+    let mut mysql = engine.session(SessionConfig::mysql());
+    for sql in [
+        "CREATE TABLE metadata_parent (a INT, b INT, PRIMARY KEY (a, b))",
+        "CREATE TABLE metadata_child (id INT PRIMARY KEY, x INT, y INT, KEY ix_metadata (y DESC, x) COMMENT 'ordered', CONSTRAINT fk_metadata FOREIGN KEY (x, y) REFERENCES metadata_parent (a, b) ON UPDATE CASCADE ON DELETE SET NULL)",
+    ] {
+        mysql.execute(sql, &[]).unwrap();
+    }
+    let result = rows(
+        &mut mysql,
+        "SELECT COLUMN_NAME, ORDINAL_POSITION, POSITION_IN_UNIQUE_CONSTRAINT, REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_NAME = 'metadata_child' AND CONSTRAINT_NAME = 'fk_metadata' ORDER BY ORDINAL_POSITION",
+    );
+    assert_eq!(
+        result,
+        vec![
+            vec![
+                Value::Varchar("x".into()),
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::Varchar("a".into())
+            ],
+            vec![
+                Value::Varchar("y".into()),
+                Value::Int64(2),
+                Value::Int64(2),
+                Value::Varchar("b".into())
+            ],
+        ]
+    );
+    let indexes = rows(
+        &mut mysql,
+        "SELECT COLUMN_NAME, SEQ_IN_INDEX, COLLATION, INDEX_COMMENT FROM information_schema.STATISTICS WHERE TABLE_NAME = 'metadata_child' AND INDEX_NAME = 'ix_metadata' ORDER BY SEQ_IN_INDEX",
+    );
+    assert_eq!(
+        indexes,
+        vec![
+            vec![
+                Value::Varchar("y".into()),
+                Value::Int64(1),
+                Value::Varchar("D".into()),
+                Value::Varchar("ordered".into())
+            ],
+            vec![
+                Value::Varchar("x".into()),
+                Value::Int64(2),
+                Value::Varchar("A".into()),
+                Value::Varchar("ordered".into())
+            ],
+        ]
+    );
+    let referenced = rows(
+        &mut mysql,
+        "SELECT UNIQUE_CONSTRAINT_NAME, UPDATE_RULE, DELETE_RULE, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE TABLE_NAME = 'metadata_child' AND CONSTRAINT_NAME = 'fk_metadata'",
+    );
+    assert_eq!(
+        referenced,
+        vec![vec![
+            Value::Varchar("PRIMARY".into()),
+            Value::Varchar("CASCADE".into()),
+            Value::Varchar("SET NULL".into()),
+            Value::Varchar("metadata_parent".into()),
+        ]]
     );
 }

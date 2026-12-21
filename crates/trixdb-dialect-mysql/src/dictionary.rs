@@ -126,7 +126,10 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
             nullable("COLLATION_NAME", varchar()),
             meta("COLUMN_TYPE", varchar()),
             meta("COLUMN_KEY", varchar()),
-            nullable("EXTRA", varchar()),
+            meta("EXTRA", varchar()),
+            meta("COLUMN_COMMENT", varchar()),
+            meta("GENERATION_EXPRESSION", varchar()),
+            nullable("SRS_ID", int()),
         ],
         IsTable::Statistics => vec![
             meta("TABLE_CATALOG", varchar()),
@@ -741,6 +744,30 @@ fn visible_schemas(
     schemas
 }
 
+/// MySQL exposes literal defaults as values, without SQL string delimiters.
+fn column_default(column: &trixdb_catalog::ColumnDef, auto_increment: bool) -> Value {
+    if auto_increment {
+        return Value::Null;
+    }
+    let Some(sql) = column.default_sql.as_deref() else {
+        return Value::Null;
+    };
+    if sql.eq_ignore_ascii_case("NULL") {
+        return Value::Null;
+    }
+    if sql.starts_with("'") {
+        let dialect = sqlparser::dialect::MySqlDialect {};
+        if let Ok(mut parser) = sqlparser::parser::Parser::new(&dialect).try_with_sql(sql) {
+            if let Ok(sqlparser::ast::Expr::Value(value)) = parser.parse_expr() {
+                if let Some(text) = value.value.into_string() {
+                    return v(text);
+                }
+            }
+        }
+    }
+    v(sql)
+}
+
 fn build_column_row(
     schema_name: &str,
     object_spelling: &str,
@@ -748,6 +775,7 @@ fn build_column_row(
     ordinal: i64,
     key: &str,
     auto_increment: bool,
+    details: Option<(&str, Option<&trixdb_catalog::ColumnExtras>)>,
 ) -> Row {
     // A declared type says its own digits; another dialect's column shows those
     // of the type it is displayed as.
@@ -774,17 +802,57 @@ fn build_column_row(
         }
         _ => (Value::Null, Value::Null),
     };
+    let (comment, extras) = details.unwrap_or(("", None));
+    let generated = extras.and_then(|extra| extra.generated_expr_sql.as_deref());
+    let mut extra = Vec::new();
+    if auto_increment {
+        extra.push("auto_increment".to_string());
+    }
+    if column.invisible {
+        extra.push("INVISIBLE".to_string());
+    }
+    if generated.is_some() {
+        extra.push(
+            if extras.is_some_and(|extra| extra.stored) {
+                "STORED GENERATED"
+            } else {
+                "VIRTUAL GENERATED"
+            }
+            .to_string(),
+        );
+    } else {
+        if column
+            .default_sql
+            .as_deref()
+            .is_some_and(|sql| sql.to_ascii_uppercase().starts_with("CURRENT_TIMESTAMP"))
+        {
+            extra.push("DEFAULT_GENERATED".to_string());
+        }
+        if extras.is_some_and(|extra| extra.on_update_now) {
+            let precision = match column.data_type {
+                DataType::Timestamp { precision } | DataType::TimestampTz { precision }
+                    if precision > 0 =>
+                {
+                    format!("({precision})")
+                }
+                _ => String::new(),
+            };
+            extra.push(format!("on update CURRENT_TIMESTAMP{precision}"));
+        }
+    }
+    let srid = match column.data_type {
+        DataType::Geometry {
+            srid: Some(srid), ..
+        } => Value::Int64(i64::from(srid)),
+        _ => Value::Null,
+    };
     Row::new(vec![
         v("def"),
         v(shown(schema_name)),
         v(object_spelling),
         v(column.display_spelling()),
         Value::Int64(ordinal),
-        column
-            .default_sql
-            .as_ref()
-            .map(|d| v(d.clone()))
-            .unwrap_or(Value::Null),
+        column_default(column, auto_increment),
         v(if column.nullable { "YES" } else { "NO" }),
         v(data_type_of(column)),
         length,
@@ -796,7 +864,10 @@ fn build_column_row(
         collation,
         v(column_type_of(column)),
         v(key),
-        v(if auto_increment { "auto_increment" } else { "" }),
+        v(extra.join(" ")),
+        v(comment),
+        v(generated.unwrap_or("")),
+        srid,
     ])
 }
 
@@ -818,6 +889,23 @@ fn constraint_index_name(index: &trixdb_catalog::IndexDef) -> String {
     } else {
         index.spelling.clone()
     }
+}
+
+/// The parent key begins with the referenced columns in declaration order.
+/// Prefer a unique key when several indexes cover the same prefix.
+fn referenced_index<'a>(
+    table: &'a TableDef,
+    fk: &trixdb_catalog::ForeignKeyDef,
+) -> Option<&'a trixdb_catalog::IndexDef> {
+    let mut candidates = table
+        .indexes
+        .iter()
+        .filter(|index| index.starts_with(&fk.parent_columns));
+    let first = candidates.next()?;
+    if first.unique {
+        return Some(first);
+    }
+    Some(candidates.find(|index| index.unique).unwrap_or(first))
 }
 
 struct MysqlCursor {
@@ -1022,7 +1110,9 @@ impl MysqlCursor {
                             v("InnoDB"),
                             rows,
                             created,
-                            v(catalog.table_comment(&table.schema, &table.name).unwrap_or("")),
+                            v(catalog
+                                .table_comment(&table.schema, &table.name)
+                                .unwrap_or("")),
                         ]));
                     }
                     self.phase = 1;
@@ -1102,6 +1192,12 @@ impl MysqlCursor {
                                     id.generation
                                         == trixdb_catalog::IdentityGeneration::AutoIncrement
                                 }),
+                            Some((
+                                catalog
+                                    .column_comment(&table.schema, &table.name, &column.name)
+                                    .unwrap_or(""),
+                                catalog.column_extras(table.id, &column.name),
+                            )),
                         ));
                     }
                     self.idx += 1;
@@ -1125,6 +1221,7 @@ impl MysqlCursor {
                     self.ordinal,
                     "",
                     false,
+                    None,
                 ));
             }
             self.idx += 1;
@@ -1184,7 +1281,7 @@ impl MysqlCursor {
                     "BTREE"
                 }),
                 v(""),
-                v(""),
+                v(&index.attributes.comment),
                 v(if index.attributes.invisible {
                     "NO"
                 } else {
@@ -1277,16 +1374,10 @@ impl MysqlCursor {
             };
             self.sub_idx += 1;
             let parent = catalog.table(&fk.parent_schema, &fk.parent_table);
-            let unique_name = parent.as_ref().and_then(|p| {
-                p.indexes
-                    .iter()
-                    .find(|i| {
-                        i.unique
-                            && i.columns.len() == fk.parent_columns.len()
-                            && i.starts_with(&fk.parent_columns)
-                    })
-                    .map(constraint_index_name)
-            });
+            let unique_name = parent
+                .as_deref()
+                .and_then(|parent| referenced_index(parent, fk))
+                .map(constraint_index_name);
             let parent_name = parent
                 .as_ref()
                 .map(|p| p.display_spelling())
@@ -1372,6 +1463,18 @@ impl MysqlCursor {
                 .and_then(|(p, idx)| p.columns.get(idx))
                 .map(|c| v(c.display_spelling()))
                 .unwrap_or(Value::Null);
+            let parent_position = parent
+                .as_deref()
+                .and_then(|parent| referenced_index(parent, fk))
+                .zip(parent_col_idx)
+                .and_then(|(index, column)| {
+                    index
+                        .columns
+                        .iter()
+                        .position(|part| part.column_idx == column)
+                })
+                .map(|position| Value::Int64(position as i64 + 1))
+                .unwrap_or(Value::Null);
             return Some(Row::new(vec![
                 v("def"),
                 v(shown(&table.schema)),
@@ -1381,7 +1484,7 @@ impl MysqlCursor {
                 v(table.display_spelling()),
                 v(column.display_spelling()),
                 Value::Int64(pos),
-                Value::Null,
+                parent_position,
                 v(shown(&fk.parent_schema)),
                 v(parent_table_spelling),
                 parent_col_spelling,
