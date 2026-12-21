@@ -188,6 +188,19 @@ impl<'a> Frame<'a> {
                     trixdb_ir::expr::ScalarFunc::UuidV7Min | trixdb_ir::expr::ScalarFunc::UuidV7Max,
                 ..
             } => operand.eval(&trixdb_core::Row::new(Vec::new())).ok(),
+            // The access template admits only fixed, numeric calendar models.
+            // A failed conversion stays in the residual predicate, preserving
+            // the evaluation phase for empty scans and short circuits.
+            ExprKind::Scalar {
+                func:
+                    trixdb_ir::expr::ScalarFunc::Oracle(
+                        trixdb_ir::expr::OracleFunc::ToDate
+                        | trixdb_ir::expr::OracleFunc::ToTimestamp,
+                    ),
+                args,
+            } if trixdb_ir::expr::fixed_oracle_calendar_args(args) => {
+                operand.eval(&trixdb_core::Row::new(Vec::new())).ok()
+            }
             ExprKind::Scalar {
                 func: trixdb_ir::expr::ScalarFunc::MySql(call),
                 ..

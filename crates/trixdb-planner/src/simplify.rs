@@ -274,6 +274,13 @@ fn simple_scan_filter(expr: ExprRef<'_>) -> bool {
             expr.node(),
             ExprKind::Column { .. } | ExprKind::Literal(_) | ExprKind::BindSlot { .. }
         ) || expr.typed_bind().is_some()
+            || matches!(expr.node(), ExprKind::Scalar {
+                func: trixdb_ir::expr::ScalarFunc::Oracle(
+                    trixdb_ir::expr::OracleFunc::ToDate | trixdb_ir::expr::OracleFunc::ToTimestamp
+                ), args
+            } if trixdb_ir::expr::fixed_oracle_calendar_args(args)
+                && (matches!(args.at(0).node(), ExprKind::Literal(_) | ExprKind::BindSlot { .. })
+                    || args.at(0).typed_bind().is_some()))
     };
     match expr.node() {
         ExprKind::Binary {
@@ -311,6 +318,156 @@ fn map_scan_columns(expr: ExprRef<'_>, columns: &[BoundExpr]) -> Option<BoundExp
     .ok()
 }
 
+/// An equality on a CASE can restrict the nullable input of a left join when
+/// every matching row takes the right-column arm. A removed match becomes a
+/// null-extended row, which cannot satisfy that arm's equality. The original
+/// filter remains above the join, including for unmatched rows.
+fn case_join_filter<P: PlanPayload>(
+    plan: &LogicalPlan<P>,
+    filter: ExprRef<'_>,
+) -> Option<BoundExpr> {
+    let LogicalPlan::Join {
+        left,
+        right,
+        join_type: JoinType::Left,
+        predicate: Some(on),
+        coalesce_pairs,
+        subqueries: None,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    if !coalesce_pairs.is_empty() {
+        return None;
+    }
+    let ExprKind::Binary {
+        left: a,
+        op: BinaryOp::Eq,
+        right: b,
+    } = filter.node()
+    else {
+        return None;
+    };
+    let constant = |e: ExprRef<'_>| {
+        matches!(e.node(), ExprKind::Literal(_) | ExprKind::BindSlot { .. })
+            || e.typed_bind().is_some()
+    };
+    let (case, value) = if constant(b) {
+        (a, b)
+    } else if constant(a) {
+        (b, a)
+    } else {
+        return None;
+    };
+    let ExprKind::Case {
+        operand: None,
+        conditions,
+        ..
+    } = case.node()
+    else {
+        return None;
+    };
+    if conditions.len() != 1 {
+        return None;
+    }
+    let (condition, result) = conditions.iter().next()?;
+    let ExprKind::IsNull {
+        expr: test,
+        negated: false,
+    } = condition.node()
+    else {
+        return None;
+    };
+    let ExprKind::Column {
+        index: test_index, ..
+    } = test.node()
+    else {
+        return None;
+    };
+    let width = left.output_schema().len();
+    if *test_index >= width {
+        return None;
+    }
+    fn has_test(expr: ExprRef<'_>, index: usize) -> bool {
+        match expr.node() {
+            ExprKind::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => has_test(left, index) || has_test(right, index),
+            ExprKind::IsNull {
+                expr,
+                negated: false,
+            } => matches!(expr.node(), ExprKind::Column { index: i, .. } if *i == index),
+            _ => false,
+        }
+    }
+    // Removing right rows must not suppress errors or volatile operations in
+    // the ON clause. Restrict this proof to plain, same-type column tests.
+    fn safe_on(expr: ExprRef<'_>) -> bool {
+        match expr.node() {
+            ExprKind::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => safe_on(left) && safe_on(right),
+            ExprKind::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } => {
+                matches!(left.node(), ExprKind::Column { .. })
+                    && matches!(right.node(), ExprKind::Column { .. })
+                    && left.data_type() == right.data_type()
+            }
+            ExprKind::IsNull { expr, .. } => matches!(expr.node(), ExprKind::Column { .. }),
+            _ => false,
+        }
+    }
+    if !safe_on(on.as_ref()) || !has_test(on.as_ref(), *test_index) {
+        return None;
+    }
+    let ExprKind::Column {
+        index,
+        data_type,
+        declared,
+        ..
+    } = result.node()
+    else {
+        return None;
+    };
+    if *index < width || *index - width >= right.output_schema().len() {
+        return None;
+    }
+    Some(BoundExpr::binary(
+        BoundExpr::column(*index - width, data_type.clone(), declared.clone()),
+        BinaryOp::Eq,
+        value.to_expr(),
+    ))
+}
+
+fn can_push_case_join_filter<P: PlanPayload>(plan: &LogicalPlan<P>, filter: ExprRef<'_>) -> bool {
+    if case_join_filter(plan, filter).is_some() {
+        return true;
+    }
+    if let LogicalPlan::Join {
+        left,
+        join_type: JoinType::Inner | JoinType::Cross | JoinType::Left,
+        coalesce_pairs,
+        ..
+    } = plan
+        && coalesce_pairs.is_empty()
+    {
+        let mut used = Vec::new();
+        trixdb_ir::expr::collect_expr_columns(filter, &mut used);
+        return !used.is_empty()
+            && used.iter().all(|i| *i < left.output_schema().len())
+            && can_push_case_join_filter(left, filter);
+    }
+    false
+}
+
 fn push_scan_conjuncts<P: PlanPayload>(plan: &mut LogicalPlan<P>, expr: ExprRef<'_>) {
     if let ExprKind::Binary {
         left,
@@ -328,6 +485,12 @@ fn push_scan_conjuncts<P: PlanPayload>(plan: &mut LogicalPlan<P>, expr: ExprRef<
 /// Push only through row-preserving projections and the preserved sides of
 /// joins. Limits, grouping, windows, distinct, and set operations are barriers.
 fn push_scan_filter<P: PlanPayload>(plan: &mut LogicalPlan<P>, filter: BoundExpr) {
+    if let Some(right_filter) = case_join_filter(plan, filter.as_ref())
+        && let LogicalPlan::Join { right, .. } = plan
+    {
+        push_scan_filter(right, right_filter);
+        return;
+    }
     match plan {
         LogicalPlan::TableScan(scan) if !scan.needs_rownum => {
             scan.scan_predicate = Some(match scan.scan_predicate.take() {
@@ -365,12 +528,11 @@ fn push_scan_filter<P: PlanPayload>(plan: &mut LogicalPlan<P>, filter: BoundExpr
                     ExprKind::Cast {
                         expr,
                         data_type: DataType::Date,
-                    }
-                        if matches!(expr.node(), ExprKind::Column { .. })
-                            && matches!(
-                                expr.data_type(),
-                                DataType::Date | DataType::Timestamp { precision: 0 }
-                            ) =>
+                    } if matches!(expr.node(), ExprKind::Column { .. })
+                        && matches!(
+                            expr.data_type(),
+                            DataType::Date | DataType::Timestamp { precision: 0 }
+                        ) =>
                     {
                         expr.to_expr()
                     }
@@ -379,15 +541,15 @@ fn push_scan_filter<P: PlanPayload>(plan: &mut LogicalPlan<P>, filter: BoundExpr
                 .collect();
             let mut used = Vec::new();
             trixdb_ir::expr::collect_expr_columns(filter.as_ref(), &mut used);
-            if used.iter().any(|index| {
-                !matches!(
+            let direct = used.iter().all(|index| {
+                matches!(
                     columns.get(*index).map(|e| e.node()),
                     Some(ExprKind::Column { .. })
                 )
-            }) {
-                return;
-            }
-            if let Some(mapped) = map_scan_columns(filter.as_ref(), &columns) {
+            });
+            if let Some(mapped) = map_scan_columns(filter.as_ref(), &columns)
+                && (direct || can_push_case_join_filter(input, mapped.as_ref()))
+            {
                 push_scan_filter(input, mapped);
             }
         }

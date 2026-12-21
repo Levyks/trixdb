@@ -8,6 +8,20 @@ use super::{
 };
 use crate::BinaryOp;
 
+/// Numeric Oracle models that supply the entire date without session or
+/// current-calendar defaults. Other models remain runtime expressions.
+pub fn fixed_oracle_calendar_model(model: &str) -> bool {
+    model.eq_ignore_ascii_case("YYYY-MM-DD") || model.eq_ignore_ascii_case("YYYY-MM-DD HH24:MI:SS")
+}
+
+/// A fixed model and, when present, captured literal language settings.
+pub fn fixed_oracle_calendar_args(args: super::ExprList<'_>) -> bool {
+    (args.len() == 2 || args.len() == 3)
+        && matches!(args.at(1).node(), ExprKind::Literal(Value::Varchar(model))
+            if fixed_oracle_calendar_model(model))
+        && (args.len() == 2 || matches!(args.at(2).node(), ExprKind::Literal(_)))
+}
+
 /// Conservative constant folding over deterministic closed literal trees.
 /// Skips CASE (short-circuit error preservation such as `1/0` in dead branches),
 /// columns, sequences, subqueries and aggregates; builtin calls fold by their
@@ -89,6 +103,26 @@ fn fold_call(func: ScalarFunc, call: ExprRef<'_>) -> Option<BoundExpr> {
         return None;
     }
     let data_type = call.data_type();
+    // These numeric models supply the complete calendar date and have no
+    // language, zone or current-date defaults. Keep other models at runtime.
+    // Failed conversions remain in the expression so an unused branch or an
+    // empty scan does not acquire an error during planning or binding.
+    if matches!(
+        func,
+        ScalarFunc::Oracle(super::OracleFunc::ToDate | super::OracleFunc::ToTimestamp)
+    ) && fixed_oracle_calendar_args(args)
+        && args
+            .iter()
+            .all(|arg| matches!(arg.node(), ExprKind::Literal(_)))
+        && let Ok(value @ Value::Timestamp(_)) = call.eval(&Row::new(Vec::new()))
+    {
+        let literal = BoundExpr::literal(value);
+        return Some(if literal.data_type() == data_type {
+            literal
+        } else {
+            BoundExpr::cast(literal, data_type)
+        });
+    }
     // Later arguments of a short-circuit call are never reached once the
     // first one decides.
     if func.evaluation() == Evaluation::ShortCircuit
@@ -231,5 +265,27 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(fold_constants(guid.clone()), guid);
+    }
+
+    #[test]
+    fn fixed_calendar_models_fold_without_eager_errors() {
+        for func in [super::OracleFunc::ToDate, super::OracleFunc::ToTimestamp] {
+            let make = |value: &str, model: &str| {
+                call(
+                    ScalarFunc::Oracle(func),
+                    vec![text(value), text(model), BoundExpr::literal(Value::Null)],
+                )
+            };
+            let valid = make("2026-11-04 12:34:56", "YYYY-MM-DD HH24:MI:SS");
+            let folded = fold_constants(valid.clone());
+            let row = Row::new(Vec::new());
+            assert_eq!(folded.data_type(), valid.data_type());
+            assert_eq!(folded.eval(&row).unwrap(), valid.eval(&row).unwrap());
+            assert!(!matches!(folded.node(), ExprKind::Scalar { .. }));
+            let invalid = make("not a date", "YYYY-MM-DD");
+            assert_eq!(fold_constants(invalid.clone()), invalid);
+            let incomplete = make("11-04", "MM-DD");
+            assert_eq!(fold_constants(incomplete.clone()), incomplete);
+        }
     }
 }
