@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use trixdb_catalog::{IndexDef, TableDef};
 use trixdb_core::{DataType, Row, Value};
-use trixdb_ir::access::{AccessPath, KeyBound, ProbeShape};
+use trixdb_ir::access::{AccessPath, KeyBound, PrimaryRange, ProbeShape};
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, ScalarFunc};
 use trixdb_ir::{BinaryOp, CompareOp};
 
@@ -258,6 +258,7 @@ fn select_path<V: Clone + PartialEq>(
     point_key(table, comparisons)
         .map(AccessPath::Point)
         .or_else(|| point_list(table, comparisons))
+        .or_else(|| primary_ranges(table, comparisons))
         .or_else(|| primary_range(table, comparisons))
         .or_else(|| index_range(table, comparisons))
         .unwrap_or(AccessPath::Full)
@@ -438,6 +439,79 @@ fn point_key<V: Clone>(table: &TableDef, comparisons: &Comparisons<V>) -> Option
         .iter()
         .map(|column| comparisons.equality(*column).cloned())
         .collect()
+}
+
+/// Expand bounded IN lists only on leading key columns. The residual predicate
+/// remains responsible for any additional constraints. Encoded ranges are
+/// deduplicated by the executor after binding and collation normalization.
+fn primary_ranges<V: Clone>(
+    table: &TableDef,
+    comparisons: &Comparisons<V>,
+) -> Option<AccessPath<V>> {
+    let mut prefixes: Vec<Vec<V>> = vec![Vec::new()];
+    let mut used_list = false;
+    let mut next = None;
+    for &column in &table.primary_key {
+        if let Some(value) = comparisons.equality(column) {
+            for prefix in &mut prefixes {
+                prefix.push(value.clone());
+            }
+        } else if let Some(items) = comparisons.list(column) {
+            if items.is_empty() || prefixes.len().checked_mul(items.len())? > MAX_POINT_LIST {
+                return None;
+            }
+            used_list = true;
+            prefixes = prefixes
+                .iter()
+                .flat_map(|prefix| {
+                    items.iter().map(move |item| {
+                        let mut extended = prefix.clone();
+                        extended.push(item.clone());
+                        extended
+                    })
+                })
+                .collect();
+        } else {
+            next = Some(column);
+            break;
+        }
+    }
+    if !used_list {
+        return None;
+    }
+    let mut lower = None;
+    let mut upper = None;
+    if let Some(column) = next {
+        for (op, value) in comparisons.ranges(column) {
+            let bound = |inclusive| {
+                Some(KeyBound {
+                    value: value.clone(),
+                    inclusive,
+                })
+            };
+            match op {
+                CompareOp::Eq => {
+                    lower = bound(true);
+                    upper = bound(true);
+                }
+                CompareOp::Gt => lower = bound(false),
+                CompareOp::GtEq => lower = bound(true),
+                CompareOp::Lt => upper = bound(false),
+                CompareOp::LtEq => upper = bound(true),
+                CompareOp::NotEq => {}
+            }
+        }
+    }
+    Some(AccessPath::PrimaryRanges(
+        prefixes
+            .into_iter()
+            .map(|prefix| PrimaryRange {
+                prefix,
+                lower: lower.clone(),
+                upper: upper.clone(),
+            })
+            .collect(),
+    ))
 }
 
 fn primary_range<V: Clone>(
@@ -818,7 +892,7 @@ fn order_walk<V: Clone>(
     };
     match path {
         AccessPath::Point(_) => keep(false),
-        AccessPath::PrimaryRange { .. } | AccessPath::Points(_) => {
+        AccessPath::PrimaryRange { .. } | AccessPath::PrimaryRanges(_) | AccessPath::Points(_) => {
             keep(primary_direction(table, keys)?)
         }
         AccessPath::Full => {

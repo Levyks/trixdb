@@ -111,6 +111,9 @@ pub(crate) enum KeyAccess {
     Points {
         keys: Vec<Vec<u8>>,
     },
+    RowRanges {
+        ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    },
     RowRange {
         start: Vec<u8>,
         end: Vec<u8>,
@@ -200,6 +203,25 @@ pub(crate) fn encode_access(table: &TableDef, path: &AccessPath) -> Result<KeyAc
             };
             let (start, end) = ordered(start, end);
             KeyAccess::RowRange { start, end }
+        }
+        AccessPath::PrimaryRanges(ranges) => {
+            let mut encoded = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                let path = AccessPath::PrimaryRange {
+                    prefix: range.prefix.clone(),
+                    lower: range.lower.clone(),
+                    upper: range.upper.clone(),
+                };
+                let KeyAccess::RowRange { start, end } = encode_access(table, &path)? else {
+                    unreachable!()
+                };
+                if start < end {
+                    encoded.push((start, end));
+                }
+            }
+            encoded.sort_unstable();
+            encoded.dedup();
+            KeyAccess::RowRanges { ranges: encoded }
         }
         AccessPath::IndexRange {
             index_id,
@@ -300,6 +322,14 @@ pub fn scan_table_rows(
                     }
                 }
                 scan_row_range(view, partition.id, start, end, read, &mut out)?;
+            }
+            KeyAccess::RowRanges { ranges } => {
+                for (start, end) in ranges {
+                    if let Some(instr) = instr {
+                        instr.stats.count(&instr.stats.index_scans, 1);
+                    }
+                    scan_row_range(view, partition.id, start, end, read, &mut out)?;
+                }
             }
             KeyAccess::IndexRange {
                 index, start, end, ..
@@ -670,6 +700,7 @@ pub struct LazyScan {
     range_start: Option<Vec<u8>>,
     /// Range end of the current partition scan.
     range_end: Vec<u8>,
+    range_pos: usize,
     /// The resume buffer while no resume position is set, kept for reuse.
     resume_spare: Vec<u8>,
     phase: ScanPhase,
@@ -1343,7 +1374,9 @@ impl LazyScan {
                         instr.stats.count(&instr.stats.index_scans, 1);
                     }
                 }
-                KeyAccess::IndexRange { .. } => instr.stats.count(&instr.stats.index_scans, 1),
+                KeyAccess::RowRanges { .. } | KeyAccess::IndexRange { .. } => {
+                    instr.stats.count(&instr.stats.index_scans, 1)
+                }
             }
             if covering.is_some() {
                 instr.stats.count(&instr.stats.covering_index_scans, 1);
@@ -1374,6 +1407,7 @@ impl LazyScan {
             resume: None,
             range_start: None,
             range_end: Vec::new(),
+            range_pos: 0,
             resume_spare: Vec::new(),
             phase: ScanPhase::PartitionDone,
             point_done: false,
@@ -1411,6 +1445,9 @@ impl LazyScan {
             }
             match self.phase {
                 ScanPhase::PartitionDone => {
+                    if self.next_primary_range() {
+                        continue;
+                    }
                     let Some(partition) = self
                         .partition_list
                         .get(self.partition_pos)
@@ -1447,6 +1484,9 @@ impl LazyScan {
             }
             match self.phase {
                 ScanPhase::PartitionDone => {
+                    if self.next_primary_range() {
+                        continue;
+                    }
                     let Some(partition) = self
                         .partition_list
                         .get(self.partition_pos)
@@ -1478,6 +1518,9 @@ impl LazyScan {
             }
             match self.phase {
                 ScanPhase::PartitionDone => {
+                    if self.next_primary_range() {
+                        continue;
+                    }
                     let Some(partition) = self
                         .partition_list
                         .get(self.partition_pos)
@@ -1497,8 +1540,35 @@ impl LazyScan {
         Ok(skipped)
     }
 
+    /// Advance within a partition after exhausting a disjoint primary range.
+    fn next_primary_range(&mut self) -> bool {
+        let KeyAccess::RowRanges { ranges } = &self.access else {
+            return false;
+        };
+        if self.current_partition.is_none() || self.range_pos + 1 >= ranges.len() {
+            return false;
+        }
+        self.range_pos += 1;
+        let index = if self.desc {
+            ranges.len() - 1 - self.range_pos
+        } else {
+            self.range_pos
+        };
+        let (start, end) = &ranges[index];
+        self.range_start = Some(start.clone());
+        self.range_end = end.clone();
+        self.resume = Some(if self.desc {
+            end.clone()
+        } else {
+            start.clone()
+        });
+        self.phase = ScanPhase::Rows;
+        true
+    }
+
     fn begin_partition(&mut self, partition: PartitionId) -> Result<(), DbError> {
         self.current_partition = Some(partition);
+        self.range_pos = 0;
         self.resume = None;
         self.point_done = false;
         // Index range exhaustion is per-partition state: a partial chunk in
@@ -1555,6 +1625,24 @@ impl LazyScan {
                 }
                 result?;
                 self.phase = ScanPhase::PartitionDone;
+            }
+            KeyAccess::RowRanges { ranges } => {
+                let Some((start, end)) = (if self.desc {
+                    ranges.last()
+                } else {
+                    ranges.first()
+                }) else {
+                    self.phase = ScanPhase::PartitionDone;
+                    return Ok(());
+                };
+                self.resume = Some(if self.desc {
+                    end.clone()
+                } else {
+                    start.clone()
+                });
+                self.range_start = Some(start.clone());
+                self.range_end = end.clone();
+                self.phase = ScanPhase::Rows;
             }
             KeyAccess::RowRange { start, end } => {
                 if self.desc {
@@ -1692,12 +1780,14 @@ impl LazyScan {
         enum AccessShape {
             Point(Vec<Vec<u8>>),
             RowRange(Vec<u8>, Vec<u8>),
+            RowRanges(Vec<(Vec<u8>, Vec<u8>)>),
             IndexRange(Vec<u8>, Vec<u8>, Vec<(trixdb_core::DataType, bool)>),
         }
         let shape = match &self.access {
             KeyAccess::Point { key } => AccessShape::Point(vec![key.clone()]),
             KeyAccess::Points { keys } => AccessShape::Point(keys.clone()),
             KeyAccess::RowRange { start, end } => AccessShape::RowRange(start.clone(), end.clone()),
+            KeyAccess::RowRanges { ranges } => AccessShape::RowRanges(ranges.clone()),
             KeyAccess::IndexRange {
                 start,
                 end,
@@ -1763,6 +1853,42 @@ impl LazyScan {
                     } else {
                         self.read
                             .scan_visit(partition_id, start, end, &mut visitor)?;
+                    }
+                }
+                AccessShape::RowRanges(ranges) => {
+                    let mut visit_range = |start: &[u8], end: &[u8]| -> Result<(), DbError> {
+                        let mut visitor = |_: &[u8], value: &[u8]| {
+                            if decode_accepted(
+                                filter.as_mut(),
+                                value,
+                                needed.as_deref(),
+                                instr_ref,
+                                &mut row.values,
+                            )? {
+                                sink(row)?;
+                            }
+                            Ok(trixdb_storage::Visit::Continue)
+                        };
+                        if let Some(instr) = instr_ref {
+                            instr.stats.count(&instr.stats.scan_visit_calls, 1);
+                        }
+                        if desc {
+                            self.read
+                                .scan_visit_reverse(partition_id, start, end, &mut visitor)?;
+                        } else {
+                            self.read
+                                .scan_visit(partition_id, start, end, &mut visitor)?;
+                        }
+                        Ok(())
+                    };
+                    if desc {
+                        for (start, end) in ranges.iter().rev() {
+                            visit_range(start, end)?;
+                        }
+                    } else {
+                        for (start, end) in ranges {
+                            visit_range(start, end)?;
+                        }
                     }
                 }
                 AccessShape::IndexRange(start, end, index_columns) => {
@@ -2246,12 +2372,14 @@ impl LazyScan {
         enum AccessShape {
             Point(Vec<Vec<u8>>),
             RowRange(Vec<u8>, Vec<u8>),
+            RowRanges(Vec<(Vec<u8>, Vec<u8>)>),
             IndexRange(Vec<u8>, Vec<u8>),
         }
         let shape = match &self.access {
             KeyAccess::Point { key } => AccessShape::Point(vec![key.clone()]),
             KeyAccess::Points { keys } => AccessShape::Point(keys.clone()),
             KeyAccess::RowRange { start, end } => AccessShape::RowRange(start.clone(), end.clone()),
+            KeyAccess::RowRanges { ranges } => AccessShape::RowRanges(ranges.clone()),
             KeyAccess::IndexRange { start, end, .. } => {
                 AccessShape::IndexRange(start.clone(), end.clone())
             }
@@ -2274,6 +2402,14 @@ impl LazyScan {
                         if self.read.get(partition_id, key)?.is_some() {
                             total += 1;
                         }
+                    }
+                }
+                AccessShape::RowRanges(ranges) => {
+                    for (start, end) in ranges {
+                        if let Some(instr) = instr.as_deref() {
+                            instr.stats.count(&instr.stats.scan_visit_calls, 1);
+                        }
+                        total += self.read.count_range(partition_id, start, end, cancel)?;
                     }
                 }
                 AccessShape::RowRange(start, end) | AccessShape::IndexRange(start, end) => {

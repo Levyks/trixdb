@@ -10,6 +10,14 @@ pub struct KeyBound<V = Value> {
     pub inclusive: bool,
 }
 
+/// One leading-key equality prefix and an optional bound on the next column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrimaryRange<V = Value> {
+    pub prefix: Vec<V>,
+    pub lower: Option<KeyBound<V>>,
+    pub upper: Option<KeyBound<V>>,
+}
+
 /// The keys a scan of one table visits. A bound path holds the canonical key
 /// of each column, never NULL; a compiled path holds `V = usize`, the operand
 /// that supplies each key when the path is bound.
@@ -26,6 +34,8 @@ pub enum AccessPath<V = Value> {
         lower: Option<KeyBound<V>>,
         upper: Option<KeyBound<V>>,
     },
+    /// Disjoint primary ranges for an IN list on leading key columns.
+    PrimaryRanges(Vec<PrimaryRange<V>>),
     /// Entries of one secondary index bounded on its first column. Without
     /// bounds the whole index is walked.
     IndexRange {
@@ -46,7 +56,10 @@ impl<V> AccessPath<V> {
 
     /// Whether a reverse walk of the stored rows is meaningful for this path.
     pub fn is_row_range(&self) -> bool {
-        matches!(self, Self::PrimaryRange { .. } | Self::Full)
+        matches!(
+            self,
+            Self::PrimaryRange { .. } | Self::PrimaryRanges(_) | Self::Full
+        )
     }
 
     /// The same path with every key translated.
@@ -72,6 +85,16 @@ impl<V> AccessPath<V> {
                 lower: bound(lower, key),
                 upper: bound(upper, key),
             },
+            Self::PrimaryRanges(ranges) => AccessPath::PrimaryRanges(
+                ranges
+                    .iter()
+                    .map(|range| PrimaryRange {
+                        prefix: range.prefix.iter().map(&mut *key).collect(),
+                        lower: bound(&range.lower, key),
+                        upper: bound(&range.upper, key),
+                    })
+                    .collect(),
+            ),
             Self::IndexRange {
                 index_id,
                 lower,

@@ -5,7 +5,9 @@
 //! filters, and of `DISTINCT` over rows already proven unique.
 
 use trixdb_core::Value;
-use trixdb_ir::expr::{BoundExpr, ExprKind, fold_constants};
+use trixdb_ir::BinaryOp;
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, fold_constants, map_bound_children};
+use trixdb_ir::spec::JoinType;
 
 use crate::logical::{LogicalPlan, LogicalQuery, PlanPayload};
 use crate::nulls::reduce_outer_joins;
@@ -148,6 +150,16 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
                 .chain(post_conjuncts.iter().map(|conjunct| &conjunct.expr))
                 .collect();
             reduce_outer_joins(&mut input, 0, &filters);
+            // Keep the original filter above the relation. These additional
+            // predicates only restrict the keys visited by underlying scans.
+            if matches!(
+                input.as_ref(),
+                LogicalPlan::View(_) | LogicalPlan::Join { .. }
+            ) {
+                for filter in &filters {
+                    push_scan_conjuncts(&mut input, filter.as_ref());
+                }
+            }
             LogicalPlan::Selection {
                 input,
                 scope,
@@ -250,5 +262,156 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
             output_schema,
         },
         other @ (LogicalPlan::Dual { .. } | LogicalPlan::WorkingTable { .. }) => other,
+    }
+}
+
+/// Only comparisons of columns with values can safely narrow a scan before
+/// projection or joining. In particular, never evaluate arbitrary expressions
+/// on rows that the original plan might have discarded.
+fn simple_scan_filter(expr: ExprRef<'_>) -> bool {
+    let operand = |expr: ExprRef<'_>| {
+        matches!(
+            expr.node(),
+            ExprKind::Column { .. } | ExprKind::Literal(_) | ExprKind::BindSlot { .. }
+        )
+    };
+    match expr.node() {
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => simple_scan_filter(left) && simple_scan_filter(right),
+        ExprKind::Binary { left, op, right } => {
+            op.comparison().is_some() && operand(left) && operand(right)
+        }
+        ExprKind::Between {
+            expr,
+            low,
+            high,
+            negated: false,
+        } => operand(expr) && operand(low) && operand(high),
+        ExprKind::InList {
+            expr,
+            list,
+            negated: false,
+        } => operand(expr) && list.iter().all(|item| operand(item)),
+        _ => false,
+    }
+}
+
+/// Substitute row positions without changing the types of the source columns.
+fn map_scan_columns(expr: ExprRef<'_>, columns: &[BoundExpr]) -> Option<BoundExpr> {
+    if let ExprKind::Column { index, .. } = expr.node() {
+        return columns.get(*index).cloned();
+    }
+    map_bound_children(expr, |child| {
+        map_scan_columns(child, columns)
+            .ok_or_else(|| trixdb_core::DbError::Internal("unmapped scan column".into()))
+    })
+    .ok()
+}
+
+fn push_scan_conjuncts<P: PlanPayload>(plan: &mut LogicalPlan<P>, expr: ExprRef<'_>) {
+    if let ExprKind::Binary {
+        left,
+        op: BinaryOp::And,
+        right,
+    } = expr.node()
+    {
+        push_scan_conjuncts(plan, left);
+        push_scan_conjuncts(plan, right);
+    } else if simple_scan_filter(expr) {
+        push_scan_filter(plan, expr.to_expr());
+    }
+}
+
+/// Push only through row-preserving projections and the preserved sides of
+/// joins. Limits, grouping, windows, distinct, and set operations are barriers.
+fn push_scan_filter<P: PlanPayload>(plan: &mut LogicalPlan<P>, filter: BoundExpr) {
+    match plan {
+        LogicalPlan::TableScan(scan) if !scan.needs_rownum => {
+            scan.scan_predicate = Some(match scan.scan_predicate.take() {
+                Some(previous) => BoundExpr::binary(previous, BinaryOp::And, filter),
+                None => filter,
+            });
+        }
+        LogicalPlan::Selection {
+            input,
+            has_rownum: false,
+            ..
+        } => push_scan_filter(input, filter),
+        LogicalPlan::View(view) => {
+            if view.query.row_limit.is_some()
+                || !view.query.recursion.is_empty()
+                || view.query.deferred_projection.is_some()
+            {
+                return;
+            }
+            let LogicalPlan::Project {
+                input,
+                exprs,
+                carry_input_for_order: false,
+                ..
+            } = view.query.body.as_mut()
+            else {
+                return;
+            };
+            // Only direct column projections can be inverted without changing
+            // comparison, conversion, or error semantics.
+            let mut used = Vec::new();
+            trixdb_ir::expr::collect_expr_columns(filter.as_ref(), &mut used);
+            if used.iter().any(|index| {
+                !matches!(
+                    exprs.get(*index).map(|e| e.node()),
+                    Some(ExprKind::Column { .. })
+                )
+            }) {
+                return;
+            }
+            if let Some(mapped) = map_scan_columns(filter.as_ref(), exprs) {
+                push_scan_filter(input, mapped);
+            }
+        }
+        LogicalPlan::Join {
+            left,
+            right,
+            join_type,
+            coalesce_pairs,
+            ..
+        } if coalesce_pairs.is_empty() => {
+            let mut used = Vec::new();
+            trixdb_ir::expr::collect_expr_columns(filter.as_ref(), &mut used);
+            let width = left.output_schema().len();
+            if used.is_empty() {
+                return;
+            }
+            if used.iter().all(|i| *i < width)
+                && matches!(
+                    join_type,
+                    JoinType::Inner | JoinType::Cross | JoinType::Left
+                )
+            {
+                push_scan_filter(left, filter);
+            } else if used.iter().all(|i| *i >= width)
+                && matches!(
+                    join_type,
+                    JoinType::Inner | JoinType::Cross | JoinType::Right
+                )
+            {
+                let columns: Vec<_> = right
+                    .output_schema()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, col)| BoundExpr::column(i, col.data_type.clone(), col.name.clone()))
+                    .collect();
+                // The mapping starts at the right input's position in the joined row.
+                let mut mapping = vec![BoundExpr::literal(Value::Null); width];
+                mapping.extend(columns);
+                if let Some(mapped) = map_scan_columns(filter.as_ref(), &mapping) {
+                    push_scan_filter(right, mapped);
+                }
+            }
+        }
+        _ => {}
     }
 }

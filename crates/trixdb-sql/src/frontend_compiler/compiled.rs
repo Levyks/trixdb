@@ -907,6 +907,20 @@ fn lock_ranges_for_path(
                 key: key_codec::row_key(table.id, std::slice::from_ref(key)),
             })
             .collect()),
+        AccessPath::PrimaryRanges(ranges) => {
+            let mut locks = Vec::new();
+            for range in ranges {
+                locks.extend(lock_ranges_for_path(
+                    table,
+                    &AccessPath::PrimaryRange {
+                        prefix: range.prefix.clone(),
+                        lower: range.lower.clone(),
+                        upper: range.upper.clone(),
+                    },
+                )?);
+            }
+            Ok(locks)
+        }
         AccessPath::PrimaryRange {
             prefix: equality_prefix,
             lower,
