@@ -52,6 +52,11 @@ static void ReadAndCheck(TrixDbDataSource source, TrixDbDialect dialect)
     select.Prepare();
     using (var reader = select.ExecuteReader())
     {
+        using var schema = reader.GetSchemaTable() ?? throw new Exception("Missing schema.");
+        Type fieldType = reader.GetFieldType(0);
+        if ((Type)schema.Rows[0]["DataType"] != fieldType ||
+            (fieldType != typeof(long) && fieldType != typeof(decimal)))
+            throw new Exception("Unexpected field type.");
         if (!reader.Read() || reader.GetInt64(0) != 42 || reader.Read())
             throw new Exception("Unexpected result.");
     }
