@@ -2,7 +2,7 @@
 
 [package]
 name = "trixdb-ffi"
-version = "0.1.4"
+version = "0.1.6"
 edition = "2024"
 license = "Apache-2.0"
 description = "BoltFFI native bridge over the public trixdb embedded facade"
