@@ -81,6 +81,10 @@ pub struct TnsOptions {
     pub read_only: bool,
     /// Serve Oracle without TrixDB's extensions (`UUID` columns, `UUID_V7()`).
     pub strict_vendor: bool,
+    /// Describe zone-less timestamps as Oracle DATE on this listener. DATE
+    /// retains whole seconds and omits fractional seconds. Time-zone types
+    /// retain their native representation.
+    pub timestamps_as_date: bool,
     /// The Oracle release whose language sessions speak; 23 by default.
     pub release: trixdb_core::Release,
     /// Optional Docker-style bootstrap admin `(user, password)`. Created with
@@ -109,6 +113,7 @@ impl Default for TnsOptions {
             service_name: "TRIXDB".into(),
             read_only: false,
             strict_vendor: false,
+            timestamps_as_date: false,
             release: trixdb_core::Release::default(),
             bootstrap_admin: None,
         }
@@ -133,6 +138,7 @@ impl std::fmt::Debug for TnsOptions {
             .field("handshake_timeout", &self.handshake_timeout)
             .field("read_only", &self.read_only)
             .field("strict_vendor", &self.strict_vendor)
+            .field("timestamps_as_date", &self.timestamps_as_date)
             .field("release", &self.release)
             .field(
                 "bootstrap_admin",
@@ -462,6 +468,7 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
         TrixdbBackendFactory::with_runtime(engine, runtime.clone())
             .read_only(options.read_only)
             .strict_vendor(options.strict_vendor)
+            .timestamps_as_date(options.timestamps_as_date)
             .release(options.release)
             .auth(options.auth)
             .limits(limits),

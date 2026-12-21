@@ -135,7 +135,24 @@ impl TrixDatabase {
         address: String,
         service_name: String,
     ) -> Result<TrixListener, TrixError> {
-        self.start_listener(address, listeners::Protocol::Tns(service_name))
+        self.serve_tns_with_timestamps_as_date(address, service_name, false)
+    }
+
+    /// Start an Oracle listener with an explicit zone-less timestamp mapping.
+    #[cfg(feature = "listeners")]
+    pub fn serve_tns_with_timestamps_as_date(
+        &self,
+        address: String,
+        service_name: String,
+        timestamps_as_date: bool,
+    ) -> Result<TrixListener, TrixError> {
+        self.start_listener(
+            address,
+            listeners::Protocol::Tns {
+                service_name,
+                timestamps_as_date,
+            },
+        )
     }
 
     pub fn connect(&self, options: SessionOptions) -> Result<TrixSession, TrixError> {

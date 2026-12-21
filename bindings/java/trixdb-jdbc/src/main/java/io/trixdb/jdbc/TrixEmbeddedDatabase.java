@@ -98,10 +98,23 @@ public final class TrixEmbeddedDatabase implements AutoCloseable {
 
     /** Starts a catalog-authenticated Oracle listener with the given service name. */
     public synchronized TrixServer serveOracle(InetSocketAddress address, String serviceName) throws SQLException {
+        return serveOracle(address, serviceName, false);
+    }
+
+    /**
+     * Starts an Oracle listener. When {@code timestampsAsDate} is true, all
+     * zone-less timestamp results (including Oracle TIMESTAMP) are exposed as
+     * Oracle DATE, which retains seconds and omits fractional seconds.
+     * Timestamp values with time zones retain their native representation.
+     */
+    public synchronized TrixServer serveOracle(InetSocketAddress address, String serviceName,
+                                               boolean timestampsAsDate) throws SQLException {
         ensureOpen();
         Objects.requireNonNull(serviceName, "serviceName");
         try {
-            return register(database.serveTns(socketAddress(address), serviceName));
+            return register(timestampsAsDate
+                    ? database.serveTnsWithTimestampsAsDate(socketAddress(address), serviceName, true)
+                    : database.serveTns(socketAddress(address), serviceName));
         } catch (TrixError err) {
             throw TrixErrorMapper.toSqlException(err);
         }

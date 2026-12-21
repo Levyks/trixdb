@@ -15,7 +15,10 @@ use crate::{TrixDatabase, TrixError};
 
 pub(crate) enum Protocol {
     Mysql,
-    Tns(String),
+    Tns {
+        service_name: String,
+        timestamps_as_date: bool,
+    },
 }
 
 struct Running {
@@ -125,9 +128,13 @@ fn run_listener(
                     return Err(format!("MySQL listener did not settle: {report:?}"));
                 }
             }
-            Protocol::Tns(service_name) => {
+            Protocol::Tns {
+                service_name,
+                timestamps_as_date,
+            } => {
                 let options = TnsOptions {
                     service_name,
+                    timestamps_as_date,
                     ..Default::default()
                 };
                 let listener = db

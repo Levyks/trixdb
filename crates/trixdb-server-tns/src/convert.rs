@@ -174,7 +174,9 @@ pub(crate) fn column_meta(
         // representation of the value — no information is lost or invented.
         DataType::DateOnly => tnswire::wire::ColumnMeta::date(column.name.clone()),
         DataType::Timestamp { precision } | DataType::TimestampTz { precision }
-            if caps.native_timestamps && !caps.datetime_as_date =>
+            if caps.native_timestamps
+                && (!caps.datetime_as_date
+                    || matches!(column.data_type, DataType::TimestampTz { .. })) =>
         {
             let scale = if caps.timestamp_scale_zero {
                 0
@@ -305,7 +307,9 @@ impl ColumnEncoder {
             | DataType::Set { .. } => 1,
             DataType::Date | DataType::DateOnly => 12,
             DataType::Timestamp { .. } | DataType::TimestampTz { .. }
-                if caps.native_timestamps && !caps.datetime_as_date =>
+                if caps.native_timestamps
+                    && (!caps.datetime_as_date
+                        || matches!(column.data_type, DataType::TimestampTz { .. })) =>
             {
                 if matches!(column.data_type, DataType::TimestampTz { .. }) {
                     181
@@ -651,6 +655,37 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(value, Value::Timestamp(1_000_001));
+    }
+
+    #[test]
+    fn timestamp_date_mapping_preserves_seconds_and_timezone_types() {
+        let native = DescribeCaps {
+            native_timestamps: true,
+            ..DescribeCaps::LENIENT
+        };
+        let mapped = DescribeCaps {
+            datetime_as_date: true,
+            ..native
+        };
+        let timestamp =
+            trixdb_core::ColumnMeta::new("ts", DataType::Timestamp { precision: 6 }, true);
+        let zoned =
+            trixdb_core::ColumnMeta::new("tz", DataType::TimestampTz { precision: 6 }, true);
+        assert_eq!(column_meta(&timestamp, 1, native).oracle_type, 180);
+        assert_eq!(column_meta(&timestamp, 1, mapped).oracle_type, 12);
+        assert_eq!(column_meta(&zoned, 1, mapped).oracle_type, 181);
+        let encoder = ColumnEncoder::new(&timestamp, mapped).unwrap();
+        assert_eq!(
+            encoder
+                .encode(&Value::Timestamp(1_999_999))
+                .unwrap()
+                .unwrap(),
+            [119, 170, 1, 1, 1, 1, 2]
+        );
+        assert_eq!(
+            ColumnEncoder::new(&zoned, mapped).unwrap().oracle_type(),
+            181
+        );
     }
 
     #[test]

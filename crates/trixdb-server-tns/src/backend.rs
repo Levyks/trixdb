@@ -388,6 +388,7 @@ pub struct TrixdbBackendFactory<R: AsyncRuntime> {
     runtime: R,
     read_only: bool,
     strict_vendor: bool,
+    timestamps_as_date: bool,
     release: trixdb_core::Release,
     auth: trixdb_sql::ListenerAuth,
     limits: TrixdbLimits,
@@ -401,6 +402,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             runtime,
             read_only: false,
             strict_vendor: false,
+            timestamps_as_date: false,
             release: trixdb_core::Release::default(),
             auth: trixdb_sql::ListenerAuth::CatalogOnly,
             limits: TrixdbLimits::default(),
@@ -415,6 +417,11 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
 
     pub fn strict_vendor(mut self, strict_vendor: bool) -> Self {
         self.strict_vendor = strict_vendor;
+        self
+    }
+
+    pub fn timestamps_as_date(mut self, timestamps_as_date: bool) -> Self {
+        self.timestamps_as_date = timestamps_as_date;
         self
     }
 
@@ -458,12 +465,15 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             trixdb_sql::fold_unquoted(login.username.trim(), trixdb_core::Dialect::Oracle);
         config.schema = username.clone();
         config.user = username.clone();
-        let caps = DescribeCaps::for_client(
-            login.profile.wants_response_completion(),
-            login.profile.newer_describe_framing(),
-            login.profile.oci_dialect(),
-            login.profile.na_without_version_list(),
-        );
+        let caps = DescribeCaps {
+            datetime_as_date: self.timestamps_as_date,
+            ..DescribeCaps::for_client(
+                login.profile.wants_response_completion(),
+                login.profile.newer_describe_framing(),
+                login.profile.oci_dialect(),
+                login.profile.na_without_version_list(),
+            )
+        };
         // The session is opened for the identity the handshake verified, never
         // for whatever the name means in the catalog by now.
         let identity = match login
