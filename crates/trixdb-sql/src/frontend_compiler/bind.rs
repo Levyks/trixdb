@@ -4130,16 +4130,17 @@ fn validate_view_runtime_shape(view: &ViewDef, runtime: &[ColumnMeta]) -> Result
 }
 
 pub(crate) fn collect_ast_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
-    if let Expr::BinaryOp {
-        left,
-        op: BinaryOperator::And,
-        right,
-    } = expr
-    {
-        collect_ast_conjuncts(left, out);
-        collect_ast_conjuncts(right, out);
-    } else {
-        out.push(expr);
+    match expr {
+        Expr::Nested(inner) => collect_ast_conjuncts(inner, out),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            collect_ast_conjuncts(left, out);
+            collect_ast_conjuncts(right, out);
+        }
+        _ => out.push(expr),
     }
 }
 
@@ -4150,6 +4151,9 @@ fn ast_column_belongs_to_qualifier(
     unqualified_is_local: bool,
 ) -> bool {
     let parts = match expr {
+        Expr::Nested(inner) => {
+            return ast_column_belongs_to_qualifier(inner, qualifier, dialect, unqualified_is_local);
+        }
         Expr::Identifier(_) if unqualified_is_local => return true,
         Expr::CompoundIdentifier(parts) => parts,
         _ => return false,
