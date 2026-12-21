@@ -223,6 +223,10 @@ class B2MetadataTest {
                     + "CONSTRAINT fk_single FOREIGN KEY (p) REFERENCES fk_parent (id) ON DELETE CASCADE)");
 
             DatabaseMetaData md = conn.getMetaData();
+            assertTrue(readRows(md.getTableTypes()).stream()
+                    .anyMatch(r -> "SYSTEM VIEW".equals(r.get("TABLE_TYPE"))));
+            assertEquals(1, readRows(md.getTables(null, "information_schema", "CHECK_CONSTRAINTS",
+                    new String[]{"SYSTEM VIEW"})).size());
             List<Map<String, String>> imported = readRows(md.getImportedKeys("default", null, "fk_child"));
             assertEquals(3, imported.size());
             List<Map<String, String>> pair = imported.stream()

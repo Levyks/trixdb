@@ -690,9 +690,10 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
     public ResultSet getTableTypes() throws SQLException {
         ensureOpen();
         List<ColumnDescriptor> cols = List.of(col("TABLE_TYPE", SqlTypeTag.VARCHAR));
-        List<FfiRow> rows = List.of(
-                new FfiRow(List.of(str("TABLE"))),
-                new FfiRow(List.of(str("VIEW"))));
+        List<FfiRow> rows = new ArrayList<>();
+        if (!isOracle()) rows.add(new FfiRow(List.of(str("SYSTEM VIEW"))));
+        rows.add(new FfiRow(List.of(str("TABLE"))));
+        rows.add(new FfiRow(List.of(str("VIEW"))));
         return TrixResultSet.inMemory(null, cols, rows);
     }
 
