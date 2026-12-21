@@ -4,7 +4,7 @@ use trixdb_core::Value;
 use trixdb_sql::{Engine, EngineExt as _, Outcome, Session, SessionConfig};
 
 fn run(s: &mut Session, sql: &str, term: &str) -> Vec<Vec<Value>> {
-    let binds = vec![Value::Varchar(format!("%{term}%")); sql.matches('?').count()];
+    let binds = vec![Value::Varchar(term.into()); sql.matches('?').count()];
     let Outcome::Rows(cursor) = s.execute(sql, &binds).unwrap().outcome else {
         panic!("expected rows")
     };
@@ -52,8 +52,12 @@ fn main() {
         s.execute_many(&i, &installations).unwrap();
         s.commit().unwrap();
     }
-    let likes = "(LOWER(asset_no) LIKE ? OR LOWER(id) LIKE ? OR LOWER(data_id) LIKE ? OR LOWER(meter_no) LIKE ? OR LOWER(model) LIKE ?)";
-    let sub = "data_id IN (SELECT data_id FROM installations WHERE LOWER(consumer_name) LIKE ?)";
+    // jOOQ's MySQL containsIgnoreCase rendering escapes the pattern this way.
+    let pattern = "CONCAT('%', REPLACE(REPLACE(REPLACE(LOWER(?), '!', '!!'), '%', '!%'), '_', '!_'), '%') ESCAPE '!'";
+    let likes = "(LOWER(asset_no) LIKE ? OR LOWER(id) LIKE ? OR LOWER(data_id) LIKE ? OR LOWER(meter_no) LIKE ? OR LOWER(model) LIKE ?)".replace('?', pattern);
+    let sub = format!(
+        "data_id IN (SELECT data_id FROM installations WHERE LOWER(consumer_name) LIKE {pattern})"
+    );
     for term in ["absent", "SCALE-12"] {
         for (label, predicate) in [
             ("outer", likes.to_string()),

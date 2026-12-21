@@ -12,6 +12,13 @@ type Result<T> = std::result::Result<T, DbError>;
 
 /// Upper or lower case, character by character as MySQL folds them.
 fn fold(text: &str, upper: bool) -> String {
+    if text.is_ascii() {
+        return if upper {
+            text.to_ascii_uppercase()
+        } else {
+            text.to_ascii_lowercase()
+        };
+    }
     text.chars()
         .map(|c| {
             let mut folded = if upper {
@@ -28,6 +35,20 @@ fn fold(text: &str, upper: bool) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::fold;
+
+    #[test]
+    fn ascii_folding_matches_character_folding() {
+        let ascii: String = (0..=127).map(char::from).collect();
+        assert_eq!(fold(&ascii, false), ascii.to_lowercase());
+        assert_eq!(fold(&ascii, true), ascii.to_uppercase());
+        assert_eq!(fold("İßÉ", false), "ißé");
+        assert_eq!(fold("İßÉ", true), "İßÉ");
+    }
 }
 
 enum Folded {

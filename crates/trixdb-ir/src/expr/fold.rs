@@ -86,9 +86,10 @@ fn fold_call(func: ScalarFunc, call: ExprRef<'_>) -> Option<BoundExpr> {
     let ExprKind::Scalar { args, .. } = call.node() else {
         return None;
     };
-    // What a MySQL call returns, and whether it warns, depends on the statement.
-    if matches!(func, ScalarFunc::MySql(_)) {
-        return None;
+    // Fold only bounded, text-only MySQL operations whose evaluation cannot
+    // warn. Keep their resolved type and collation for enclosing calls.
+    if let ScalarFunc::MySql(call_type) = func {
+        return fold_mysql_text(call, call_type, args);
     }
     // JSON constructors keep their structured arguments so an enclosing
     // constructor can embed the result as JSON rather than as a string.
@@ -167,6 +168,75 @@ fn fold_call(func: ScalarFunc, call: ExprRef<'_>) -> Option<BoundExpr> {
         }
     }
     None
+}
+
+fn fold_mysql_text(
+    expr: ExprRef<'_>,
+    call: crate::mysql::Call,
+    args: super::ExprList<'_>,
+) -> Option<BoundExpr> {
+    use crate::mysql::{Call, Class, Func};
+
+    fn text_literal<'a>(expr: ExprRef<'a>) -> Option<&'a str> {
+        match expr.node() {
+            ExprKind::Literal(Value::Varchar(text)) => Some(text),
+            ExprKind::Scalar {
+                func: ScalarFunc::MySql(call),
+                args,
+            } if call.func == Func::Typed
+                && call.ty.class == Class::Str
+                && !call.ty.is_binary_text() =>
+            {
+                match args.first()?.node() {
+                    ExprKind::Literal(Value::Varchar(text)) => Some(text),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    if call.ty.class != Class::Str || call.ty.is_binary_text() {
+        return None;
+    }
+    // Bound optimization work even for very large literals. Falling back keeps
+    // packet limits and diagnostics on the original evaluation path.
+    const MAX_FOLDED_BYTES: usize = 1 << 20;
+    let texts: Vec<_> = args.iter().map(text_literal).collect::<Option<_>>()?;
+    let size = match call.func {
+        Func::Lower | Func::Upper if texts.len() == 1 => texts[0].len().checked_mul(4)?,
+        Func::Replace if texts.len() == 3 => {
+            let (text, from, to) = (texts[0], texts[1], texts[2]);
+            if from.is_empty() {
+                text.len()
+            } else {
+                let matches = text.matches(from).count();
+                text.len()
+                    .checked_sub(matches.checked_mul(from.len())?)?
+                    .checked_add(matches.checked_mul(to.len())?)?
+            }
+        }
+        Func::Concat => {
+            let size = texts
+                .iter()
+                .try_fold(0usize, |n, text| n.checked_add(text.len()))?;
+            if size as u64 > expr.env()?.max_allowed_packet {
+                return None;
+            }
+            size
+        }
+        _ => return None,
+    };
+    if size > MAX_FOLDED_BYTES {
+        return None;
+    }
+    let value @ Value::Varchar(_) = expr.eval(&Row::new(Vec::new())).ok()? else {
+        return None;
+    };
+    Some(BoundExpr::scalar(
+        ScalarFunc::MySql(Call::new(Func::Typed, call.ty)),
+        vec![BoundExpr::literal(value)],
+    ))
 }
 
 fn is_null_literal(expr: ExprRef<'_>) -> bool {
