@@ -35,6 +35,7 @@ fn composite_partition_ranges_and_delete() {
         }
     }
     s.commit().unwrap();
+    s.execute("SET autocommit = 0", &[]).unwrap();
     let bounds = [
         Value::Varchar("meter03".into()),
         Value::Timestamp(1_735_689_600_000_000 + 3 * 86_400_000_000),
