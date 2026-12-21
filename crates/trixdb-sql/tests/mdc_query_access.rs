@@ -124,5 +124,6 @@ fn view_filter_reaches_join_input_without_crossing_limit() {
         vec![vec![Value::Int64(7), Value::Null]]
     );
     assert!(s.plan_stats().point_scans > 0, "{:?}", s.plan_stats());
+    assert_eq!(s.plan_stats().full_scans, 0, "{:?}", s.plan_stats());
     assert!(rows(&mut s, "SELECT id FROM limited WHERE id = 7", &[]).is_empty());
 }
