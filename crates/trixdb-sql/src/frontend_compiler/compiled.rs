@@ -1325,19 +1325,53 @@ fn open_join(
             )
         }
         JoinStrategy::Indexed(spec) => {
+            // A failed hint conversion must never raise before the original
+            // predicate is reached, including on an empty driving input.
+            let right_predicate = frame.option(&spec.right_predicate).ok().flatten();
+            let bounds = partition_bounds(&spec.table, right_predicate.as_ref());
+            // Inspect the execution's selected partitions without charging
+            // pruning counters for a path we may not choose.
+            let pruning_disabled = ctx
+                .instr
+                .as_ref()
+                .is_some_and(|i| i.controls.disable_pruning);
+            let partitions = partitions_for_scan(
+                ctx.txn,
+                ctx.catalog,
+                &spec.table,
+                if pruning_disabled { &[] } else { &bounds },
+                None,
+            )?;
+            let dynamic_partition = !pruning_disabled
+                && matches!(
+                    &spec.table.partition,
+                    Some(trixdb_core::PartitionSpec::Interval { column_idx, .. })
+                        if spec.right_keys.contains(column_idx)
+                );
+            let fanout = if dynamic_partition {
+                1
+            } else {
+                partitions.len().max(1)
+            };
             // An outer join probes per row only when a key selects its driving
             // rows: over a whole table, hashing the inner side once is cheaper,
             // and without statistics the cost check below cannot tell.
             let unselective_outer = spec.keep_unmatched && !keyed_outer(&left.plan);
+            let outer = super::cost::estimate_outer(&join.left, ctx, frame);
+            let unknown_broad_fanout =
+                fanout > 1 && outer.is_none() && !single_outer_row(&left.plan);
             if let Some(general) = &spec.hashed
                 && !frame.is_describing()
                 && (unselective_outer
-                    || super::cost::estimate_outer(&join.left, ctx, frame).is_some_and(|outer| {
+                    || unknown_broad_fanout
+                    || outer.is_some_and(|outer| {
                         super::cost::prefer_hash(
                             &outer,
                             spec.left_keys[0],
                             &spec.table,
                             spec.right_keys[0],
+                            fanout,
+                            fanout > 1 && !single_outer_row(&left.plan),
                             ctx,
                         )
                     }))
@@ -1350,10 +1384,6 @@ fn open_join(
             if let Some(instr) = execution_stats(ctx, frame) {
                 instr.stats.count(&instr.stats.join_lookup_scans, 1);
             }
-            // A failed hint conversion must never raise before the original
-            // predicate is reached, including on an empty driving input.
-            let right_predicate = frame.option(&spec.right_predicate).ok().flatten();
-            let bounds = partition_bounds(&spec.table, right_predicate.as_ref());
             let prefix_len = spec
                 .table
                 .primary_key
@@ -1397,6 +1427,21 @@ fn keyed_outer(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::LookupJoin { left, .. }
         | PhysicalPlan::HashJoin { left, .. }
         | PhysicalPlan::MergeJoin { left, .. } => keyed_outer(left),
+        _ => false,
+    }
+}
+
+/// A point read of an unpartitioned table has at most one output row.
+/// Partitioned point reads can produce one row per partition, so only the
+/// single-partition case is a safe bound here.
+fn single_outer_row(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Scan(scan) => {
+            scan.partitions.len() <= 1 && matches!(scan.path, AccessPath::Point(_))
+        }
+        PhysicalPlan::Filter { input, .. } | PhysicalPlan::Project { input, .. } => {
+            single_outer_row(input)
+        }
         _ => false,
     }
 }

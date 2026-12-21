@@ -101,6 +101,27 @@ fn literal_comparisons(predicate: Option<&BoundExpr>, table: &TableDef) -> Compa
                     evaluated = value;
                     &evaluated
                 }
+                // A filled fixed-calendar call is constant for this execution.
+                // Failed conversions stay in the residual predicate so an
+                // empty join or a short circuit does not raise early.
+                ExprKind::Scalar {
+                    func:
+                        ScalarFunc::Oracle(
+                            trixdb_ir::expr::OracleFunc::ToDate
+                            | trixdb_ir::expr::OracleFunc::ToTimestamp,
+                        ),
+                    args,
+                } if trixdb_ir::expr::fixed_oracle_calendar_args(args)
+                    && args
+                        .iter()
+                        .all(|arg| matches!(arg.node(), ExprKind::Literal(_))) =>
+                {
+                    let Ok(value) = operand.eval(&Row::new(Vec::new())) else {
+                        return;
+                    };
+                    evaluated = value;
+                    &evaluated
+                }
                 _ if operand.data_type() == DataType::Uuid && is_key_operand(operand) => {
                     let Ok(value) = operand.eval(&Row::new(Vec::new())) else {
                         return;

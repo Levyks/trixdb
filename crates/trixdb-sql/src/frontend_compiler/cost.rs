@@ -258,13 +258,15 @@ pub(super) fn prefer_hash(
     outer_key: usize,
     inner: &TableDef,
     inner_key: usize,
+    fanout: usize,
+    conservative_without_stats: bool,
     ctx: &ReadContext<'_, '_>,
 ) -> bool {
     let (Some(inner_stats), Some(outer_stats)) = (
         table_stats(inner.id, inner.definition_version, ctx),
         table_stats(outer.table_id, outer.table_version, ctx),
     ) else {
-        return false;
+        return conservative_without_stats;
     };
     let build_bytes = if inner_stats.total_bytes == 0 {
         inner_stats.rows.saturating_mul(HASH_ROW_BYTES)
@@ -282,11 +284,11 @@ pub(super) fn prefer_hash(
     };
     let keys = distinct(&inner_stats, inner_key).max(distinct(&outer_stats, outer_key));
     let matches = u128::from(outer.rows) * u128::from(inner_stats.rows) / u128::from(keys.max(1));
-    hash_is_cheaper(outer.rows, inner_stats.rows, matches)
+    hash_is_cheaper(outer.rows, inner_stats.rows, matches, fanout)
 }
 
-fn hash_is_cheaper(outer: u64, inner: u64, matches: u128) -> bool {
-    let probe = u128::from(outer) * PROBE + matches * MATCH;
+fn hash_is_cheaper(outer: u64, inner: u64, matches: u128, fanout: usize) -> bool {
+    let probe = u128::from(outer) * PROBE * fanout as u128 + matches * MATCH;
     let hash = u128::from(inner) * BUILD + u128::from(outer) * LOOKUP;
     probe * 5 > hash * 6
 }
@@ -297,10 +299,11 @@ mod tests {
 
     #[test]
     fn hash_wins_only_when_the_outer_side_is_large_for_the_inner() {
-        assert!(!hash_is_cheaper(50, 500, 5));
-        assert!(!hash_is_cheaper(50, 50_000, 500));
-        assert!(hash_is_cheaper(5_000, 500, 500));
-        assert!(hash_is_cheaper(5_000, 5_000, 5_000));
-        assert!(!hash_is_cheaper(5_000, 50_000, 50_000));
+        assert!(!hash_is_cheaper(50, 500, 5, 1));
+        assert!(!hash_is_cheaper(50, 50_000, 500, 1));
+        assert!(hash_is_cheaper(5_000, 500, 500, 1));
+        assert!(hash_is_cheaper(5_000, 5_000, 5_000, 1));
+        assert!(!hash_is_cheaper(5_000, 50_000, 50_000, 1));
+        assert!(hash_is_cheaper(5_000, 50_000, 50_000, 10));
     }
 }

@@ -349,7 +349,7 @@ fn compile_node(
                         LogicalPlan::TableScan(scan) => scan.scan_predicate.clone(),
                         _ => None,
                     },
-                    hashed: if cand.count_only {
+                    hashed: if cand.count_only && plan.table.partition.is_none() {
                         None
                     } else {
                         Some(general()?)

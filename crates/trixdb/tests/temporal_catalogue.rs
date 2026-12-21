@@ -285,3 +285,56 @@ fn calendar_hints_do_not_raise_before_join_matches() {
             .is_err()
     );
 }
+
+#[test]
+fn partitioned_join_preserves_broad_and_bound_counts() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session().unwrap();
+    for sql in [
+        "CREATE TABLE meters (id NUMBER PRIMARY KEY)",
+        "CREATE TABLE readings (id NUMBER NOT NULL, tv DATE NOT NULL, PRIMARY KEY (id, tv)) PARTITION BY RANGE(tv) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
+        "INSERT INTO meters VALUES (1), (2), (3)",
+        "INSERT INTO readings VALUES (1, TO_DATE('2026-11-01', 'YYYY-MM-DD')), (1, TO_DATE('2026-12-01', 'YYYY-MM-DD')), (2, TO_DATE('2026-12-02', 'YYYY-MM-DD'))",
+    ] {
+        run(&mut s, sql);
+    }
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT COUNT(*) FROM meters m JOIN readings r ON r.id = m.id",
+            &[]
+        ),
+        vec![vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT m.id, COUNT(*) FROM meters m LEFT JOIN readings r ON r.id = m.id GROUP BY m.id ORDER BY m.id",
+            &[]
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(2)],
+            vec![Value::Int64(2), Value::Int64(1)],
+            vec![Value::Int64(3), Value::Int64(1)]
+        ]
+    );
+    let sql = "SELECT COUNT(*) FROM meters m JOIN readings r ON r.id = m.id WHERE r.tv >= TO_DATE(:1, 'YYYY-MM-DD') AND r.tv < TO_DATE(:2, 'YYYY-MM-DD')";
+    let text = |s: &str| Value::Varchar(s.into());
+    let plan = rows(
+        &mut s,
+        &format!("EXPLAIN ANALYZE {sql}"),
+        &[text("2026-12-01"), text("2027-01-01")],
+    );
+    assert!(
+        matches!(&plan[0][0], Value::Varchar(plan) if plan.contains("partitions_pruned=1")),
+        "{plan:?}"
+    );
+    assert_eq!(
+        rows(&mut s, sql, &[text("2026-12-01"), text("2027-01-01")]),
+        vec![vec![Value::Int64(2)]]
+    );
+    assert_eq!(
+        rows(&mut s, sql, &[text("2026-11-01"), text("2026-12-01")]),
+        vec![vec![Value::Int64(1)]]
+    );
+}
