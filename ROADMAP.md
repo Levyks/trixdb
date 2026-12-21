@@ -11,12 +11,12 @@ indexes, and bounded MySQL text folding accelerates repeated search patterns.
 MySQL AUTO_INCREMENT metadata preserves identity on replay. Opt-in scan and
 storage diagnostics are documented in [Storage](STORAGE.md#inspecting-storage-usage).
 
-The [native release](review/release/README.md) uses shared AST traversal,
-compact time-zone and collation tables and the plaintext Oracle adapter.
-Linux x64 JNI is 24,969,560 bytes at O3 with both listeners. The merged wire
-restores cached JDBC cursors, LONG, LOB and OUT binds. At 6a2a0474 the Wasm
-check and all 36 focused network tests passed. A Windows file lock during
-reopen did not recur in five repeats. Full release verification remains open.
+The [native release](review/release/README.md) shares SQL AST code across
+dialects in trixdb-sql. Linux x64 JNI is 20,390,216 bytes at O3 with both
+listeners. The merged wire restores JDBC cursors, LONG, LOB and OUT binds.
+The frontend merge passed 2,047 Windows tests and the architecture checks.
+Final diagnostics at 1fc881cf passed 1,259 SQL tests, the Wasm check and a
+Linux x64 JAR smoke test. Full release verification remains open.
 
 ## Campaign 1. Architecture and embedded applications
 
