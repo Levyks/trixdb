@@ -35,6 +35,47 @@ use super::table::{
 use super::{RawRow, SchemaEnv, is_rowid, rowid_slot, stored_rows, visible_column};
 use crate::constraints::{referencing, validate_foreign_key_rows};
 
+/// A standalone unique index can be the target of a MySQL foreign key.
+/// Both DROP INDEX and ALTER TABLE DROP INDEX must preserve that key.
+pub(super) fn ensure_index_not_referenced(
+    catalog: &trixdb_catalog::CatalogState,
+    table: &TableDef,
+    index: &IndexDef,
+) -> Result<(), DbError> {
+    if !index.unique {
+        return Ok(());
+    }
+    let key: Vec<usize> = index
+        .columns
+        .iter()
+        .map(|column| column.column_idx)
+        .collect();
+    let referencing = table
+        .foreign_keys
+        .iter()
+        .find(|foreign| {
+            foreign.state.enabled
+                && foreign.parent_schema == table.schema
+                && foreign.parent_table == table.name
+                && foreign.parent_columns == key
+        })
+        .map(|_| table.display_spelling().to_string())
+        .or_else(|| {
+            referencing(catalog, table)
+                .into_iter()
+                .find(|(child, foreign)| child.id != table.id && foreign.parent_columns == key)
+                .map(|(child, _)| child.display_spelling().to_string())
+        });
+    if referencing.is_some() {
+        return Err(DbError::ReferencedKeyInUse {
+            target: ReferencedTarget::Key,
+            name: index.name.to_lowercase(),
+            referencing,
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn alter_table(
     txn: &mut Transaction,
     env: &SchemaEnv<'_>,
@@ -365,29 +406,7 @@ impl Alteration<'_> {
         if index.constraint.is_some() {
             return self.drop_constraint(txn, name, false, false);
         }
-        if index.unique {
-            // MySQL permits a foreign key to reference a standalone unique
-            // index. Its removal must not leave the referenced key absent.
-            let key: Vec<usize> = index
-                .columns
-                .iter()
-                .map(|column| column.column_idx)
-                .collect();
-            if self.table.foreign_keys.iter().any(|foreign| {
-                foreign.parent_schema == self.table.schema
-                    && foreign.parent_table == self.table.name
-                    && foreign.parent_columns == key
-            }) {
-                return Err(DbError::ReferencedKeyInUse {
-                    target: ReferencedTarget::Key,
-                    name: name.to_lowercase(),
-                    referencing: Some(self.table.display_spelling().to_string()),
-                });
-            }
-            self.release_references(txn, false, |foreign| {
-                (foreign.parent_columns == key).then(|| (ReferencedTarget::Key, name.to_string()))
-            })?;
-        }
+        ensure_index_not_referenced(self.env.catalog, &self.table, &index)?;
         clear_index(txn, &self.table, &index)?;
         self.table.indexes.remove(at);
         Ok(())

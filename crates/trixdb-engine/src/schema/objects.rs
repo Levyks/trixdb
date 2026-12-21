@@ -506,6 +506,7 @@ pub(super) fn drop_objects(
                     return Err(DbError::Rule(Rule::IndexEnforcesKey(index.name.clone())));
                 }
                 Some((table, index)) => {
+                    super::alter::ensure_index_not_referenced(catalog, &table, &index)?;
                     super::index::clear_index(txn, &table, &index)?;
                     let mut updated = table.as_ref().clone();
                     updated.indexes.retain(|known| known.id != index.id);
