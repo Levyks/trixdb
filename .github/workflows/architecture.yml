@@ -10,7 +10,7 @@ env:
   MYSQLWIRE_REPOSITORY: Levyks/mysqlwire
   MYSQLWIRE_SHA: bf1b292c0999ff07e573782fee2cdb21b08c4ada
   TNSWIRE_REPOSITORY: Levyks/tnswire
-  TNSWIRE_SHA: 51f91c42d8523f4ac2d16bebd0c0bf70a7db27a8
+  TNSWIRE_SHA: e18efa832cdac0d35a0263f5477cf6f75f2090c2
 
 jobs:
   graph:
