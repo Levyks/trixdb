@@ -706,11 +706,7 @@ fn isolation_named(level: &str) -> Result<IsolationLevel> {
         "READ-UNCOMMITTED" => Ok(IsolationLevel::ReadUncommitted),
         "READ-COMMITTED" => Ok(IsolationLevel::ReadCommitted),
         "REPEATABLE-READ" => Ok(IsolationLevel::RepeatableRead),
-        // MySQL's SERIALIZABLE also locks what plain reads see, which the
-        // engine does not do; refuse it rather than run it as REPEATABLE READ.
-        "SERIALIZABLE" => Err(DbError::Unsupported(
-            "SERIALIZABLE isolation is not supported".into(),
-        )),
+        "SERIALIZABLE" => Ok(IsolationLevel::Serializable),
         other => Err(DbError::Unsupported(format!(
             "transaction isolation {other}"
         ))),

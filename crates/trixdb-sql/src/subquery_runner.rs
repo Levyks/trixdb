@@ -70,6 +70,7 @@ pub struct ScalarSubqueryRuntime {
     pub(crate) routine_host: Option<std::sync::Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
     /// The statement's plan counters, which the subquery's reads add to.
     pub(crate) instr: Option<std::sync::Arc<crate::controls::PlanInstrumentation>>,
+    pub(crate) for_update: Option<trixdb_executor::ForUpdateRuntime>,
 }
 
 /// Build the executor-facing subquery evaluator for the planner's specs. This
@@ -102,6 +103,11 @@ pub fn build_subquery_runner(
         cte_rows: ctx.cte_rows.to_vec(),
         routine_host: ctx.routine_host.clone(),
         instr: ctx.instr.clone(),
+        for_update: ctx
+            .for_update
+            .as_ref()
+            .filter(|lock| lock.implicit_shared)
+            .cloned(),
     };
     let shapes = specs.iter().map(|spec| spec.shape()).collect();
     let (cancel, budget) = (
@@ -279,6 +285,7 @@ impl ScalarSubqueryRuntime {
             slots: Some(&self.slots),
             cte_rows: &self.cte_rows,
             instr: self.instr.clone(),
+            for_update: self.for_update.clone(),
             ..ReadContext::new(
                 txn,
                 &self.frozen,
@@ -412,7 +419,7 @@ impl ReadOnlyHost<'_> {
             storage: Some(self.runtime.storage.clone()),
             catalog_pin: Some(Arc::clone(&self.runtime.catalog)),
             pending_stat_churn: None,
-            for_update: None,
+            for_update: self.runtime.for_update.clone(),
             rights,
             slots: Some(&slots),
             routine_host: None,
@@ -543,6 +550,7 @@ impl ProceduralHost for ReadOnlyHost<'_> {
         let ctx = ReadContext {
             storage: Some(self.runtime.storage.clone()),
             catalog_pin: Some(self.runtime.catalog.clone()),
+            for_update: self.runtime.for_update.clone(),
             ..ReadContext::new(
                 self.txn,
                 &self.runtime.frozen,
@@ -626,6 +634,7 @@ pub(crate) struct DmlSubqueryEvaluator<'a> {
     rights: std::sync::Arc<crate::rights::RightsContext>,
     slots: trixdb_ir::RuntimeSlotFrame,
     routine_host: Option<std::sync::Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
+    for_update: Option<trixdb_executor::ForUpdateRuntime>,
     scalar_cache: Vec<Option<Value>>,
     list_cache: Vec<Option<Vec<Value>>>,
 }
@@ -643,6 +652,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             &ReadContext {
                 storage: request.storage.cloned(),
                 catalog_pin: Some(Arc::clone(&catalog_pin)),
+                for_update: request.for_update.clone(),
                 ..ReadContext::new(
                     probe_txn,
                     request.frozen,
@@ -668,6 +678,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             rights,
             slots: request.slots.clone(),
             routine_host: request.routine_host.clone(),
+            for_update: request.for_update,
             scalar_cache: vec![None; slots],
             list_cache: vec![None; slots],
         })
@@ -680,6 +691,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             catalog_pin: Some(self.catalog_pin.clone()),
             slots: Some(&self.slots),
             routine_host: self.routine_host.clone(),
+            for_update: self.for_update.clone(),
             ..ReadContext::new(
                 txn,
                 self.frozen,
@@ -733,6 +745,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 cte_rows: Vec::new(),
                 routine_host: self.routine_host.clone(),
                 instr: None,
+                for_update: self.for_update.clone(),
             };
             let value = runtime.call_function(txn, routine, args)?;
             trixdb_ir::value::coerce_value(value, &spec.data_type)?
@@ -994,6 +1007,13 @@ impl SqlSourceQuery {
     }
 
     fn collect(&self, ctx: &ReadContext<'_, '_>) -> Result<DmlSourceRows, DbError> {
+        if ctx
+            .for_update
+            .as_ref()
+            .is_some_and(|lock| lock.implicit_shared)
+        {
+            return drain(plan_query_with_column_usage(&self.query, ctx, &self.usage)?);
+        }
         let program = match self.program.get() {
             Some(program) => program.as_ref(),
             // A template that does not bind may still bind with the values of
@@ -1025,6 +1045,7 @@ impl DmlSourcePlan for SqlSourceQuery {
         self.collect(&ReadContext {
             storage: request.storage.clone(),
             catalog_pin: request.catalog_pin.clone(),
+            for_update: request.for_update.clone(),
             ..ReadContext::new(
                 request.txn,
                 request.frozen,
@@ -1064,6 +1085,7 @@ impl DmlSourcePlan for JoinSourceQuery {
         let ctx = ReadContext {
             storage: request.storage.clone(),
             catalog_pin: request.catalog_pin.clone(),
+            for_update: request.for_update.clone(),
             ..ReadContext::new(
                 request.txn,
                 request.frozen,
@@ -1074,6 +1096,18 @@ impl DmlSourcePlan for JoinSourceQuery {
                 request.cancel.clone(),
             )
         };
+        if ctx
+            .for_update
+            .as_ref()
+            .is_some_and(|lock| lock.implicit_shared)
+        {
+            return crate::frontend_compiler::plan_write_source(
+                &self.from,
+                self.selection.as_ref(),
+                &ctx,
+                &self.usage,
+            );
+        }
         let program = match self.program.get() {
             Some(program) => program.as_ref(),
             None => match QueryProgram::compile_write_source(

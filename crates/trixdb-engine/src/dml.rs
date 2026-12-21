@@ -44,6 +44,9 @@ pub enum InputCell {
 /// reads and writes, and the live catalog handle used only for post-commit
 /// publication of lazily created interval partitions.
 pub struct WriteEnv<'a> {
+    pub for_update: Option<trixdb_executor::ForUpdateRuntime>,
+    /// Locks the driving range of a MySQL UPDATE or DELETE.
+    pub write_locking: Option<trixdb_executor::ForUpdateRuntime>,
     pub storage: &'a Storage,
     pub catalog: &'a crate::catalog::CatalogState,
     /// The same cut, for operators that outlive the borrow.
@@ -84,6 +87,29 @@ pub struct WriteEnv<'a> {
 }
 
 impl<'a> WriteEnv<'a> {
+    fn lock_scan(
+        &self,
+        view: &FrozenReadView,
+        table: &std::sync::Arc<TableDef>,
+        partitions: &[trixdb_core::PartitionMeta],
+        path: &AccessPath,
+    ) -> Result<(), DbError> {
+        let Some(runtime) = &self.write_locking else {
+            return Ok(());
+        };
+        let target = trixdb_executor::operators::LockTarget {
+            table: std::sync::Arc::clone(table),
+            partitions: partitions.iter().map(|partition| partition.id).collect(),
+            primary_key: Vec::new(),
+            mode: trixdb_storage::LockMode::Exclusive,
+            wait: trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(
+                runtime.wait_secs.unwrap_or(5),
+            )),
+            ranges: trixdb_executor::lock_ranges_for_path(table, path)?,
+        };
+        trixdb_executor::lock_scan_ranges(view, runtime, &target)
+    }
+
     /// What a MySQL statement's conversions read and report to.
     pub fn mysql(&self) -> Option<&trixdb_ir::mysql::Env> {
         self.slots.env.as_deref()
@@ -114,6 +140,7 @@ impl<'a> WriteEnv<'a> {
                 plan.open(
                     txn,
                     DmlEvaluatorRequest {
+                        for_update: self.for_update.clone(),
                         frozen,
                         catalog_pin: self.catalog_pin,
                         storage: Some(self.storage),
@@ -140,7 +167,33 @@ impl<'a> WriteEnv<'a> {
         inputs: BindInputs<'_>,
         sequences: &mut trixdb_executor::seqproj::SequenceCurrval,
     ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
+        self.source_rows_with_locking(txn, frozen, query, config, inputs, sequences, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn source_rows_with_locking(
+        &self,
+        txn: &Transaction,
+        frozen: &std::sync::Arc<FrozenReadView>,
+        query: &SourceQuery,
+        config: &dyn BindConfig,
+        inputs: BindInputs<'_>,
+        sequences: &mut trixdb_executor::seqproj::SequenceCurrval,
+        lock_join: bool,
+    ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
+        let for_update = if lock_join {
+            self.write_locking
+                .clone()
+                .map(|mut runtime| {
+                    runtime.implicit_shared = true;
+                    runtime
+                })
+                .or_else(|| self.for_update.clone())
+        } else {
+            self.for_update.clone()
+        };
         let (schema, rows, deferred) = query.plan(DmlSourceQuery {
+            for_update,
             txn,
             frozen,
             catalog: self.catalog,
@@ -1948,6 +2001,7 @@ pub fn update_tracked(
                 &own_view
             }
         };
+        env.lock_scan(view, &table, &partitions, &access.path)?;
         let scanned = scan_table_rows(
             view,
             &table,
@@ -2187,6 +2241,7 @@ pub fn delete_tracked(
                 &own_view
             }
         };
+        env.lock_scan(view, &table, &partitions, &access.path)?;
         let scanned = scan_table_rows(view, &table, &partitions, &access.path, None, None, cancel)?;
         for located in scanned {
             if !seen_identities.insert((located.partition, located.key.clone())) {
@@ -2351,7 +2406,7 @@ fn update_join_tracked(
     let catalog = env.catalog;
     let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
     let (_headings, mut rows) =
-        env.source_rows(txn, &frozen, source, config, inputs, sequence_currval)?;
+        env.source_rows_with_locking(txn, &frozen, source, config, inputs, sequence_currval, true)?;
     let mut subq_eval = env.subqueries(txn, &program.captures, &frozen, config, inputs)?;
     let mut churn = Vec::with_capacity(targets.len());
     let mut total = DmlCounts {
@@ -2531,7 +2586,7 @@ fn delete_join_tracked(
     let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
     let mut sequences = trixdb_executor::seqproj::SequenceCurrval::new();
     let (_headings, rows) =
-        env.source_rows(txn, &frozen, source, config, inputs, &mut sequences)?;
+        env.source_rows_with_locking(txn, &frozen, source, config, inputs, &mut sequences, true)?;
     let mut churn = Vec::with_capacity(targets.len());
     let mut total = 0u64;
     for target_plan in targets {

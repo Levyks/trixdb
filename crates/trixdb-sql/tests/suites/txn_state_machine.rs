@@ -4,7 +4,7 @@
 //! failure without state change, and observer visibility rules.
 
 #[allow(unused_imports)]
-use trixdb_core::Value;
+use trixdb_core::{IsolationLevel, Value};
 use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
@@ -214,17 +214,18 @@ fn set_transaction_accepts_only_the_supported_model() {
         let mut session = engine.session(config);
         // The default access mode describes the engine's one behavior.
         session.execute("SET TRANSACTION READ WRITE", &[]).unwrap();
-        // Oracle SERIALIZABLE is the engine's snapshot isolation. MySQL's
-        // also locks what it reads, which the engine does not do.
-        let serializable = session.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[]);
-        if engine_dialect == trixdb_core::Dialect::Oracle {
-            serializable.unwrap();
-        } else {
-            assert!(matches!(
-                serializable,
-                Err(trixdb_core::DbError::Unsupported(_))
-            ));
-        }
+        // Oracle uses a transaction snapshot. MySQL uses shared locking reads.
+        session
+            .execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[])
+            .unwrap();
+        assert_eq!(
+            session.isolation_level(),
+            if engine_dialect == trixdb_core::Dialect::Oracle {
+                IsolationLevel::Snapshot
+            } else {
+                IsolationLevel::Serializable
+            }
+        );
         // MySQL READ UNCOMMITTED runs with READ COMMITTED guarantees; Oracle
         // has no such level.
         let uncommitted = session.execute("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", &[]);

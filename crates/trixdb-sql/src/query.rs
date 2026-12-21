@@ -242,6 +242,19 @@ impl QueryPort for SqlQuery {
     }
 
     fn open(&self, ctx: &QueryContext<'_>) -> Result<QueryOutput, DbError> {
+        // Locking policy is chosen at execution, including for prepared statements
+        // compiled before the session changed isolation.
+        if ctx
+            .for_update
+            .as_ref()
+            .is_some_and(|lock| lock.implicit_shared)
+        {
+            return Ok(QueryOutput::Planned(plan_query_with_column_usage(
+                query_of(&self.parsed)?,
+                &ReadContext::of_query(ctx),
+                &self.usage,
+            )?));
+        }
         if self.replan_with_binds {
             let typed = self.typed_plan(ctx)?;
             let read = ReadContext {

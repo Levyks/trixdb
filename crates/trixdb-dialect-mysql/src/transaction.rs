@@ -21,9 +21,7 @@ fn level(cursor: &mut Cursor<'_>) -> Result<IsolationLevel, DbError> {
     } else if cursor.take_words(&["READ", "UNCOMMITTED"]) {
         Ok(IsolationLevel::ReadUncommitted)
     } else if cursor.take_word("SERIALIZABLE") {
-        Err(DbError::Unsupported(
-            "SERIALIZABLE isolation is not supported".into(),
-        ))
+        Ok(IsolationLevel::Serializable)
     } else {
         Err(cursor.error())
     }

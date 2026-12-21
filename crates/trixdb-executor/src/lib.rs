@@ -21,13 +21,14 @@ pub mod statistics;
 pub mod volcano;
 
 pub use inl::ScanInlAccess;
+pub use operators::{lock_ranges_for_path, lock_scan_ranges};
 pub use physical::{
     BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalPlan, PhysicalQuery,
     PhysicalScanSpec, PlannedQuery, build_query_executor,
 };
 pub use scan::{
     LazyScan, LocatedRow, RawEvalResult, ScanExec, UniqueKey, UniqueProbe, partitions_for_scan,
-    scan_table_rows,
+    scan_table_rows, secondary_lock_interval,
 };
 
 pub use spill::{SpillPolicy, SpillScope};

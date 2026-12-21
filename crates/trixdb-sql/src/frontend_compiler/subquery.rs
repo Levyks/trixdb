@@ -175,6 +175,11 @@ fn probe_context<'a, 't>(
         subquery_runner: ctx.subquery_runner,
         cte_rows: ctx.cte_rows,
         routine_host: ctx.routine_host.clone(),
+        for_update: ctx
+            .for_update
+            .as_ref()
+            .filter(|lock| lock.implicit_shared)
+            .cloned(),
         ..ReadContext::new(
             ctx.txn,
             ctx.frozen,
@@ -299,6 +304,10 @@ pub(crate) fn build_subquery_specs(
         };
         let correlated = routine.is_some() || outer_read;
         let simple_plan = if routine.is_some()
+            || ctx
+                .for_update
+                .as_ref()
+                .is_some_and(|lock| lock.implicit_shared)
             || capture.list
             || ctx
                 .instr

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use trixdb_core::numeric::NumericDomain;
 use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row, Value};
-use trixdb_executor::operators::{LockRangeSpec, LockTarget};
+use trixdb_executor::operators::LockTarget;
 use trixdb_executor::{
     PhysicalPlan, PhysicalQuery, PhysicalScanSpec, UniqueKey, partitions_for_scan,
 };
@@ -511,14 +511,74 @@ fn open_node(
                 .collect::<Result<Vec<_>, _>>()?;
             let mut scans = Vec::new();
             collect_scan_paths(&child.plan, &mut scans);
-            if scans.len() == 1 && targets.len() == 1 && scans[0].0 == targets[0].table.id {
-                let mut ranges = lock_ranges_for_path(&targets[0].table, &scans[0].1)?;
-                if ranges.is_empty()
-                    && let Some(predicate) = lock_scan_predicate(&child.plan, targets[0].table.id)
-                {
-                    let path = choose_access(&targets[0].table, Some(predicate), false);
-                    ranges = lock_ranges_for_path(&targets[0].table, &path)?;
+            if ctx
+                .for_update
+                .as_ref()
+                .is_some_and(|lock| lock.implicit_shared)
+            {
+                for target in &mut targets {
+                    for (_, path) in scans.iter().filter(|(id, _)| *id == target.table.id) {
+                        let refined = if matches!(path, AccessPath::Full) {
+                            lock_scan_predicate(&child.plan, target.table.id).map(|predicate| {
+                                choose_access(&target.table, Some(predicate), false)
+                            })
+                        } else {
+                            None
+                        };
+                        target.ranges.extend(trixdb_executor::lock_ranges_for_path(
+                            &target.table,
+                            refined.as_ref().unwrap_or(path),
+                        )?);
+                    }
+                    if target.ranges.is_empty() {
+                        return Err(DbError::Unsupported(
+                            "serializable locking requires a visible base-table scan".into(),
+                        ));
+                    }
                 }
+            } else if scans.len() == 1 && targets.len() == 1 && scans[0].0 == targets[0].table.id {
+                let ranges = if matches!(scans[0].1, AccessPath::Full) {
+                    // A full scan may stop early (LIMIT / SKIP LOCKED) or
+                    // contain a subquery. Do not lock the whole table when
+                    // no narrower driving predicate can be established.
+                    match lock_scan_predicate(&child.plan, targets[0].table.id) {
+                        Some(predicate) => {
+                            match choose_access(&targets[0].table, Some(predicate), false) {
+                                AccessPath::Full
+                                    if !matches!(
+                                        targets[0].wait,
+                                        trixdb_storage::LockWait::SkipLocked
+                                    ) && unfiltered_lock_scan(
+                                        &child.plan,
+                                        targets[0].table.id,
+                                    ) =>
+                                {
+                                    trixdb_executor::lock_ranges_for_path(
+                                        &targets[0].table,
+                                        &AccessPath::Full,
+                                    )?
+                                }
+                                AccessPath::Full => Vec::new(),
+                                path => {
+                                    trixdb_executor::lock_ranges_for_path(&targets[0].table, &path)?
+                                }
+                            }
+                        }
+                        None if !matches!(
+                            targets[0].wait,
+                            trixdb_storage::LockWait::SkipLocked
+                        ) && unfiltered_lock_scan(&child.plan, targets[0].table.id) =>
+                        {
+                            trixdb_executor::lock_ranges_for_path(
+                                &targets[0].table,
+                                &AccessPath::Full,
+                            )?
+                        }
+                        None => Vec::new(),
+                    }
+                } else {
+                    trixdb_executor::lock_ranges_for_path(&targets[0].table, &scans[0].1)?
+                };
                 targets[0].ranges = ranges;
             }
             child.wrap(|input| PhysicalPlan::LockRows {
@@ -764,6 +824,11 @@ pub(super) fn view_context<'b, 't>(
         storage: ctx.storage.clone(),
         catalog_pin: ctx.catalog_pin.clone(),
         pending_stat_churn: ctx.pending_stat_churn,
+        for_update: ctx
+            .for_update
+            .as_ref()
+            .filter(|lock| lock.implicit_shared)
+            .cloned(),
         virtual_relation: ctx.virtual_relation,
         subquery_runner: ctx.subquery_runner,
         ..ReadContext::new(
@@ -846,6 +911,37 @@ fn lock_scan_predicate(plan: &PhysicalPlan, table_id: u32) -> Option<&BoundExpr>
     }
 }
 
+/// A scan without a subquery or early stop visits the complete table, even
+/// when its residual filter rejects every row.
+fn unfiltered_lock_scan(plan: &PhysicalPlan, table_id: u32) -> bool {
+    match plan {
+        PhysicalPlan::Scan(spec) => spec.table.id == table_id,
+        PhysicalPlan::Filter {
+            input, predicate, ..
+        } => {
+            fn has_subquery(expr: ExprRef<'_>) -> bool {
+                if matches!(
+                    expr.node(),
+                    ExprKind::ScalarSubquery { .. }
+                        | ExprKind::ScalarSubqueryEval { .. }
+                        | ExprKind::InSubquery { .. }
+                ) {
+                    return true;
+                }
+                expr.try_for_each_child(|child| if has_subquery(child) { Err(()) } else { Ok(()) })
+                    .is_err()
+            }
+            !has_subquery(predicate.as_ref()) && unfiltered_lock_scan(input, table_id)
+        }
+        PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::ProjectWithInputCarry { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Distinct { input, .. }
+        | PhysicalPlan::HashAggregate { input, .. } => unfiltered_lock_scan(input, table_id),
+        _ => false,
+    }
+}
+
 /// Collect the base-table scan paths under a locking read's child plan.
 fn collect_scan_paths(plan: &PhysicalPlan, out: &mut Vec<(u32, AccessPath)>) {
     match plan {
@@ -877,92 +973,6 @@ fn collect_scan_paths(plan: &PhysicalPlan, out: &mut Vec<(u32, AccessPath)>) {
         | PhysicalPlan::Window { input, .. }
         | PhysicalPlan::LockRows { input, .. } => collect_scan_paths(input, out),
         _ => {}
-    }
-}
-
-fn prefix_successor_or_end(key: &[u8], table_id: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    if trixdb_storage::key_codec::prefix_successor_into(key, &mut out) {
-        out
-    } else {
-        trixdb_storage::key_codec::row_prefix_end(table_id)
-    }
-}
-
-/// The gap/next-key interval of a primary-key equality probe, primary-key
-/// range walk or full primary-key prefix walk. Secondary-index ranges are
-/// left to record locking until index-entry gap conflict detection exists.
-fn lock_ranges_for_path(
-    table: &TableDef,
-    path: &AccessPath,
-) -> Result<Vec<LockRangeSpec>, DbError> {
-    use trixdb_storage::key_codec;
-    match path {
-        AccessPath::Point(keys) => Ok(vec![LockRangeSpec::Point {
-            key: key_codec::row_key(table.id, keys),
-        }]),
-        AccessPath::Points(keys) => Ok(keys
-            .iter()
-            .map(|key| LockRangeSpec::Point {
-                key: key_codec::row_key(table.id, std::slice::from_ref(key)),
-            })
-            .collect()),
-        AccessPath::PrimaryRanges(ranges) => {
-            let mut locks = Vec::new();
-            for range in ranges {
-                locks.extend(lock_ranges_for_path(
-                    table,
-                    &AccessPath::PrimaryRange {
-                        prefix: range.prefix.clone(),
-                        lower: range.lower.clone(),
-                        upper: range.upper.clone(),
-                    },
-                )?);
-            }
-            Ok(locks)
-        }
-        AccessPath::PrimaryRange {
-            prefix: equality_prefix,
-            lower,
-            upper,
-        } => {
-            let mut base = key_codec::row_prefix(table.id);
-            key_codec::encode_composite_key_into(equality_prefix, &[], &mut base);
-            let start = match lower {
-                Some(bound) => {
-                    let mut key = base.clone();
-                    key_codec::encode_key_component_into(&bound.value, false, &mut key);
-                    if bound.inclusive {
-                        key
-                    } else {
-                        let mut next = Vec::new();
-                        if !key_codec::prefix_successor_into(&key, &mut next) {
-                            return Ok(Vec::new());
-                        }
-                        next
-                    }
-                }
-                None => base.clone(),
-            };
-            let end = match upper {
-                Some(bound) => {
-                    let mut key = base.clone();
-                    key_codec::encode_key_component_into(&bound.value, false, &mut key);
-                    if bound.inclusive {
-                        prefix_successor_or_end(&key, table.id)
-                    } else {
-                        key
-                    }
-                }
-                None if equality_prefix.is_empty() => key_codec::row_prefix_end(table.id),
-                None => prefix_successor_or_end(&base, table.id),
-            };
-            if start >= end {
-                return Ok(Vec::new());
-            }
-            Ok(vec![LockRangeSpec::Interval { start, end }])
-        }
-        _ => Ok(Vec::new()),
     }
 }
 

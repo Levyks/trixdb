@@ -149,6 +149,7 @@ pub(crate) struct StatementEnv<'a> {
     /// Whether locking reads take gap/next-key interval locks (MySQL
     /// REPEATABLE READ / SERIALIZABLE).
     pub range_locks: bool,
+    pub serializable_reads: bool,
 }
 
 /// The rights and definition notes nested evaluation of a write uses.
@@ -329,7 +330,9 @@ impl StatementEnv<'_> {
         sequences: &mut SequenceCurrval,
         routine_host: Option<Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
     ) -> Result<Output, DbError> {
-        let Some(wait_secs) = program.row_locks() else {
+        let explicit_locks = program.row_locks();
+        let locks = explicit_locks.or_else(|| self.serializable_reads.then_some(None));
+        let Some(mut wait_secs) = locks else {
             let own = FrozenReadView::capture(txn);
             let frozen = Arc::new(match self.view {
                 Some(view) => own.over(view),
@@ -345,6 +348,9 @@ impl StatementEnv<'_> {
             ))?;
             return self.finish_query(output, sequences);
         };
+        if explicit_locks.is_none() && self.serializable_reads {
+            wait_secs = Some(txn.lock_wait().as_secs());
+        }
         // A row lock also announces a writer, so `LOCK TABLE` excludes it.
         for object in validity.objects.iter() {
             if object.kind == ObjectKind::Table
@@ -376,6 +382,8 @@ impl StatementEnv<'_> {
             retry_flag: Arc::clone(&self.retry),
             own_write_keys,
             range_locks: self.range_locks,
+            implicit_shared: self.serializable_reads,
+            cancel: self.cancel.clone(),
         };
         let frozen = Arc::new(FrozenReadView::capture(txn));
         // Every selected row is locked before the first one is returned.
@@ -461,6 +469,26 @@ impl StatementEnv<'_> {
         let routine_host: Option<Arc<dyn trixdb_compiler_port::QueryRoutineHost>> = routing
             .as_ref()
             .map(|service| Arc::clone(service) as Arc<dyn trixdb_compiler_port::QueryRoutineHost>);
+        let lock_handle = (self.range_locks || self.serializable_reads).then(|| txn.lock_handle());
+        let locking = lock_handle.as_ref().map(|handle| {
+            let own_write_keys = txn
+                .context()
+                .write_buf
+                .iter()
+                .flat_map(|(partition, writes)| writes.keys().map(|key| (*partition, key.clone())))
+                .collect();
+            ForUpdateRuntime {
+                wait_secs: Some(txn.lock_wait().as_secs()),
+                lock_handle: handle.clone(),
+                snapshot_seq: self.snapshot_seq,
+                storage: self.engine.inner.storage.clone(),
+                retry_flag: Arc::clone(&self.retry),
+                own_write_keys: Arc::new(own_write_keys),
+                range_locks: true,
+                implicit_shared: self.serializable_reads,
+                cancel: self.cancel.clone(),
+            }
+        });
         let result = self.mutate_result(
             txn,
             mutation,
@@ -469,7 +497,15 @@ impl StatementEnv<'_> {
             sequences,
             effect,
             routine_host,
+            locking,
         );
+        if let Some(handle) = &lock_handle {
+            if result.is_ok() {
+                txn.adopt_locks(handle);
+            } else {
+                handle.rollback_acquired();
+            }
+        }
         let Some(service) = routing else {
             return result;
         };
@@ -495,6 +531,7 @@ impl StatementEnv<'_> {
         sequences: &mut SequenceCurrval,
         effect: &mut Effect,
         routine_host: Option<Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
+        locking: Option<ForUpdateRuntime>,
     ) -> Result<Output, DbError> {
         // What does not fit is an error in a strict mode, for the rows read and
         // for the rows written.
@@ -516,6 +553,11 @@ impl StatementEnv<'_> {
         let services = WriteServices(Arc::clone(&self.rights));
         let engine = &self.engine.inner;
         let env = crate::dml::WriteEnv {
+            for_update: locking
+                .as_ref()
+                .filter(|lock| lock.implicit_shared)
+                .cloned(),
+            write_locking: locking,
             storage: &engine.storage,
             catalog: self.catalog,
             catalog_pin: self.catalog,
@@ -1526,11 +1568,15 @@ impl Session {
             view.map_or(self.txn_manager.txn_generation, |view| view.generation),
         );
         let mut effect = Effect::default();
+        let isolation = self.core.effective_isolation(&self.txn_manager);
         let range_locks = self.core.language.dialect == Dialect::MySql
             && matches!(
-                self.core.effective_isolation(&self.txn_manager),
+                isolation,
                 IsolationLevel::RepeatableRead | IsolationLevel::Serializable
             );
+        let serializable_reads = self.core.language.dialect == Dialect::MySql
+            && isolation == IsolationLevel::Serializable
+            && !self.core.effective_autocommit(&self.txn_manager);
         let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         txn.set_cancel(cancel.clone());
         if let Some(wait) = lock_wait {
@@ -1558,6 +1604,7 @@ impl Session {
             view: view.map(|view| &view.view),
             session_temporaries: &self.core.session_temporaries,
             range_locks,
+            serializable_reads,
         };
         let mut result = env.dispatch(
             txn,

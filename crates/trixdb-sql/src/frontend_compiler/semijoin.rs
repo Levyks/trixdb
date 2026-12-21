@@ -24,6 +24,14 @@ pub(super) fn decorrelate(
     captures: &[PlannedSubqueryCapture],
     ctx: &ReadContext<'_, '_>,
 ) -> Option<std::sync::Arc<SemiJoinPlan>> {
+    // A semi-join can bypass the subquery's locking operator.
+    if ctx
+        .for_update
+        .as_ref()
+        .is_some_and(|lock| lock.implicit_shared)
+    {
+        return None;
+    }
     let (capture, needle, negated) = match conjunct.node() {
         // EXISTS is bound as `(SELECT 1 ...) IS NOT NULL`.
         ExprKind::IsNull { expr, negated } => {

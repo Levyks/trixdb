@@ -25,9 +25,8 @@ pub enum IsolationLevel {
     /// level is a conforming substitute, and `@@transaction_isolation` still
     /// reports the level the session chose.
     ReadUncommitted,
-    /// MySQL `SERIALIZABLE`, which would also lock the rows plain reads see.
-    /// Sessions cannot select it yet: running it without those shared locks
-    /// would admit write skew that MySQL prevents.
+    /// MySQL SERIALIZABLE uses shared locking reads in multi-statement
+    /// transactions. An autocommit SELECT remains a consistent read.
     Serializable,
 }
 
@@ -40,7 +39,7 @@ impl IsolationLevel {
 
     /// Whether plain reads keep one view for the whole transaction.
     pub fn keeps_transaction_view(self) -> bool {
-        matches!(self, Self::RepeatableRead | Self::Serializable)
+        matches!(self, Self::RepeatableRead)
     }
 }
 
@@ -69,10 +68,10 @@ pub enum ActiveCut {
 impl ActiveCut {
     pub fn for_isolation(isolation: IsolationLevel) -> Self {
         match isolation {
-            IsolationLevel::ReadCommitted | IsolationLevel::ReadUncommitted => Self::Statement,
-            IsolationLevel::Snapshot
-            | IsolationLevel::RepeatableRead
-            | IsolationLevel::Serializable => Self::Transaction,
+            IsolationLevel::ReadCommitted
+            | IsolationLevel::ReadUncommitted
+            | IsolationLevel::Serializable => Self::Statement,
+            IsolationLevel::Snapshot | IsolationLevel::RepeatableRead => Self::Transaction,
         }
     }
 }

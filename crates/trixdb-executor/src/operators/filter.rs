@@ -4,6 +4,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::volcano::{Executor, OperatorLimits, RowBuf, estimate_row_bytes};
 use trixdb_ir::SubqueryRunner;
+use trixdb_ir::access::AccessPath;
 use trixdb_ir::expr::{BoundExpr, ExprKind, SubqueryValues};
 
 pub struct FilterExec {
@@ -722,6 +723,13 @@ pub enum LockRangeSpec {
     /// Half-open encoded row-key interval `[start, end)` visited by a range
     /// scan; the interval covers the gaps between the bounds.
     Interval { start: Vec<u8>, end: Vec<u8> },
+    /// A unique secondary equality locks the gap only when the key is absent.
+    Secondary {
+        index_id: u32,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        unique_point: bool,
+    },
 }
 
 /// The rows of one base table a locking read holds, found again in the rows
@@ -763,32 +771,230 @@ impl LockRowsExec {
         }
     }
 
+    /// Whether the row of `target` in `row` is held now. A side an outer join
+    /// left empty has none.
+    fn lock(&self, target: &LockTarget, row: &[Value]) -> Result<bool, DbError> {
+        let key: Vec<Value> = target
+            .primary_key
+            .iter()
+            .map(|position| row.get(*position).cloned().unwrap_or(Value::Null))
+            .collect();
+        if key.iter().any(Value::is_null) {
+            return Ok(true);
+        }
+        let key = trixdb_rowstore::encode::row_key_for_pk_values(&target.table, &key)?;
+        for &partition in &target.partitions {
+            let Some(read) = self.frozen.get(partition, &key)? else {
+                continue;
+            };
+            let acquired = self.runtime.lock_handle.lock_key(
+                (partition, std::sync::Arc::from(key.as_slice())),
+                target.mode,
+                target.wait,
+            )?;
+            if !acquired {
+                return Ok(false);
+            }
+            self.scan_locks().still_current(partition, &key, &read)?;
+            return Ok(true);
+        }
+        Err(DbError::Internal(format!(
+            "a locking read lost the row of {}",
+            target.table.qualified_name()
+        )))
+    }
+}
+
+/// Locks a driving scan before evaluating its residual predicates. The same
+/// encoded ranges serve locking reads and MySQL DML.
+pub fn lock_scan_ranges(
+    frozen: &trixdb_storage::FrozenReadView,
+    runtime: &crate::ForUpdateRuntime,
+    target: &LockTarget,
+) -> Result<(), DbError> {
+    ScanLocks {
+        frozen,
+        runtime,
+        targets: std::slice::from_ref(target),
+    }
+    .acquire_ranges()
+}
+
+struct ScanLocks<'a> {
+    frozen: &'a trixdb_storage::FrozenReadView,
+    runtime: &'a crate::ForUpdateRuntime,
+    targets: &'a [LockTarget],
+}
+
+impl LockRowsExec {
+    fn scan_locks(&self) -> ScanLocks<'_> {
+        ScanLocks {
+            frozen: &self.frozen,
+            runtime: &self.runtime,
+            targets: &self.targets,
+        }
+    }
+}
+
+impl ScanLocks<'_> {
     /// Take the driving scan's gap/next-key interval locks before rows are
     /// visited, so a missing-key equality probe still locks its gap.
     fn acquire_ranges(&self) -> Result<(), DbError> {
         if !self.runtime.range_locks {
             return Ok(());
         }
-        for target in &self.targets {
+        for target in self.targets {
             for range in &target.ranges {
                 match range {
+                    LockRangeSpec::Secondary {
+                        index_id,
+                        start,
+                        end,
+                        unique_point,
+                    } => {
+                        if start >= end {
+                            continue;
+                        }
+                        let index = target
+                            .table
+                            .physical_indexes()
+                            .find(|index| index.id == *index_id)
+                            .ok_or_else(|| {
+                                DbError::Internal("locking scan lost its index".into())
+                            })?;
+                        let columns: Vec<_> = index
+                            .columns
+                            .iter()
+                            .map(|col| {
+                                (
+                                    target.table.columns[col.column_idx].key_data_type(),
+                                    col.desc,
+                                )
+                            })
+                            .collect();
+                        for &partition in &target.partitions {
+                            let mut first = true;
+                            let mut at = start.clone();
+                            loop {
+                                self.runtime.cancel.check()?;
+                                let mut entries = Vec::new();
+                                let mut last = Vec::new();
+                                self.frozen.scan_visit(partition, &at, end, &mut |key, _| {
+                                    let suffix =
+                                        trixdb_rowstore::keyutil::index_key_pk_suffix_slice(
+                                            key,
+                                            target.table.id,
+                                            *index_id,
+                                            &columns,
+                                        )?;
+                                    entries.push(trixdb_rowstore::keyutil::row_key_for_pk_suffix(
+                                        target.table.id,
+                                        suffix,
+                                    ));
+                                    last.clear();
+                                    last.extend_from_slice(key);
+                                    Ok(if entries.len() == 128 {
+                                        trixdb_storage::Visit::Stop
+                                    } else {
+                                        trixdb_storage::Visit::Continue
+                                    })
+                                })?;
+                                if first && (!*unique_point || entries.is_empty()) {
+                                    let (lower, upper) = self.index_gap_bounds(
+                                        partition,
+                                        target.table.id,
+                                        *index_id,
+                                        start,
+                                        end,
+                                    )?;
+                                    if lower < upper {
+                                        self.lock_interval(partition, &lower, &upper, target)?;
+                                    }
+                                }
+                                first = false;
+                                let done = entries.len() < 128;
+                                // Lock rows before residual predicates discard them. A
+                                // non-indexed update can change a residual.
+                                for key in entries {
+                                    if !self.runtime.lock_handle.lock_key(
+                                        (partition, std::sync::Arc::from(key.as_slice())),
+                                        target.mode,
+                                        target.wait,
+                                    )? {
+                                        continue;
+                                    }
+                                    let Some(read) = self.frozen.get(partition, &key)? else {
+                                        continue;
+                                    };
+                                    self.still_current(partition, &key, &read)?;
+                                }
+                                if done {
+                                    break;
+                                }
+                                at = last;
+                                at.push(0);
+                                if at.as_slice() >= end.as_slice() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     LockRangeSpec::Interval { start, end } => {
                         if start >= end {
                             continue;
                         }
                         for &partition in &target.partitions {
-                            self.runtime.lock_handle.lock_range(
-                                partition,
-                                start,
-                                end,
-                                target.mode,
-                                target.wait,
-                            )?;
+                            self.lock_interval(partition, start, end, target)?;
+                            // SKIP LOCKED must visit and lock only rows consumed
+                            // by the parent, which may stop at a LIMIT.
+                            if matches!(target.wait, trixdb_storage::LockWait::SkipLocked) {
+                                continue;
+                            }
+                            let mut at = start.clone();
+                            loop {
+                                self.runtime.cancel.check()?;
+                                let mut keys = Vec::new();
+                                self.frozen.scan_visit(partition, &at, end, &mut |key, _| {
+                                    keys.push(key.to_vec());
+                                    Ok(if keys.len() == 128 {
+                                        trixdb_storage::Visit::Stop
+                                    } else {
+                                        trixdb_storage::Visit::Continue
+                                    })
+                                })?;
+                                let done = keys.len() < 128;
+                                for key in &keys {
+                                    if !self.runtime.lock_handle.lock_key(
+                                        (partition, std::sync::Arc::from(key.as_slice())),
+                                        target.mode,
+                                        target.wait,
+                                    )? {
+                                        continue;
+                                    }
+                                    if let Some(read) = self.frozen.get(partition, key)? {
+                                        self.still_current(partition, key, &read)?;
+                                    }
+                                }
+                                if done {
+                                    break;
+                                }
+                                at = keys.last().unwrap().clone();
+                                at.push(0);
+                                if at.as_slice() >= end.as_slice() {
+                                    break;
+                                }
+                            }
                         }
                     }
                     LockRangeSpec::Point { key } => {
                         for &partition in &target.partitions {
-                            if self.frozen.get(partition, key)?.is_some() {
+                            if let Some(read) = self.frozen.get(partition, key)? {
+                                self.runtime.lock_handle.lock_key(
+                                    (partition, std::sync::Arc::from(key.as_slice())),
+                                    target.mode,
+                                    target.wait,
+                                )?;
+                                self.still_current(partition, key, &read)?;
                                 continue;
                             }
                             let table_prefix =
@@ -818,16 +1024,15 @@ impl LockRowsExec {
                                 };
                             self.frozen
                                 .scan_visit(partition, key, &table_end, &mut following)?;
-                            let start = prev.unwrap_or(table_prefix);
+                            let start = prev
+                                .map(|mut key| {
+                                    key.push(0);
+                                    key
+                                })
+                                .unwrap_or(table_prefix);
                             let end = next.unwrap_or(table_end);
                             if start < end {
-                                self.runtime.lock_handle.lock_range(
-                                    partition,
-                                    &start,
-                                    &end,
-                                    target.mode,
-                                    target.wait,
-                                )?;
+                                self.lock_interval(partition, &start, &end, target)?;
                             }
                         }
                     }
@@ -837,37 +1042,95 @@ impl LockRowsExec {
         Ok(())
     }
 
-    /// Whether the row of `target` in `row` is held now. A side an outer join
-    /// left empty has none.
-    fn lock(&self, target: &LockTarget, row: &[Value]) -> Result<bool, DbError> {
-        let key: Vec<Value> = target
-            .primary_key
-            .iter()
-            .map(|position| row.get(*position).cloned().unwrap_or(Value::Null))
-            .collect();
-        if key.iter().any(Value::is_null) {
-            return Ok(true);
-        }
-        let key = trixdb_rowstore::encode::row_key_for_pk_values(&target.table, &key)?;
-        for &partition in &target.partitions {
-            let Some(read) = self.frozen.get(partition, &key)? else {
-                continue;
-            };
-            let acquired = self.runtime.lock_handle.lock_key(
-                (partition, std::sync::Arc::from(key.as_slice())),
-                target.mode,
-                target.wait,
-            )?;
-            if !acquired {
-                return Ok(false);
+    /// Include the gaps adjacent to a secondary walk. The next existing
+    /// entry is excluded, as is the preceding entry.
+    fn index_gap_bounds(
+        &self,
+        partition: u64,
+        table: u32,
+        index: u32,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), DbError> {
+        let prefix = trixdb_storage::key_codec::index_prefix(table, index);
+        let limit = trixdb_storage::key_codec::prefix_successor(&prefix)
+            .ok_or_else(|| DbError::Internal("index prefix has no successor".into()))?;
+        let mut previous = None;
+        self.frozen
+            .scan_visit_reverse(partition, &prefix, start, &mut |key, _| {
+                previous = Some(key.to_vec());
+                Ok(trixdb_storage::Visit::Stop)
+            })?;
+        let mut following = None;
+        self.frozen
+            .scan_visit(partition, end, &limit, &mut |key, _| {
+                following = Some(key.to_vec());
+                Ok(trixdb_storage::Visit::Stop)
+            })?;
+        let lower = match previous {
+            Some(mut key) => {
+                key.push(0);
+                key
             }
-            self.still_current(partition, &key, &read)?;
-            return Ok(true);
+            None => prefix,
+        };
+        Ok((lower, following.unwrap_or(limit)))
+    }
+
+    /// Lock an interval and verify that a commit while we waited did not
+    /// change its contents. Unrelated commits do not force a statement retry.
+    fn lock_interval(
+        &self,
+        partition: u64,
+        start: &[u8],
+        end: &[u8],
+        target: &LockTarget,
+    ) -> Result<(), DbError> {
+        if !self
+            .runtime
+            .lock_handle
+            .lock_range(partition, start, end, target.mode, target.wait)?
+        {
+            return Ok(());
         }
-        Err(DbError::Internal(format!(
-            "a locking read lost the row of {}",
-            target.table.qualified_name()
-        )))
+        if self.runtime.storage.current_seq() <= self.runtime.snapshot_seq {
+            return Ok(());
+        }
+        let (seq, snapshot, ()) = self.runtime.storage.read_snapshot_with(|| ())?;
+        let current = self
+            .frozen
+            .clone()
+            .over(&trixdb_storage::FrozenReadView::from_snapshot(
+                snapshot, seq,
+            ));
+        let mut at = start.to_vec();
+        loop {
+            self.runtime.cancel.check()?;
+            let page = |view: &trixdb_storage::FrozenReadView| -> Result<Vec<(Vec<u8>, Vec<u8>)>, DbError> {
+                let mut rows = Vec::new();
+                view.scan_visit(partition, &at, end, &mut |key, value| {
+                    rows.push((key.to_vec(), value.to_vec()));
+                    Ok(if rows.len() == 128 { trixdb_storage::Visit::Stop } else { trixdb_storage::Visit::Continue })
+                })?;
+                Ok(rows)
+            };
+            let before = page(&self.frozen)?;
+            let after = page(&current)?;
+            if before != after {
+                self.runtime
+                    .retry_flag
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(DbError::SerializationConflict);
+            }
+            if before.len() < 128 {
+                return Ok(());
+            }
+            at = before.last().unwrap().0.clone();
+            at.push(0);
+            if at.as_slice() >= end {
+                return Ok(());
+            }
+        }
     }
 
     /// A row that changed while this statement waited for it has to be read
@@ -903,7 +1166,7 @@ impl Executor for LockRowsExec {
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         if !self.ranges_acquired {
             self.ranges_acquired = true;
-            self.acquire_ranges()?;
+            self.scan_locks().acquire_ranges()?;
         }
         'rows: while self.inner.next_into(out)? {
             for target in &self.targets {
@@ -915,5 +1178,107 @@ impl Executor for LockRowsExec {
             return Ok(true);
         }
         Ok(false)
+    }
+}
+
+fn prefix_successor_or_end(key: &[u8], table_id: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    if trixdb_storage::key_codec::prefix_successor_into(key, &mut out) {
+        out
+    } else {
+        trixdb_storage::key_codec::row_prefix_end(table_id)
+    }
+}
+
+/// The gap/next-key interval of a primary-key equality probe, primary-key
+/// range walk, full primary-key prefix walk or secondary-index range.
+/// The same encoded bounds are used by the scan and its locks.
+pub fn lock_ranges_for_path(
+    table: &trixdb_catalog::TableDef,
+    path: &AccessPath,
+) -> Result<Vec<LockRangeSpec>, DbError> {
+    use trixdb_storage::key_codec;
+    match path {
+        AccessPath::Full => Ok(vec![LockRangeSpec::Interval {
+            start: key_codec::row_prefix(table.id),
+            end: key_codec::row_prefix_end(table.id),
+        }]),
+        AccessPath::IndexRange { .. } => {
+            let (start, end, unique_point) = crate::secondary_lock_interval(table, path)?
+                .ok_or_else(|| DbError::Internal("missing secondary lock interval".into()))?;
+            let AccessPath::IndexRange { index_id, .. } = path else {
+                unreachable!()
+            };
+            Ok(vec![LockRangeSpec::Secondary {
+                index_id: *index_id,
+                start,
+                end,
+                unique_point,
+            }])
+        }
+        AccessPath::Point(keys) => Ok(vec![LockRangeSpec::Point {
+            key: key_codec::row_key(table.id, keys),
+        }]),
+        AccessPath::Points(keys) => Ok(keys
+            .iter()
+            .map(|key| LockRangeSpec::Point {
+                key: key_codec::row_key(table.id, std::slice::from_ref(key)),
+            })
+            .collect()),
+        AccessPath::PrimaryRanges(ranges) => {
+            let mut locks = Vec::new();
+            for range in ranges {
+                locks.extend(lock_ranges_for_path(
+                    table,
+                    &AccessPath::PrimaryRange {
+                        prefix: range.prefix.clone(),
+                        lower: range.lower.clone(),
+                        upper: range.upper.clone(),
+                    },
+                )?);
+            }
+            Ok(locks)
+        }
+        AccessPath::PrimaryRange {
+            prefix: equality_prefix,
+            lower,
+            upper,
+        } => {
+            let mut base = key_codec::row_prefix(table.id);
+            key_codec::encode_composite_key_into(equality_prefix, &[], &mut base);
+            let start = match lower {
+                Some(bound) => {
+                    let mut key = base.clone();
+                    key_codec::encode_key_component_into(&bound.value, false, &mut key);
+                    if bound.inclusive {
+                        key
+                    } else {
+                        let mut next = Vec::new();
+                        if !key_codec::prefix_successor_into(&key, &mut next) {
+                            return Ok(Vec::new());
+                        }
+                        next
+                    }
+                }
+                None => base.clone(),
+            };
+            let end = match upper {
+                Some(bound) => {
+                    let mut key = base.clone();
+                    key_codec::encode_key_component_into(&bound.value, false, &mut key);
+                    if bound.inclusive {
+                        prefix_successor_or_end(&key, table.id)
+                    } else {
+                        key
+                    }
+                }
+                None if equality_prefix.is_empty() => key_codec::row_prefix_end(table.id),
+                None => prefix_successor_or_end(&base, table.id),
+            };
+            if start >= end {
+                return Ok(Vec::new());
+            }
+            Ok(vec![LockRangeSpec::Interval { start, end }])
+        }
     }
 }

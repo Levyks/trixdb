@@ -44,6 +44,9 @@ pub struct ForUpdateRuntime {
     pub own_write_keys: Arc<std::collections::HashSet<(u64, Vec<u8>)>>,
     /// Take gap/next-key interval locks for eligible key scans.
     pub range_locks: bool,
+    /// MySQL SERIALIZABLE makes ordinary reads shared locking reads.
+    pub implicit_shared: bool,
+    pub cancel: Cancel,
 }
 
 /// A sequence-carrying final projection evaluated after the synchronous

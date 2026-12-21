@@ -163,6 +163,53 @@ impl Mysql {
     }
 }
 
+/// The wire session must report and enforce SERIALIZABLE, while an
+/// autocommit SELECT remains a nonlocking read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_serializable_wire_reads_hold_locks_until_commit() {
+    let world = World::new().await;
+    let mut reader = world.mysql().await;
+    let mut writer = world.mysql().await;
+    writer
+        .run("CREATE TABLE serial_wire (id INT PRIMARY KEY, n INT NOT NULL)")
+        .await;
+    writer.run("INSERT INTO serial_wire VALUES (1, 0)").await;
+    writer.run("SET SESSION innodb_lock_wait_timeout = 1").await;
+    reader
+        .run("SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .await;
+    assert_eq!(
+        reader.rows("SELECT @@transaction_isolation").await,
+        ["SERIALIZABLE"]
+    );
+    assert_eq!(
+        reader.rows("SELECT n FROM serial_wire WHERE id = 1").await,
+        ["0"]
+    );
+    writer
+        .run("UPDATE serial_wire SET n = 1 WHERE id = 1")
+        .await;
+    reader.run("START TRANSACTION").await;
+    assert_eq!(
+        reader.rows("SELECT n FROM serial_wire WHERE id = 1").await,
+        ["1"]
+    );
+    assert_eq!(
+        writer
+            .fails("UPDATE serial_wire SET n = 2 WHERE id = 1")
+            .await,
+        1205
+    );
+    reader.run("COMMIT").await;
+    writer
+        .run("UPDATE serial_wire SET n = 2 WHERE id = 1")
+        .await;
+    assert_eq!(
+        reader.rows("SELECT n FROM serial_wire WHERE id = 1").await,
+        ["2"]
+    );
+}
+
 /// What one side stores the other reads back exactly, before and after the
 /// file is closed. Empty text stays what its writer stored: MySQL's is a value
 /// of length zero, which the Oracle protocol has no way to send but as NULL.

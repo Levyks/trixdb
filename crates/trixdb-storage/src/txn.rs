@@ -427,14 +427,9 @@ impl LockTableState {
         let mut out = HashSet::new();
         match range {
             Some(range) => {
-                for held in self.ranges.values() {
-                    if held.partition == range.partition
-                        && range.start < held.end.as_slice()
-                        && held.start.as_slice() < range.end
-                    {
-                        Self::collect_blockers(&mut out, &held.holders, txn_id, mode, skip_owner);
-                    }
-                }
+                // Gap locks coexist, including exclusive gap locks. The reader
+                // separately locks the records it visits. Inserts and changes
+                // still conflict with a range through their exact index keys.
                 for (exact_key, holders) in &self.keys {
                     if exact_key.0 == range.partition
                         && !relation_control_key(&exact_key.1)

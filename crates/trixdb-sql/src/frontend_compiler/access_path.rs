@@ -291,7 +291,15 @@ fn compile_node(
                     propagate_enforced: *propagate_enforced,
                 })
             };
-            let candidate = right_candidate.as_ref().filter(|_| !propagate_enforced);
+            // Locking each base scan requires a visible scan on both sides;
+            // lookup joins otherwise hide the right-hand access from lock planning.
+            let candidate = right_candidate.as_ref().filter(|_| {
+                !propagate_enforced
+                    && !ctx
+                        .for_update
+                        .as_ref()
+                        .is_some_and(|lock| lock.implicit_shared)
+            });
             let mut scan_ordering = None;
             let strategy = if let Some(cand) = candidate
                 && let Some(spec) = check_merge_join(

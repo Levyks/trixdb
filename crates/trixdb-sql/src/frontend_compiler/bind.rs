@@ -258,6 +258,26 @@ pub(crate) fn bind_write_source<'t>(
         };
         relation.output_schema = output_schema;
     }
+    if ctx
+        .for_update
+        .as_ref()
+        .is_some_and(|lock| lock.implicit_shared)
+    {
+        let locks = [RowLock {
+            of: None,
+            spec: LogicalLockSpec {
+                exclusive: false,
+                wait: RowLockWait::Wait(std::time::Duration::from_secs(5)),
+            },
+        }];
+        let targets = lock_targets(&relation, &ctx.with_row_locks(&locks))?;
+        if !targets.is_empty() {
+            relation.plan = LogicalPlan::LockRows {
+                input: Box::new(relation.plan),
+                targets,
+            };
+        }
+    }
     if defer_binds && binder.template_uncacheable {
         return Ok(None);
     }
@@ -307,7 +327,22 @@ fn bind_query_typed<'t>(
             "FOR XML/JSON and pipe operators are not supported".into(),
         ));
     }
-    let written = row_locks(query, ctx)?;
+    let mut written = row_locks(query, ctx)?;
+    if written.is_empty()
+        && matches!(query.body.as_ref(), SetExpr::Select(_))
+        && ctx
+            .for_update
+            .as_ref()
+            .is_some_and(|lock| lock.implicit_shared)
+    {
+        written.push(RowLock {
+            of: None,
+            spec: LogicalLockSpec {
+                exclusive: false,
+                wait: RowLockWait::Wait(std::time::Duration::from_secs(5)),
+            },
+        });
+    }
     let locked;
     let locked_usage;
     let (ctx, column_usage) = if written.is_empty() {
@@ -404,10 +439,7 @@ fn bind_query_typed<'t>(
                 OrderByKind::All(_) => false,
             });
     let references_rownum = column_usage.unqualified.contains("ROWNUM")
-        || column_usage
-            .qualified
-            .iter()
-            .any(|(_, column)| column == "ROWNUM");
+        || column_usage.qualified.iter().any(|(_, column)| column == "ROWNUM");
     let desc_order_hint = !references_rownum
         && query
             .order_by
@@ -1809,6 +1841,10 @@ fn bind_select<'t>(
     let grouped = has_aggregates;
     if !ctx.row_locks.is_empty()
         && ctx.config.semantics().locks_by_column
+        && !ctx
+            .for_update
+            .as_ref()
+            .is_some_and(|lock| lock.implicit_shared)
         && (grouped || select.distinct.is_some())
     {
         return Err(locking_read(ctx));
@@ -4687,7 +4723,11 @@ fn bind_table_factor<'t>(
             storage: ctx.storage.clone(),
             catalog_pin: ctx.catalog_pin.clone(),
             pending_stat_churn: ctx.pending_stat_churn,
-            for_update: None,
+            for_update: ctx
+                .for_update
+                .as_ref()
+                .filter(|lock| lock.implicit_shared)
+                .cloned(),
             row_locks: row_lock.as_slice(),
             cte_rows: &[],
             // A definer-rights view runs with its owner's rights: stored

@@ -229,9 +229,8 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
     @Override public boolean supportsTransactionIsolationLevel(int level) {
         return switch (level) {
             case Connection.TRANSACTION_READ_COMMITTED -> true;
-            // Oracle SERIALIZABLE is snapshot isolation. MySQL's would also
-            // lock what plain reads see, which the engine does not do.
-            case Connection.TRANSACTION_SERIALIZABLE -> isOracle();
+            // Both dialects support SERIALIZABLE with their own semantics.
+            case Connection.TRANSACTION_SERIALIZABLE -> true;
             // MySQL READ UNCOMMITTED runs with READ COMMITTED guarantees.
             case Connection.TRANSACTION_REPEATABLE_READ, Connection.TRANSACTION_READ_UNCOMMITTED -> !isOracle();
             default -> false;

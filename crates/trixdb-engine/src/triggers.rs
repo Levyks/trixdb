@@ -445,6 +445,7 @@ impl TriggerHost<'_, '_> {
             view: None,
             session_temporaries: env.session_temporaries,
             range_locks: env.range_locks,
+            serializable_reads: env.serializable_reads,
         };
         // Triggers this statement fires continue from this body's state.
         let before = {
@@ -687,6 +688,7 @@ pub(crate) struct StatementFunctionService {
     sequence_series: Option<(i64, i64)>,
     session_temporaries: Arc<std::sync::Mutex<crate::session::SessionTempTables>>,
     range_locks: bool,
+    serializable_reads: bool,
     /// Tables the invoking statement uses; a function may read them, but a
     /// write to one is MySQL error 1442.
     protected: Vec<(String, String)>,
@@ -720,6 +722,7 @@ impl StatementFunctionService {
             sequence_series,
             session_temporaries: Arc::clone(env.session_temporaries),
             range_locks: env.range_locks,
+            serializable_reads: env.serializable_reads,
             protected,
         }
     }
@@ -778,6 +781,7 @@ impl StatementFunctionService {
             view: None,
             session_temporaries: &self.session_temporaries,
             range_locks: self.range_locks,
+            serializable_reads: self.serializable_reads,
         };
         let mut sequences = SequenceCurrval::new();
         sequences.series = self.sequence_series;

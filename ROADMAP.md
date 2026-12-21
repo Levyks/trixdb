@@ -4,12 +4,11 @@ Build one embedded OLTP engine for applications using MySQL 8.4 or Oracle 11g an
 
 ## Current position
 
-The MDC interoperability candidate supports shared interval DDL in the Oracle
-parser, preserves Oracle DATE values on MySQL writes, and offers an opt-in
-Oracle listener timestamp mapping. Composite key scans and safe view predicate
-propagation support the MDC workload. Focused SQL and paired wire regressions
-pass. The paired tnswire source contains fixes not yet in its published package.
-See [Oracle](ORACLE.md), [MySQL](MYSQL.md), and the wire pin below.
+The MySQL transaction candidate adds secondary range and gap locking and
+opt-in SERIALIZABLE shared reads. MySQL defaults and Oracle snapshot semantics
+remain unchanged. Focused SQL, wire and isolated MySQL reference histories
+cover the supported paths. Locking can be more conservative than InnoDB for
+joins and residual predicates. See [MySQL](MYSQL.md) and the wire pin below.
 
 ## Campaign 1. Architecture and embedded applications
 

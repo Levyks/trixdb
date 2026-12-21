@@ -167,6 +167,7 @@ fn source_rows(
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
     let frozen = Arc::new(FrozenReadView::capture(txn));
     let (headings, rows, deferred) = query.plan(DmlSourceQuery {
+        for_update: None,
         txn,
         frozen: &frozen,
         catalog: env.catalog,

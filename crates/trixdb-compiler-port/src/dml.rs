@@ -242,6 +242,7 @@ pub fn resolve_dml_sequence_refs(
 /// Request to plan one source query (`INSERT .. SELECT`, `MERGE` source or
 /// multitable INSERT source) under the statement's pinned read view.
 pub struct DmlSourceQuery<'a> {
+    pub for_update: Option<trixdb_executor::ForUpdateRuntime>,
     pub txn: &'a Transaction,
     pub frozen: &'a Arc<FrozenReadView>,
     pub catalog: &'a CatalogState,
@@ -290,6 +291,7 @@ impl SourceQuery {
 
 /// Request to open a subquery evaluator bound to one statement's read view.
 pub struct DmlEvaluatorRequest<'a> {
+    pub for_update: Option<trixdb_executor::ForUpdateRuntime>,
     pub frozen: &'a Arc<FrozenReadView>,
     pub catalog_pin: &'a Arc<CatalogState>,
     pub storage: Option<&'a Storage>,

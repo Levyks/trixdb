@@ -258,6 +258,31 @@ pub(crate) fn encode_access(table: &TableDef, path: &AccessPath) -> Result<KeyAc
     })
 }
 
+/// Encoded bounds of a secondary scan, shared with locking reads so their
+/// intervals cover exactly the entries visited by the scan.
+pub fn secondary_lock_interval(
+    table: &TableDef,
+    path: &AccessPath,
+) -> Result<Option<(Vec<u8>, Vec<u8>, bool)>, DbError> {
+    let AccessPath::IndexRange { lower, upper, .. } = path else {
+        return Ok(None);
+    };
+    let KeyAccess::IndexRange {
+        index, start, end, ..
+    } = encode_access(table, path)?
+    else {
+        unreachable!()
+    };
+    // A unique single-column equality on a non-NULL value needs no gap
+    // when its record exists. A missing value still requires the interval.
+    let unique_point = index.unique
+        && index.columns.len() == 1
+        && lower.as_ref().zip(upper.as_ref()).is_some_and(|(lo, hi)| {
+            lo.inclusive && hi.inclusive && !lo.value.is_null() && lo.value == hi.value
+        });
+    Ok(Some((start, end, unique_point)))
+}
+
 /// Read every row `path` selects in `partitions`, decoding only `needed_columns`
 /// (the row stays full width; `None` decodes everything). Rows are not
 /// filtered: a caller with a predicate applies it.
