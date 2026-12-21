@@ -353,10 +353,10 @@ fn case_join_filter<P: PlanPayload>(
         matches!(e.node(), ExprKind::Literal(_) | ExprKind::BindSlot { .. })
             || e.typed_bind().is_some()
     };
-    let (case, value) = if constant(b) {
-        (a, b)
+    let (case, value, case_first) = if constant(b) {
+        (a, b, true)
     } else if constant(a) {
-        (b, a)
+        (b, a, false)
     } else {
         return None;
     };
@@ -438,6 +438,42 @@ fn case_join_filter<P: PlanPayload>(
         return None;
     };
     if *index < width || *index - width >= right.output_schema().len() {
+        return None;
+    }
+    // CASE is not a column for comparison purposes. A column hint must use
+    // the same equality domain, or it could discard matches (notably when
+    // MySQL's default text collation differs from the column key domain).
+    let value_type = value.data_type();
+    let text = |ty: &DataType| {
+        matches!(
+            ty,
+            DataType::Varchar { .. } | DataType::Collated { .. } | DataType::Text(_)
+        )
+    };
+    let same_domain = if text(data_type) && text(&value_type) {
+        match filter.env() {
+            None => true, // Equal code points always compare equal in the column domain.
+            Some(env) => {
+                let domain = trixdb_core::Domain::from_data_type(data_type).ok()?;
+                let trixdb_core::Domain::Text { collation, .. } = domain else {
+                    return None;
+                };
+                let (a, b) = if case_first {
+                    (case, value)
+                } else {
+                    (value, case)
+                };
+                collation != trixdb_core::CollationId::BINARY
+                    && matches!(trixdb_ir::mysql::compare_mode(
+                        "=", &trixdb_ir::mysql::Ty::of(a), &trixdb_ir::mysql::Ty::of(b),
+                        (true, true), env.connection_collation,
+                    ), Ok(trixdb_ir::mysql::CompareMode::Text(c)) if c == collation)
+            }
+        }
+    } else {
+        matches!((data_type, &value_type), (DataType::Int64, DataType::Int64))
+    };
+    if !same_domain {
         return None;
     }
     Some(BoundExpr::binary(

@@ -139,3 +139,35 @@ fn case_filter_preserves_discarded_unmatched_and_duplicate_rows() {
         ]
     );
 }
+
+#[test]
+fn case_join_text_filters_preserve_mysql_collation_matches() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session_with(trixdb::SessionConfig::mysql()).unwrap();
+    for sql in [
+        "CREATE TABLE installations (id BIGINT PRIMARY KEY, discarded_at BIGINT, asset VARCHAR(20))",
+        "CREATE TABLE meters (installation_id BIGINT, asset VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, binary_asset VARCHAR(20) COLLATE utf8mb4_bin)",
+        "INSERT INTO installations VALUES (1, NULL, 'old'), (2, 1, 'CAFE'), (3, NULL, 'other')",
+        "INSERT INTO meters VALUES (1, 'café', 'café'), (1, 'other', 'other')",
+        "CREATE VIEW catalogue AS SELECT i.id, CASE WHEN i.discarded_at IS NULL THEN m.asset ELSE i.asset END AS asset, CASE WHEN i.discarded_at IS NULL THEN m.binary_asset ELSE i.asset END AS binary_asset FROM installations i LEFT JOIN meters m ON m.installation_id = i.id AND i.discarded_at IS NULL",
+    ] {
+        run(&mut s, sql);
+    }
+    let expected = vec![vec![Value::Int64(1)], vec![Value::Int64(2)]];
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM catalogue WHERE asset = ? ORDER BY id",
+            &[Value::Varchar("CAFE".into())]
+        ),
+        expected
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM catalogue WHERE binary_asset = ? ORDER BY id",
+            &[Value::Varchar("CAFE".into())]
+        ),
+        vec![vec![Value::Int64(2)]]
+    );
+}
