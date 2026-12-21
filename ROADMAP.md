@@ -12,10 +12,11 @@ MySQL AUTO_INCREMENT metadata preserves identity on replay. Opt-in scan and
 storage diagnostics are documented in [Storage](STORAGE.md#inspecting-storage-usage).
 
 The [native release](review/release/README.md) shares AST traversal and
-uses full LTO. The Linux x64 JNI build is 28.2 MB with both listeners.
-The Windows workspace test at 75aa0c47 passed 2,042 tests and failed the four
-known baseline JDBC cases covering cached cursors, callable OUT parameters,
-partition HIGH_VALUE and temporary LOBs. Release verification remains open.
+packs IANA offsets. Linux x64 JNI is 26.64 MB at O3 with both listeners.
+At dadba6f0 the Wasm check passed and Windows had 2,043 passes and four
+Oracle JDBC failures. The paired tnswire 79f72e0 lacks 943c9f7, 901a01d
+and 03e19f5 from codex/tns-jdbc-performance. Reconcile those fixes with
+the newer cursor handling and verify all nine network_jdbc tests before release.
 
 ## Campaign 1. Architecture and embedded applications
 
