@@ -23,7 +23,9 @@ use trixdb_ir::expr::{
     AggregateSpec, BoundExpr, ExprKind, ExprRef, HierarchyExtras, SortKey, WindowSpec, child_exprs,
 };
 use trixdb_ir::spec::{FetchCount, FetchWindow, JoinType, RowLimit, RowWindow, SetOperator};
-use trixdb_planner::access::{AccessTemplate, choose_access, exactly_enforced, partition_bounds};
+use trixdb_planner::access::{
+    AccessTemplate, choose_access, exactly_enforced, partition_bounds, primary_suffix_bounds,
+};
 use trixdb_planner::logical::{ConjunctId, LogicalConjunct, LogicalLockTarget, RowLockWait};
 
 use super::program::bind_access;
@@ -212,6 +214,9 @@ pub(super) struct LookupSpec {
 pub(super) struct IndexedSpec {
     pub(super) table: Arc<TableDef>,
     pub(super) shapes: Vec<ProbeShape>,
+    /// Necessary scan predicates, filled once per execution for partition and
+    /// primary suffix bounds. The original selection remains above the join.
+    pub(super) right_predicate: Option<BoundExpr>,
     pub(super) left_keys: Vec<usize>,
     pub(super) right_keys: Vec<usize>,
     pub(super) residual: Option<BoundExpr>,
@@ -1345,12 +1350,25 @@ fn open_join(
             if let Some(instr) = execution_stats(ctx, frame) {
                 instr.stats.count(&instr.stats.join_lookup_scans, 1);
             }
+            // A failed hint conversion must never raise before the original
+            // predicate is reached, including on an empty driving input.
+            let right_predicate = frame.option(&spec.right_predicate).ok().flatten();
+            let bounds = partition_bounds(&spec.table, right_predicate.as_ref());
+            let prefix_len = spec
+                .table
+                .primary_key
+                .iter()
+                .take_while(|column| spec.right_keys.contains(column))
+                .count();
+            let primary_bounds =
+                primary_suffix_bounds(&spec.table, right_predicate.as_ref(), prefix_len);
             opened(
                 PhysicalPlan::IndexedNestedLoop {
                     shapes: spec.shapes.clone(),
                     left: Box::new(left.plan),
                     table: Arc::clone(&spec.table),
-                    partitions: scan_partitions(ctx, frame, &spec.table, &[])?,
+                    partitions: scan_partitions(ctx, frame, &spec.table, &bounds)?,
+                    primary_bounds,
                     left_keys: spec.left_keys.clone(),
                     right_keys: spec.right_keys.clone(),
                     residual: frame.option(&spec.residual)?,

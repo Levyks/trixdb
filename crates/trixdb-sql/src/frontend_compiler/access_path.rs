@@ -329,6 +329,7 @@ fn compile_node(
                     schema: merged_scope.column_meta(true),
                 }))
             } else if let Some(cand) = candidate
+                && !matches!(right.as_ref(), LogicalPlan::TableScan(scan) if scan.owns_selection)
                 && let Some(plan) = check_indexed_nested_loop(left_scope, *join_type, cand, ctx)
             {
                 let (needed_columns, output_reachable) = right_columns(right, &plan.table);
@@ -344,6 +345,10 @@ fn compile_node(
                 };
                 JoinStrategy::Indexed(Box::new(IndexedSpec {
                     shapes,
+                    right_predicate: match right.as_ref() {
+                        LogicalPlan::TableScan(scan) => scan.scan_predicate.clone(),
+                        _ => None,
+                    },
                     hashed: if cand.count_only {
                         None
                     } else {
@@ -690,6 +695,8 @@ fn check_unique_lookup(
         return None;
     }
     let table = cand.table.clone()?;
+    // A unique key is local to a partition. LookupJoin assumes one physical
+    // partition and cannot establish global uniqueness across partitions.
     if table.partition.is_some() {
         return None;
     }
@@ -772,7 +779,8 @@ fn check_indexed_nested_loop(
         return None;
     }
     let table = cand.table.clone()?;
-    if table.partition.is_some() {
+    // Locking reads require visible base scans on both sides of the join.
+    if table.partition.is_some() && (ctx.for_update.is_some() || !ctx.row_locks.is_empty()) {
         return None;
     }
     let bound = cand.constraint_on.as_ref()?;

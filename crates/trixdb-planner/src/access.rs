@@ -89,6 +89,18 @@ fn literal_comparisons(predicate: Option<&BoundExpr>, table: &TableDef) -> Compa
             let evaluated;
             let value = match operand.node() {
                 ExprKind::Literal(value) => value,
+                // Calendar folding retains the SQL result type in a cast.
+                // Only a literal child is safe to evaluate as a key here.
+                ExprKind::Cast {
+                    expr,
+                    data_type: DataType::Date | DataType::Timestamp { .. },
+                } if matches!(expr.node(), ExprKind::Literal(Value::Timestamp(_))) => {
+                    let Ok(value) = operand.eval(&Row::new(Vec::new())) else {
+                        return;
+                    };
+                    evaluated = value;
+                    &evaluated
+                }
                 _ if operand.data_type() == DataType::Uuid && is_key_operand(operand) => {
                     let Ok(value) = operand.eval(&Row::new(Vec::new())) else {
                         return;
@@ -120,6 +132,41 @@ fn literal_comparisons(predicate: Option<&BoundExpr>, table: &TableDef) -> Compa
         });
     }
     out
+}
+
+/// Bounds on the next primary-key column after a join's equality prefix.
+/// Each bound is a necessary conjunct of the scan predicate. Remaining
+/// predicates stay with the caller, including conflicting bounds.
+pub fn primary_suffix_bounds(
+    table: &TableDef,
+    predicate: Option<&BoundExpr>,
+    prefix_len: usize,
+) -> (Option<KeyBound>, Option<KeyBound>) {
+    let Some(&column) = table.primary_key.get(prefix_len) else {
+        return (None, None);
+    };
+    let comparisons = literal_comparisons(predicate, table);
+    let (mut lower, mut upper) = (None, None);
+    for (op, value) in comparisons.ranges(column) {
+        let bound = |inclusive| {
+            Some(KeyBound {
+                value: value.clone(),
+                inclusive,
+            })
+        };
+        match op {
+            CompareOp::Eq => {
+                lower = bound(true);
+                upper = bound(true);
+            }
+            CompareOp::Gt if lower.is_none() => lower = bound(false),
+            CompareOp::GtEq if lower.is_none() => lower = bound(true),
+            CompareOp::Lt if upper.is_none() => upper = bound(false),
+            CompareOp::LtEq if upper.is_none() => upper = bound(true),
+            _ => {}
+        }
+    }
+    (lower, upper)
 }
 
 /// Call `record` with `(column, column expression, items)` for every

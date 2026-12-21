@@ -8,7 +8,7 @@ use trixdb_catalog::{CatalogState, TableDef};
 use trixdb_core::cancel::Cancel;
 use trixdb_core::numeric::NumericDomain;
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, PartitionMeta, Row};
-use trixdb_ir::access::{AccessPath, ProbeShape};
+use trixdb_ir::access::{AccessPath, KeyBound, ProbeShape};
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, ExprKind, ExprRef, SortKey, map_bound_children};
 use trixdb_ir::spec::{JoinType, SetOperator};
@@ -160,6 +160,7 @@ pub enum PhysicalPlan {
         shapes: Vec<ProbeShape>,
         table: Arc<TableDef>,
         partitions: Vec<PartitionMeta>,
+        primary_bounds: (Option<KeyBound>, Option<KeyBound>),
         left_keys: Vec<usize>,
         right_keys: Vec<usize>,
         residual: Option<BoundExpr>,
@@ -435,6 +436,7 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
             shapes,
             table,
             partitions,
+            primary_bounds,
             left_keys,
             right_keys,
             residual,
@@ -450,6 +452,8 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
                 table,
                 partitions,
                 shapes,
+                primary_bounds,
+                &right_keys,
                 needed_columns,
                 &output_reachable,
                 ctx.instr.clone(),

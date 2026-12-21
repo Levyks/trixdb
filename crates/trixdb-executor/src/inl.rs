@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use trixdb_catalog::{IndexDef, TableDef};
-use trixdb_core::{DataType, DbError, PartitionMeta, Value};
-use trixdb_ir::access::{AccessPath, ProbeShape};
+use trixdb_core::{DataType, DbError, PartitionMeta, PartitionSpec, Value};
+use trixdb_ir::access::{AccessPath, KeyBound, ProbeShape};
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_storage::{FrozenReadView, key_codec};
 
@@ -35,6 +35,12 @@ pub struct ScanInlAccess {
     read: Arc<FrozenReadView>,
     table: Arc<TableDef>,
     partitions: Vec<PartitionMeta>,
+    /// An interval partition key supplied by the outer row, when available.
+    partition_key_position: Option<(usize, usize)>,
+    /// None means all statically selected partitions. Some(None) means the
+    /// outer key falls in a missing interval bucket.
+    active_partition: Option<Option<PartitionMeta>>,
+    primary_bounds: (Option<KeyBound>, Option<KeyBound>),
     probes: Vec<Probe>,
     needed_columns: Option<Vec<bool>>,
     instr: Option<Arc<PlanInstrumentation>>,
@@ -76,6 +82,8 @@ impl ScanInlAccess {
         table: Arc<TableDef>,
         partitions: Vec<PartitionMeta>,
         shapes: Vec<ProbeShape>,
+        primary_bounds: (Option<KeyBound>, Option<KeyBound>),
+        right_keys: &[usize],
         needed_columns: Option<Vec<bool>>,
         output_reachable: &[bool],
         instr: Option<Arc<PlanInstrumentation>>,
@@ -116,10 +124,20 @@ impl ScanInlAccess {
                 })
             })
             .collect::<Result<Vec<_>, DbError>>()?;
+        let partition_key_position = match &table.partition {
+            Some(PartitionSpec::Interval { column_idx, .. }) => right_keys
+                .iter()
+                .position(|column| column == column_idx)
+                .map(|position| (*column_idx, position)),
+            _ => None,
+        };
         Ok(Self {
             read,
             table,
             partitions,
+            partition_key_position,
+            active_partition: None,
+            primary_bounds,
             probes,
             needed_columns,
             instr,
@@ -144,10 +162,14 @@ impl ScanInlAccess {
     }
 
     fn scan(&self, access: KeyAccess, covering: Option<Arc<CoveringLayout>>) -> LazyScan {
+        let partitions = match &self.active_partition {
+            Some(partition) => partition.iter().cloned().collect(),
+            None => self.partitions.clone(),
+        };
         LazyScan::from_access(
             Arc::clone(&self.read),
             Arc::clone(&self.table),
-            self.partitions.clone(),
+            partitions,
             access,
             false,
             self.needed_columns.clone(),
@@ -161,6 +183,27 @@ impl ScanInlAccess {
         key_values: &[Value],
         mut spare: Option<LazyScan>,
     ) -> Result<LazyScan, DbError> {
+        self.active_partition = None;
+        if self.partition_key_position.is_some() {
+            // A recycled scan retains its former partition selection, even
+            // when this key cannot be converted and we fall back to all.
+            spare = None;
+        }
+        if let Some((column, position)) = self.partition_key_position
+            && let Some(Value::Timestamp(timestamp)) =
+                self.table.columns[column].probe_key(&key_values[position])
+        {
+            self.active_partition =
+                Some(PartitionMeta::containing_timestamp(&self.partitions, timestamp).cloned());
+            if let Some(instr) = &self.instr {
+                let selected =
+                    usize::from(self.active_partition.as_ref().is_some_and(Option::is_some));
+                instr.stats.count(
+                    &instr.stats.partitions_pruned,
+                    self.partitions.len().saturating_sub(selected) as u64,
+                );
+            }
+        }
         for probe in &self.probes {
             match probe {
                 Probe::Point { positions } => {
@@ -187,9 +230,13 @@ impl ScanInlAccess {
                     let prefix = self.primary_key_values(positions, key_values);
                     if !prefix.is_empty() {
                         let path = AccessPath::PrimaryRange {
+                            lower: (prefix.len() == positions.len())
+                                .then(|| self.primary_bounds.0.clone())
+                                .flatten(),
+                            upper: (prefix.len() == positions.len())
+                                .then(|| self.primary_bounds.1.clone())
+                                .flatten(),
                             prefix,
-                            lower: None,
-                            upper: None,
                         };
                         return Ok(self.scan(encode_access(&self.table, &path)?, None));
                     }
