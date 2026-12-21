@@ -186,3 +186,66 @@ fn catalogue_join_uses_indexed_probes() {
     assert!(stats.join_lookup_scans > 0, "{stats:?}");
     assert!(stats.full_scans <= 1, "{stats:?}");
 }
+
+#[test]
+fn mysql_join_collation_composite_null_and_residual() {
+    let engine = Engine::in_memory().unwrap();
+    let mut s = engine.session(SessionConfig::mysql());
+    for sql in [
+        "CREATE TABLE l (id INT PRIMARY KEY, k VARCHAR(32) COLLATE utf8mb4_general_ci, n INT)",
+        "CREATE TABLE r (id INT PRIMARY KEY, k VARCHAR(32) COLLATE utf8mb4_general_ci, n INT, flag INT)",
+        "CREATE UNIQUE INDEX r_kn ON r(k,n)",
+        "CREATE TABLE many (id INT PRIMARY KEY, k VARCHAR(32) COLLATE utf8mb4_general_ci)",
+        "CREATE TABLE binary_keys (id INT PRIMARY KEY, k VARCHAR(32) COLLATE utf8mb4_bin)",
+        "INSERT INTO l VALUES (1,'É',1),(2,'abc ',2),(3,NULL,1),(4,'missing',1),(5,'skip',3)",
+        "INSERT INTO r VALUES (11,'e',1,1),(12,'ABC',2,1),(13,NULL,1,1),(14,'skip',3,0)",
+        "INSERT INTO many VALUES (21,'e'),(22,'É'),(23,'ABC'),(24,NULL)",
+        "INSERT INTO binary_keys VALUES (31,'e'),(32,'ABC'),(33,NULL)",
+    ] {
+        s.execute(sql, &[]).unwrap();
+    }
+    let ints = |pairs: &[(i64, Option<i64>)]| {
+        pairs
+            .iter()
+            .map(|(a, b)| vec![Value::Int64(*a), b.map_or(Value::Null, Value::Int64)])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT l.id, r.id FROM l LEFT JOIN r ON l.k=r.k AND l.n=r.n AND r.flag=1 ORDER BY l.id",
+            &[]
+        ),
+        ints(&[
+            (1, Some(11)),
+            (2, Some(12)),
+            (3, None),
+            (4, None),
+            (5, None)
+        ])
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT l.id, many.id FROM l LEFT JOIN many ON l.k=many.k ORDER BY l.id, many.id",
+            &[]
+        ),
+        ints(&[
+            (1, Some(21)),
+            (1, Some(22)),
+            (2, Some(23)),
+            (3, None),
+            (4, None),
+            (5, None)
+        ])
+    );
+    // Different collations must retain the comparison's chosen semantics.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT l.id, binary_keys.id FROM l LEFT JOIN binary_keys ON l.k=binary_keys.k ORDER BY l.id",
+            &[]
+        ),
+        ints(&[(1, None), (2, Some(32)), (3, None), (4, None), (5, None)])
+    );
+}
