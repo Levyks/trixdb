@@ -105,7 +105,7 @@ try {
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
     $outputDll = Join-Path $outDir "trixdb_ffi_jni.dll"
 
-    $clArgs = @("/nologo", "/LD")
+    $clArgs = @("/nologo", "/LD", "/MD")
     if ($Release) {
         $clArgs += "/O2"
     } else {

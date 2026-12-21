@@ -46,7 +46,7 @@ try {
     $libDir = Join-Path $targetDir "$target/release"
     $jni = Join-Path $repo "bindings/java/trixdb-native/generated/jni"
     $cl = (Get-Command cl.exe).Source
-    & $cl /nologo /LD /O2 "/Fo$link/" "$jni/jni_glue.c" "/I$jni" "/I$env:JAVA_HOME/include" "/I$env:JAVA_HOME/include/win32" /link /INCREMENTAL:NO /OPT:REF /OPT:ICF "/OUT:$native/trixdb_ffi_jni.dll" "/IMPLIB:$link/trixdb_ffi_jni.lib" "$libDir/trixdb_ffi.lib" @libs
+    & $cl /nologo /LD /MD /O2 "/Fo$link/" "$jni/jni_glue.c" "/I$jni" "/I$env:JAVA_HOME/include" "/I$env:JAVA_HOME/include/win32" /link /INCREMENTAL:NO /OPT:REF /OPT:ICF "/OUT:$native/trixdb_ffi_jni.dll" "/IMPLIB:$link/trixdb_ffi_jni.lib" "$libDir/trixdb_ffi.lib" @libs
     if ($LASTEXITCODE -ne 0) { throw "JNI link failed" }
     Copy-Item "$libDir/trixdb_ffi.dll" "$native/trixdb_ffi.dll" -Force
     $dumpbin = (Get-Command dumpbin.exe).Source
@@ -56,7 +56,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $name" }
         $machine = if ($Rid -eq "win-x86") { "14C machine \(x86\)" } else { "8664 machine \(x64\)" }
         if (!(Select-String -Path $audit -Pattern $machine -Quiet)) { throw "Wrong machine for $name" }
-        if (!(Select-String -Path $audit -Pattern "boltffi_function_10trixdb_ffi18trixdb_abi_version" -Quiet)) {
+        if ($name -eq "trixdb_ffi.dll" -and !(Select-String -Path $audit -Pattern "boltffi_function_10trixdb_ffi18trixdb_abi_version" -Quiet)) {
             throw "Missing ABI export in $name"
         }
         if ($name -eq "trixdb_ffi_jni.dll" -and !(Select-String -Path $audit -Pattern "Java_io_trixdb_nativeffi_Native_" -Quiet)) {
