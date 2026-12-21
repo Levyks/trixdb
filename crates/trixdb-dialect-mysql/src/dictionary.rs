@@ -1,4 +1,4 @@
-//! MySQL information_schema provider — the architectural proof that the
+//! MySQL information_schema provider â€” the architectural proof that the
 //! system relation framework is genuinely reusable (architecture invariant
 //! 5). Every row derives from the same canonical catalog the Oracle
 //! dictionary reads; nothing MySQL-shaped is stored. This is a proof of
@@ -7,7 +7,7 @@
 //! layout, and type-name mapping documents its approximations.
 //!
 //! Resolution rules (provider-owned, like Oracle's): information_schema
-//! relations require explicit `information_schema` qualification — an
+//! relations require explicit `information_schema` qualification â€” an
 //! unqualified `TABLES` is a user table, never the dictionary. Matching is
 //! on canonical resolution keys (both parts arrive uppercase-folded for
 //! unquoted references, which is correct: MySQL information_schema name
@@ -255,7 +255,7 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
         },
         // Canonical Timestamp covers MySQL DATETIME(fsp) exactly; Oracle
         // DATE has no MySQL analogue and renders as its closest cousin
-        // under cross-dialect inspection — never the reverse mapping.
+        // under cross-dialect inspection â€” never the reverse mapping.
         DataType::Timestamp { .. } | DataType::Date => "datetime",
         DataType::TimestampTz { .. } => "timestamp",
         DataType::Time { .. } => "time",
@@ -871,16 +871,8 @@ fn build_column_row(
     ])
 }
 
-fn index_display_name(index: &trixdb_catalog::IndexDef) -> String {
-    if index.is_primary_alias() && index.spelling.is_empty() {
-        "PRIMARY".to_string()
-    } else if index.spelling.is_empty() {
-        index.name.clone()
-    } else {
-        index.spelling.clone()
-    }
-}
-
+// MySQL always reports the primary index as PRIMARY, even when the
+// declaration supplied a constraint symbol.
 fn constraint_index_name(index: &trixdb_catalog::IndexDef) -> String {
     if index.is_primary_alias() {
         "PRIMARY".to_string()
@@ -1254,7 +1246,7 @@ impl MysqlCursor {
                 v(table.display_spelling()),
                 Value::Int64(if index.unique { 0 } else { 1 }),
                 v(shown(&table.schema)),
-                v(index_display_name(index)),
+                v(constraint_index_name(index)),
                 Value::Int64(seq),
                 v(column.display_spelling()),
                 if fulltext {
@@ -1537,7 +1529,7 @@ pub fn relation(parts: &[String]) -> Option<Box<dyn VirtualRelation>> {
 }
 
 // ---------------------------------------------------------------------------
-// SHOW statements — MySQL meta-grammar executed over canonical catalog state
+// SHOW statements â€” MySQL meta-grammar executed over canonical catalog state
 // ---------------------------------------------------------------------------
 
 /// SQL LIKE matcher for the SHOW filters: `%` any run, `_` one character,
@@ -1787,7 +1779,7 @@ fn show_table_key(name: &sqlparser::ast::ObjectName) -> String {
 }
 
 /// Execute one SHOW statement against canonical catalog state. Output shapes
-/// are the MySQL presentations — single-purpose result sets, distinct from
+/// are the MySQL presentations â€” single-purpose result sets, distinct from
 /// information_schema relations but derived from the same catalog. Returns
 /// `(columns, rows)` for the session layer to wrap in a cursor.
 pub fn execute_show(
@@ -2250,7 +2242,7 @@ pub fn execute_show_command(
                     rows.push(Row::new(vec![
                         v(found.display_spelling()),
                         Value::Int64(if index.unique { 0 } else { 1 }),
-                        v(index_display_name(index)),
+                        v(constraint_index_name(index)),
                         Value::Int64(seq as i64 + 1),
                         v(column.display_spelling()),
                         if fulltext {

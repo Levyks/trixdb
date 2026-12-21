@@ -1237,3 +1237,27 @@ fn mysql_composite_foreign_key_metadata_preserves_column_order() {
         ]]
     );
 }
+
+#[test]
+fn mysql_named_primary_key_reports_primary_in_index_and_reference_metadata() {
+    let engine = Engine::in_memory().unwrap();
+    let mut mysql = engine.session(SessionConfig::mysql());
+    for sql in [
+        "CREATE TABLE named_parent (a INT, b INT, CONSTRAINT pk_named PRIMARY KEY (a, b))",
+        "CREATE TABLE named_child (id INT PRIMARY KEY, x INT, y INT, CONSTRAINT fk_named FOREIGN KEY (x, y) REFERENCES named_parent (a, b))",
+    ] {
+        mysql.execute(sql, &[]).unwrap();
+    }
+    let indexes = rows(
+        &mut mysql,
+        "SELECT INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_NAME = 'named_parent' ORDER BY SEQ_IN_INDEX",
+    );
+    assert_eq!(indexes, vec![
+        vec![Value::Varchar("PRIMARY".into()), Value::Varchar("a".into())],
+        vec![Value::Varchar("PRIMARY".into()), Value::Varchar("b".into())],
+    ]);
+    assert_eq!(rows(
+        &mut mysql,
+        "SELECT UNIQUE_CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE TABLE_NAME = 'named_child'",
+    ), vec![vec![Value::Varchar("PRIMARY".into())]]);
+}
