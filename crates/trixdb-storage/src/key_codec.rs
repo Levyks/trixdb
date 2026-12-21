@@ -40,7 +40,10 @@ pub fn key_owner(key: &[u8]) -> Option<(u32, Option<u32>)> {
     let table = u32::from_be_bytes(key.get(..4)?.try_into().ok()?);
     match *key.get(4)? {
         KIND_ROW => Some((table, None)),
-        KIND_INDEX => Some((table, Some(u32::from_be_bytes(key.get(5..9)?.try_into().ok()?)))),
+        KIND_INDEX => Some((
+            table,
+            Some(u32::from_be_bytes(key.get(5..9)?.try_into().ok()?)),
+        )),
         _ => None,
     }
 }

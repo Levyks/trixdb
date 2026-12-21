@@ -241,7 +241,10 @@ pub(crate) fn encode_access(table: &TableDef, path: &AccessPath) -> Result<KeyAc
             if prefix.len() > index.columns.len() {
                 return Err(DbError::Internal("index prefix exceeds index width".into()));
             }
-            let desc = index.columns.get(prefix.len()).is_some_and(|column| column.desc);
+            let desc = index
+                .columns
+                .get(prefix.len())
+                .is_some_and(|column| column.desc);
             let mut base = key_codec::index_prefix(table.id, index.id);
             for (value, column) in prefix.iter().zip(&index.columns) {
                 base.extend_from_slice(&key_codec::encode_key_component(value, column.desc));
@@ -271,7 +274,13 @@ pub fn secondary_lock_interval(
     table: &TableDef,
     path: &AccessPath,
 ) -> Result<Option<(Vec<u8>, Vec<u8>, bool)>, DbError> {
-    let AccessPath::IndexRange { prefix, lower, upper, .. } = path else {
+    let AccessPath::IndexRange {
+        prefix,
+        lower,
+        upper,
+        ..
+    } = path
+    else {
         return Ok(None);
     };
     let KeyAccess::IndexRange {
@@ -285,7 +294,8 @@ pub fn secondary_lock_interval(
     let unique_point = index.unique
         && prefix.len() == index.columns.len()
         && prefix.iter().all(|value| !value.is_null())
-        && lower.is_none() && upper.is_none();
+        && lower.is_none()
+        && upper.is_none();
     Ok(Some((start, end, unique_point)))
 }
 

@@ -748,7 +748,12 @@ impl Explain {
                 .saturating_sub(before.program_fallbacks),
         ));
         if self.analyze {
-            lines.push(format!("SCAN ENTRIES examined={}", after.scan_entries_examined.saturating_sub(before.scan_entries_examined)));
+            lines.push(format!(
+                "SCAN ENTRIES examined={}",
+                after
+                    .scan_entries_examined
+                    .saturating_sub(before.scan_entries_examined)
+            ));
         }
         lines.join("\n")
     }

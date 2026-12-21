@@ -1982,12 +1982,19 @@ mod redb_backend {
 
     impl OrderedKv for RedbKv {
         fn physical_usage(&self) -> Result<Option<PhysicalUsage>, DbError> {
-            let partitions = self.partitions.read().unwrap_or_else(|e| e.into_inner())
-                .values().cloned().collect::<Vec<_>>();
+            let partitions = self
+                .partitions
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
             let mut usage = PhysicalUsage::default();
             for partition in partitions {
                 let guard = partition.db.lock().unwrap_or_else(|e| e.into_inner());
-                let db = guard.as_ref().ok_or_else(|| DbError::Storage("partition store is closed".into()))?;
+                let db = guard
+                    .as_ref()
+                    .ok_or_else(|| DbError::Storage("partition store is closed".into()))?;
                 usage.add(crate::redb_file::physical_usage(db, &partition.path)?);
             }
             Ok(Some(usage))

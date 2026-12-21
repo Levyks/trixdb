@@ -1044,10 +1044,20 @@ fn open_scan(
                 schema: scan.table.schema.clone(),
                 table: scan.table.name.clone(),
                 access: match &path {
-                    AccessPath::IndexRange { index_id, prefix, lower, upper } => {
-                        let name = scan.table.usable_indexes().find(|index| index.id == *index_id)
+                    AccessPath::IndexRange {
+                        index_id,
+                        prefix,
+                        lower,
+                        upper,
+                    } => {
+                        let name = scan
+                            .table
+                            .usable_indexes()
+                            .find(|index| index.id == *index_id)
                             .map_or("<unknown>", |index| index.name.as_str());
-                        format!("SECONDARY {name} prefix={prefix:?} lower={lower:?} upper={upper:?}")
+                        format!(
+                            "SECONDARY {name} prefix={prefix:?} lower={lower:?} upper={upper:?}"
+                        )
                     }
                     _ => format!("PRIMARY {path:?}"),
                 },

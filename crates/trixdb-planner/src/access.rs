@@ -163,7 +163,10 @@ fn is_key_operand(expr: ExprRef<'_>) -> bool {
         | ExprKind::RuntimeSlot { .. } => true,
         ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => is_key_operand(expr),
         ExprKind::Scalar {
-            func: ScalarFunc::Oracle(trixdb_ir::expr::OracleFunc::ToDate | trixdb_ir::expr::OracleFunc::ToTimestamp),
+            func:
+                ScalarFunc::Oracle(
+                    trixdb_ir::expr::OracleFunc::ToDate | trixdb_ir::expr::OracleFunc::ToTimestamp,
+                ),
             args,
         } => trixdb_ir::expr::fixed_oracle_calendar_args(args) && is_key_operand(args.at(0)),
         ExprKind::Scalar {
@@ -269,9 +272,15 @@ fn select_path<V: Clone + PartialEq>(
     let primary = primary_range(table, comparisons);
     let secondary = index_range(table, comparisons);
     match (primary, secondary) {
-        (Some(AccessPath::PrimaryRange { prefix: primary, .. }),
-         Some(secondary @ AccessPath::IndexRange { .. })) => {
-            let AccessPath::IndexRange { prefix, .. } = &secondary else { unreachable!() };
+        (
+            Some(AccessPath::PrimaryRange {
+                prefix: primary, ..
+            }),
+            Some(secondary @ AccessPath::IndexRange { .. }),
+        ) => {
+            let AccessPath::IndexRange { prefix, .. } = &secondary else {
+                unreachable!()
+            };
             // A longer equality prefix narrows the walk before range bounds
             // are applied. Prefer base rows when prefixes tie, avoiding a
             // secondary-to-primary lookup for every matching entry.
@@ -282,7 +291,8 @@ fn select_path<V: Clone + PartialEq>(
             }
         }
         (primary, secondary) => primary.or(secondary),
-    }.unwrap_or(AccessPath::Full)
+    }
+    .unwrap_or(AccessPath::Full)
 }
 
 /// One key a compiled access takes from the execution's parameters.
@@ -584,9 +594,9 @@ fn index_range<V: Clone + PartialEq>(
 ) -> Option<AccessPath<V>> {
     let mut best: Option<(usize, usize, AccessPath<V>)> = None;
     for index in table.usable_indexes() {
-        let Some(first) = index.columns.first() else {
+        if index.columns.is_empty() {
             continue;
-        };
+        }
         let mut prefix = Vec::new();
         for column in &index.columns {
             let Some(value) = comparisons.equality(column.column_idx) else {
@@ -603,40 +613,50 @@ fn index_range<V: Clone + PartialEq>(
                 continue;
             }
             if !next.desc {
-              for (op, value) in comparisons.ranges(next.column_idx) {
-                let bound = |inclusive| KeyBound {
-                    value: value.clone(),
-                    inclusive,
-                };
-                match op {
-                    CompareOp::Gt => {
-                        lower.get_or_insert_with(|| bound(false));
+                for (op, value) in comparisons.ranges(next.column_idx) {
+                    let bound = |inclusive| KeyBound {
+                        value: value.clone(),
+                        inclusive,
+                    };
+                    match op {
+                        CompareOp::Gt => {
+                            lower.get_or_insert_with(|| bound(false));
+                        }
+                        CompareOp::GtEq => {
+                            lower.get_or_insert_with(|| bound(true));
+                        }
+                        CompareOp::Lt => {
+                            upper.get_or_insert_with(|| bound(false));
+                        }
+                        CompareOp::LtEq => {
+                            upper.get_or_insert_with(|| bound(true));
+                        }
+                        CompareOp::Eq | CompareOp::NotEq => {}
                     }
-                    CompareOp::GtEq => {
-                        lower.get_or_insert_with(|| bound(true));
-                    }
-                    CompareOp::Lt => {
-                        upper.get_or_insert_with(|| bound(false));
-                    }
-                    CompareOp::LtEq => {
-                        upper.get_or_insert_with(|| bound(true));
-                    }
-                    CompareOp::Eq | CompareOp::NotEq => {}
                 }
-              }
             }
         }
         if prefix.is_empty() && lower.is_none() && upper.is_none() {
             continue;
         }
-        let score = (prefix.len(), usize::from(lower.is_some()) + usize::from(upper.is_some()));
-        if best.as_ref().is_none_or(|(eq, bounds, _)| score > (*eq, *bounds)) {
-            best = Some((score.0, score.1, AccessPath::IndexRange {
-                index_id: index.id,
-                prefix,
-                lower,
-                upper,
-            }));
+        let score = (
+            prefix.len(),
+            usize::from(lower.is_some()) + usize::from(upper.is_some()),
+        );
+        if best
+            .as_ref()
+            .is_none_or(|(eq, bounds, _)| score > (*eq, *bounds))
+        {
+            best = Some((
+                score.0,
+                score.1,
+                AccessPath::IndexRange {
+                    index_id: index.id,
+                    prefix,
+                    lower,
+                    upper,
+                },
+            ));
         }
     }
     best.map(|(_, _, path)| path)

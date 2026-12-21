@@ -118,6 +118,7 @@ pub use trixdb_core::{
     ColumnMeta, DataType, DbError, Decimal, DefinitionFrame, Diagnostic, Dialect, Domain, Fault,
     FaultContext, OwnedBind, Phase, Retry, Row, Value, Vendor,
 };
+pub use trixdb_engine::engine::{ObjectUsage, StorageUsage};
 #[cfg(feature = "mysql")]
 pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
 #[cfg(any(feature = "tns", feature = "tns-smol"))]
@@ -127,7 +128,6 @@ pub use trixdb_server_tns::{SmolRuntime, SmolTcpListener};
 #[cfg(feature = "tns")]
 pub use trixdb_server_tns::{TokioRuntime, TokioTcpListener};
 pub use trixdb_sql::Durability;
-pub use trixdb_engine::engine::{ObjectUsage, StorageUsage};
 #[cfg(feature = "redb")]
 pub use trixdb_sql::LayoutMigrationReport;
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]

@@ -424,20 +424,34 @@ impl Engine {
     /// Walk all committed keys to attribute logical bytes to SQL objects.
     /// This can be expensive and is never performed by ordinary queries.
     pub fn storage_usage(&self) -> Result<StorageUsage, DbError> {
-        let (sequence, snapshot, (catalog, partitions)) = self.storage().read_snapshot_with(|| {
-            (self.catalog().pin(), self.storage().live_partition_ids())
-        })?;
+        let (sequence, snapshot, (catalog, partitions)) = self
+            .storage()
+            .read_snapshot_with(|| (self.catalog().pin(), self.storage().live_partition_ids()))?;
         let mut objects = std::collections::BTreeMap::new();
         for table in catalog.tables() {
-            objects.insert((table.id, None), ObjectUsage {
-                schema: table.schema.clone(), table: table.name.clone(), index: None,
-                entries: 0, key_bytes: 0, value_bytes: 0,
-            });
+            objects.insert(
+                (table.id, None),
+                ObjectUsage {
+                    schema: table.schema.clone(),
+                    table: table.name.clone(),
+                    index: None,
+                    entries: 0,
+                    key_bytes: 0,
+                    value_bytes: 0,
+                },
+            );
             for index in table.physical_indexes() {
-                objects.insert((table.id, Some(index.id)), ObjectUsage {
-                    schema: table.schema.clone(), table: table.name.clone(), index: Some(index.name.clone()),
-                    entries: 0, key_bytes: 0, value_bytes: 0,
-                });
+                objects.insert(
+                    (table.id, Some(index.id)),
+                    ObjectUsage {
+                        schema: table.schema.clone(),
+                        table: table.name.clone(),
+                        index: Some(index.name.clone()),
+                        entries: 0,
+                        key_bytes: 0,
+                        value_bytes: 0,
+                    },
+                );
             }
         }
         for partition in partitions? {

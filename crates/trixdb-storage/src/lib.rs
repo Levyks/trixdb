@@ -21,8 +21,8 @@ mod txn;
 pub use kv::FaultMode;
 pub use kv::{
     DEFAULT_PERSISTENT_LAYOUT, FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, InMemoryKv, KvPair,
-    KvSnapshot, MemoryImage, OrderedKv, PartitionWrites, PhysicalUsage, RedbDurability, StorageLayout, Visit,
-    Visitor, WriteOp, is_storage_private_key,
+    KvSnapshot, MemoryImage, OrderedKv, PartitionWrites, PhysicalUsage, RedbDurability,
+    StorageLayout, Visit, Visitor, WriteOp, is_storage_private_key,
 };
 #[cfg(feature = "redb")]
 pub use kv::{FaultPoint, PartitionHandle, RedbKv};
