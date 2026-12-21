@@ -38,6 +38,12 @@ static void Run(TrixDbDialect dialect, string cs)
         Check(tx.IsolationLevel == IsolationLevel.ReadCommitted, "read committed level");
         tx.Commit();
     }
+    using (var tx = connection.BeginTransaction())
+    {
+        Check(tx.IsolationLevel == (dialect == TrixDbDialect.MySql
+            ? IsolationLevel.RepeatableRead : IsolationLevel.ReadCommitted), "default isolation after explicit transaction");
+        tx.Rollback();
+    }
     using (var insert = connection.CreateCommand())
     {
         insert.CommandText = dialect == TrixDbDialect.Oracle

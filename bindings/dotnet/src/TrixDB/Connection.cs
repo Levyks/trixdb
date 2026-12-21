@@ -232,7 +232,8 @@ public sealed partial class TrixDbConnection : DbConnection
         }
         catch (TrixErrorException e) { throw TrixDbException.From(e); }
         return Transaction = new TrixDbTransaction(this, isolationLevel == IsolationLevel.Unspecified
-            ? IsolationLevel.ReadCommitted : isolationLevel);
+            ? (Dialect == TrixDbDialect.MySql ? IsolationLevel.RepeatableRead : IsolationLevel.ReadCommitted)
+            : isolationLevel);
     }
 }
 

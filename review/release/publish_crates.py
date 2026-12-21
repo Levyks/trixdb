@@ -7,6 +7,7 @@ import argparse
 import datetime
 import email.utils
 import json
+import getpass
 import os
 from pathlib import Path
 import re
@@ -24,7 +25,7 @@ ORDER = (
     "trixdb-catalog", "trixdb-rowstore", "trixdb-planner", "trixdb-executor",
     "trixdb-compiler-port", "trixdb-frontend-support", "trixdb-engine",
     "trixdb-dialect-oracle", "trixdb-dialect-mysql", "trixdb-sql",
-    "trixdb-server-tns", "trixdb-server-mysql", "trixdb", "trixdb-ffi",
+    "trixdb-server-tns", "trixdb-server-mysql", "trixdb",
 )
 MANIFESTS = {name: ROOT / "crates" / name / "Cargo.toml" for name in ORDER}
 MANIFESTS["tnswire"] = ROOT.parent / "tnswire" / "Cargo.toml"
@@ -112,8 +113,9 @@ def main():
     token = None
     if args.publish:
         if sys.stdin.isatty():
-            raise SystemExit("Supply the crates.io token on stdin")
-        token = sys.stdin.readline().strip()
+            token = getpass.getpass("crates.io token: ").strip()
+        else:
+            token = sys.stdin.readline().strip()
         if not token:
             raise SystemExit("A crates.io token on stdin is required")
         for name in names:
