@@ -599,6 +599,41 @@ fn mysql_serializable_aggregates_subqueries_and_joins_lock_base_rows() {
 }
 
 #[test]
+fn mysql_serializable_join_protects_both_inputs_from_read_committed_writers() {
+    let (_engine, mut reader, mut writer) = world(SessionConfig::mysql);
+    run(
+        &mut writer,
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+    );
+    run(&mut writer, "SET SESSION innodb_lock_wait_timeout = 0");
+    run(
+        &mut reader,
+        "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+    );
+    run(&mut reader, "START TRANSACTION");
+    assert_eq!(
+        ids(
+            &mut reader,
+            "SELECT a.id FROM a JOIN b ON a.id = b.a_id WHERE b.id = 1"
+        ),
+        [1]
+    );
+    for sql in [
+        "UPDATE a SET x = 8 WHERE id = 1",
+        "UPDATE b SET y = 8 WHERE id = 1",
+    ] {
+        let error = writer.execute(sql, &[]).unwrap_err();
+        assert!(
+            matches!(error, DbError::LockWaitTimeout),
+            "{sql}: {error:?}"
+        );
+    }
+    run(&mut reader, "ROLLBACK");
+    run(&mut writer, "UPDATE a SET x = 8 WHERE id = 1");
+    run(&mut writer, "UPDATE b SET y = 8 WHERE id = 1");
+}
+
+#[test]
 fn mysql_repeatable_read_plain_select_does_not_lock() {
     let (_engine, mut reader, mut writer) = world(SessionConfig::mysql);
     run(&mut writer, "SET SESSION innodb_lock_wait_timeout = 0");
@@ -677,4 +712,55 @@ fn mysql_serializable_shared_read_upgrade_detects_deadlock() {
         .sum::<usize>();
     assert_eq!(committed, 1);
     assert_eq!(ids(&mut setup, "SELECT n FROM upgrade_t WHERE id = 1"), [1]);
+}
+
+#[test]
+fn mysql_serializable_waiting_range_read_rechecks_committed_insert() {
+    let engine = Engine::in_memory().unwrap();
+    let mut writer = engine.session(SessionConfig::mysql());
+    run(
+        &mut writer,
+        "CREATE TABLE wait_t (id INT PRIMARY KEY, k INT, INDEX ix_k (k))",
+    );
+    run(&mut writer, "INSERT INTO wait_t VALUES (1, 10), (3, 30)");
+    run(
+        &mut writer,
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+    );
+    run(&mut writer, "START TRANSACTION");
+    run(&mut writer, "INSERT INTO wait_t VALUES (2, 20)");
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let reader_engine = engine.clone();
+    let reader = std::thread::spawn(move || {
+        let mut session = reader_engine.session(SessionConfig::mysql());
+        run(
+            &mut session,
+            "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        );
+        run(&mut session, "SET SESSION innodb_lock_wait_timeout = 5");
+        run(&mut session, "START TRANSACTION");
+        started_tx.send(()).unwrap();
+        let rows = ids(
+            &mut session,
+            "SELECT id FROM wait_t WHERE k BETWEEN 15 AND 25 ORDER BY id",
+        );
+        result_tx.send(rows).unwrap();
+        run(&mut session, "ROLLBACK");
+    });
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(matches!(
+        result_rx.recv_timeout(std::time::Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    run(&mut writer, "COMMIT");
+    assert_eq!(
+        result_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        [2]
+    );
+    reader.join().unwrap();
 }

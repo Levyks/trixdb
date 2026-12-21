@@ -469,7 +469,9 @@ impl StatementEnv<'_> {
         let routine_host: Option<Arc<dyn trixdb_compiler_port::QueryRoutineHost>> = routing
             .as_ref()
             .map(|service| Arc::clone(service) as Arc<dyn trixdb_compiler_port::QueryRoutineHost>);
-        let lock_handle = (self.range_locks || self.serializable_reads).then(|| txn.lock_handle());
+        let write_scan = self.range_locks
+            && matches!(mutation, Mutation::Update(_) | Mutation::Delete(_));
+        let lock_handle = (write_scan || self.serializable_reads).then(|| txn.lock_handle());
         let locking = lock_handle.as_ref().map(|handle| {
             let own_write_keys = txn
                 .context()
