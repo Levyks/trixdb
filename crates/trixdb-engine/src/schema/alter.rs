@@ -738,6 +738,71 @@ impl Alteration<'_> {
                 self.table.indexes.push(index);
                 Ok(())
             }
+            TableConstraint::Index(spec) if spec.unique && spec.kind == IndexKind::Secondary => {
+                let mut columns = Vec::with_capacity(spec.keys.len());
+                for (key, desc) in &spec.keys {
+                    let IndexKey::Column { name, prefix } = key else {
+                        return Err(DbError::Unsupported(
+                            "expression keys in ALTER TABLE require a standalone CREATE INDEX".into(),
+                        ));
+                    };
+                    if prefix.is_some() {
+                        return Err(DbError::Unsupported(
+                            "prefix lengths are not supported in ALTER TABLE unique indexes".into(),
+                        ));
+                    }
+                    columns.push(trixdb_catalog::IndexColumnDef {
+                        column_idx: visible_column(&self.table, name)?,
+                        desc: *desc,
+                        prefix: *prefix,
+                    });
+                }
+                reject_zoned_key(
+                    &self.table.columns,
+                    columns.iter().map(|column| column.column_idx),
+                )?;
+                let fallback = columns
+                    .first()
+                    .map(|column| self.table.columns[column.column_idx].name.clone())
+                    .ok_or_else(|| DbError::Syntax("unique index requires columns".into()))?;
+                let name = spec
+                    .name
+                    .as_ref()
+                    .map_or(fallback, |label| label.key.clone());
+                if self.table.indexes.iter().any(|index| index.name == name)
+                    || self.env.catalog.find_index(&self.table.schema, &name).is_some()
+                {
+                    return Err(DbError::IndexAlreadyExists(format!(
+                        "{}.{}",
+                        self.table.schema, name
+                    )));
+                }
+                validate_mysql_partition_key_columns(
+                    &self.table,
+                    &columns.iter().map(|column| column.column_idx).collect::<Vec<_>>(),
+                    &name,
+                )?;
+                let index = IndexDef {
+                    id: next_index_id(&self.table),
+                    name,
+                    columns,
+                    unique: true,
+                    kind: IndexKind::Secondary,
+                    nulls,
+                    spelling: spec
+                        .name
+                        .as_ref()
+                        .map(|label| label.spelling.clone())
+                        .unwrap_or_default(),
+                    constraint: spec.declared_constraint.then_some(ConstraintProvenance::Unique),
+                    state: ConstraintState::ENABLED_VALIDATED,
+                    attributes: spec.attributes.clone(),
+                    key_index: None,
+                };
+                self.build(txn, &index, true)?;
+                self.table.indexes.push(index);
+                Ok(())
+            }
             TableConstraint::Index(_) => Err(DbError::Unsupported(
                 "index constraints are not supported in ALTER TABLE".into(),
             )),

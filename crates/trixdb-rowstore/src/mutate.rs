@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use trixdb_core::{DbError, PartitionId, PartitionMeta, UniqueKey, Value};
+use trixdb_core::{DataType, DbError, Dialect, PartitionId, PartitionMeta, UniqueKey, Value};
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
@@ -475,16 +475,10 @@ fn enforce_unique_indexes_impl(
     {
         return Ok(());
     }
-    let mut partition_ids = BTreeSet::new();
-    partition_ids.insert(partition);
-    if table.partition.is_some() {
-        let metadata_partitions = match catalog {
-            Some(catalog) => scan_partitions_visible(txn, catalog, table.id)?,
-            None => scan_partitions(txn, table.id)?.into(),
-        };
-        partition_ids.extend(metadata_partitions.into_iter().map(|part| part.id));
-    }
-    let partitions: Vec<_> = partition_ids.into_iter().collect();
+    // Most MySQL indexes cover the partition key. Load the complete directory
+    // only if an index actually needs a global scan, including legacy tables
+    // created before interval coverage was enforced.
+    let mut all_partitions: Option<Vec<PartitionId>> = None;
     for index in table
         .physical_indexes()
         .filter(|index| index.refuses_duplicates())
@@ -505,7 +499,26 @@ fn enforce_unique_indexes_impl(
         start.extend_from_slice(&key_codec::encode_composite_key(&index_values, &desc));
         let end = trixdb_catalog::prefix_successor(&start)
             .ok_or_else(|| DbError::Internal("unique index prefix has no successor".into()))?;
-        for scan_partition in &partitions {
+        let partitions: &[PartitionId] = if unique_index_partition_local(table, index) {
+            std::slice::from_ref(&partition)
+        } else {
+            if all_partitions.is_none() {
+                let mut ids = BTreeSet::new();
+                ids.insert(partition);
+                if table.partition.is_some() {
+                    let metadata = match catalog {
+                        Some(catalog) => scan_partitions_visible(txn, catalog, table.id)?,
+                        None => scan_partitions(txn, table.id)?.into(),
+                    };
+                    ids.extend(metadata.into_iter().map(|part| part.id));
+                }
+                all_partitions = Some(ids.into_iter().collect());
+            }
+            all_partitions.as_deref().expect("partition directory loaded")
+        };
+        for scan_partition in partitions {
+            #[cfg(feature = "test-support")]
+            UNIQUE_PARTITION_PROBES.with(|count| count.set(count.get() + 1));
             for (key, _) in txn.scan(*scan_partition, &start, &end)? {
                 let index_columns = index
                     .columns
@@ -526,6 +539,46 @@ fn enforce_unique_indexes_impl(
         }
     }
     Ok(())
+}
+
+// Equal canonical unique keys must imply identical routing. For floating
+// partition inputs, KEY hashing can distinguish the two signed zeros even
+// though the ordered unique key treats them as equal. Retain global scans
+// for these and any other unproven domain.
+fn unique_index_partition_local(table: &TableDef, index: &IndexDef) -> bool {
+    if table.creation.dialect != Dialect::MySql {
+        return false;
+    }
+    let Some(spec) = &table.partition else {
+        return false;
+    };
+    let slots = spec.key_columns();
+    !slots.is_empty() && slots.iter().all(|slot| {
+        let column = &table.columns[*slot];
+        let compatible = match column.data_type {
+            DataType::Int64 | DataType::Unsigned { .. } | DataType::Bool
+            | DataType::Year | DataType::Date | DataType::DateOnly
+            | DataType::Timestamp { .. } | DataType::Uuid | DataType::Decimal { .. } => true,
+            // Varchar routing uses the stored spelling. Only use it when the
+            // unique domain also preserves that spelling. Collated routing
+            // normalizes through the column domain for fixed partitions.
+            DataType::Varchar { .. } => matches!(column.domain, trixdb_core::Domain::Text { collation, .. } if collation.key_is_text()),
+            DataType::Collated { collation, .. } => matches!(column.domain, trixdb_core::Domain::Text { collation: domain_collation, .. } if domain_collation == collation),
+            _ => false,
+        };
+        compatible && index.columns.iter().any(|column| column.column_idx == *slot)
+    })
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static UNIQUE_PARTITION_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset and return the number of unique-index partition scans on this thread.
+#[cfg(feature = "test-support")]
+pub fn take_unique_partition_probes() -> u64 {
+    UNIQUE_PARTITION_PROBES.with(|count| count.replace(0))
 }
 
 pub fn delete_row_and_indexes(

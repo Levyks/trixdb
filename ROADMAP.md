@@ -9,7 +9,9 @@ seeks in both dialects. The [MySQL guide](MYSQL.md#automatic-time-partitions)
 and [Oracle guide](ORACLE.md#uuidv7-interval-partitions) document retention,
 UTC boundaries and limitations. Focused regressions and partition-directory
 measurements are recorded in the corresponding test suites and
-[probe evidence](review/evidence/partition-directory/README.md).
+[probe evidence](review/evidence/partition-directory/README.md). MySQL
+partitioned keys cover the partition columns, allowing proven covering
+secondary uniqueness checks to probe the destination partition.
 
 ## Campaign 1. Architecture and embedded applications
 

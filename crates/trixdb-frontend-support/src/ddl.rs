@@ -426,6 +426,26 @@ pub fn lower_constraint(
         }
         TableConstraint::Unique(unique) if rules.unique_is_index() => {
             check_characteristics(rules, unique.characteristics.as_ref())?;
+            if let (Some(constraint), Some(index)) = (&unique.name, &unique.index_name)
+                && rules.name(constraint) != rules.name(index)
+            {
+                return Err(DbError::Unsupported(
+                    "different unique constraint and index names are not supported".into(),
+                ));
+            }
+            if unique.nulls_distinct != sqlparser::ast::NullsDistinctOption::None
+                || unique
+                    .index_type
+                    .as_ref()
+                    .is_some_and(|kind| *kind != sqlparser::ast::IndexType::BTree)
+                || unique.index_options.iter().any(
+                    |option| matches!(option, IndexOption::Using(kind) if *kind != sqlparser::ast::IndexType::BTree),
+                )
+            {
+                return Err(DbError::Unsupported(
+                    "unique index type or NULL policy is not supported".into(),
+                ));
+            }
             ConstraintSpec::Index(Box::new(IndexSpec {
                 name: name(unique.index_name.as_ref().or(unique.name.as_ref())),
                 kind: IndexKind::Secondary,

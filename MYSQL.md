@@ -132,9 +132,10 @@ retention policy.
 
 ```sql
 CREATE TABLE readings (
-    id BIGINT PRIMARY KEY,
+    id BIGINT NOT NULL,
     ts DATETIME NOT NULL,
-    value DOUBLE
+    value DOUBLE,
+    PRIMARY KEY (id, ts)
 ) PARTITION BY RANGE COLUMNS (ts)
   INTERVAL 1 MONTH RETENTION 6 MONTH;
 ```
@@ -153,11 +154,11 @@ is not timezone-converted. The partition clock uses UTC microseconds.
 The retention janitor removes whole buckets whose upper bound is at or
 before the current UTC time minus the retention interval. It does not
 delete individual rows from a partially expired bucket. An insert into a
-retired bucket can recreate it until the next retention pass. Primary and
-unique constraints on these automatic tables are global across live
-partitions. Retired keys can be reused, including before the background
-guard sweep. Fixed MySQL partition schemes retain their usual partition-key
-constraint requirements.
+retired bucket can recreate it until the next retention pass. Every declared
+primary or unique key must include the partition column, including for
+automatic intervals. The global guards remain in place for
+concurrent claims and retirement. Retired keys can be reused, including
+before the background guard sweep.
 
 `SHOW CREATE TABLE` preserves the interval policy, and
 `INFORMATION_SCHEMA.PARTITIONS` lists the buckets that currently exist.

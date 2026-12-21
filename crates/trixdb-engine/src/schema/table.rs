@@ -1573,9 +1573,6 @@ pub(super) fn validate_mysql_partition_key_columns(
     let Some(spec) = &table.partition else {
         return Ok(());
     };
-    if !matches!(spec, PartitionSpec::Fixed { .. }) {
-        return Ok(());
-    }
     let required = spec.key_columns();
     let present: HashSet<usize> = slots.iter().copied().collect();
     if let Some(missing) = required.iter().find(|slot| !present.contains(*slot)) {

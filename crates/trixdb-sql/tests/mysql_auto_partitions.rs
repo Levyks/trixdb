@@ -24,7 +24,7 @@ fn count(session: &mut Session, sql: &str) -> i64 {
     }
 }
 
-const CREATE: &str = "CREATE TABLE readings (id BIGINT PRIMARY KEY, ts DATETIME NOT NULL, tag VARCHAR(32) UNIQUE) PARTITION BY RANGE COLUMNS (ts) INTERVAL 1 MONTH RETENTION 1 MONTH";
+const CREATE: &str = "CREATE TABLE readings (id BIGINT NOT NULL, ts DATETIME NOT NULL, tag VARCHAR(32), PRIMARY KEY(id, ts), UNIQUE(tag, ts)) PARTITION BY RANGE COLUMNS (ts) INTERVAL 1 MONTH RETENTION 1 MONTH";
 const MARCH_2025: i64 = 1_740_787_200_000_000;
 
 #[test]
@@ -51,7 +51,7 @@ fn mysql_auto_partition_retirement_releases_only_expired_guards() {
     s.commit().unwrap();
     assert!(
         s.execute(
-            "INSERT INTO readings VALUES (2, '2025-05-15 00:00:00', 'other')",
+            "INSERT INTO readings VALUES (2, '2025-03-15 00:00:00', 'other')",
             &[]
         )
         .is_err()
@@ -59,7 +59,7 @@ fn mysql_auto_partition_retirement_releases_only_expired_guards() {
     s.rollback().unwrap();
     assert!(
         s.execute(
-            "INSERT INTO readings VALUES (3, '2025-05-15 00:00:00', 'retained')",
+            "INSERT INTO readings VALUES (3, '2025-03-15 00:00:00', 'retained')",
             &[]
         )
         .is_err()
@@ -68,7 +68,7 @@ fn mysql_auto_partition_retirement_releases_only_expired_guards() {
     engine.sweep_guards_now().unwrap();
     assert!(
         s.execute(
-            "INSERT INTO readings VALUES (1, '2025-06-15 00:00:00', 'other')",
+            "INSERT INTO readings VALUES (1, '2025-04-15 00:00:00', 'other')",
             &[]
         )
         .is_err()
@@ -118,7 +118,7 @@ fn mysql_auto_partition_prepared_reuse_and_reopen() {
         engine.sweep_guards_now().unwrap();
         assert!(
             s.execute(
-                "INSERT INTO readings VALUES (2, '2025-06-01 00:00:00', 'x')",
+                "INSERT INTO readings VALUES (2, '2025-03-01 00:00:00', 'x')",
                 &[]
             )
             .is_err()
@@ -182,11 +182,11 @@ fn mysql_auto_partition_date_timestamp_and_late_rows() {
     let mut s = engine.session(SessionConfig::mysql());
     run(
         &mut s,
-        "CREATE TABLE dates (id BIGINT PRIMARY KEY, ts DATE NOT NULL) PARTITION BY RANGE COLUMNS(ts) INTERVAL 1 DAY",
+        "CREATE TABLE dates (id BIGINT NOT NULL, ts DATE NOT NULL, PRIMARY KEY(id, ts)) PARTITION BY RANGE COLUMNS(ts) INTERVAL 1 DAY",
     );
     run(
         &mut s,
-        "CREATE TABLE stamps (id BIGINT PRIMARY KEY, ts TIMESTAMP NOT NULL) PARTITION BY RANGE COLUMNS(ts) INTERVAL 1 DAY RETENTION 1 DAY",
+        "CREATE TABLE stamps (id BIGINT NOT NULL, ts TIMESTAMP NOT NULL, PRIMARY KEY(id, ts)) PARTITION BY RANGE COLUMNS(ts) INTERVAL 1 DAY RETENTION 1 DAY",
     );
     run(&mut s, "INSERT INTO dates VALUES (1, '2025-03-01')");
     run(

@@ -36,7 +36,7 @@ fn run(file: bool, partitions: i64, automatic: bool) {
     let mut session = engine.session(SessionConfig::mysql());
     if automatic {
         session.execute(
-            "CREATE TABLE t (id BIGINT PRIMARY KEY, ts DATETIME(6) NOT NULL) PARTITION BY RANGE COLUMNS(ts) INTERVAL 1 HOUR",
+            "CREATE TABLE t (id BIGINT NOT NULL, ts DATETIME(6) NOT NULL, PRIMARY KEY(id, ts)) PARTITION BY RANGE COLUMNS(ts) INTERVAL 1 HOUR",
             &[],
         ).unwrap();
     } else {
