@@ -146,7 +146,7 @@ fn catalogue_text_filter_drives_partitioned_fact_lookup() {
     let mut s = db.session().unwrap();
     for sql in [
         "CREATE TABLE installations (id NUMBER PRIMARY KEY, discarded_at NUMBER, asset VARCHAR2(20))",
-        "CREATE TABLE meters (id NUMBER PRIMARY KEY, installation_id NUMBER, asset VARCHAR2(20) UNIQUE)",
+        "CREATE TABLE meters (id NUMBER PRIMARY KEY, installation_id NUMBER UNIQUE, asset VARCHAR2(20) UNIQUE)",
         "CREATE TABLE facts (id NUMBER, tv DATE, v NUMBER, PRIMARY KEY (id, tv)) PARTITION BY RANGE (tv) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
         "CREATE VIEW catalogue AS SELECT i.id, CASE WHEN i.discarded_at IS NULL THEN m.asset ELSE i.asset END AS asset FROM installations i LEFT JOIN meters m ON m.installation_id = i.id AND i.discarded_at IS NULL",
     ] {
@@ -171,6 +171,22 @@ fn catalogue_text_filter_drives_partitioned_fact_lookup() {
     let sql = "SELECT f.v FROM catalogue a JOIN facts f ON a.id = f.id WHERE a.asset = 'asset0' AND f.tv BETWEEN DATE '2026-11-01' AND DATE '2026-11-20'";
     assert_eq!(rows(&mut s, sql, &[]).len(), 20);
     let plan = rows(&mut s, &format!("EXPLAIN ANALYZE {sql}"), &[]);
+    let Value::Varchar(plan) = &plan[0][0] else {
+        panic!("{plan:?}")
+    };
+    let examined = plan
+        .lines()
+        .find_map(|line| line.strip_prefix("SCAN ENTRIES examined="))
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert!(examined < 200, "{plan}");
+    let max_sql = "SELECT MAX(b.tv) FROM catalogue a JOIN facts b ON a.id = b.id LEFT JOIN facts f ON b.id = f.id AND b.tv = f.tv WHERE a.asset = 'asset0' AND b.tv BETWEEN DATE '2026-11-01' AND DATE '2026-11-20'";
+    let actual = rows(&mut s, max_sql, &[]);
+    assert_eq!(
+        actual,
+        rows(&mut s, "SELECT MAX(tv) FROM facts WHERE id = 0", &[])
+    );
+    let plan = rows(&mut s, &format!("EXPLAIN ANALYZE {max_sql}"), &[]);
     let Value::Varchar(plan) = &plan[0][0] else {
         panic!("{plan:?}")
     };

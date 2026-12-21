@@ -371,6 +371,7 @@ fn compile_node(
                 node: Node::Join(Box::new(JoinNode {
                     left: left.node,
                     strategy,
+                    selective_driver: false,
                 })),
                 scan_ordering,
             }
@@ -383,7 +384,13 @@ fn compile_node(
             subqueries,
             has_rownum,
         } => {
-            let child = compile_node(input, ctx, count_only)?;
+            let mut child = compile_node(input, ctx, count_only)?;
+            for predicate in direct_filter
+                .iter()
+                .chain(post_conjuncts.iter().map(|c| &c.expr))
+            {
+                super::compiled::mark_selective_join(&mut child.node, predicate.as_ref());
+            }
             // `EXISTS` / `IN` conjuncts that can become semi-joins leave the
             // ordinary predicate.
             let mut conjuncts = post_conjuncts.clone();

@@ -179,6 +179,7 @@ pub(super) struct SelectionNode {
 pub(super) struct JoinNode {
     pub(super) left: Node,
     pub(super) strategy: JoinStrategy,
+    pub(super) selective_driver: bool,
 }
 
 pub(super) enum JoinStrategy {
@@ -1356,7 +1357,15 @@ fn open_join(
             // An outer join probes per row only when a key selects its driving
             // rows: over a whole table, hashing the inner side once is cheaper,
             // and without statistics the cost check below cannot tell.
-            let unselective_outer = spec.keep_unmatched && !keyed_outer(&left.plan);
+            let complete_primary = !spec.table.primary_key.is_empty()
+                && spec
+                    .table
+                    .primary_key
+                    .iter()
+                    .all(|c| spec.right_keys.contains(c));
+            let selective_driver = complete_primary && join.selective_driver;
+            let unselective_outer =
+                spec.keep_unmatched && !keyed_outer(&left.plan) && !selective_driver;
             let outer = super::cost::estimate_outer(&join.left, ctx, frame);
             let unknown_broad_fanout =
                 fanout > 1 && outer.is_none() && !single_outer_row(&left.plan);
@@ -1428,6 +1437,94 @@ fn keyed_outer(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::HashJoin { left, .. }
         | PhysicalPlan::MergeJoin { left, .. } => keyed_outer(left),
         _ => false,
+    }
+}
+
+/// Give a complete-key join a selectivity hint from its enclosing WHERE.
+/// A CASE arm can refer to a unique column without the whole expression
+/// being unique. This is a costing hint only and never removes a predicate
+/// or limits the number of matching rows.
+pub(super) fn mark_selective_join(node: &mut Node, predicate: ExprRef<'_>) {
+    fn unique_column(table: &TableDef, column: usize) -> bool {
+        table.partition.is_none()
+            && (table.primary_key.as_slice() == [column]
+                || table.usable_indexes().any(|index| {
+                    index.unique
+                        && index.state.enabled
+                        && index.columns.len() == 1
+                        && index.columns[0].column_idx == column
+                }))
+    }
+    fn origin(node: &Node, column: usize) -> bool {
+        fn projected(input: &Node, expr: ExprRef<'_>) -> bool {
+            match expr.node() {
+                ExprKind::Column { index, .. } => origin(input, *index),
+                ExprKind::Case {
+                    conditions,
+                    else_result,
+                    ..
+                } => {
+                    conditions
+                        .iter()
+                        .any(|(_, result)| projected(input, result))
+                        || else_result.is_some_and(|result| projected(input, result))
+                }
+                _ => false,
+            }
+        }
+        match node {
+            Node::Scan(scan) => unique_column(&scan.table, column),
+            Node::Selection(selection) => origin(&selection.input, column),
+            Node::Project { input, exprs, .. } => exprs
+                .get(column)
+                .is_some_and(|expr| projected(input, expr.as_ref())),
+            Node::View { query, .. } | Node::Nested(query) => origin(&query.body, column),
+            Node::Join(join) => {
+                let (table, width) = match &join.strategy {
+                    JoinStrategy::Lookup(spec) => (&spec.table, spec.schema.len()),
+                    JoinStrategy::Indexed(spec) => (&spec.table, spec.schema.len()),
+                    _ => return false,
+                };
+                let Some(left_width) = width.checked_sub(table.columns.len()) else {
+                    return false;
+                };
+                if column < left_width {
+                    origin(&join.left, column)
+                } else {
+                    unique_column(table, column - left_width)
+                }
+            }
+            _ => false,
+        }
+    }
+    fn has_equality(node: &Node, predicate: ExprRef<'_>) -> bool {
+        let constant = |expr: ExprRef<'_>| match expr.typed_bind().unwrap_or(expr).node() {
+            ExprKind::Literal(value) => !value.is_null(),
+            ExprKind::BindSlot { .. } => true,
+            _ => false,
+        };
+        let unique = |expr: ExprRef<'_>| match expr.node() {
+            ExprKind::Column { index, .. } => origin(node, *index),
+            _ => false,
+        };
+        match predicate.node() {
+            ExprKind::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => has_equality(node, left) || has_equality(node, right),
+            ExprKind::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } => (unique(left) && constant(right)) || (constant(left) && unique(right)),
+            _ => false,
+        }
+    }
+    if has_equality(node, predicate)
+        && let Node::Join(join) = node
+    {
+        join.selective_driver = true;
     }
 }
 
@@ -1556,7 +1653,32 @@ fn cannot_fail(expr: ExprRef<'_>) -> bool {
         )
     };
     let comparable = |a: ExprRef<'_>, b: ExprRef<'_>| {
-        (text_operand(a) && text_operand(b))
+        let column_literal = |a: ExprRef<'_>, b: ExprRef<'_>| {
+            matches!(a.node(), ExprKind::Column { .. })
+                && matches!(
+                    b.typed_bind().unwrap_or(b).node(),
+                    ExprKind::Literal(Value::Varchar(_))
+                )
+        };
+        // A column compared with a text literal can use different declared
+        // types. Resolve MySQL's collation first so moving the comparison
+        // cannot expose an illegal collation mix on a discarded row.
+        let text_comparison = text_operand(a)
+            && text_operand(b)
+            && (column_literal(a, b) || column_literal(b, a))
+            && expr.env().is_none_or(|env| {
+                matches!(
+                    trixdb_ir::mysql::compare_mode(
+                        "=",
+                        &trixdb_ir::mysql::Ty::of(a),
+                        &trixdb_ir::mysql::Ty::of(b),
+                        (true, true),
+                        env.connection_collation
+                    ),
+                    Ok(trixdb_ir::mysql::CompareMode::Text(_))
+                )
+            });
+        text_comparison
             || (operand(a)
                 && operand(b)
                 && super::access_path::hash_join_types_compatible(&a.data_type(), &b.data_type()))
