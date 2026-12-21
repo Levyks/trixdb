@@ -31,9 +31,9 @@ The native directory must contain ABI-3 release libraries for win-x86,
 win-x64, linux-x64 and linux-arm64 in RID subdirectories. The script validates
 binary architecture and verifies the packed assets and metadata. Build native
 libraries separately using the repository Cargo queue. Both packages use
-version 0.1.0.
+version 0.1.1.
 Add that feed to the consuming project and reference
-`TrixDB.EntityFrameworkCore` version 0.1.0. For CLI tooling also reference
+`TrixDB.EntityFrameworkCore` version 0.1.1. For CLI tooling also reference
 `Microsoft.EntityFrameworkCore.Design` 10.0.4 with PrivateAssets=all and use
 dotnet-ef 10.0.4. The ADO package carries the native asset for the packaged RID.
 

@@ -15,7 +15,7 @@ ASSETS = {
     "linux-x64": ("libtrixdb_ffi.so", 62),
     "linux-arm64": ("libtrixdb_ffi.so", 183),
 }
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 
 def validate_native(path, rid):

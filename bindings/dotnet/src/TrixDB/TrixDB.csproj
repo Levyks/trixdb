@@ -5,11 +5,15 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <PackageId>TrixDB</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <Authors>TrixDB</Authors>
+    <RepositoryUrl>https://github.com/Levyks/trixdb</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
     <Description>Embedded TrixDB ADO.NET provider</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+  <ItemGroup><None Update="README.md" Pack="true" PackagePath="/" /></ItemGroup>
   <ItemGroup><InternalsVisibleTo Include="TrixDB.Acceptance" /></ItemGroup>
   <ItemGroup><Compile Include="../../generated/*.cs" Link="Native/%(Filename)%(Extension)" /></ItemGroup>
   <ItemGroup Condition="'$(TrixDbNativeRoot)' != ''">
