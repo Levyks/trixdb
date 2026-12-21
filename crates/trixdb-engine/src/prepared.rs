@@ -290,7 +290,9 @@ impl Description {
                 // vendors convert them: the compiled statement applies the
                 // conversion its dialect makes.
                 let converts = (given.is_numeric() && expected.is_text())
-                    || (given.is_text() && expected.is_numeric());
+                    || (given.is_text() && expected.is_numeric())
+                    || (matches!(given, DataType::Timestamp { .. })
+                        && matches!(expected, DataType::DateOnly));
                 if !textual
                     && !converts
                     && !Domain::from_data_type(expected)?
