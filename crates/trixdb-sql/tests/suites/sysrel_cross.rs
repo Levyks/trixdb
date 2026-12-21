@@ -748,6 +748,17 @@ fn embedded_mysql_simulator_with_oracle_compatibility_views_and_mvcc() {
         ]
     );
 
+    let tables = rows(
+        &mut oracle,
+        "SELECT TABLE_NAME FROM USER_TABLES WHERE TABLE_NAME = 'V_SIM_ORDERS'",
+    );
+    assert!(tables.is_empty(), "USER_TABLES must exclude views");
+    let objects = rows(
+        &mut oracle,
+        "SELECT OBJECT_TYPE FROM USER_OBJECTS WHERE OBJECT_NAME = 'V_SIM_ORDERS' AND OBJECT_TYPE = 'VIEW'",
+    );
+    assert_eq!(objects, vec![vec![Value::Varchar("VIEW".into())]]);
+
     let all_cons = rows(
         &mut oracle,
         "SELECT TABLE_NAME, CONSTRAINT_NAME, CONSTRAINT_TYPE, DELETE_RULE \
