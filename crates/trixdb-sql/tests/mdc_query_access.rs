@@ -1,3 +1,5 @@
+#![cfg(feature = "test-support")]
+
 //! Composite range and view predicates used by measurement workloads.
 
 use trixdb_core::Value;
