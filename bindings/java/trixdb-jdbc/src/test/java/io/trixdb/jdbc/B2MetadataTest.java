@@ -211,6 +211,43 @@ class B2MetadataTest {
         }
     }
 
+    @Test
+    void mysqlForeignKeysReportReferencedIndexAndActions() throws Exception {
+        try (Connection conn = DriverManager.getConnection(newUrl(SqlDialect.MY_SQL));
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE fk_parent (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, "
+                    + "CONSTRAINT uq_parent_ab UNIQUE (a, b))");
+            st.execute("CREATE TABLE fk_child (id BIGINT PRIMARY KEY, x BIGINT, y BIGINT, "
+                    + "p BIGINT, CONSTRAINT fk_pair FOREIGN KEY (x, y) REFERENCES fk_parent (a, b) "
+                    + "ON UPDATE CASCADE ON DELETE SET NULL, "
+                    + "CONSTRAINT fk_single FOREIGN KEY (p) REFERENCES fk_parent (id) ON DELETE CASCADE)");
+
+            DatabaseMetaData md = conn.getMetaData();
+            List<Map<String, String>> imported = readRows(md.getImportedKeys("default", null, "fk_child"));
+            assertEquals(3, imported.size());
+            List<Map<String, String>> pair = imported.stream()
+                    .filter(r -> "fk_pair".equalsIgnoreCase(r.get("FK_NAME"))).toList();
+            assertEquals(2, pair.size());
+            assertEquals(List.of("1", "2"), pair.stream().map(r -> r.get("KEY_SEQ")).toList());
+            assertEquals(List.of("a", "b"), pair.stream()
+                    .map(r -> r.get("PKCOLUMN_NAME").toLowerCase()).toList());
+            for (Map<String, String> row : pair) {
+                assertEquals("uq_parent_ab", row.get("PK_NAME").toLowerCase());
+                assertEquals(Integer.toString(DatabaseMetaData.importedKeyCascade), row.get("UPDATE_RULE"));
+                assertEquals(Integer.toString(DatabaseMetaData.importedKeySetNull), row.get("DELETE_RULE"));
+            }
+            Map<String, String> single = imported.stream()
+                    .filter(r -> "fk_single".equalsIgnoreCase(r.get("FK_NAME"))).findFirst().orElseThrow();
+            assertEquals("PRIMARY", single.get("PK_NAME").toUpperCase());
+            assertEquals(Integer.toString(DatabaseMetaData.importedKeyCascade), single.get("DELETE_RULE"));
+            assertEquals(3, readRows(md.getExportedKeys("default", null, "fk_parent")).size());
+            assertEquals(3, readRows(md.getCrossReference(
+                    "default", null, "fk_parent", "default", null, "fk_child")).size());
+            assertTrue(readRows(md.getExportedKeys("missing", null, "fk_parent")).isEmpty());
+            assertTrue(readRows(md.getImportedKeys("missing", null, "fk_child")).isEmpty());
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(SqlDialect.class)
     void patternEscapesQuotedAndLiteralWildcardNames(SqlDialect dialect) throws Exception {

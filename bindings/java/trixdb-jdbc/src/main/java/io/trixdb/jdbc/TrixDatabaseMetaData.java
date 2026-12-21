@@ -888,12 +888,11 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
                     rs -> {
                         String fkSchem = rs.getString(1);
                         String fkTable = rs.getString(2);
-                        if (!schemaMatchesOptional(catalog, schema, fkSchem)) return;
-                        if (filterByChild && !matchesExact(fkTable, table)) return;
                         String pkSchem = rs.getString(5);
                         String pkTable = rs.getString(6);
-                        if (filterByParent && (!matchesExact(pkSchem, schema)
-                                || !matchesExact(pkTable, table))) return;
+                        if (!schemaMatchesOptional(catalog, schema, filterByParent ? pkSchem : fkSchem)) return;
+                        if (filterByChild && !matchesExact(fkTable, table)) return;
+                        if (filterByParent && !matchesExact(pkTable, table)) return;
                         String deleteRule = rs.getString(10);
                         String deferrable = rs.getString(11);
                         found.add(new ForeignKeyRow(
@@ -907,7 +906,7 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
                                 rs.getString(3),
                                 rs.getInt(4),
                                 DatabaseMetaData.importedKeyNoAction,
-                                mapOracleDeleteRule(deleteRule),
+                                mapReferentialRule(deleteRule),
                                 rs.getString(8),
                                 rs.getString(9),
                                 deferrable != null && deferrable.toUpperCase().contains("DEFERRABLE")
@@ -917,34 +916,38 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
                     });
         } else {
             query(
-                    "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, "
-                            + "ORDINAL_POSITION, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, "
-                            + "REFERENCED_COLUMN_NAME FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE "
-                            + "WHERE REFERENCED_TABLE_NAME IS NOT NULL "
-                            + "ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+                    "SELECT k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME, "
+                            + "k.ORDINAL_POSITION, k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, "
+                            + "k.REFERENCED_COLUMN_NAME, r.UNIQUE_CONSTRAINT_NAME, r.UPDATE_RULE, r.DELETE_RULE "
+                            + "FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE k "
+                            + "JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS r "
+                            + "ON r.CONSTRAINT_CATALOG = k.CONSTRAINT_CATALOG "
+                            + "AND r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA "
+                            + "AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND r.TABLE_NAME = k.TABLE_NAME "
+                            + "WHERE k.REFERENCED_TABLE_NAME IS NOT NULL "
+                            + "ORDER BY k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION",
                     rs -> {
                         String fkSchem = rs.getString(1);
                         String fkTable = rs.getString(2);
-                        if (!schemaMatchesOptional(catalog, schema, fkSchem)) return;
-                        if (filterByChild && !matchesExact(fkTable, table)) return;
                         String pkSchem = rs.getString(6);
                         String pkTable = rs.getString(7);
-                        if (filterByParent && (!matchesExact(pkSchem, schema)
-                                || !matchesExact(pkTable, table))) return;
+                        if (!schemaMatchesOptional(catalog, schema, filterByParent ? pkSchem : fkSchem)) return;
+                        if (filterByChild && !matchesExact(fkTable, table)) return;
+                        if (filterByParent && !matchesExact(pkTable, table)) return;
                         found.add(new ForeignKeyRow(
-                                isOracle() ? null : pkSchem,
+                                pkSchem,
                                 pkSchem,
                                 pkTable,
                                 rs.getString(8),
-                                isOracle() ? null : fkSchem,
+                                fkSchem,
                                 fkSchem,
                                 fkTable,
                                 rs.getString(4),
                                 rs.getInt(5),
-                                DatabaseMetaData.importedKeyNoAction,
-                                DatabaseMetaData.importedKeyNoAction,
+                                mapReferentialRule(rs.getString(10)),
+                                mapReferentialRule(rs.getString(11)),
                                 rs.getString(3),
-                                null,
+                                rs.getString(9),
                                 DatabaseMetaData.importedKeyNotDeferrable));
                     });
         }
@@ -961,7 +964,7 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
         return matchesExact(candidate, schema);
     }
 
-    private static int mapOracleDeleteRule(String rule) {
+    private static int mapReferentialRule(String rule) {
         if (rule == null) return DatabaseMetaData.importedKeyNoAction;
         return switch (rule.trim().toUpperCase()) {
             case "CASCADE" -> DatabaseMetaData.importedKeyCascade;
@@ -972,7 +975,7 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
         };
     }
 
-    private ResultSet foreignKeysToResult(List<ForeignKeyRow> found) {
+    private ResultSet foreignKeysToResult(List<ForeignKeyRow> found, boolean imported) {
         List<ColumnDescriptor> cols = List.of(
                 col("PKTABLE_CAT", SqlTypeTag.VARCHAR),
                 col("PKTABLE_SCHEM", SqlTypeTag.VARCHAR),
@@ -988,12 +991,16 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
                 col("FK_NAME", SqlTypeTag.VARCHAR),
                 col("PK_NAME", SqlTypeTag.VARCHAR),
                 col("DEFERRABILITY", SqlTypeTag.INT64));
-        found.sort(Comparator
-                .comparing(ForeignKeyRow::pkSchem, Comparator.nullsFirst(String.CASE_INSENSITIVE_ORDER))
-                .thenComparing(ForeignKeyRow::pkTable, Comparator.nullsFirst(String.CASE_INSENSITIVE_ORDER))
-                .thenComparing(ForeignKeyRow::fkSchem, Comparator.nullsFirst(String.CASE_INSENSITIVE_ORDER))
-                .thenComparing(ForeignKeyRow::fkTable, Comparator.nullsFirst(String.CASE_INSENSITIVE_ORDER))
-                .thenComparingInt(ForeignKeyRow::keySeq));
+        Comparator<String> identifiers = Comparator.nullsFirst(String.CASE_INSENSITIVE_ORDER);
+        Comparator<ForeignKeyRow> order = imported
+                ? Comparator.comparing(ForeignKeyRow::pkCat, identifiers)
+                        .thenComparing(ForeignKeyRow::pkSchem, identifiers)
+                        .thenComparing(ForeignKeyRow::pkTable, identifiers)
+                : Comparator.comparing(ForeignKeyRow::fkCat, identifiers)
+                        .thenComparing(ForeignKeyRow::fkSchem, identifiers)
+                        .thenComparing(ForeignKeyRow::fkTable, identifiers);
+        found.sort(order.thenComparingInt(ForeignKeyRow::keySeq)
+                .thenComparing(ForeignKeyRow::fkName, identifiers));
         List<FfiRow> rows = new ArrayList<>(found.size());
         for (ForeignKeyRow fk : found) {
             rows.add(new FfiRow(List.of(
@@ -1018,13 +1025,13 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
     @Override
     public ResultSet getImportedKeys(String catalog, String schema, String table) throws SQLException {
         ensureOpen();
-        return foreignKeysToResult(readForeignKeys(catalog, schema, table, false, true));
+        return foreignKeysToResult(readForeignKeys(catalog, schema, table, false, true), true);
     }
 
     @Override
     public ResultSet getExportedKeys(String catalog, String schema, String table) throws SQLException {
         ensureOpen();
-        return foreignKeysToResult(readForeignKeys(catalog, schema, table, true, false));
+        return foreignKeysToResult(readForeignKeys(catalog, schema, table, true, false), false);
     }
 
     @Override
@@ -1050,7 +1057,7 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
                     && (fk.fkTable == null || !foreignTable.equalsIgnoreCase(fk.fkTable))) continue;
             filtered.add(fk);
         }
-        return foreignKeysToResult(filtered);
+        return foreignKeysToResult(filtered, false);
     }
 
     @Override
