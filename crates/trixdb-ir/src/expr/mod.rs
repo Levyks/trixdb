@@ -458,11 +458,13 @@ pub mod work {
         pub binds: u64,
         /// Expression nodes copied to fill in an execution's values.
         pub filled_nodes: u64,
+        /// Bounded MySQL text calls folded while binding an execution.
+        pub folded_text: u64,
     }
 
     thread_local! {
         static WORK: Cell<Work> = const {
-            Cell::new(Work { parses: 0, binds: 0, filled_nodes: 0 })
+            Cell::new(Work { parses: 0, binds: 0, filled_nodes: 0, folded_text: 0 })
         };
     }
 
@@ -484,6 +486,10 @@ pub mod work {
 
     pub(super) fn filled(nodes: usize) {
         add(|work| work.filled_nodes += nodes as u64);
+    }
+
+    pub(super) fn folded_text() {
+        add(|work| work.folded_text += 1);
     }
 
     pub fn take() -> Work {

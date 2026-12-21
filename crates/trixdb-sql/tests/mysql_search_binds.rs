@@ -27,6 +27,10 @@ fn rendered_search_rebinds_escaped_unicode_and_null_patterns() {
         (Value::Null, vec![]),
         (Value::Varchar("!%_".into()), vec![1]),
     ] {
+        #[cfg(feature = "test-support")]
+        trixdb_ir::expr::work::take();
+        #[cfg(feature = "test-support")]
+        let non_null = !needle.is_null();
         let Outcome::Rows(cursor) = session.execute_prepared(&query, &[needle]).unwrap().outcome
         else {
             panic!("expected rows");
@@ -41,6 +45,11 @@ fn rendered_search_rebinds_escaped_unicode_and_null_patterns() {
             ids,
             expected.into_iter().map(Value::Int64).collect::<Vec<_>>()
         );
+        #[cfg(feature = "test-support")]
+        if non_null {
+            let work = trixdb_ir::expr::work::take();
+            assert!(work.folded_text > 0 && work.folded_text < 100, "{work:?}");
+        }
     }
 }
 

@@ -183,7 +183,7 @@ fn fold_mysql_text(
             ExprKind::Scalar {
                 func: ScalarFunc::MySql(call),
                 args,
-            } if call.func == Func::Typed
+            } if matches!(call.func, Func::Typed | Func::SystemVariable)
                 && args.len() == 1
                 && call.ty.class == Class::Str
                 && !call.ty.is_binary_text() =>
@@ -236,6 +236,8 @@ fn fold_mysql_text(
     let value @ Value::Varchar(_) = expr.eval(&Row::new(Vec::new())).ok()? else {
         return None;
     };
+    #[cfg(feature = "test-support")]
+    super::work::folded_text();
     Some(BoundExpr::scalar(
         ScalarFunc::MySql(Call::new(Func::Typed, call.ty)),
         vec![BoundExpr::literal(value)],
