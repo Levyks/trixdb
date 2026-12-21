@@ -163,6 +163,10 @@ fn is_key_operand(expr: ExprRef<'_>) -> bool {
         | ExprKind::RuntimeSlot { .. } => true,
         ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => is_key_operand(expr),
         ExprKind::Scalar {
+            func: ScalarFunc::Oracle(trixdb_ir::expr::OracleFunc::ToDate | trixdb_ir::expr::OracleFunc::ToTimestamp),
+            args,
+        } => trixdb_ir::expr::fixed_oracle_calendar_args(args) && is_key_operand(args.at(0)),
+        ExprKind::Scalar {
             func: trixdb_ir::expr::ScalarFunc::UuidV7Min | trixdb_ir::expr::ScalarFunc::UuidV7Max,
             args,
         } => args.iter().all(is_key_operand),
@@ -255,13 +259,30 @@ fn select_path<V: Clone + PartialEq>(
     table: &TableDef,
     comparisons: &Comparisons<V>,
 ) -> AccessPath<V> {
-    point_key(table, comparisons)
+    if let Some(path) = point_key(table, comparisons)
         .map(AccessPath::Point)
         .or_else(|| point_list(table, comparisons))
         .or_else(|| primary_ranges(table, comparisons))
-        .or_else(|| primary_range(table, comparisons))
-        .or_else(|| index_range(table, comparisons))
-        .unwrap_or(AccessPath::Full)
+    {
+        return path;
+    }
+    let primary = primary_range(table, comparisons);
+    let secondary = index_range(table, comparisons);
+    match (primary, secondary) {
+        (Some(AccessPath::PrimaryRange { prefix: primary, .. }),
+         Some(secondary @ AccessPath::IndexRange { .. })) => {
+            let AccessPath::IndexRange { prefix, .. } = &secondary else { unreachable!() };
+            // A longer equality prefix narrows the walk before range bounds
+            // are applied. Prefer base rows when prefixes tie, avoiding a
+            // secondary-to-primary lookup for every matching entry.
+            if prefix.len() > primary.len() {
+                Some(secondary)
+            } else {
+                primary_range(table, comparisons)
+            }
+        }
+        (primary, secondary) => primary.or(secondary),
+    }.unwrap_or(AccessPath::Full)
 }
 
 /// One key a compiled access takes from the execution's parameters.
@@ -561,18 +582,28 @@ fn index_range<V: Clone + PartialEq>(
     table: &TableDef,
     comparisons: &Comparisons<V>,
 ) -> Option<AccessPath<V>> {
+    let mut best: Option<(usize, usize, AccessPath<V>)> = None;
     for index in table.usable_indexes() {
         let Some(first) = index.columns.first() else {
             continue;
         };
-        let column = first.column_idx;
-        let mut lower = comparisons.equality(column).map(|value| KeyBound {
-            value: value.clone(),
-            inclusive: true,
-        });
-        let mut upper = lower.clone();
-        if lower.is_none() {
-            for (op, value) in comparisons.ranges(column) {
+        let mut prefix = Vec::new();
+        for column in &index.columns {
+            let Some(value) = comparisons.equality(column.column_idx) else {
+                break;
+            };
+            prefix.push(value.clone());
+        }
+        let mut lower = None;
+        let mut upper = None;
+        if let Some(next) = index.columns.get(prefix.len()) {
+            // Encoded descending components preserve equality, but their
+            // range bounds would need reversed endpoints.
+            if next.desc && prefix.is_empty() {
+                continue;
+            }
+            if !next.desc {
+              for (op, value) in comparisons.ranges(next.column_idx) {
                 let bound = |inclusive| KeyBound {
                     value: value.clone(),
                     inclusive,
@@ -592,26 +623,23 @@ fn index_range<V: Clone + PartialEq>(
                     }
                     CompareOp::Eq | CompareOp::NotEq => {}
                 }
+              }
             }
         }
-        if lower.is_none() && upper.is_none() {
+        if prefix.is_empty() && lower.is_none() && upper.is_none() {
             continue;
         }
-        // Range ordering is byte-order preserving only for an ascending
-        // leading column. Equality stays exact for DESC because the inverted
-        // bytes are deterministic.
-        if first.desc
-            && !matches!((&lower, &upper), (Some(lower), Some(upper)) if lower.value == upper.value)
-        {
-            continue;
+        let score = (prefix.len(), usize::from(lower.is_some()) + usize::from(upper.is_some()));
+        if best.as_ref().is_none_or(|(eq, bounds, _)| score > (*eq, *bounds)) {
+            best = Some((score.0, score.1, AccessPath::IndexRange {
+                index_id: index.id,
+                prefix,
+                lower,
+                upper,
+            }));
         }
-        return Some(AccessPath::IndexRange {
-            index_id: index.id,
-            lower,
-            upper,
-        });
     }
-    None
+    best.map(|(_, _, path)| path)
 }
 
 /// Typed literal comparisons on direct partitioning key columns, for
@@ -778,13 +806,14 @@ pub fn equality_key_ordering<V: PartialEq>(
 ) -> Option<Vec<usize>> {
     let AccessPath::IndexRange {
         index_id,
-        lower: Some(lower),
-        upper: Some(upper),
+        prefix,
+        lower: None,
+        upper: None,
     } = path
     else {
         return None;
     };
-    if !lower.inclusive || !upper.inclusive || lower.value != upper.value {
+    if prefix.len() != 1 {
         return None;
     }
     let index = table.usable_indexes().find(|index| index.id == *index_id)?;
@@ -907,6 +936,7 @@ fn order_walk<V: Clone>(
                 Some(OrderedAccess {
                     path: AccessPath::IndexRange {
                         index_id: index.id,
+                        prefix: Vec::new(),
                         lower: None,
                         upper: None,
                     },

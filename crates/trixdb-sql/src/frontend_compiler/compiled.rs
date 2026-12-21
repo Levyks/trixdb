@@ -1043,6 +1043,14 @@ fn open_scan(
             .push(PartitionScanTrace {
                 schema: scan.table.schema.clone(),
                 table: scan.table.name.clone(),
+                access: match &path {
+                    AccessPath::IndexRange { index_id, prefix, lower, upper } => {
+                        let name = scan.table.usable_indexes().find(|index| index.id == *index_id)
+                            .map_or("<unknown>", |index| index.name.as_str());
+                        format!("SECONDARY {name} prefix={prefix:?} lower={lower:?} upper={upper:?}")
+                    }
+                    _ => format!("PRIMARY {path:?}"),
+                },
                 selected_partition_ids: partitions.iter().map(|p| p.id).collect(),
                 selected_partition_names: partitions.iter().map(|p| p.name.clone()).collect(),
                 selected_partitions: partitions.len(),
@@ -1252,6 +1260,7 @@ fn open_join(
                 partitions,
                 path: AccessPath::IndexRange {
                     index_id: spec.index_id,
+                    prefix: Vec::new(),
                     lower: None,
                     upper: None,
                 },

@@ -15,6 +15,27 @@ use trixdb_rowstore::partition_runtime::{expired_partitions, retention_cutoff};
 
 pub type EngineInnerToken = EngineInner;
 
+/// Logical bytes in visible SQL row or secondary-index entries. These do not
+/// include redb page overhead, fragmentation, or free space.
+#[derive(Debug, Clone)]
+pub struct ObjectUsage {
+    pub schema: String,
+    pub table: String,
+    pub index: Option<String>,
+    pub entries: u64,
+    pub key_bytes: u64,
+    pub value_bytes: u64,
+}
+
+/// An opt-in full walk of one committed snapshot. Physical tree statistics,
+/// when available, are collected separately and may reflect a later cut.
+#[derive(Debug)]
+pub struct StorageUsage {
+    pub snapshot_sequence: u64,
+    pub objects: Vec<ObjectUsage>,
+    pub physical: Option<trixdb_storage::PhysicalUsage>,
+}
+
 pub struct EngineInner {
     pub(crate) named_locks: Arc<crate::named_locks::Registry>,
     pub engine_id: u64,
@@ -398,6 +419,44 @@ impl Engine {
 
     pub fn storage(&self) -> &Storage {
         &self.inner.storage
+    }
+
+    /// Walk all committed keys to attribute logical bytes to SQL objects.
+    /// This can be expensive and is never performed by ordinary queries.
+    pub fn storage_usage(&self) -> Result<StorageUsage, DbError> {
+        let (sequence, snapshot, (catalog, partitions)) = self.storage().read_snapshot_with(|| {
+            (self.catalog().pin(), self.storage().live_partition_ids())
+        })?;
+        let mut objects = std::collections::BTreeMap::new();
+        for table in catalog.tables() {
+            objects.insert((table.id, None), ObjectUsage {
+                schema: table.schema.clone(), table: table.name.clone(), index: None,
+                entries: 0, key_bytes: 0, value_bytes: 0,
+            });
+            for index in table.physical_indexes() {
+                objects.insert((table.id, Some(index.id)), ObjectUsage {
+                    schema: table.schema.clone(), table: table.name.clone(), index: Some(index.name.clone()),
+                    entries: 0, key_bytes: 0, value_bytes: 0,
+                });
+            }
+        }
+        for partition in partitions? {
+            snapshot.for_each(partition, &mut |key, value| {
+                if let Some(owner) = key_codec::key_owner(key)
+                    && let Some(object) = objects.get_mut(&owner)
+                {
+                    object.entries += 1;
+                    object.key_bytes += key.len() as u64;
+                    object.value_bytes += value.len() as u64;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(StorageUsage {
+            snapshot_sequence: sequence,
+            objects: objects.into_values().collect(),
+            physical: self.storage().physical_usage()?,
+        })
     }
 
     pub fn catalog(&self) -> &Catalog {

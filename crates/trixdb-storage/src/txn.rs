@@ -1631,6 +1631,12 @@ fn empty_write_buf() -> &'static Arc<PartitionWriteOverlay> {
 }
 
 impl Storage {
+    /// Expensive backend-level tree statistics. Shared KV tree pages cannot be
+    /// attributed to individual SQL tables or indexes.
+    pub fn physical_usage(&self) -> Result<Option<crate::PhysicalUsage>, DbError> {
+        self.inner.kv.physical_usage()
+    }
+
     /// Create storage around an ordered KV backend. A small dedicated thread
     /// runs the coordinator, so constructors are safe both inside and outside
     /// an application Tokio runtime.

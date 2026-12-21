@@ -33,6 +33,17 @@ pub const ROW_FORMAT_V1: u8 = 0x01;
 pub const ROW_FORMAT_V2: u8 = 0x02;
 pub const KIND_ROW: u8 = 0x01;
 pub const KIND_INDEX: u8 = 0x02;
+
+/// Identify the SQL object owning a physical row or secondary-index key.
+/// Catalog, guard and storage-private keys have no SQL row owner.
+pub fn key_owner(key: &[u8]) -> Option<(u32, Option<u32>)> {
+    let table = u32::from_be_bytes(key.get(..4)?.try_into().ok()?);
+    match *key.get(4)? {
+        KIND_ROW => Some((table, None)),
+        KIND_INDEX => Some((table, Some(u32::from_be_bytes(key.get(5..9)?.try_into().ok()?)))),
+        _ => None,
+    }
+}
 /// Alias using namespace terminology from the storage specification.
 pub const NAMESPACE_ROW: u8 = KIND_ROW;
 /// Alias using namespace terminology from the storage specification.

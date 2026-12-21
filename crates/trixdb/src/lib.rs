@@ -127,6 +127,7 @@ pub use trixdb_server_tns::{SmolRuntime, SmolTcpListener};
 #[cfg(feature = "tns")]
 pub use trixdb_server_tns::{TokioRuntime, TokioTcpListener};
 pub use trixdb_sql::Durability;
+pub use trixdb_engine::engine::{ObjectUsage, StorageUsage};
 #[cfg(feature = "redb")]
 pub use trixdb_sql::LayoutMigrationReport;
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
@@ -559,6 +560,11 @@ impl Drop for SavepointGuard<'_> {
 }
 
 impl Database {
+    /// Inspect logical SQL object bytes and, for persistent storage, shared
+    /// redb tree statistics. This walks the committed keyspace and can be slow.
+    pub fn storage_usage(&self) -> Result<StorageUsage, DbError> {
+        self.engine.storage_usage()
+    }
     /// Fallible builder for configuring durability and engine options (G18).
     pub fn builder() -> DatabaseBuilder {
         DatabaseBuilder::new()

@@ -36,10 +36,12 @@ pub enum AccessPath<V = Value> {
     },
     /// Disjoint primary ranges for an IN list on leading key columns.
     PrimaryRanges(Vec<PrimaryRange<V>>),
-    /// Entries of one secondary index bounded on its first column. Without
-    /// bounds the whole index is walked.
+    /// Entries of one secondary index with an equality prefix and optional
+    /// bounds on the following column. An empty prefix without bounds walks
+    /// the whole index.
     IndexRange {
         index_id: u32,
+        prefix: Vec<V>,
         lower: Option<KeyBound<V>>,
         upper: Option<KeyBound<V>>,
     },
@@ -97,10 +99,12 @@ impl<V> AccessPath<V> {
             ),
             Self::IndexRange {
                 index_id,
+                prefix,
                 lower,
                 upper,
             } => AccessPath::IndexRange {
                 index_id: *index_id,
+                prefix: prefix.iter().map(&mut *key).collect(),
                 lower: bound(lower, key),
                 upper: bound(upper, key),
             },

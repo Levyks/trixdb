@@ -604,12 +604,15 @@ impl QueryPort for Explain {
 
     fn open(&self, ctx: &QueryContext<'_>) -> Result<QueryOutput, DbError> {
         let (statement, query) = self.explained()?;
-        let instr = ctx.instr.clone().unwrap_or_else(|| {
+        let base_instr = ctx.instr.clone().unwrap_or_else(|| {
             Arc::new(
                 trixdb_ir::controls::PlanInstrumentation::new()
                     .with_controls(PlanControls::default()),
             )
         });
+        let mut measured = base_instr.with_controls(base_instr.controls);
+        measured.measure_scan_entries = self.analyze;
+        let instr = Arc::new(measured);
         let before = instr.stats.snapshot();
         #[cfg(not(target_arch = "wasm32"))]
         let started = std::time::Instant::now();
@@ -719,6 +722,7 @@ impl Explain {
                 names,
                 estimate
             ));
+            lines.push(format!("ACCESS {}", scan.access));
         }
         lines.push(format!(
             "ACTUAL rows={} elapsed_us={}",
@@ -743,6 +747,9 @@ impl Explain {
                 .program_fallbacks
                 .saturating_sub(before.program_fallbacks),
         ));
+        if self.analyze {
+            lines.push(format!("SCAN ENTRIES examined={}", after.scan_entries_examined.saturating_sub(before.scan_entries_examined)));
+        }
         lines.join("\n")
     }
 
@@ -757,9 +764,10 @@ impl Explain {
                     .map(|name| json_string(name))
                     .collect();
                 format!(
-                    "{{\"schema\":{},\"table\":{},\"selected_partitions\":{},\"total_partitions\":{},\"partitions\":[{}],\"estimated_rows\":{},\"estimated_bytes\":{},\"stats_generation\":{},\"sample_seed\":{},\"confidence_bps\":{}}}",
+                    "{{\"schema\":{},\"table\":{},\"access\":{},\"selected_partitions\":{},\"total_partitions\":{},\"partitions\":[{}],\"estimated_rows\":{},\"estimated_bytes\":{},\"stats_generation\":{},\"sample_seed\":{},\"confidence_bps\":{}}}",
                     json_string(&scan.schema),
                     json_string(&scan.table),
+                    json_string(&scan.access),
                     scan.selected_partitions,
                     scan.total_partitions,
                     names.join(","),
@@ -800,6 +808,11 @@ impl Explain {
                 "scan_visit_calls",
                 before.scan_visit_calls,
                 after.scan_visit_calls,
+            ),
+            (
+                "scan_entries_examined",
+                before.scan_entries_examined,
+                after.scan_entries_examined,
             ),
             (
                 "partitions_pruned",

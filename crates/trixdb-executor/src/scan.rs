@@ -225,6 +225,7 @@ pub(crate) fn encode_access(table: &TableDef, path: &AccessPath) -> Result<KeyAc
         }
         AccessPath::IndexRange {
             index_id,
+            prefix,
             lower,
             upper,
         } => {
@@ -237,8 +238,14 @@ pub(crate) fn encode_access(table: &TableDef, path: &AccessPath) -> Result<KeyAc
                         table.qualified_name()
                     ))
                 })?;
-            let desc = index.columns.first().is_some_and(|column| column.desc);
-            let base = key_codec::index_prefix(table.id, index.id);
+            if prefix.len() > index.columns.len() {
+                return Err(DbError::Internal("index prefix exceeds index width".into()));
+            }
+            let desc = index.columns.get(prefix.len()).is_some_and(|column| column.desc);
+            let mut base = key_codec::index_prefix(table.id, index.id);
+            for (value, column) in prefix.iter().zip(&index.columns) {
+                base.extend_from_slice(&key_codec::encode_key_component(value, column.desc));
+            }
             let start = match lower {
                 Some(lower) => bound_key(base.clone(), table, lower, desc, !lower.inclusive),
                 None => base.clone(),
@@ -264,7 +271,7 @@ pub fn secondary_lock_interval(
     table: &TableDef,
     path: &AccessPath,
 ) -> Result<Option<(Vec<u8>, Vec<u8>, bool)>, DbError> {
-    let AccessPath::IndexRange { lower, upper, .. } = path else {
+    let AccessPath::IndexRange { prefix, lower, upper, .. } = path else {
         return Ok(None);
     };
     let KeyAccess::IndexRange {
@@ -276,10 +283,9 @@ pub fn secondary_lock_interval(
     // A unique single-column equality on a non-NULL value needs no gap
     // when its record exists. A missing value still requires the interval.
     let unique_point = index.unique
-        && index.columns.len() == 1
-        && lower.as_ref().zip(upper.as_ref()).is_some_and(|(lo, hi)| {
-            lo.inclusive && hi.inclusive && !lo.value.is_null() && lo.value == hi.value
-        });
+        && prefix.len() == index.columns.len()
+        && prefix.iter().all(|value| !value.is_null())
+        && lower.is_none() && upper.is_none();
     Ok(Some((start, end, unique_point)))
 }
 
@@ -384,6 +390,9 @@ fn point_row(
         Ok(())
     })?;
     if found && let Some(values) = decoded {
+        if let Some(instr) = read.instr {
+            instr.examined(1);
+        }
         out.push(LocatedRow {
             partition,
             key: key.to_vec(),
@@ -420,6 +429,9 @@ fn scan_row_range(
             key,
             values: decode_scanned_row(&bytes, read.needed_columns, read.instr)?,
         });
+    }
+    if let Some(instr) = read.instr {
+        instr.examined(examined);
     }
     Ok(())
 }
@@ -497,6 +509,9 @@ fn scan_index_range(
         }
     };
     view.scan_visit(partition, range.0, range.1, &mut visitor)?;
+    if let Some(instr) = instr {
+        instr.examined(examined);
+    }
     if let Some(error) = walk_error {
         return Err(error);
     }
@@ -1840,7 +1855,7 @@ impl LazyScan {
                 AccessShape::Point(keys) => {
                     for key in keys.iter() {
                         let mut accepted = false;
-                        self.read.get_with(partition_id, key, &mut |bytes| {
+                        let found = self.read.get_with(partition_id, key, &mut |bytes| {
                             accepted = decode_accepted(
                                 filter.as_mut(),
                                 bytes,
@@ -1850,13 +1865,18 @@ impl LazyScan {
                             )?;
                             Ok(())
                         })?;
+                        if found && let Some(instr) = instr_ref {
+                            instr.examined(1);
+                        }
                         if accepted {
                             sink(row)?;
                         }
                     }
                 }
                 AccessShape::RowRange(start, end) => {
+                    let mut examined = 0;
                     let mut visitor = |key: &[u8], value: &[u8]| {
+                        examined += 1;
                         let _ = key;
                         if decode_accepted(
                             filter.as_mut(),
@@ -1878,6 +1898,9 @@ impl LazyScan {
                     } else {
                         self.read
                             .scan_visit(partition_id, start, end, &mut visitor)?;
+                    }
+                    if let Some(instr) = instr_ref {
+                        instr.examined(examined);
                     }
                 }
                 AccessShape::RowRanges(ranges) => {
@@ -1930,7 +1953,9 @@ impl LazyScan {
                     }
                     // Each entry's row key is built in one buffer, not per entry.
                     let mut row_key = Vec::new();
+                    let mut examined = 0;
                     let mut visitor = |index_key: &[u8], _value: &[u8]| {
+                        examined += 1;
                         if probe_error.is_some() {
                             return Ok(trixdb_storage::Visit::Stop);
                         }
@@ -1994,6 +2019,9 @@ impl LazyScan {
                     } else {
                         self.read
                             .scan_visit(partition_id, start, end, &mut visitor)?;
+                    }
+                    if let Some(instr) = instr_ref {
+                        instr.examined(examined);
                     }
                     if let Some(error) = probe_error {
                         return Err(error);
@@ -2152,6 +2180,7 @@ impl LazyScan {
         }
         self.key_scratch = last;
         if let Some(instr) = &self.instr {
+            instr.examined(self.row_chunk.len() as u64 + discarded);
             instr
                 .stats
                 .count(&instr.stats.scan_buffered_rows, self.row_chunk.len() as u64);
@@ -2324,6 +2353,9 @@ impl LazyScan {
             self.index_arena = arena;
             self.index_spans = spans;
             scan_outcome?;
+            if let Some(instr) = &self.instr {
+                instr.examined(count as u64);
+            }
             if count < limit {
                 self.index_range_done = true;
             }

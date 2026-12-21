@@ -16,7 +16,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use redb::{Database, TableError};
 use trixdb_core::DbError;
 
-use crate::kv::KV_TABLE;
+use crate::kv::{KV_TABLE, PhysicalUsage};
+
+/// Inspect the shared redb KV tree through a read transaction. Tree page
+/// counts exclude free pages and redb's other internal trees.
+pub(crate) fn physical_usage(db: &Database, path: &Path) -> Result<PhysicalUsage, DbError> {
+    use redb::ReadableTableMetadata;
+    let error = |e: &dyn std::fmt::Display| DbError::Storage(e.to_string());
+    let read = db.begin_read().map_err(|e| error(&e))?;
+    let table = read.open_table(KV_TABLE).map_err(|e| error(&e))?;
+    let stats = table.stats().map_err(|e| error(&e))?;
+    Ok(PhysicalUsage {
+        file_bytes: std::fs::metadata(path).map_err(|e| error(&e))?.len(),
+        leaf_pages: stats.leaf_pages(),
+        branch_pages: stats.branch_pages(),
+        stored_bytes: stats.stored_bytes(),
+        metadata_bytes: stats.metadata_bytes(),
+        fragmented_bytes: stats.fragmented_bytes(),
+    })
+}
 
 /// `DatabaseHeader` size in redb 2.x (super header + two commit slots).
 const REDB_HEADER_SIZE: usize = 320;

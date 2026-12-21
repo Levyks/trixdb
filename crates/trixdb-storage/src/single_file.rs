@@ -1636,6 +1636,18 @@ fn touched_groups(
 }
 
 impl OrderedKv for SingleFileRedbKv {
+    fn physical_usage(&self) -> Result<Option<crate::kv::PhysicalUsage>, DbError> {
+        let groups = self.groups.read().unwrap_or_else(|e| e.into_inner())
+            .values().cloned().collect::<Vec<_>>();
+        let mut usage = crate::kv::PhysicalUsage::default();
+        for group in groups {
+            let guard = group.db.lock().unwrap_or_else(|e| e.into_inner());
+            let db = guard.as_ref().ok_or_else(|| DbError::Storage("layout store is closed".into()))?;
+            usage.add(crate::redb_file::physical_usage(db, &group.path)?);
+        }
+        Ok(Some(usage))
+    }
+
     fn ordinary_commit_durable(&self) -> bool {
         self.durability.ordinary_commit_is_durable()
     }

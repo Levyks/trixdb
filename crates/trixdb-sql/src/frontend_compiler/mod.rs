@@ -385,6 +385,7 @@ impl<'a, 't> ReadContext<'a, 't> {
 pub struct PartitionScanTrace {
     pub schema: String,
     pub table: String,
+    pub access: String,
     pub selected_partition_ids: Vec<u64>,
     pub selected_partition_names: Vec<String>,
     pub selected_partitions: usize,

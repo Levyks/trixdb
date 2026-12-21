@@ -153,8 +153,36 @@ pub trait KvSnapshot: Send + Sync {
     }
 }
 
+/// Physical statistics for the backend's shared KV trees, not SQL indexes.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PhysicalUsage {
+    pub file_bytes: u64,
+    pub leaf_pages: u64,
+    pub branch_pages: u64,
+    pub stored_bytes: u64,
+    pub metadata_bytes: u64,
+    pub fragmented_bytes: u64,
+}
+
+impl PhysicalUsage {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.file_bytes += other.file_bytes;
+        self.leaf_pages += other.leaf_pages;
+        self.branch_pages += other.branch_pages;
+        self.stored_bytes += other.stored_bytes;
+        self.metadata_bytes += other.metadata_bytes;
+        self.fragmented_bytes += other.fragmented_bytes;
+    }
+}
+
 pub trait OrderedKv: Send + Sync + 'static {
     fn snapshot(&self) -> Result<Arc<dyn KvSnapshot>, DbError>;
+
+    /// Expensive, opt-in physical statistics. Backends without physical pages
+    /// return None. These are shared-tree figures, not SQL object sizes.
+    fn physical_usage(&self) -> Result<Option<PhysicalUsage>, DbError> {
+        Ok(None)
+    }
 
     /// Apply a batch as one logical atomic commit. Called only by the single
     /// commit coordinator. Implementations that commit partition files
@@ -1953,6 +1981,18 @@ mod redb_backend {
     }
 
     impl OrderedKv for RedbKv {
+        fn physical_usage(&self) -> Result<Option<PhysicalUsage>, DbError> {
+            let partitions = self.partitions.read().unwrap_or_else(|e| e.into_inner())
+                .values().cloned().collect::<Vec<_>>();
+            let mut usage = PhysicalUsage::default();
+            for partition in partitions {
+                let guard = partition.db.lock().unwrap_or_else(|e| e.into_inner());
+                let db = guard.as_ref().ok_or_else(|| DbError::Storage("partition store is closed".into()))?;
+                usage.add(crate::redb_file::physical_usage(db, &partition.path)?);
+            }
+            Ok(Some(usage))
+        }
+
         fn ordinary_commit_durable(&self) -> bool {
             self.durability.ordinary_commit_is_durable()
         }

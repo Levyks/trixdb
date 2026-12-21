@@ -67,6 +67,8 @@ pub struct PlanStats {
     pub scan_visit_calls: AtomicU64,
     /// Base rows copied into the pull scan's read-ahead buffer.
     pub scan_buffered_rows: AtomicU64,
+    /// Entries visited in storage ranges during an explicitly instrumented scan.
+    pub scan_entries_examined: AtomicU64,
     /// Joins where gathered statistics preferred hashing over probing.
     pub cost_hash_joins: AtomicU64,
     /// Compiled immutable programs executed for prepared/text direct reads.
@@ -119,6 +121,7 @@ impl PlanStats {
             partitions_pruned,
             scan_visit_calls,
             scan_buffered_rows,
+            scan_entries_examined,
             cost_hash_joins,
             program_executions,
             program_validation_failures,
@@ -148,6 +151,7 @@ impl PlanStats {
             &self.partitions_pruned,
             &self.scan_visit_calls,
             &self.scan_buffered_rows,
+            &self.scan_entries_examined,
             &self.cost_hash_joins,
             &self.program_executions,
             &self.program_validation_failures,
@@ -181,6 +185,7 @@ pub struct PlanStatsSnapshot {
     pub partitions_pruned: u64,
     pub scan_visit_calls: u64,
     pub scan_buffered_rows: u64,
+    pub scan_entries_examined: u64,
     pub cost_hash_joins: u64,
     pub program_executions: u64,
     pub program_validation_failures: u64,
@@ -201,6 +206,9 @@ pub struct PlanStatsSnapshot {
 pub struct PlanInstrumentation {
     pub controls: PlanControls,
     pub stats: std::sync::Arc<PlanStats>,
+    /// Enabled for EXPLAIN ANALYZE only. Range scans accumulate locally and
+    /// publish once per storage visit.
+    pub measure_scan_entries: bool,
 }
 
 impl PlanInstrumentation {
@@ -213,6 +221,13 @@ impl PlanInstrumentation {
         Self {
             controls,
             stats: std::sync::Arc::clone(&self.stats),
+            measure_scan_entries: self.measure_scan_entries,
+        }
+    }
+
+    pub fn examined(&self, entries: u64) {
+        if self.measure_scan_entries {
+            self.stats.count(&self.stats.scan_entries_examined, entries);
         }
     }
 }
