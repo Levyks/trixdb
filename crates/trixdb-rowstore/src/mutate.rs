@@ -84,11 +84,8 @@ pub fn find_or_create_partition(
     // committed this interval partition in live_catalog even though the
     // transaction's pinned catalog cut predates it (fixes 92ms/row repeat
     // partition creation in partition_load_probe).
-    if let Some(part) = live_catalog
-        .pin()
-        .partitions(table.id)
-        .iter()
-        .find(|part| timestamp_contains(part, ts) || timestamp_is(part, low, high))
+    if let Some(part) =
+        PartitionMeta::containing_timestamp(live_catalog.pin().partitions(table.id), ts)
     {
         return Ok(part.id);
     }
@@ -489,7 +486,7 @@ fn enforce_unique_indexes_impl(
     if table.partition.is_some() {
         let metadata_partitions = match catalog {
             Some(catalog) => scan_partitions_visible(txn, catalog, table.id)?,
-            None => scan_partitions(txn, table.id)?,
+            None => scan_partitions(txn, table.id)?.into(),
         };
         partition_ids.extend(metadata_partitions.into_iter().map(|part| part.id));
     }

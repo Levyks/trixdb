@@ -12,7 +12,8 @@ use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_rowstore::encode::{decode_scanned_row, decode_scanned_row_into};
 use trixdb_rowstore::keyutil::{index_key_pk_suffix_slice, row_key_for_pk_suffix};
 use trixdb_rowstore::partition_runtime::{
-    TimestampComparison, bounds_from_comparisons, prune_fixed_partitions, prune_partitions,
+    TimestampComparison, bounds_from_comparisons, prune_fixed_partitions,
+    prune_sorted_timestamp_partitions,
 };
 use trixdb_storage::key_codec;
 use trixdb_storage::{FrozenReadView, Transaction};
@@ -41,7 +42,7 @@ pub fn partitions_for_scan(
     };
     let parts = scan_partitions_visible(txn, catalog, table.id)?;
     if instr.is_some_and(|instr| instr.controls.disable_pruning) {
-        return Ok(parts);
+        return Ok(parts.into_owned());
     }
     let pruned = match spec {
         trixdb_core::PartitionSpec::Interval { column_idx, .. } => {
@@ -57,14 +58,24 @@ pub fn partitions_for_scan(
                     Some(TimestampComparison::new(*op, *micros))
                 })
                 .collect();
-            prune_partitions(&parts, &bounds_from_comparisons(&comparisons))
+            prune_sorted_timestamp_partitions(&parts, &bounds_from_comparisons(&comparisons))
         }
         trixdb_core::PartitionSpec::Fixed { .. } => {
             let comparison_parts = table.partition_comparison_bounds(&parts)?;
             let selected = prune_fixed_partitions(spec, &comparison_parts, bounds)?;
+            // Both lists use catalog scan order. Keep original bounds when
+            // comparison-only collation normalization produced a copy.
+            let mut selected = selected.iter().peekable();
             parts
                 .iter()
-                .filter(|part| selected.iter().any(|selected| selected.id == part.id))
+                .filter(|part| {
+                    if selected.peek().is_some_and(|next| next.id == part.id) {
+                        selected.next();
+                        true
+                    } else {
+                        false
+                    }
+                })
                 .cloned()
                 .collect()
         }
@@ -1978,7 +1989,9 @@ impl LazyScan {
         }
         self.key_scratch = last;
         if let Some(instr) = &self.instr {
-            instr.stats.count(&instr.stats.scan_buffered_rows, self.row_chunk.len() as u64);
+            instr
+                .stats
+                .count(&instr.stats.scan_buffered_rows, self.row_chunk.len() as u64);
         }
         Ok(discarded)
     }

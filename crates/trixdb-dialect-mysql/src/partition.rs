@@ -12,7 +12,7 @@ use trixdb_compiler_port::schema::{
     FixedPartitionDefinitions, HashPartitioning, ListPartition, PartitionKeyInput,
     PartitionRangeBound, Partitioning, RangePartition,
 };
-use trixdb_core::{DbError, PartitionKeyFunction, PartitionMethod, Value};
+use trixdb_core::{DbError, IntervalUnit, PartitionKeyFunction, PartitionMethod, Value};
 use trixdb_ir::mysql::temporal::{self, Kind};
 
 fn significant(tokens: &[TokenWithSpan]) -> Vec<usize> {
@@ -268,6 +268,33 @@ fn parse_clause(
         ));
     };
 
+    // TrixDB extension to MySQL RANGE COLUMNS. The interval creates buckets
+    // on demand; a retention policy is optional and never implicit.
+    if cursor.eat_word("INTERVAL") {
+        if method != PartitionMethod::RangeColumns || key.len() != 1 || key[0].function.is_some() {
+            return Err(DbError::Partition(
+                "INTERVAL requires RANGE COLUMNS with one temporal column".into(),
+            ));
+        }
+        let (interval_count, interval_unit) = parse_time_span(&mut cursor)?;
+        let retention = if cursor.eat_word("RETENTION") {
+            let (count, unit) = parse_time_span(&mut cursor)?;
+            Some((unit, count))
+        } else {
+            None
+        };
+        return Ok((
+            Partitioning::Interval {
+                column: key[0].column.clone(),
+                interval_count,
+                interval_unit,
+                retention,
+                initial: Vec::new(),
+            },
+            cursor.pos,
+        ));
+    }
+
     let partition_count = if cursor.eat_word("PARTITIONS") {
         Some(parse_partition_count(&mut cursor)?)
     } else {
@@ -458,6 +485,28 @@ fn parse_key_expression(cursor: &mut Cursor<'_>) -> Result<PartitionKeyInput, Db
         ));
     }
     Ok(input)
+}
+
+fn parse_time_span(cursor: &mut Cursor<'_>) -> Result<(u32, IntervalUnit), DbError> {
+    let count = match cursor.next() {
+        Some(Token::Number(text, _)) => text.parse::<u32>().ok().filter(|n| *n > 0),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        DbError::Partition("interval and retention counts must be positive integers".into())
+    })?;
+    let unit = if cursor.eat_word("HOUR") {
+        IntervalUnit::Hour
+    } else if cursor.eat_word("DAY") {
+        IntervalUnit::Day
+    } else if cursor.eat_word("MONTH") {
+        IntervalUnit::Month
+    } else if cursor.eat_word("YEAR") {
+        IntervalUnit::Year
+    } else {
+        return Err(DbError::Syntax("expected HOUR, DAY, MONTH or YEAR".into()));
+    };
+    Ok((count, unit))
 }
 
 fn parse_partition_count(cursor: &mut Cursor<'_>) -> Result<u32, DbError> {

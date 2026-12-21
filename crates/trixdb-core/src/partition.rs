@@ -552,6 +552,83 @@ impl PartitionSpec {
         self.route_fixed_key(&key, partitions)
     }
 
+    /// Route against catalog scan order. Fixed range bounds and hash ordinals
+    /// are validated when the table is created; callers must supply the sorted
+    /// catalog directory, including after partition drops.
+    pub fn route_sorted_fixed_key<'a>(
+        &self,
+        key: &[Value],
+        partitions: &'a [PartitionMeta],
+    ) -> Result<Option<&'a PartitionMeta>, DbError> {
+        let Self::Fixed {
+            method,
+            partition_count,
+            null_order,
+            hashing,
+            ..
+        } = self
+        else {
+            return Err(DbError::Internal(
+                "interval partitions use timestamp routing".into(),
+            ));
+        };
+        if method.is_range() {
+            let (mut low, mut high) = (0, partitions.len());
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let PartitionBounds::RangeUpper(bounds) = &partitions[mid].bounds else {
+                    return Err(DbError::Internal(
+                        "range partition has a non-range boundary".into(),
+                    ));
+                };
+                if key_less_than(key, bounds, *null_order)? {
+                    high = mid;
+                } else {
+                    low = mid + 1;
+                }
+            }
+            return Ok(partitions.get(low));
+        }
+        if method.is_hash() {
+            let index = Self::hash_index(hashing, key, *partition_count, method.is_linear())?;
+            if let Some(part) = partitions.get(index as usize)
+                && part.hash_index() == Some(index)
+            {
+                return Ok(Some(part));
+            }
+            // A dropped hash partition can leave holes in ordinal positions.
+            let found = partitions
+                .binary_search_by_key(&index, |part| part.ordinal)
+                .ok()
+                .and_then(|at| partitions.get(at))
+                .filter(|part| part.hash_index() == Some(index));
+            return Ok(found.or_else(|| {
+                partitions
+                    .iter()
+                    .find(|part| part.hash_index() == Some(index))
+            }));
+        }
+        let mut default = None;
+        for part in partitions {
+            let PartitionBounds::List {
+                values,
+                default: is_default,
+            } = &part.bounds
+            else {
+                return Err(DbError::Internal(
+                    "list partition has a non-list boundary".into(),
+                ));
+            };
+            if key_in_list(key, values)? {
+                return Ok(Some(part));
+            }
+            if *is_default {
+                default = Some(part);
+            }
+        }
+        Ok(default)
+    }
+
     /// Route one already evaluated key tuple among the physical partitions of
     /// a fixed scheme. This is shared by row writes and scan pruning; it does
     /// not apply column functions itself.
@@ -804,6 +881,19 @@ impl PartitionMeta {
             } => Some((*low_bound, *high_bound)),
             _ => None,
         }
+    }
+
+    /// Find the interval containing an instant in catalog scan order. Gaps
+    /// are permitted after retention or manual partition drops.
+    pub fn containing_timestamp(parts: &[Self], timestamp: i64) -> Option<&Self> {
+        let end = parts.partition_point(|part| {
+            part.timestamp_bounds()
+                .is_some_and(|(low, _)| low <= timestamp)
+        });
+        let part = parts.get(end.checked_sub(1)?)?;
+        part.timestamp_bounds()
+            .filter(|(low, high)| *low <= timestamp && timestamp < *high)
+            .map(|_| part)
     }
 
     pub fn range_upper(&self) -> Option<&[PartitionBoundValue]> {

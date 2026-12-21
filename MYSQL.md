@@ -1,6 +1,6 @@
 # MySQL 8.4 as a primary application dialect
 
-[Roadmap](ROADMAP.md#compatibility) · [Engine contract](ARCHITECTURE.md) · [Evidence rules](QUALIFICATION.md#inventory-and-evidence)
+[Roadmap](ROADMAP.md#compatibility) Â· [Engine contract](ARCHITECTURE.md) Â· [Evidence rules](QUALIFICATION.md#inventory-and-evidence)
 
 A MySQL application must be able to provision an empty database, run migrations, use a connection pool, write and query under load, inspect objects, recover after failures and upgrade without an Oracle dependency. Exercise embedded MySQL sessions and real MySQL protocol clients. Oracle compatibility cannot substitute for any part of this path.
 
@@ -58,7 +58,7 @@ Capture bytes, type, label, warnings and value each time. Run a handle prepared 
 | MY07 | Partial | Integer widths, BOOLEAN aliases, BIT, signed/unsigned extrema, DECIMAL precision/scale, FLOAT/DOUBLE, exponent literals, overflow, division, DIV, MOD, shifts, bitwise operations and implicit string conversion. Compare result types and warnings for SELECT, assignment, IGNORE and strict multi-row writes |
 | MY08 | Partial | CHAR/VARCHAR, BINARY/VARBINARY, TEXT/BLOB families, ENUM and SET ordinal/name semantics. Probe byte and character limits, padding, embedded zeros, trailing spaces, invalid members, truncation and length descriptors on reopen |
 | MY09 | Partial | Resolve connection, database, table, column, literal and explicit collations by coercibility. Implement versioned weights for utf8mb4_0900_ai_ci, utf8mb4_0900_as_cs, utf8mb4_0900_bin, general_ci, unicode_ci, utf8mb4_bin and binary. Inventory the remaining vendor sets, aliases and mixes. Check illegal combinations and LIKE separately |
-| MY10 | Partial | DATE, YEAR, DATETIME, TIMESTAMP and signed TIME including fractional precision 0–6, rounding, zero/partial/invalid dates, leap boundaries, extended hours, DST gaps and folds. Compare text and binary binds, default/update clocks, interval units, WEEK modes, formatting and zone changes |
+| MY10 | Partial | DATE, YEAR, DATETIME, TIMESTAMP and signed TIME including fractional precision 0â€“6, rounding, zero/partial/invalid dates, leap boundaries, extended hours, DST gaps and folds. Compare text and binary binds, default/update clocks, interval units, WEEK modes, formatting and zone changes |
 | MY11 | Partial | Three-valued logic, truth conversion, `<=>`, IS predicates, tuples, IN with NULL, BETWEEN, comparison coercions, CASE, IF, IFNULL, NULLIF, COALESCE, CAST and CONVERT. Probe branch laziness, hybrid types and collation propagation |
 | MY12 | Partial | Enumerate each scalar function and overload including numeric, string, regex, encoding, hash, UUID, random, session and temporal families. Probe arity, NULL, invalid patterns, flags, multibyte offsets, determinism, limits and prepared metadata. Use properties for nondeterministic output |
 | MY13 | Unassessed | Native JSON validation, normalization, duplicate keys, ordering, paths, missing versus JSON null versus SQL NULL, extraction and unquoting, constructors, search, mutation, merge, aggregation, JSON_TABLE, conversion errors, generated columns and indexes. Verify binary and string inputs separately |
@@ -68,7 +68,7 @@ Capture bytes, type, label, warnings and value each time. Run a handle prepared 
 
 [domain.rs](crates/trixdb-core/src/domain.rs) has binary and limited utf8mb4 comparison paths. Lowercasing and trimming cannot establish the advertised 0900 behavior. Bind a persisted collation ID, weight-data revision, padding rule and conversion policy. Use deterministic pure Rust tables with reviewed provenance. Separate original bytes from equality weights, ordering weights and physical duplicate suffixes. Define a bounded streaming comparator and a canonical key writer from the same weight iterator. Never truncate a key into false uniqueness. Retain a full residual where a range is lossy.
 
-Generate pairs and triples from `a/A/á`, composed and decomposed accents, `ação`, `ß/ss`, dotted I, spaces, NUL, emoji and malformed bytes. For each collation compare equality, order, LIKE, LENGTH, CHAR_LENGTH, HASH join, DISTINCT, GROUP BY, ORDER BY, prefix indexes, UNIQUE, FK and range scans. Check transitivity and agreement with a forced scan. Rebuild under changed weights in private storage and report collisions before publication. Repeat via Oracle reads without changing the stored key domain.
+Generate pairs and triples from `a/A/Ã¡`, composed and decomposed accents, `aÃ§Ã£o`, `ÃŸ/ss`, dotted I, spaces, NUL, emoji and malformed bytes. For each collation compare equality, order, LIKE, LENGTH, CHAR_LENGTH, HASH join, DISTINCT, GROUP BY, ORDER BY, prefix indexes, UNIQUE, FK and range scans. Check transitivity and agreement with a forced scan. Rebuild under changed weights in private storage and report collisions before publication. Repeat via Oracle reads without changing the stored key domain.
 
 ## Catalog and query behavior
 
@@ -123,3 +123,46 @@ Reporting REPEATABLE-READ over a snapshot implementation needs a behavioral proo
 [script.rs](crates/trixdb-dialect-mysql/src/script.rs) and [definitions.rs](crates/trixdb-sql/src/definitions.rs) are the starting points for removing Oracle parsing. Implement native statement boundaries, including compound bodies and labels. Keep client delimiter directives in script tooling. Lower control flow to scoped blocks and typed jumps with handler search, exit and resume targets. Reuse the engine invocation stack, rights, resource limits, diagnostic chain and statement undo. Persist creation modes. Reopen before CALL and execute functions inside each DML branch. Verify OUT values, multiple result sets and handler side effects after an error.
 
 **Primary-dialect exit.** Provision with only MySQL credentials and syntax. Run a versioned migration, a transaction with a later conflict, a stored call, a paginated prepared query, schema introspection, pool reset, backup and reopen, then a second migration on existing data. Repeat on a real 8.4 instance. Compare rows, descriptors, diagnostics, state transitions, catalog and subsequent client behavior. Repeat with an Oracle reader active on TrixDB. Every inventory leaf and client must meet [qualification](QUALIFICATION.md). A clean corpus alone cannot close the dialect.
+
+
+## Automatic time partitions
+
+TrixDB extends MySQL's range-column syntax with an interval and optional
+retention policy.
+
+```sql
+CREATE TABLE readings (
+    id BIGINT PRIMARY KEY,
+    ts DATETIME NOT NULL,
+    value DOUBLE
+) PARTITION BY RANGE COLUMNS (ts)
+  INTERVAL 1 MONTH RETENTION 6 MONTH;
+```
+
+Use one non-null DATE, DATETIME or TIMESTAMP column. Intervals and retention
+accept positive integer counts in HOUR, DAY, MONTH or YEAR. DATE cannot use
+an hourly interval. Omit RETENTION to keep partitions indefinitely. This is
+a TrixDB extension, not MySQL 8.4 syntax.
+
+Partitions are created on the first insert for a bucket, including gaps and
+out-of-order data. Bounds are inclusive below and exclusive above. Hours and
+days align to UTC epoch boundaries, and months and years to January 1970.
+TIMESTAMP follows the session's existing conversion rules to UTC; DATETIME
+is not timezone-converted. The partition clock uses UTC microseconds.
+
+The retention janitor removes whole buckets whose upper bound is at or
+before the current UTC time minus the retention interval. It does not
+delete individual rows from a partially expired bucket. An insert into a
+retired bucket can recreate it until the next retention pass. Primary and
+unique constraints on these automatic tables are global across live
+partitions. Retired keys can be reused, including before the background
+guard sweep. Fixed MySQL partition schemes retain their usual partition-key
+constraint requirements.
+
+`SHOW CREATE TABLE` preserves the interval policy, and
+`INFORMATION_SCHEMA.PARTITIONS` lists the buckets that currently exist.
+No future buckets are pre-created. A predicate on the time column can prune
+the ordered partition directory; predicates without a usable time bound
+may visit every partition. Creating or retiring a bucket publishes updated
+catalog metadata, so workloads with very frequent bucket creation still
+pay a cost proportional to directory size.

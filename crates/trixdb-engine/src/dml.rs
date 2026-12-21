@@ -2321,19 +2321,16 @@ fn existing_row_partition(
             let Some(Value::Timestamp(timestamp)) = row.get(*column_idx) else {
                 return Ok(None);
             };
-            Ok(parts
-                .iter()
-                .find(|part| {
-                    part.timestamp_bounds()
-                        .is_some_and(|(low, high)| low <= *timestamp && *timestamp < high)
-                })
-                .map(|part| part.id))
+            Ok(
+                trixdb_core::PartitionMeta::containing_timestamp(&parts, *timestamp)
+                    .map(|part| part.id),
+            )
         }
         trixdb_core::PartitionSpec::Fixed { .. } => {
             let parts = table.partition_comparison_bounds(&parts)?;
             let row = table.partition_comparison_row(row)?;
             Ok(spec
-                .route_fixed_partition(&row, &parts)?
+                .route_sorted_fixed_key(&spec.key_values(&row)?, &parts)?
                 .map(|partition| partition.id))
         }
     }

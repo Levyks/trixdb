@@ -1465,6 +1465,14 @@ fn plan_partitions(
                 .iter()
                 .position(|known| known.name == *column)
                 .ok_or_else(|| DbError::ColumnNotFound(format!("partition column {column}")))?;
+            if dialect == Dialect::MySql
+                && matches!(columns[slot].data_type, DataType::Date | DataType::DateOnly)
+                && *interval_unit == trixdb_core::IntervalUnit::Hour
+            {
+                return Err(DbError::Partition(
+                    "DATE partition keys cannot use an HOUR interval".into(),
+                ));
+            }
             if !partition_column_supported(&columns[slot], true) {
                 return Err(DbError::TypeMismatch(
                     "partition column must have TIMESTAMP/DATE type".into(),

@@ -174,6 +174,7 @@ impl RelationHost for Host<'_, '_> {
 
     fn partitions(&self, table: u32) -> Result<Vec<PartitionMeta>, DbError> {
         scan_partitions_visible(self.ctx.txn, self.ctx.catalog, table)
+            .map(|parts| parts.into_owned())
     }
 
     fn table_row_count(&self, table: &TableDef) -> Result<Option<u64>, DbError> {

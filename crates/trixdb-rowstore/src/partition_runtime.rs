@@ -570,6 +570,30 @@ pub fn prune_partitions(parts: &[PartitionMeta], bounds: &RangeBounds) -> Vec<Pa
         .collect()
 }
 
+/// Prune a catalog-ordered interval directory with two boundary seeks.
+/// Retain the conservative general path if the directory contains other shapes.
+pub fn prune_sorted_timestamp_partitions(
+    parts: &[PartitionMeta],
+    bounds: &RangeBounds,
+) -> Vec<PartitionMeta> {
+    if parts
+        .last()
+        .is_some_and(|part| part.timestamp_bounds().is_none())
+    {
+        return prune_partitions(parts, bounds);
+    }
+    if bounds.is_empty() {
+        return Vec::new();
+    }
+    let start = bounds.min_incl.map_or(0, |low| {
+        parts.partition_point(|part| part.timestamp_bounds().is_some_and(|(_, high)| high <= low))
+    });
+    let end = bounds.max_excl.map_or(parts.len(), |high| {
+        parts.partition_point(|part| part.timestamp_bounds().is_some_and(|(low, _)| low < high))
+    });
+    parts.get(start..end).unwrap_or(&[]).to_vec()
+}
+
 #[derive(Debug, Clone)]
 struct QueryBound {
     value: Value,
@@ -690,7 +714,7 @@ pub fn prune_fixed_partitions(
         return Ok(parts.to_vec());
     };
     if let Some(key_values) = direct_fixed_key(spec, comparisons) {
-        return Ok(match spec.route_fixed_key(&key_values, parts)? {
+        return Ok(match spec.route_sorted_fixed_key(&key_values, parts)? {
             Some(partition) => vec![partition.clone()],
             None => Vec::new(),
         });
@@ -765,11 +789,49 @@ pub fn prune_fixed_partitions(
     if lower.is_none() && upper.is_none() {
         return Ok(parts.to_vec());
     }
-    let mut ordered = parts.to_vec();
-    ordered.sort_by(PartitionMeta::cmp_scan_order);
+    // Catalog directories are already in declaration order. Seek the first
+    // possible overlap using the leading component, keeping tuple edge ties
+    // conservatively when later components can still match.
+    let mut start = 0usize;
+    if let Some(lower) = &lower {
+        let mut end = parts.len();
+        while start < end {
+            let mid = start + (end - start) / 2;
+            let Some(PartitionBounds::RangeUpper(bound)) = parts.get(mid).map(|p| &p.bounds) else {
+                start = 0;
+                break;
+            };
+            let Some(high) = first_bound_value(bound.first()) else {
+                end = mid;
+                continue;
+            };
+            let Some(order) = compare_values(&lower.value, &high) else {
+                start = 0;
+                break;
+            };
+            if order == std::cmp::Ordering::Greater
+                || (order == std::cmp::Ordering::Equal && (!lower.inclusive || bound.len() == 1))
+            {
+                start = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+    }
     let mut out = Vec::new();
-    let mut partition_low: Option<Value> = None;
-    for partition in ordered {
+    let mut partition_low: Option<Value> = start
+        .checked_sub(1)
+        .and_then(|at| parts.get(at))
+        .and_then(PartitionMeta::range_upper)
+        .and_then(|bound| first_bound_value(bound.first()));
+    for partition in &parts[start..] {
+        if let (Some(query_upper), Some(low)) = (&upper, &partition_low)
+            && let Some(order) = compare_values(&query_upper.value, low)
+            && (order == std::cmp::Ordering::Less
+                || (order == std::cmp::Ordering::Equal && !query_upper.inclusive))
+        {
+            break;
+        }
         let PartitionBounds::RangeUpper(bound) = &partition.bounds else {
             return Err(DbError::Internal(
                 "range partition has a non-range boundary".into(),
@@ -801,16 +863,6 @@ pub enum PartitionRoute {
     Missing,
 }
 
-fn timestamp_part_contains(part: &PartitionMeta, ts: i64) -> bool {
-    part.timestamp_bounds()
-        .is_some_and(|(low, high)| low <= ts && ts < high)
-}
-
-fn timestamp_part_is(part: &PartitionMeta, low: i64, high: i64) -> bool {
-    part.timestamp_bounds()
-        .is_some_and(|bounds| bounds == (low, high))
-}
-
 /// Locate the partition for a complete stored row. Interval routing may ask
 /// the caller to create a bucket; fixed schemes route only to metadata that
 /// already exists. Static key functions are evaluated through
@@ -837,23 +889,22 @@ pub fn locate_partition(
                     )));
                 }
             };
-            if let Some(part) = parts.iter().find(|part| timestamp_part_contains(part, ts)) {
+            if let Some(part) = PartitionMeta::containing_timestamp(parts, ts) {
                 return Ok(PartitionRoute::Existing(part.clone()));
             }
             let (low, high) =
                 anchored_bucket_bounds(ts, *interval_unit, *interval_count, *transition_bound)?;
-            if let Some(part) = parts.iter().find(|part| timestamp_part_is(part, low, high)) {
-                return Ok(PartitionRoute::Existing(part.clone()));
-            }
             Ok(PartitionRoute::IntervalBucket {
                 low,
                 high,
                 name: partition_name(low, *interval_unit),
             })
         }
-        PartitionSpec::Fixed { .. } => Ok(match spec.route_fixed_partition(row, parts)? {
-            Some(part) => PartitionRoute::Existing(part.clone()),
-            None => PartitionRoute::Missing,
-        }),
+        PartitionSpec::Fixed { .. } => Ok(
+            match spec.route_sorted_fixed_key(&spec.key_values(row)?, parts)? {
+                Some(part) => PartitionRoute::Existing(part.clone()),
+                None => PartitionRoute::Missing,
+            },
+        ),
     }
 }

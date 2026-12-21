@@ -1471,33 +1471,32 @@ impl CatalogState {
     /// change, and dropped partitions remain visible in the pin for the
     /// transaction's lifetime. Returns None when nothing changed.
     pub fn merge_additive_partitions(&self, live: &CatalogState) -> Option<CatalogState> {
-        // Cheap negative proof first (E9): this runs after EVERY successful
-        // statement, and the overwhelming common case is that nothing was
-        // added — cloning the whole partition map before discovering that
-        // was measurable per-statement overhead. The scan compares ids only;
-        // the clone happens only when a merge is actually needed.
-        let anything_new = live.partitions.iter().any(|(table_id, parts)| {
-            let entry = self.partitions.get(table_id);
-            parts
-                .iter()
-                .any(|part| entry.is_none_or(|e| !e.iter().any(|p| p.id == part.id)))
-        });
-        if !anything_new {
+        // Most statements pin the same immutable directory. Only compare
+        // membership after a catalog publication changed that directory.
+        if Arc::ptr_eq(&self.partitions, &live.partitions) {
             return None;
         }
-        let mut merged = (*self.partitions).clone();
-        let mut changed = false;
+        let mut additions = Vec::new();
         for (table_id, parts) in live.partitions.iter() {
-            let entry = merged.entry(*table_id).or_default();
+            let existing: std::collections::HashSet<_> = self
+                .partitions
+                .get(table_id)
+                .into_iter()
+                .flatten()
+                .map(|part| part.id)
+                .collect();
             for part in parts {
-                if !entry.iter().any(|p| p.id == part.id) {
-                    entry.push(part.clone());
-                    changed = true;
+                if !existing.contains(&part.id) {
+                    additions.push((*table_id, part));
                 }
             }
         }
-        if !changed {
+        if additions.is_empty() {
             return None;
+        }
+        let mut merged = (*self.partitions).clone();
+        for (table_id, part) in additions {
+            merged.entry(table_id).or_default().push(part.clone());
         }
         for parts in merged.values_mut() {
             parts.sort_by(PartitionMeta::cmp_scan_order);
@@ -3217,6 +3216,10 @@ impl CatalogDiff {
                     | CatalogDiffOp::DropGrant(..)
                     | CatalogDiffOp::PutComment(..)
                     | CatalogDiffOp::DropComment(..)
+                    // Interval buckets are resolved at execution against the
+                    // current directory. A new bucket does not change the
+                    // table definition or a prepared program's bindings.
+                    | CatalogDiffOp::PutPartition(..)
             )
         })
     }
@@ -3459,11 +3462,13 @@ impl CatalogDiff {
                 }
                 CatalogDiffOp::PutPartition(table_id, meta) => {
                     let entry = Arc::make_mut(&mut partitions).entry(*table_id).or_default();
-                    match entry.iter_mut().find(|p| p.id == meta.id) {
-                        Some(existing) => *existing = meta.clone(),
-                        None => entry.push(meta.clone()),
+                    if let Some(pos) = entry.iter().position(|p| p.id == meta.id) {
+                        entry.remove(pos);
                     }
-                    entry.sort_by(PartitionMeta::cmp_scan_order);
+                    let pos = entry
+                        .binary_search_by(|part| part.cmp_scan_order(meta))
+                        .unwrap_or_else(|pos| pos);
+                    entry.insert(pos, meta.clone());
                 }
                 CatalogDiffOp::DropPartition(table_id, partition_id) => {
                     if let Some(entry) = Arc::make_mut(&mut partitions).get_mut(table_id) {
@@ -3592,34 +3597,38 @@ pub fn scan_partitions(txn: &Transaction, table_id: u32) -> Result<Vec<Partition
 /// preserves read-your-own-writes for lazily created interval partitions while
 /// ensuring partition drops performed by retention/DDL are namespace changes
 /// visible to subsequent statements even in an older row snapshot.
-pub fn scan_partitions_visible(
+pub fn scan_partitions_visible<'a>(
     txn: &Transaction,
-    catalog: &CatalogState,
+    catalog: &'a CatalogState,
     table_id: u32,
-) -> Result<Vec<PartitionMeta>, DbError> {
-    let mut by_id: BTreeMap<u64, PartitionMeta> = catalog
-        .partitions(table_id)
-        .iter()
-        .cloned()
-        .map(|part| (part.id, part))
-        .collect();
-    for part in scan_partitions(txn, table_id)? {
-        // Entries already present in the committed catalog cache win over the
-        // transaction snapshot. Entries absent from the cache are included
-        // only when this transaction itself wrote them; otherwise they are
-        // stale metadata for a partition dropped after the snapshot opened.
-        let key = key_codec::meta_partition_key(table_id, part.id);
-        let written_here = matches!(
-            txn.context().write_buf.get(&0).and_then(|p| p.get(&key)),
-            Some(trixdb_storage::WriteOp::Put(_))
-        );
-        if written_here {
-            by_id.entry(part.id).or_insert(part);
-        }
+) -> Result<std::borrow::Cow<'a, [PartitionMeta]>, DbError> {
+    let committed = catalog.partitions(table_id);
+    let Some(writes) = txn.context().write_buf.get(&0) else {
+        return Ok(committed.into());
+    };
+    let prefix = key_codec::meta_partition_prefix(table_id);
+    let mut own = writes
+        .range(prefix.clone()..)
+        .take_while(|(key, _)| key.starts_with(&prefix))
+        .filter_map(|(_, op)| match op {
+            trixdb_storage::WriteOp::Put(value) => Some(value),
+            trixdb_storage::WriteOp::Delete => None,
+        })
+        .peekable();
+    if own.peek().is_none() {
+        return Ok(committed.into());
     }
-    let mut out: Vec<_> = by_id.into_values().collect();
+    // The catalog is the committed-current namespace. Only our own puts can
+    // add entries absent from it; reading the old snapshot would reintroduce
+    // retired partitions and needlessly scan every persisted descriptor.
+    let mut parts: BTreeMap<_, _> = committed.iter().cloned().map(|p| (p.id, p)).collect();
+    for value in own {
+        let part = crate::catalog_codec::decode_partition_meta(value)?;
+        parts.entry(part.id).or_insert(part);
+    }
+    let mut out: Vec<_> = parts.into_values().collect();
     out.sort_by(PartitionMeta::cmp_scan_order);
-    Ok(out)
+    Ok(out.into())
 }
 
 pub fn persist_partition(

@@ -21,9 +21,9 @@ use trixdb_catalog::{
 };
 use trixdb_core::collation::Pad;
 use trixdb_core::{
-    CharsetId, CollationId, ColumnMeta, DataType, DbError, PartitionBoundValue, PartitionBounds,
-    PartitionKeyComponent, PartitionKeyFunction, PartitionMeta, PartitionMethod, PartitionSpec,
-    Row, Value,
+    CharsetId, CollationId, ColumnMeta, DataType, DbError, IntervalUnit, PartitionBoundValue,
+    PartitionBounds, PartitionKeyComponent, PartitionKeyFunction, PartitionMeta, PartitionMethod,
+    PartitionSpec, Row, Value,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,6 +434,14 @@ fn partition_expression(
     information_schema: bool,
     implicit_key: bool,
 ) -> Option<String> {
+    if let PartitionSpec::Interval { column_idx, .. } = spec {
+        let column = table.columns[*column_idx].display_spelling();
+        return Some(if information_schema {
+            backtick(column)
+        } else {
+            bare_identifier(column)
+        });
+    }
     let PartitionSpec::Fixed { method, key, .. } = spec else {
         return None;
     };
@@ -556,11 +564,30 @@ fn list_tuple_text(table: &TableDef, key: &[PartitionKeyComponent], tuple: &[Val
     }
 }
 
+fn interval_unit_name(unit: IntervalUnit) -> &'static str {
+    match unit {
+        IntervalUnit::Hour => "HOUR",
+        IntervalUnit::Day => "DAY",
+        IntervalUnit::Month => "MONTH",
+        IntervalUnit::Year => "YEAR",
+    }
+}
+
 fn partition_description(
     table: &TableDef,
     spec: &PartitionSpec,
     partition: &PartitionMeta,
 ) -> Value {
+    if let PartitionSpec::Interval { column_idx, .. } = spec {
+        return partition
+            .timestamp_bounds()
+            .map_or(Value::Null, |(_, high)| {
+                v(partition_value_text(
+                    &Value::Timestamp(high),
+                    table.columns.get(*column_idx),
+                ))
+            });
+    }
     let PartitionSpec::Fixed { method, key, .. } = spec else {
         return Value::Null;
     };
@@ -601,24 +628,29 @@ fn partition_metadata_rows(
                 v(table.display_spelling()),
             ]
         };
-        let Some(spec @ PartitionSpec::Fixed { method, .. }) = &table.partition else {
+        let Some(spec) = &table.partition else {
             let mut row = base();
             row.extend(std::iter::repeat_n(Value::Null, 5));
             rows.push(Row::new(row));
             continue;
         };
+        let method_name = spec.method().map_or("RANGE COLUMNS", PartitionMethod::name);
         let expression =
             partition_expression(table, spec, true, implicit_partition_key(catalog, table))
                 .map(v)
                 .unwrap_or(Value::Null);
-        for partition in host.partitions(table.id)? {
+        for (position, partition) in host.partitions(table.id)?.into_iter().enumerate() {
             rows.push(Row::new(vec![
                 v("def"),
                 v(shown(&table.schema)),
                 v(table.display_spelling()),
                 v(partition.name.clone()),
-                Value::Int64(i64::from(partition.ordinal) + 1),
-                v(method.name()),
+                Value::Int64(if spec.is_interval() {
+                    position as i64 + 1
+                } else {
+                    i64::from(partition.ordinal) + 1
+                }),
+                v(method_name),
                 expression.clone(),
                 partition_description(table, spec, &partition),
             ]));
@@ -635,6 +667,28 @@ fn partition_show_clause(
     partitions: &[PartitionMeta],
     implicit_key: bool,
 ) -> Option<String> {
+    if let PartitionSpec::Interval {
+        column_idx,
+        interval_unit,
+        interval_count,
+        retention,
+        transition_bound,
+    } = spec
+    {
+        // Explicit Oracle anchors cannot be represented by this MySQL extension.
+        if transition_bound.is_some() {
+            return None;
+        }
+        let column = bare_identifier(table.columns[*column_idx].display_spelling());
+        let mut clause = format!(
+            "\nPARTITION BY RANGE COLUMNS ({column}) INTERVAL {interval_count} {}",
+            interval_unit_name(*interval_unit)
+        );
+        if let Some((unit, count)) = retention {
+            clause.push_str(&format!(" RETENTION {count} {}", interval_unit_name(*unit)));
+        }
+        return Some(clause);
+    }
     let PartitionSpec::Fixed {
         method,
         key,
@@ -952,12 +1006,19 @@ impl MysqlCursor {
             IsTable::Tables | IsTable::Columns => {
                 tables = visible_tables(catalog, host);
                 views = visible_views(catalog, host);
-                if table == IsTable::Tables && request.admits("TABLE_SCHEMA", "information_schema") {
+                if table == IsTable::Tables && request.admits("TABLE_SCHEMA", "information_schema")
+                {
                     for &name in crate::relations::VIRTUAL_RELATIONS {
                         if relation_for_name(name).is_some() {
                             static_rows.push(Row::new(vec![
-                                v("def"), v("information_schema"), v(name.to_ascii_uppercase()),
-                                v("SYSTEM VIEW"), Value::Null, Value::Null, Value::Null, v("SYSTEM VIEW"),
+                                v("def"),
+                                v("information_schema"),
+                                v(name.to_ascii_uppercase()),
+                                v("SYSTEM VIEW"),
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                                v("SYSTEM VIEW"),
                             ]));
                         }
                     }
@@ -2190,7 +2251,7 @@ pub fn execute_show(
             }
             ddl.push_str(&lines.join(",\n"));
             ddl.push_str("\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci");
-            if let Some(spec @ PartitionSpec::Fixed { .. }) = &table.partition {
+            if let Some(spec) = &table.partition {
                 let partitions = host.partitions(table.id)?;
                 if let Some(clause) = partition_show_clause(
                     &table,
