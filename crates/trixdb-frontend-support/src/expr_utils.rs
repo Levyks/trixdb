@@ -23,6 +23,9 @@ pub fn lookup_types_exactly_compatible(left: &DataType, right: &DataType) -> boo
     }
     matches!(
         (left, right),
+        (DataType::Collated { collation: left, .. }, DataType::Collated { collation: right, .. }) if left == right
+    ) || matches!(
+        (left, right),
         (DataType::Float64, DataType::Float64)
             | (
                 DataType::Varchar { .. } | DataType::Text(_),

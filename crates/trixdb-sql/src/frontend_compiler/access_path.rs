@@ -845,6 +845,11 @@ pub(super) fn hash_join_types_compatible(left: &DataType, right: &DataType) -> b
     if numeric(left) && numeric(right) {
         return true;
     }
+    if matches!((left, right),
+        (DataType::Collated { collation: a, .. }, DataType::Collated { collation: b, .. }) if a == b
+    ) {
+        return true;
+    }
     matches!(
         (left, right),
         (
@@ -873,12 +878,28 @@ fn extract_hash_join(
     let mut residual = None;
 
     for conjunct in conjuncts {
-        let key = if let ExprKind::Binary {
-            left,
-            op: BinaryOp::Eq,
-            right,
-        } = conjunct.node()
-        {
+        // MySQL text equality carries the chosen collation in the operator.
+        // A key probe or hash is valid only when both column keys use that
+        // exact collation. Other comparison modes remain residual predicates.
+        let operands = match conjunct.node() {
+            ExprKind::Binary { left, op: BinaryOp::Eq, right } => Some((left, right)),
+            ExprKind::Scalar {
+                func: trixdb_ir::expr::ScalarFunc::MySql(call),
+                args,
+            } if args.len() == 2 => {
+                match call.func {
+                    trixdb_ir::mysql::Func::Compare(
+                        trixdb_ir::CompareOp::Eq,
+                        trixdb_ir::mysql::CompareMode::Text(collation),
+                    ) if [args.at(0), args.at(1)].iter().all(|arg|
+                        matches!(arg.data_type(), DataType::Collated { collation: c, .. } if c == collation)
+                    ) => Some((args.at(0), args.at(1))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let key = if let Some((left, right)) = operands {
             match (
                 join_column_side(left, left_width),
                 join_column_side(right, left_width),
