@@ -4,7 +4,7 @@
 //! filters that are trivially true, outer joins reduced by null-rejecting
 //! filters, and of `DISTINCT` over rows already proven unique.
 
-use trixdb_core::Value;
+use trixdb_core::{DataType, Value};
 use trixdb_ir::BinaryOp;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, fold_constants, map_bound_children};
 use trixdb_ir::spec::JoinType;
@@ -356,19 +356,38 @@ fn push_scan_filter<P: PlanPayload>(plan: &mut LogicalPlan<P>, filter: BoundExpr
             else {
                 return;
             };
-            // Only direct column projections can be inverted without changing
-            // comparison, conversion, or error semantics.
+            // Oracle DATE preserves the whole-second representation of a
+            // zone-less TIMESTAMP(0). A fractional timestamp is not an identity
+            // cast, so leave it above the scan.
+            let columns: Vec<_> = exprs
+                .iter()
+                .map(|projection| match projection.node() {
+                    ExprKind::Cast {
+                        expr,
+                        data_type: DataType::Date,
+                    }
+                        if matches!(expr.node(), ExprKind::Column { .. })
+                            && matches!(
+                                expr.data_type(),
+                                DataType::Date | DataType::Timestamp { precision: 0 }
+                            ) =>
+                    {
+                        expr.to_expr()
+                    }
+                    _ => projection.clone(),
+                })
+                .collect();
             let mut used = Vec::new();
             trixdb_ir::expr::collect_expr_columns(filter.as_ref(), &mut used);
             if used.iter().any(|index| {
                 !matches!(
-                    exprs.get(*index).map(|e| e.node()),
+                    columns.get(*index).map(|e| e.node()),
                     Some(ExprKind::Column { .. })
                 )
             }) {
                 return;
             }
-            if let Some(mapped) = map_scan_columns(filter.as_ref(), exprs) {
+            if let Some(mapped) = map_scan_columns(filter.as_ref(), &columns) {
                 push_scan_filter(input, mapped);
             }
         }

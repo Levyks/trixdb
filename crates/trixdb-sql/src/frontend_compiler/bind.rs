@@ -1614,7 +1614,9 @@ fn bind_select<'t>(
         && select.connect_by.is_empty()
         && !names_cte_rows(&select.from[0].relation, ctx);
     let oracle = ctx.config.semantics().implicit_dual;
-    let simple_needs_rownum = simple_table && oracle;
+    let references_rownum = column_usage.unqualified.contains("ROWNUM")
+        || column_usage.qualified.iter().any(|(_, column)| column == "ROWNUM");
+    let simple_needs_rownum = simple_table && oracle && references_rownum;
     let simple_owns_selection = simple_table && oracle;
 
     let mut relation = if select.from.is_empty() {
