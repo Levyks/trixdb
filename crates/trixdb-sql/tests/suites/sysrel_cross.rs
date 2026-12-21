@@ -341,13 +341,12 @@ fn ddl_propagates_to_both_representations() {
         &mut mysql,
         "SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'evolving'",
     );
-    // Corrected semantics (audit-b10419b constraint-provenance repair): a
-    // plain CREATE UNIQUE INDEX is index metadata only Ã¢â‚¬â€ Oracle reports no
-    // constraint for it. The count stays at the table's primary key alone.
+    // MySQL reports unique indexes in TABLE_CONSTRAINTS. Oracle's
+    // USER_CONSTRAINTS below distinguishes a standalone index from a constraint.
     assert_eq!(
         count[0][0],
-        Value::Int64(1),
-        "bare unique index must NOT surface as a constraint"
+        Value::Int64(2),
+        "MySQL reports both the primary key and unique index"
     );
 
     let mut oracle = engine.session(SessionConfig::oracle());
