@@ -8,7 +8,7 @@ tmp=Path(tempfile.mkdtemp(dir=out,prefix="tree-"))
 print(tmp,flush=True)
 shutil.copytree(root/"crates",tmp/"crates")
 shutil.copy(root/"Cargo.lock",tmp)
-(tmp/"Cargo.toml").write_text((root/"Cargo.toml").read_text().replace('"../tnswire"', '"../../../../tnswire"'))
+(tmp/"Cargo.toml").write_text((root/"Cargo.toml").read_text().replace('"../tnswire"', '"../../../../tnswire"').replace('"../mysqlwire"', '"../../../../mysqlwire"'))
 variant=tmp/"bench"
 variant.mkdir()
 control=out/"compare"

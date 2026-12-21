@@ -20,7 +20,7 @@ def stage(tag):
     work.mkdir()
     shutil.copytree(root / "crates", work / "crates")
     shutil.copy(root / "Cargo.lock", work)
-    toml = (root / "Cargo.toml").read_text().replace('"../tnswire"', '"../../../../../tnswire"')
+    toml = (root / "Cargo.toml").read_text().replace('"../tnswire"', '"../../../../../tnswire"').replace('"../mysqlwire"', '"../../../../../mysqlwire"')
     (work / "Cargo.toml").write_text(toml)
     src = work / "crates/trixdb-storage/src"
     if tag == "candidate":

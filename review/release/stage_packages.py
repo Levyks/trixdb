@@ -29,6 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 TNSWIRE = ROOT.parent / "tnswire"
+MYSQLWIRE = ROOT.parent / "mysqlwire"
 WORKSPACE_CRATES = [
     "trixdb-core",
     "trixdb-ir",
@@ -42,12 +43,12 @@ WORKSPACE_CRATES = [
     "trixdb-dialect-mysql",
     "trixdb-engine",
     "trixdb-server-tns",
-    "mysqlwire",
     "trixdb-server-mysql",
     "trixdb",
 ]
 PATH_PACKAGES = {
     "tnswire": TNSWIRE,
+    "mysqlwire": MYSQLWIRE,
     "oracle-rs": ROOT / "vendor" / "oracle-rs",
 }
 VERSION = "0.1.0"

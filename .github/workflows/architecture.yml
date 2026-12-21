@@ -7,6 +7,8 @@ on:
 
 env:
   # Single source of the immutable wire-library pin shared by every job.
+  MYSQLWIRE_REPOSITORY: Levyks/mysqlwire
+  MYSQLWIRE_SHA: bf1b292c0999ff07e573782fee2cdb21b08c4ada
   TNSWIRE_REPOSITORY: Levyks/tnswire
   TNSWIRE_SHA: 4ec411c2e53f840b3caa36dd949d8ea02e515e62
 
@@ -29,6 +31,15 @@ jobs:
         run: |
           test "$(git -C tnswire rev-parse HEAD)" = "$TNSWIRE_SHA"
           test -z "$(git -C tnswire status --porcelain)"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MYSQLWIRE_REPOSITORY }}
+          ref: ${{ env.MYSQLWIRE_SHA }}
+          path: mysqlwire
+      - name: Verify clean mysqlwire pin
+        run: |
+          test "$(git -C mysqlwire rev-parse HEAD)" = "$MYSQLWIRE_SHA"
+          test -z "$(git -C mysqlwire status --porcelain)"
       - name: Add the wasm target
         run: rustup target add wasm32-unknown-unknown
       - name: Checker self-test
@@ -65,6 +76,15 @@ jobs:
         run: |
           test "$(git -C tnswire rev-parse HEAD)" = "$TNSWIRE_SHA"
           test -z "$(git -C tnswire status --porcelain)"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MYSQLWIRE_REPOSITORY }}
+          ref: ${{ env.MYSQLWIRE_SHA }}
+          path: mysqlwire
+      - name: Verify clean mysqlwire pin
+        run: |
+          test "$(git -C mysqlwire rev-parse HEAD)" = "$MYSQLWIRE_SHA"
+          test -z "$(git -C mysqlwire status --porcelain)"
       - name: Add the wasm target
         run: rustup target add wasm32-unknown-unknown
       - name: Build the facade under this feature set
@@ -86,6 +106,15 @@ jobs:
         run: |
           test "$(git -C tnswire rev-parse HEAD)" = "$TNSWIRE_SHA"
           test -z "$(git -C tnswire status --porcelain)"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MYSQLWIRE_REPOSITORY }}
+          ref: ${{ env.MYSQLWIRE_SHA }}
+          path: mysqlwire
+      - name: Verify clean mysqlwire pin
+        run: |
+          test "$(git -C mysqlwire rev-parse HEAD)" = "$MYSQLWIRE_SHA"
+          test -z "$(git -C mysqlwire status --porcelain)"
       - name: Facade surface
         working-directory: trixdb
         run: cargo test --locked -p trixdb --test g08_facade_surface
