@@ -10,7 +10,9 @@ description = "Oracle TNS/TTI wire listener adapter for TrixDB over Tokio or smo
 trixdb-core.workspace = true
 trixdb-engine.workspace = true
 trixdb-sql.workspace = true
-tnswire = { workspace = true, features = ["tcps"] }
+# TnsOptions exposes only plaintext. The wire layer still refuses TLS
+# ClientHello frames without linking its optional certificate server.
+tnswire.workspace = true
 futures-io = "0.3"
 async-trait.workspace = true
 chrono.workspace = true

@@ -1233,17 +1233,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "futures-rustls"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8f2f12607f92c69b12ed746fabf9ca4f5c482cba46679c1a75b874ed7c26adb"
-dependencies = [
- "futures-io",
- "rustls",
- "rustls-pki-types",
-]
-
-[[package]]
 name = "futures-sink"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3153,7 +3142,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -3846,15 +3834,12 @@ dependencies = [
  "chrono",
  "event-listener",
  "futures-io",
- "futures-rustls",
  "futures-util",
  "hex",
  "md-5",
  "pbkdf2",
  "pin-project-lite",
  "rand 0.8.8",
- "rustls",
- "rustls-pemfile",
  "sha1",
  "sha2",
  "socket2 0.6.7",
