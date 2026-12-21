@@ -71,6 +71,30 @@ fn composite_partition_ranges_and_delete() {
         rows(&mut s, "SELECT COUNT(*) FROM readings", &[]),
         vec![vec![Value::Int64(384)]]
     );
+
+    // A time-only predicate needs a time-leading index within a monthly
+    // partition. The composite primary key alone cannot seek by its suffix.
+    s.execute("CREATE INDEX readings_by_tv ON readings(tv)", &[])
+        .unwrap();
+    s.reset_plan_stats();
+    let time_range = "tv BETWEEN '2025-01-04 00:00:00' AND '2025-01-06 00:00:00'";
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT COUNT(*) FROM readings WHERE {time_range}"),
+            &[]
+        ),
+        vec![vec![Value::Int64(96)]]
+    );
+    assert_eq!(s.plan_stats().full_scans, 0);
+    assert!(s.plan_stats().index_scans > 0);
+    s.execute(&format!("DELETE FROM readings WHERE {time_range}"), &[])
+        .unwrap();
+    assert_eq!(
+        rows(&mut s, "SELECT COUNT(*) FROM readings", &[]),
+        vec![vec![Value::Int64(288)]]
+    );
+    s.rollback().unwrap();
 }
 
 #[test]
