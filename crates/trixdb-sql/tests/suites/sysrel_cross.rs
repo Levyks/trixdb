@@ -1348,23 +1348,23 @@ fn mysql_writes_oracle_date_with_seconds_and_compares_typed_binds() {
 }
 
 #[test]
-fn oracle_accepts_shared_range_columns_interval_extension() {
+fn oracle_interval_uses_native_syntax_and_rejects_mysql_range_columns() {
     let engine = Engine::in_memory().unwrap();
     let mut oracle = engine.session(SessionConfig::oracle());
     oracle.execute(
-        "CREATE TABLE shared_intervals (id NUMBER, tv DATE, PRIMARY KEY (id, tv))          PARTITION BY RANGE COLUMNS(tv) INTERVAL 1 MONTH RETENTION 2 MONTH",
+        "CREATE TABLE native_intervals (id NUMBER, tv DATE, PRIMARY KEY (id, tv)) PARTITION BY RANGE (tv) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) RETENTION (NUMTOYMINTERVAL(2, 'MONTH'))",
         &[],
     ).unwrap();
     oracle.commit().unwrap();
     let mut mysql = engine.session(SessionConfig::mysql());
-    mysql.execute("INSERT INTO shared_intervals VALUES (1, '2026-12-18 10:15:30')", &[]).unwrap();
+    mysql.execute("INSERT INTO native_intervals VALUES (1, '2026-12-18 10:15:30')", &[]).unwrap();
     mysql.commit().unwrap();
     oracle.rollback().unwrap();
-    assert_eq!(rows(&mut oracle, "SELECT id FROM shared_intervals"), vec![vec![Value::Int64(1)]]);
+    assert_eq!(rows(&mut oracle, "SELECT id FROM native_intervals"), vec![vec![Value::Int64(1)]]);
     for clause in [
-        "RANGE COLUMNS(tv) INTERVAL 0 MONTH",
+        "RANGE COLUMNS(tv) INTERVAL 1 MONTH",
         "RANGE COLUMNS(tv, id) INTERVAL 1 MONTH",
-        "RANGE COLUMNS(tv) INTERVAL 1 WEEK",
+        "RANGE (tv) INTERVAL 1 MONTH",
         "RANGE COLUMNS(tv)",
     ] {
         let sql = format!("CREATE TABLE invalid_interval (id NUMBER, tv DATE) PARTITION BY {clause}");

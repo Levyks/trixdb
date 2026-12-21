@@ -345,16 +345,7 @@ fn key_inputs(columns: Vec<String>) -> Vec<PartitionKeyInput> {
 }
 
 fn parse_range_clause(tokens: &[Token], pos: &mut usize) -> Result<Partitioning, DbError> {
-    // RANGE COLUMNS ... INTERVAL is the cross-dialect interval extension
-    // used by shared schemas. Native Oracle RANGE syntax remains unchanged.
-    let columns_extension = peek_word(tokens, *pos, "COLUMNS");
-    if columns_extension {
-        *pos += 1;
-    }
     let mut columns = parse_key_columns(tokens, pos)?;
-    if columns_extension && !peek_word(tokens, *pos, "INTERVAL") {
-        return Err(DbError::Syntax("RANGE COLUMNS requires INTERVAL".into()));
-    }
     if peek_word(tokens, *pos, "INTERVAL") {
         if columns.len() != 1 {
             return Err(DbError::Unsupported(
@@ -362,11 +353,7 @@ fn parse_range_clause(tokens: &[Token], pos: &mut usize) -> Result<Partitioning,
             ));
         }
         *pos += 1;
-        let (interval_count, interval_unit) = if columns_extension {
-            parse_interval_span(tokens, pos)?
-        } else {
-            parse_interval_function(tokens, pos)?
-        };
+        let (interval_count, interval_unit) = parse_interval_function(tokens, pos)?;
 
         // Oracle places the optional explicit range-partition list after the
         // INTERVAL clause. TrixDB's RETENTION extension may appear either
@@ -392,11 +379,7 @@ fn parse_range_clause(tokens: &[Token], pos: &mut usize) -> Result<Partitioning,
                     ));
                 }
                 *pos += 1;
-                retention = Some(if columns_extension {
-                    parse_interval_span(tokens, pos)?
-                } else {
-                    parse_interval_function(tokens, pos)?
-                });
+                retention = Some(parse_interval_function(tokens, pos)?);
                 continue;
             }
             break;
@@ -811,29 +794,6 @@ fn parse_initial_partition_list(
         ));
     }
     Ok(out)
-}
-
-/// Shared RANGE COLUMNS interval syntax, e.g. `1 MONTH`.
-fn parse_interval_span(tokens: &[Token], pos: &mut usize) -> Result<(u32, IntervalUnit), DbError> {
-    let count = match tokens.get(*pos) {
-        Some(Token::Number(number)) => number.parse::<u32>().ok().filter(|n| *n > 0),
-        _ => None,
-    }
-    .ok_or_else(|| DbError::Syntax("interval count must be a positive integer".into()))?;
-    *pos += 1;
-    let unit = if peek_word(tokens, *pos, "HOUR") {
-        IntervalUnit::Hour
-    } else if peek_word(tokens, *pos, "DAY") {
-        IntervalUnit::Day
-    } else if peek_word(tokens, *pos, "MONTH") {
-        IntervalUnit::Month
-    } else if peek_word(tokens, *pos, "YEAR") {
-        IntervalUnit::Year
-    } else {
-        return Err(DbError::Syntax("expected HOUR, DAY, MONTH or YEAR".into()));
-    };
-    *pos += 1;
-    Ok((count, unit))
 }
 
 fn parse_interval_function(
