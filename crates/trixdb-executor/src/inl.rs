@@ -125,6 +125,7 @@ impl ScanInlAccess {
             })
             .collect::<Result<Vec<_>, DbError>>()?;
         let partition_key_position = match &table.partition {
+            _ if instr.as_ref().is_some_and(|i| i.controls.disable_pruning) => None,
             Some(PartitionSpec::Interval { column_idx, .. }) => right_keys
                 .iter()
                 .position(|column| column == column_idx)
@@ -415,6 +416,9 @@ impl crate::volcano::InlAccess for ScanInlAccess {
                 Ok(trixdb_storage::Visit::Continue)
             })?;
             total = add_matches(total, targets[i].2, count)?;
+        }
+        if let Some(instr) = &self.instr {
+            instr.examined(visited);
         }
         Ok(total)
     }
