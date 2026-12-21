@@ -9,7 +9,7 @@ const START: i64 = 1_767_225_600_000_000;
 const DAY: i64 = 86_400_000_000;
 
 fn probe(s: &mut Session, name: &str, sql: &str, binds: &[Value], runs: usize) {
-    let mut run = |s: &mut Session| {
+    let run = |s: &mut Session| {
         let Outcome::Rows(cursor) = s.execute(sql, binds).unwrap().outcome else {
             panic!("expected rows: {name}");
         };
