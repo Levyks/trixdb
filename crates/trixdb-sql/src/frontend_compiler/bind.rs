@@ -215,9 +215,9 @@ pub(crate) fn bind_write_source<'t>(
     }
     let mut relation =
         bound.ok_or_else(|| DbError::Syntax("joined write requires a table".into()))?;
-    let (direct_filter, post_conjuncts, subqueries) = if let Some(filter) = relation.filter.take() {
-        (Some(filter), Vec::new(), None)
-    } else if let Some(selection) = selection {
+    // A scan may have accepted only a subset of the selection. Bind the
+    // complete predicate above the scan so the remaining conjuncts survive.
+    let (direct_filter, post_conjuncts, subqueries) = if let Some(selection) = selection {
         binder.allow_scalar_subqueries = true;
         let mut ast_conjuncts = Vec::new();
         collect_ast_conjuncts(selection, &mut ast_conjuncts);
@@ -1738,8 +1738,6 @@ fn bind_select<'t>(
 
     let (direct_filter, post_conjuncts, subqueries) = if simple_table {
         (relation.filter.take(), Vec::new(), None)
-    } else if let Some(filter) = relation.filter.take() {
-        (Some(filter), Vec::new(), None)
     } else if let Some(selection) = &select.selection {
         binder.allow_scalar_subqueries = true;
         let mut ast_conjuncts = Vec::new();
