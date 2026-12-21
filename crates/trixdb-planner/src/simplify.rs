@@ -273,7 +273,7 @@ fn simple_scan_filter(expr: ExprRef<'_>) -> bool {
         matches!(
             expr.node(),
             ExprKind::Column { .. } | ExprKind::Literal(_) | ExprKind::BindSlot { .. }
-        )
+        ) || expr.typed_bind().is_some()
     };
     match expr.node() {
         ExprKind::Binary {
