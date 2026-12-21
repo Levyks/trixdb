@@ -31,6 +31,36 @@ if (args.Length == 2 && args[0] == "--try-file")
     return;
 }
 
+if (args.Contains("--boolean-projections"))
+{
+    foreach (var dialect in new[] { TrixDbDialect.MySql, TrixDbDialect.Oracle })
+    {
+        using var source = TrixDbDataSource.Create($"Data Source=bool_{Guid.NewGuid():N};Mode=Memory;Dialect={dialect}");
+        var options = new DbContextOptionsBuilder<BooleanContext>().UseTrixDB(source, dialect).Options;
+        using var db = new BooleanContext(options);
+        db.Database.EnsureCreated();
+        db.Rows.AddRange(new BooleanRow { Optional = true }, new BooleanRow { Optional = false }, new BooleanRow { Optional = null });
+        db.SaveChanges();
+        Check(db.Rows.Any(), "any true");
+        int minimum = 100;
+        Check(!db.Rows.Any(x => x.Id > minimum), "parameterized any false");
+        minimum = 0;
+        Check(db.Rows.Any(x => x.Id > minimum), "parameterized any true");
+        var optional = db.Rows.OrderBy(x => x.Id).Select(x => x.Optional).ToArray();
+        Check(optional.SequenceEqual(new bool?[] { true, false, null }), "nullable boolean columns");
+        var negated = db.Rows.OrderBy(x => x.Id).Select(x => !x.Optional).ToArray();
+        Check(negated.SequenceEqual(new bool?[] { false, true, null }), "nullable boolean negation");
+        var present = db.Rows.OrderBy(x => x.Id).Select(x => x.Optional.HasValue).ToArray();
+        Check(present.SequenceEqual(new[] { true, true, false }), "null predicate");
+        var predicates = db.Rows.OrderBy(x => x.Id).Select(x => x.Id > minimum + 1).ToArray();
+        Check(predicates.SequenceEqual(new[] { false, true, true }), "parameterized boolean projection");
+        var numeric = db.Rows.OrderBy(x => x.Id).Select(x => x.Id + 10).ToArray();
+        Check(numeric.SequenceEqual(new[] { 11, 12, 13 }), "numeric projection");
+        Console.WriteLine($"{dialect}: boolean projections passed");
+    }
+    return;
+}
+
 if (args.Contains("--metadata"))
 {
     foreach (var dialect in new[] { TrixDbDialect.MySql, TrixDbDialect.Oracle })
@@ -234,3 +264,13 @@ public class CompositeContext(DbContextOptions<CompositeContext> options) : DbCo
 }
 public class CompositeParent { public int First { get; set; } public int Second { get; set; } }
 public class CompositeChild { public int Id { get; set; } public int ParentFirst { get; set; } public int ParentSecond { get; set; } }
+
+public class BooleanRow
+{
+    public int Id { get; set; }
+    public bool? Optional { get; set; }
+}
+public class BooleanContext(DbContextOptions<BooleanContext> options) : DbContext(options)
+{
+    public DbSet<BooleanRow> Rows => Set<BooleanRow>();
+}

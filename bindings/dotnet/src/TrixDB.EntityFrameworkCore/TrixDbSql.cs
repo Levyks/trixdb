@@ -33,6 +33,32 @@ public sealed class TrixDbQuerySqlGenerator(QuerySqlGeneratorDependencies depend
     : QuerySqlGenerator(dependencies)
 {
     private int parameterOrdinal;
+    protected override Expression VisitProjection(ProjectionExpression projection)
+    {
+        // The engine returns a native Boolean for predicates. Boolean mappings
+        // use a numeric provider value for both dialects, so project predicates
+        // through CASE while preserving SQL's unknown result.
+        var expression = projection.Expression;
+        if (expression.Type != typeof(bool) ||
+            expression is not (ExistsExpression or InExpression or LikeExpression or SqlBinaryExpression or
+                SqlUnaryExpression { OperatorType: ExpressionType.Not or ExpressionType.Equal or ExpressionType.NotEqual }))
+            return base.VisitProjection(projection);
+
+        Sql.Append("CASE WHEN ");
+        Visit(expression);
+        if (expression is ExistsExpression)
+            Sql.Append(" THEN 1 ELSE 0 END");
+        else
+        {
+            Sql.Append(" THEN 1 WHEN NOT (");
+            Visit(expression);
+            Sql.Append(") THEN 0 ELSE NULL END");
+        }
+        if (projection.Alias.Length != 0)
+            Sql.Append(" AS ").Append(Dependencies.SqlGenerationHelper.DelimitIdentifier(projection.Alias));
+        return projection;
+    }
+
     protected override Expression VisitSqlParameter(SqlParameterExpression parameter)
     {
         if (options.Dialect != TrixDbDialect.MySql) return base.VisitSqlParameter(parameter);
