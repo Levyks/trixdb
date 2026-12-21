@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/mysqlwire",
     "crates/trixdb-core",
     "crates/trixdb-ir",
     "crates/trixdb-storage",
@@ -43,7 +42,8 @@ trixdb-engine = { version = "0.1.0", path = "crates/trixdb-engine", default-feat
 trixdb-sql = { version = "0.1.0", path = "crates/trixdb-sql", default-features = false }
 trixdb-server-tns = { version = "0.1.0", path = "crates/trixdb-server-tns", default-features = false }
 trixdb-server-mysql = { version = "0.1.0", path = "crates/trixdb-server-mysql" }
-tnswire = { version = "0.1.0", path = "../tnswire", default-features = false }
+mysqlwire = { version = "0.1.3", path = "../mysqlwire", default-features = false }
+tnswire = { version = "0.1.3", path = "../tnswire", default-features = false }
 async-trait = "0.1"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "now", "oldtime"] }
