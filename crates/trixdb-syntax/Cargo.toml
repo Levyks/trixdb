@@ -1,0 +1,16 @@
+[package]
+name = "trixdb-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lexer, syntax tree and parser of the Oracle and MySQL SQL that TrixDB reads"
+
+[dependencies]
+trixdb-core.workspace = true
+# Names and literals: up to 23 bytes inline, larger ones shared on clone.
+smol_str = { version = "0.3", default-features = false, features = ["std"] }
+# Most names have one part, kept without a heap block.
+smallvec = "1"
+# Grows the stack where a statement nests deeper than its thread allows.
+stacker = "0.1"
