@@ -276,7 +276,7 @@ fn write_row_and_indexes_scratch_impl(
     if txn.contains_key(partition, &scratch.key_buf)? {
         return Err(unique_violation(table, None, row));
     }
-    let pk_guard = partitioned_user_primary_key_guard(table, row)?;
+    let pk_guard = insert_primary_key_guard(table, row)?;
     let unique_guards = unique_index_guards(table, row)?;
     let owner_value = if pk_guard.is_some() || !unique_guards.is_empty() {
         Some(crate::keyutil::encode_guard_owner(
@@ -345,7 +345,7 @@ fn write_row_and_indexes_impl(
     if txn.contains_key(partition, &row_key)? {
         return Err(unique_violation(table, None, row));
     }
-    let pk_guard = partitioned_user_primary_key_guard(table, row)?;
+    let pk_guard = insert_primary_key_guard(table, row)?;
     let unique_guards = unique_index_guards(table, row)?;
     let owner_value = if pk_guard.is_some() || !unique_guards.is_empty() {
         Some(crate::keyutil::encode_guard_owner(
@@ -446,6 +446,19 @@ fn partitioned_user_primary_key_guard(
     Ok(Some(partitioned_primary_key_guard_key(
         table.id, &pk_values,
     )))
+}
+
+/// An interval key included in the primary key fixes the destination partition
+/// for any equal primary key. The row-key check and commit conflict detection
+/// already enforce uniqueness there. Avoid a second, ever-growing global tree
+/// of claims in this case. Deletion still removes claims made by older writers.
+fn insert_primary_key_guard(table: &TableDef, row: &[Value]) -> Result<Option<Vec<u8>>, DbError> {
+    if let Some(trixdb_core::PartitionSpec::Interval { column_idx, .. }) = &table.partition
+        && table.primary_key.contains(column_idx)
+    {
+        return Ok(None);
+    }
+    partitioned_user_primary_key_guard(table, row)
 }
 
 /// Enforce unique secondary indexes by scanning the exact indexed-value
@@ -634,7 +647,11 @@ pub fn delete_constraint_guards(
     row: &[Value],
 ) -> Result<(), DbError> {
     if let Some(guard_key) = partitioned_user_primary_key_guard(table, row)? {
-        txn.delete(0, guard_key);
+        // Interval rows may have been written without a global claim. Remove
+        // legacy claims, avoiding a global tombstone for every such row.
+        if txn.contains_key(0, &guard_key)? {
+            txn.delete(0, guard_key);
+        }
     }
     for (guard_key, _) in unique_index_guards(table, row)? {
         txn.delete(0, guard_key);

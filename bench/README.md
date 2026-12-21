@@ -1,5 +1,11 @@
 # Embedded SQL benchmark
 
+## Simulator workload
+
+Run `python -B review/roadmap/check.py bench 1800 run --locked --release --no-default-features --bin simulator -- file 200 30` from the repository root. Substitute `memory` for the in-memory control. The final arguments are meter and day counts.
+
+The deterministic embedded workload generates 193 readings per meter per day, inserts and commits each day, then deletes and reinserts that day in separate committed transactions. It reports generation, initial insert, deletion and replacement times, with per-day measurements to reveal growth. It also measures fully consumed day counts, meter fetches, a meter/installation/box join and listing with a separate total. File mode uses a fresh temporary database with default durability. This is an engine-level analogue of the simulator workload and excludes Java, HTTP and wire overhead. Compare identical builds, backend, scale and host conditions.
+
 This directory contains a standalone benchmark harness comparing trixdb with
 other embedded/in-process SQL databases. It is intentionally a separate Cargo
 workspace so benchmark-only dependencies (SQLite, GlueSQL, DuckDB) never become
