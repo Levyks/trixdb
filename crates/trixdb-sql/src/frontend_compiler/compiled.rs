@@ -1165,7 +1165,8 @@ fn open_selection(
         .unwrap_or((None, None));
 
     let mut plan = child.plan;
-    let ordinary_predicate = ordinary_predicate.and_then(|pred| push_into_joins(&mut plan, pred));
+    let ordinary_predicate =
+        ordinary_predicate.and_then(|pred| push_into_joins(&mut plan, pred, ctx));
     if let Some(pred) = ordinary_predicate {
         let schema = plan.output_schema().to_vec();
         plan = PhysicalPlan::Filter {
@@ -1428,12 +1429,16 @@ fn open_general(
 
 /// Move the conjuncts of a WHERE predicate that read one join input only down
 /// to that input, returning what has to stay above.
-fn push_into_joins(plan: &mut PhysicalPlan, predicate: BoundExpr) -> Option<BoundExpr> {
+fn push_into_joins(
+    plan: &mut PhysicalPlan,
+    predicate: BoundExpr,
+    ctx: &ReadContext<'_, '_>,
+) -> Option<BoundExpr> {
     let mut conjuncts = Vec::new();
     collect_conjuncts(&predicate, &mut conjuncts);
     let mut remaining = None;
     for conjunct in conjuncts {
-        if !(cannot_fail(conjunct) && push_conjunct(plan, conjunct)) {
+        if !(cannot_fail(conjunct) && push_conjunct(plan, conjunct, ctx)) {
             remaining = combine_and(remaining, Some(conjunct.to_expr()));
         }
     }
@@ -1443,6 +1448,25 @@ fn push_into_joins(plan: &mut PhysicalPlan, predicate: BoundExpr) -> Option<Boun
 /// Whether evaluating a predicate on rows the join would have discarded can
 /// never raise: comparisons of same-typed columns and literals only.
 fn cannot_fail(expr: ExprRef<'_>) -> bool {
+    fn text_operand(expr: ExprRef<'_>) -> bool {
+        let expr = expr.typed_bind().unwrap_or(expr);
+        if !matches!(
+            expr.data_type(),
+            trixdb_core::DataType::Varchar { .. }
+                | trixdb_core::DataType::Collated { .. }
+                | trixdb_core::DataType::Text(_)
+        ) {
+            return false;
+        }
+        match expr.node() {
+            ExprKind::Column { .. } | ExprKind::Literal(_) => true,
+            ExprKind::Scalar {
+                func: trixdb_ir::expr::ScalarFunc::Lower | trixdb_ir::expr::ScalarFunc::Upper,
+                args,
+            } => args.len() == 1 && text_operand(args.at(0)),
+            _ => false,
+        }
+    }
     let operand = |expr: ExprRef<'_>| {
         matches!(
             expr.typed_bind().unwrap_or(expr).node(),
@@ -1470,13 +1494,18 @@ fn cannot_fail(expr: ExprRef<'_>) -> bool {
             expr, low, high, ..
         } => comparable(expr, low) && comparable(expr, high),
         ExprKind::InList { expr, list, .. } => list.iter().all(|item| comparable(expr, item)),
+        ExprKind::Like { expr, pattern, .. } => text_operand(expr) && text_operand(pattern),
         _ => false,
     }
 }
 
 /// Push one conjunct below the topmost join of `plan`, if it reads only one
 /// side and filtering that side first cannot change the join's result.
-fn push_conjunct(plan: &mut PhysicalPlan, conjunct: ExprRef<'_>) -> bool {
+fn push_conjunct(
+    plan: &mut PhysicalPlan,
+    conjunct: ExprRef<'_>,
+    ctx: &ReadContext<'_, '_>,
+) -> bool {
     let mut columns = Vec::new();
     trixdb_ir::expr::collect_expr_columns(conjunct, &mut columns);
     let (Some(first), Some(last)) = (columns.iter().copied().min(), columns.iter().copied().max())
@@ -1484,7 +1513,7 @@ fn push_conjunct(plan: &mut PhysicalPlan, conjunct: ExprRef<'_>) -> bool {
         return false;
     };
     match plan {
-        PhysicalPlan::Filter { input, .. } => push_conjunct(input, conjunct),
+        PhysicalPlan::Filter { input, .. } => push_conjunct(input, conjunct, ctx),
         PhysicalPlan::LookupJoin {
             left,
             table,
@@ -1494,7 +1523,7 @@ fn push_conjunct(plan: &mut PhysicalPlan, conjunct: ExprRef<'_>) -> bool {
         } => {
             let width = left.output_schema().len();
             if last < width {
-                push_into_input(left, conjunct.to_expr());
+                push_into_input(left, conjunct.to_expr(), ctx);
                 true
             } else if first >= width && !*keep_unmatched && last < width + table.columns.len() {
                 let Some(shifted) = unshift_columns(conjunct.to_expr(), width) else {
@@ -1509,7 +1538,7 @@ fn push_conjunct(plan: &mut PhysicalPlan, conjunct: ExprRef<'_>) -> bool {
         PhysicalPlan::IndexedNestedLoop { left, .. } | PhysicalPlan::MergeJoin { left, .. } => {
             let inside = last < left.output_schema().len();
             if inside {
-                push_into_input(left, conjunct.to_expr());
+                push_into_input(left, conjunct.to_expr(), ctx);
             }
             inside
         }
@@ -1528,13 +1557,13 @@ fn push_conjunct(plan: &mut PhysicalPlan, conjunct: ExprRef<'_>) -> bool {
             let width = left.output_schema().len();
             let inner = matches!(join_type, JoinType::Inner | JoinType::Cross);
             if last < width && (inner || *join_type == JoinType::Left) {
-                push_into_input(left, conjunct.to_expr());
+                push_into_input(left, conjunct.to_expr(), ctx);
                 true
             } else if first >= width && inner && last < width + right.output_schema().len() {
                 let Some(shifted) = unshift_columns(conjunct.to_expr(), width) else {
                     return false;
                 };
-                push_into_input(right, shifted);
+                push_into_input(right, shifted, ctx);
                 true
             } else {
                 false
@@ -1545,8 +1574,18 @@ fn push_conjunct(plan: &mut PhysicalPlan, conjunct: ExprRef<'_>) -> bool {
 }
 
 /// Filter a join input by `conjunct`, as far down as it can go.
-fn push_into_input(plan: &mut PhysicalPlan, conjunct: BoundExpr) {
-    if push_conjunct(plan, conjunct.as_ref()) {
+fn push_into_input(plan: &mut PhysicalPlan, conjunct: BoundExpr, ctx: &ReadContext<'_, '_>) {
+    if push_conjunct(plan, conjunct.as_ref(), ctx) {
+        return;
+    }
+    // A full scan has no key constraints to preserve. Replan the pushed
+    // predicate so it can drive the join rather than merely filter its rows.
+    if let PhysicalPlan::Scan(scan) = plan
+        && matches!(scan.path, AccessPath::Full)
+        && scan.filter.is_none()
+    {
+        scan.path = choose_access(&scan.table, Some(&conjunct), force_base_scan(ctx));
+        scan.filter = Some(conjunct);
         return;
     }
     if let PhysicalPlan::Filter { predicate, .. } = plan {
