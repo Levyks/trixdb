@@ -234,7 +234,10 @@ impl Uca {
 
     /// The weights of a character the table leaves out.
     fn derived(&self, c: u32, out: &mut Levels) {
-        if self.version > 4 && (0xAC00..=0xD7A3).contains(&c) {
+        // MySQL's unicode_520_ci uses the ordinary implicit pair for
+        // Hangul syllables, Han after U+9FA5 and supplementary ideographs.
+        // Only UCA 9 here decomposes Hangul into Jamo.
+        if self.version == 9 && (0xAC00..=0xD7A3).contains(&c) {
             let at = c - 0xAC00;
             self.character(0x1100 + at / 588, out);
             self.character(0x1161 + at % 588 / 28, out);
@@ -247,8 +250,7 @@ impl Uca {
             [0xFB00, (c - 0x17000) as u16 | 0x8000]
         } else {
             let han_end = match self.version {
-                4 => 0x9FA5,
-                5 => 0x9FCB,
+                4 | 5 => 0x9FA5,
                 _ => 0x9FD5,
             };
             let base = match c {
@@ -263,8 +265,8 @@ impl Uca {
                 | 0xFA23
                 | 0xFA24
                 | 0xFA27..=0xFA29 => 0xFB40,
-                0x3400..=0x4DB5 | 0x20000..=0x2A6D6 => 0xFB80,
-                0x2A700..=0x2B734 if self.version >= 5 => 0xFB80,
+                0x3400..=0x4DB5 => 0xFB80,
+                0x20000..=0x2A6D6 | 0x2A700..=0x2B734 if self.version == 9 => 0xFB80,
                 0x2B740..=0x2B81D | 0x2B820..=0x2CEA1 if self.version == 9 => 0xFB80,
                 _ => 0xFBC0,
             };
@@ -897,6 +899,12 @@ mod tests {
             ("utf8mb4_unicode_ci", "aá", "0E330E33"),
             ("utf8mb4_general_ci", "aá😀", "00410041FFFD"),
             ("utf8mb4_unicode_520_ci", "aá😀", "120F120FFBC3F600"),
+            (
+                "utf8mb4_unicode_520_ci",
+                "\u{9fa5}\u{9fa6}\u{ac00}\u{d7a3}\u{20000}\u{2b734}",
+                "FB419FA5FBC19FA6FBC1AC00FBC1D7A3FBC48000FBC5B734",
+            ),
+            ("utf8mb4_0900_ai_ci", "\u{20000}", "FB848000"),
             ("utf8mb4_bin", "aá", "0000610000E1"),
             ("latin1_swedish_ci", "aá", "4141"),
             (
