@@ -4,14 +4,12 @@ Build one embedded OLTP engine for applications using MySQL 8.4 or Oracle 11g an
 
 ## Current position
 
-Automatic time and native UUIDv7 interval partitions use ordered directory
-seeks in both dialects. The [MySQL guide](MYSQL.md#automatic-time-partitions)
-and [Oracle guide](ORACLE.md#uuidv7-interval-partitions) document retention,
-UTC boundaries and limitations. Focused regressions and partition-directory
-measurements are recorded in the corresponding test suites and
-[probe evidence](review/evidence/partition-directory/README.md). MySQL
-partitioned keys cover the partition columns, allowing proven covering
-secondary uniqueness checks to probe the destination partition.
+The MDC interoperability candidate supports shared interval DDL in the Oracle
+parser, preserves Oracle DATE values on MySQL writes, and offers an opt-in
+Oracle listener timestamp mapping. Composite key scans and safe view predicate
+propagation support the MDC workload. Focused SQL and paired wire regressions
+pass. The paired tnswire source contains fixes not yet in its published package.
+See [Oracle](ORACLE.md), [MySQL](MYSQL.md), and the wire pin below.
 
 ## Campaign 1. Architecture and embedded applications
 
