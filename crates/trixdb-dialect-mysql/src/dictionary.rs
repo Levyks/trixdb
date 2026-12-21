@@ -952,6 +952,16 @@ impl MysqlCursor {
             IsTable::Tables | IsTable::Columns => {
                 tables = visible_tables(catalog, host);
                 views = visible_views(catalog, host);
+                if table == IsTable::Tables && request.admits("TABLE_SCHEMA", "information_schema") {
+                    for &name in crate::relations::VIRTUAL_RELATIONS {
+                        if relation_for_name(name).is_some() {
+                            static_rows.push(Row::new(vec![
+                                v("def"), v("information_schema"), v(name.to_ascii_uppercase()),
+                                v("SYSTEM VIEW"), Value::Null, Value::Null, Value::Null, v("SYSTEM VIEW"),
+                            ]));
+                        }
+                    }
+                }
             }
             IsTable::Statistics
             | IsTable::TableConstraints
@@ -1119,18 +1129,23 @@ impl MysqlCursor {
                     self.phase = 1;
                     self.idx = 0;
                 }
-                let view = self.views.get(self.idx)?;
-                self.idx += 1;
-                Some(Row::new(vec![
-                    v("def"),
-                    v(shown(&view.schema)),
-                    v(view.display_spelling()),
-                    v("VIEW"),
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    v("VIEW"),
-                ]))
+                if self.phase == 1 {
+                    if let Some(view) = self.views.get(self.idx) {
+                        self.idx += 1;
+                        return Some(Row::new(vec![
+                            v("def"),
+                            v(shown(&view.schema)),
+                            v(view.display_spelling()),
+                            v("VIEW"),
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            v("VIEW"),
+                        ]));
+                    }
+                    self.phase = 2;
+                }
+                self.static_rows.next()
             }
             IsTable::Views => {
                 let view = self.views.get(self.idx)?;

@@ -956,7 +956,7 @@ fn mysql_information_schema_filters_by_privilege_for_restricted_user() {
     .unwrap();
     let visible = rows(
         &mut bob_mysql,
-        "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES ORDER BY TABLE_NAME",
+        "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA <> 'information_schema' ORDER BY TABLE_NAME",
     );
     assert_eq!(
         visible,
@@ -1012,7 +1012,7 @@ fn show_tables_and_views_follow_principal_visibility_like_information_schema() {
     )
     .unwrap();
     assert!(rows(&mut bob, "SHOW TABLES").is_empty());
-    assert!(rows(&mut bob, "SELECT TABLE_NAME FROM information_schema.TABLES").is_empty());
+    assert!(rows(&mut bob, "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA <> 'information_schema'").is_empty());
     assert!(bob.execute("SHOW COLUMNS FROM secret_t", &[]).is_err());
     assert!(bob.execute("SHOW CREATE TABLE secret_t", &[]).is_err());
 
@@ -1279,4 +1279,14 @@ fn mysql_check_constraints_are_visible_to_schema_tools() {
     assert_eq!(checks[0][1], Value::Varchar("default".into()));
     assert_eq!(checks[0][2], Value::Varchar("ck_amount".into()));
     assert!(matches!(&checks[0][3], Value::Varchar(clause) if clause.contains(">=")));
+}
+
+#[test]
+fn mysql_schema_tools_can_discover_dictionary_tables() {
+    let engine = Engine::in_memory().unwrap();
+    let mut mysql = engine.session(SessionConfig::mysql());
+    assert_eq!(rows(
+        &mut mysql,
+        "SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'CHECK_CONSTRAINTS'",
+    ), vec![vec![Value::Varchar("SYSTEM VIEW".into())]]);
 }
