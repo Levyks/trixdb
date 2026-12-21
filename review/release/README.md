@@ -51,3 +51,19 @@ symbolication and compares dynamic exports before and after stripping.
 Archive that directory separately. Only package files from `native/<rid>/`.
 Windows uses MSVC reference elimination and identical code folding. Keep
 debugging artifacts out of packages on both platforms.
+
+## Updating IANA offsets
+
+The engine uses the names from chrono-tz and a pointer-free projection of
+its UTC offsets. This avoids linking abbreviation strings and per-transition
+relocations. The checked-in table requires no generator at build time.
+When upgrading chrono-tz, review the generated source format, update the
+exact workspace pin and the source hash in `zone_offsets.py`, then regenerate
+from the crate's `src/prebuilt/timezones.rs`. Check the zone count and
+interval count against the new data. The tests compare the offsets with
+chrono-tz at both sides of every transition, the epoch and the date limits.
+
+~~~sh
+python -B review/release/zone_offsets.py /path/to/chrono-tz-0.10.4/src/prebuilt/timezones.rs
+python -B review/roadmap/check.py root 900 test --locked -p trixdb-ir projected_offsets
+~~~

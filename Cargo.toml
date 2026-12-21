@@ -47,7 +47,8 @@ tnswire = { version = "0.1.6", path = "../tnswire", default-features = false }
 async-trait = "0.1"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "now", "oldtime"] }
-chrono-tz = "0.10"
+# zone-offsets.bin is indexed by the pinned Tz discriminants.
+chrono-tz = "=0.10.4"
 pbkdf2 = "0.12"
 postcard = { version = "1", features = ["alloc"] }
 rand = "0.8"
