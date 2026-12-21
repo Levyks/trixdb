@@ -1290,3 +1290,75 @@ fn mysql_schema_tools_can_discover_dictionary_tables() {
         "SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'CHECK_CONSTRAINTS'",
     ), vec![vec![Value::Varchar("SYSTEM VIEW".into())]]);
 }
+
+
+#[test]
+fn mysql_writes_oracle_date_with_seconds_and_compares_typed_binds() {
+    use trixdb_core::{DataType, datetime::parse_timestamp};
+    use trixdb_sql::{BoundParam, StatementRef};
+
+    let engine = Engine::in_memory().unwrap();
+    let mut oracle = engine.session(SessionConfig::oracle());
+    oracle.execute("CREATE TABLE date_bridge (id INTEGER PRIMARY KEY, tv DATE)", &[]).unwrap();
+    oracle.commit().unwrap();
+    let mut mysql = engine.session(SessionConfig::mysql());
+    let first = parse_timestamp("2026-12-18 10:15:30").unwrap();
+    let second = parse_timestamp("2026-12-19 17:45:12").unwrap();
+    let timestamp = |v| BoundParam::value(Value::Timestamp(v))
+        .with_data_type(DataType::Timestamp { precision: 6 });
+    mysql.execute_statement_ref(
+        StatementRef::Sql("INSERT INTO date_bridge VALUES (?, ?)"),
+        &[BoundParam::value(Value::Int64(1)), timestamp(first + 123_456)],
+    ).unwrap();
+    mysql.commit().unwrap();
+    let result = mysql.execute_statement_ref(
+        StatementRef::Sql("SELECT tv FROM date_bridge WHERE tv = ?"),
+        &[timestamp(first)],
+    ).unwrap();
+    let Outcome::Rows(cursor) = result.outcome else { panic!("expected rows") };
+    assert_eq!(cursor.into_rows().unwrap()[0].values, vec![Value::Timestamp(first)]);
+    mysql.execute_statement_ref(
+        StatementRef::Sql("UPDATE date_bridge SET tv = ? WHERE id = 1"),
+        &[timestamp(second + 987_654)],
+    ).unwrap();
+    mysql.commit().unwrap();
+    oracle.rollback().unwrap();
+    assert_eq!(rows(&mut oracle, "SELECT tv FROM date_bridge WHERE id = 1"),
+        vec![vec![Value::Timestamp(second)]]);
+
+    // A MySQL-declared DATE still has a calendar-only domain.
+    mysql.execute("CREATE TABLE calendar_only (id INT PRIMARY KEY, tv DATE)", &[]).unwrap();
+    mysql.execute_statement_ref(
+        StatementRef::Sql("INSERT INTO calendar_only VALUES (1, ?)"),
+        &[timestamp(first)],
+    ).unwrap();
+    mysql.commit().unwrap();
+    assert_eq!(rows(&mut mysql, "SELECT tv FROM calendar_only"),
+        vec![vec![Value::Timestamp(parse_timestamp("2026-12-18").unwrap())]]);
+}
+
+#[test]
+fn oracle_accepts_shared_range_columns_interval_extension() {
+    let engine = Engine::in_memory().unwrap();
+    let mut oracle = engine.session(SessionConfig::oracle());
+    oracle.execute(
+        "CREATE TABLE shared_intervals (id NUMBER, tv DATE, PRIMARY KEY (id, tv))          PARTITION BY RANGE COLUMNS(tv) INTERVAL 1 MONTH RETENTION 2 MONTH",
+        &[],
+    ).unwrap();
+    oracle.commit().unwrap();
+    let mut mysql = engine.session(SessionConfig::mysql());
+    mysql.execute("INSERT INTO shared_intervals VALUES (1, '2026-12-18 10:15:30')", &[]).unwrap();
+    mysql.commit().unwrap();
+    oracle.rollback().unwrap();
+    assert_eq!(rows(&mut oracle, "SELECT id FROM shared_intervals"), vec![vec![Value::Int64(1)]]);
+    for clause in [
+        "RANGE COLUMNS(tv) INTERVAL 0 MONTH",
+        "RANGE COLUMNS(tv, id) INTERVAL 1 MONTH",
+        "RANGE COLUMNS(tv) INTERVAL 1 WEEK",
+        "RANGE COLUMNS(tv)",
+    ] {
+        let sql = format!("CREATE TABLE invalid_interval (id NUMBER, tv DATE) PARTITION BY {clause}");
+        assert!(oracle.execute(&sql, &[]).is_err(), "{clause}");
+        oracle.rollback().unwrap();
+    }
+}

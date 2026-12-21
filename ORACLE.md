@@ -108,3 +108,12 @@ WHERE id >= UUID_V7_MIN(TIMESTAMP '2025-03-01 00:00:00')
 The UTC millisecond, validation, retention and boundary rules are
 documented in the [MySQL guide](MYSQL.md#uuidv7-time-partitions). Native
 UUIDv7 keys are required. Initial explicit partitions are unsupported.
+
+
+### Shared interval partition syntax
+
+TrixDB also accepts `PARTITION BY RANGE COLUMNS (tv) INTERVAL 1 MONTH` in the
+Oracle dialect for schemas shared with the MySQL dialect. The optional
+`RETENTION 2 MONTH` uses the same retention policy as native Oracle interval
+partitioning. This syntax is a TrixDB extension. Native Oracle
+`PARTITION BY RANGE (tv) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))` remains supported.

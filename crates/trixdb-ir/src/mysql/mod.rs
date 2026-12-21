@@ -314,7 +314,9 @@ impl Ty {
                     .and_then(|len| len.parse().ok())
                     .unwrap_or(u32::MAX),
             ),
-            DataType::Date | DataType::DateOnly => Self::DATE,
+            // Oracle DATE has a time component when observed by MySQL.
+            DataType::Date => Self::datetime(0),
+            DataType::DateOnly => Self::DATE,
             DataType::Timestamp { precision }
             | DataType::TimestampTz { precision }
             | DataType::TimestampLtz { precision } => Self::datetime((*precision).min(6)),

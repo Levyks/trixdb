@@ -35,7 +35,10 @@ pub fn coerce_column(
     let name = column.display_spelling();
     let foreign = matches!(
         column.data_type,
-        DataType::Text(_)
+        // Oracle DATE stores time to seconds. A MySQL session writing an
+        // Oracle-owned column must use that domain, not MySQL's calendar DATE.
+        DataType::Date
+            | DataType::Text(_)
             | DataType::RowId { .. }
             | DataType::BinaryDecimal { .. }
             | DataType::Raw { .. }

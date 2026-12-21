@@ -98,6 +98,18 @@ Partition placement follows MySQL. A HASH scheme takes the non-negative MOD of t
 | MY27 | Partial | Implement observable [isolation-level behavior](https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html) for all four levels. Separate ordinary reads from locking/current reads and DML. Model record, gap, range, metadata and FK waits, deadlocks, NOWAIT, SKIP LOCKED, timeout and victim rollback |
 | MY28 | Partial | User and host matching, login plugins, password/account changes, roles, default roles, grant options, object/column/routine privileges, effective definer, revoked access and connection reset. Compare SHOW GRANTS and actual allowed operations before and after reconnect |
 
+### Concurrent read-modify-write
+
+At the default REPEATABLE READ level, ordinary SELECT uses a snapshot. Two
+transactions can read the same value and later overwrite each other's changes
+when they send a value computed in the application. For a counter, issue
+`UPDATE counters SET n = n + 1 WHERE id = ?` in one statement. For a decision
+that needs the current value, start a transaction, read the row with
+`SELECT n FROM counters WHERE id = ? FOR UPDATE`, perform the write and commit.
+Keep the lock and write on the same connection. Handle lock timeouts and
+deadlocks by rolling back and retrying the complete transaction as appropriate.
+A plain SELECT does not acquire that lock.
+
 READ UNCOMMITTED is accepted and reported but runs with READ COMMITTED guarantees, a conforming substitute: no dirty reads. SERIALIZABLE stays refused on the statement and variable paths until plain reads take the shared locks MySQL adds; running it as REPEATABLE READ would admit write skew.
 
 Reporting REPEATABLE-READ over a snapshot implementation needs a behavioral proof. Use deterministic barriers. A reads a range, B inserts into it and commits, A repeats an ordinary read, a locking read and an UPDATE. Repeat with the locking read first and B attempting insertion while A holds it. Vary unique equality, missing key, nonunique range, full scan, NULL and index choice. Record blocking edges, rows, diagnostic, which scope rolled back and the next statement. Use the [storage history model](STORAGE.md#history-model) to check internal consistency as well as MySQL comparison.
