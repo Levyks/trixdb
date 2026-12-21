@@ -1915,7 +1915,9 @@ impl LazyScan {
                 }
                 AccessShape::RowRanges(ranges) => {
                     let mut visit_range = |start: &[u8], end: &[u8]| -> Result<(), DbError> {
+                        let mut examined = 0;
                         let mut visitor = |_: &[u8], value: &[u8]| {
+                            examined += 1;
                             if decode_accepted(
                                 filter.as_mut(),
                                 value,
@@ -1936,6 +1938,9 @@ impl LazyScan {
                         } else {
                             self.read
                                 .scan_visit(partition_id, start, end, &mut visitor)?;
+                        }
+                        if let Some(instr) = instr_ref {
+                            instr.examined(examined);
                         }
                         Ok(())
                     };
