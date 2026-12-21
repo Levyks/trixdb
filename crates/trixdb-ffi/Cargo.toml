@@ -23,7 +23,7 @@ listeners = ["trixdb/mysql", "trixdb/tns", "dep:tokio"]
 
 [dependencies]
 boltffi = "=0.32.1"
-trixdb = { path = "../trixdb" }
+trixdb = { version = "0.1.6", path = "../trixdb" }
 mimalloc = { version = "0.1", optional = true, default-features = false }
 tokio = { version = "1", optional = true, features = ["rt", "net", "time", "sync"] }
 

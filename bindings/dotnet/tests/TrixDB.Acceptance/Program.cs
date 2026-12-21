@@ -24,6 +24,20 @@ static void Run(TrixDbDialect dialect, string cs)
     using var source = TrixDbDataSource.Create(cs);
     using var connection = source.OpenConnection();
     Sql(connection, "CREATE TABLE sample (id INTEGER PRIMARY KEY, name VARCHAR(40))");
+    using (var tx = connection.BeginTransaction(IsolationLevel.Serializable))
+    {
+        Check(tx.IsolationLevel == IsolationLevel.Serializable, "serializable level");
+        using var read = connection.CreateCommand();
+        read.Transaction = tx;
+        read.CommandText = "SELECT COUNT(*) FROM sample";
+        Check(Convert.ToInt64(read.ExecuteScalar()) == 0, "serializable read");
+        tx.Rollback();
+    }
+    using (var tx = connection.BeginTransaction(IsolationLevel.ReadCommitted))
+    {
+        Check(tx.IsolationLevel == IsolationLevel.ReadCommitted, "read committed level");
+        tx.Commit();
+    }
     using (var insert = connection.CreateCommand())
     {
         insert.CommandText = dialect == TrixDbDialect.Oracle

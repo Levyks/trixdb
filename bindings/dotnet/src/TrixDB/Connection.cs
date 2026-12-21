@@ -218,9 +218,18 @@ public sealed partial class TrixDbConnection : DbConnection
     protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel)
     {
         if (Transaction is not null) throw new InvalidOperationException("Transaction already active.");
-        if (isolationLevel is not (IsolationLevel.Unspecified or IsolationLevel.ReadCommitted))
-            throw new NotSupportedException("Only the engine's default isolation is supported.");
-        try { RequireSession().SetAutocommit(false); }
+        if (isolationLevel is not (IsolationLevel.Unspecified or IsolationLevel.ReadCommitted or IsolationLevel.Serializable))
+            throw new NotSupportedException("Only ReadCommitted and Serializable are supported.");
+        try
+        {
+            var session = RequireSession();
+            if (isolationLevel != IsolationLevel.Unspecified)
+            {
+                string level = isolationLevel == IsolationLevel.Serializable ? "SERIALIZABLE" : "READ COMMITTED";
+                using var result = session.Execute("SET TRANSACTION ISOLATION LEVEL " + level, []);
+            }
+            session.SetAutocommit(false);
+        }
         catch (TrixErrorException e) { throw TrixDbException.From(e); }
         return Transaction = new TrixDbTransaction(this, isolationLevel == IsolationLevel.Unspecified
             ? IsolationLevel.ReadCommitted : isolationLevel);

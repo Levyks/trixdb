@@ -7,7 +7,7 @@
     <parent>
         <groupId>com.levyks</groupId>
         <artifactId>trixdb-java-parent</artifactId>
-        <version>0.1.4-SNAPSHOT</version>
+        <version>0.1.6-SNAPSHOT</version>
     </parent>
 
     <artifactId>trixdb-qualification-app</artifactId>
