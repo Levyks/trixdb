@@ -1299,12 +1299,11 @@ impl MysqlCursor {
                 0 => {
                     if let Some(index) = table.indexes.get(self.sub_idx) {
                         self.sub_idx += 1;
-                        let Some(provenance) = index.constraint else {
-                            continue;
-                        };
-                        let constraint_type = match provenance {
-                            ConstraintProvenance::PrimaryKey => "PRIMARY KEY",
-                            ConstraintProvenance::Unique => "UNIQUE",
+                        let constraint_type = match index.constraint {
+                            Some(ConstraintProvenance::PrimaryKey) => "PRIMARY KEY",
+                            Some(ConstraintProvenance::Unique) => "UNIQUE",
+                            None if index.unique && index.state.enabled => "UNIQUE",
+                            None => continue,
                         };
                         return Some(Row::new(vec![
                             v("def"),
@@ -1408,7 +1407,7 @@ impl MysqlCursor {
                     self.sub_sub_idx = 0;
                     continue;
                 };
-                if index.constraint.is_none() {
+                if index.constraint.is_none() && !(index.unique && index.state.enabled) {
                     self.sub_idx += 1;
                     self.sub_sub_idx = 0;
                     continue;

@@ -1,9 +1,7 @@
 //! Constraint provenance: audit-b10419b repair coverage.
 //!
-//! Oracle-verified rule (MySQL agrees): uniqueness declared in the table
-//! definition is a constraint appearing in USER_CONSTRAINTS /
-//! information_schema.TABLE_CONSTRAINTS; a standalone CREATE UNIQUE INDEX
-//! enforces identically but is NOT a constraint and produces no row.
+//! Oracle distinguishes declared constraints from standalone unique indexes.
+//! MySQL reports unique indexes in TABLE_CONSTRAINTS as well.
 
 #[allow(unused_imports)]
 use trixdb_core::Dialect;
@@ -113,7 +111,7 @@ fn cons_columns_follow_provenance() {
 }
 
 #[test]
-fn mysql_table_constraints_follow_provenance() {
+fn mysql_table_constraints_include_standalone_unique_indexes() {
     let engine = Engine::in_memory().unwrap();
     let mut config = SessionConfig::oracle();
     config.dialect = Dialect::MySql;
@@ -126,15 +124,54 @@ fn mysql_table_constraints_follow_provenance() {
     );
     assert_eq!(
         rows.len(),
-        2,
-        "mysql: exactly the two declared constraints: {rows:?}"
+        3,
+        "mysql: unique indexes are reported: {rows:?}"
+    );
+    assert!(rows.iter().any(|row| matches!((&row[0], &row[1]),
+        (Value::Varchar(name), Value::Varchar(kind)) if name.eq_ignore_ascii_case("email_ix") && kind == "UNIQUE"
+    )), "{rows:?}");
+    let columns = rows_of(
+        &mut session,
+        "SELECT column_name, ordinal_position FROM information_schema.key_column_usage WHERE table_name = 'users' AND constraint_name = 'email_ix'",
+    );
+    assert_eq!(columns.len(), 1);
+    assert!(matches!(&columns[0][0], Value::Varchar(name) if name.eq_ignore_ascii_case("name")));
+}
+
+#[test]
+fn mysql_foreign_key_can_reference_standalone_unique_index() {
+    let engine = Engine::in_memory().unwrap();
+    let mut config = SessionConfig::oracle();
+    config.dialect = Dialect::MySql;
+    config.schema = "test".into();
+    let mut session = engine.session(config);
+    for sql in [
+        "CREATE TABLE parent_key (id INTEGER PRIMARY KEY, code INTEGER)",
+        "CREATE UNIQUE INDEX ux_code ON parent_key (code)",
+        "CREATE TABLE child_key (id INTEGER PRIMARY KEY, code INTEGER, CONSTRAINT fk_code FOREIGN KEY (code) REFERENCES parent_key (code))",
+        "INSERT INTO parent_key VALUES (1, 10)",
+        "INSERT INTO child_key VALUES (1, 10)",
+        "COMMIT",
+    ] {
+        session
+            .execute(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert!(
+        session
+            .execute("INSERT INTO child_key VALUES (2, 99)", &[])
+            .is_err()
     );
     assert!(
-        !rows
-            .iter()
-            .any(|r| matches!(&r[0], Value::Varchar(n) if n.to_uppercase() == "EMAIL_IX")),
-        "mysql: bare index must not invent a constraint row: {rows:?}"
+        session
+            .execute("DELETE FROM parent_key WHERE id = 1", &[])
+            .is_err()
     );
+    assert!(session.execute("DROP INDEX ux_code", &[]).is_err());
+    session
+        .execute("ALTER TABLE child_key DROP FOREIGN KEY fk_code", &[])
+        .unwrap();
+    session.execute("DROP INDEX ux_code", &[]).unwrap();
 }
 
 #[test]

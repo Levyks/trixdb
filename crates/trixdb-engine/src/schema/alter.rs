@@ -365,6 +365,29 @@ impl Alteration<'_> {
         if index.constraint.is_some() {
             return self.drop_constraint(txn, name, false, false);
         }
+        if index.unique {
+            // MySQL permits a foreign key to reference a standalone unique
+            // index. Its removal must not leave the referenced key absent.
+            let key: Vec<usize> = index
+                .columns
+                .iter()
+                .map(|column| column.column_idx)
+                .collect();
+            if self.table.foreign_keys.iter().any(|foreign| {
+                foreign.parent_schema == self.table.schema
+                    && foreign.parent_table == self.table.name
+                    && foreign.parent_columns == key
+            }) {
+                return Err(DbError::ReferencedKeyInUse {
+                    target: ReferencedTarget::Key,
+                    name: name.to_lowercase(),
+                    referencing: Some(self.table.display_spelling().to_string()),
+                });
+            }
+            self.release_references(txn, false, |foreign| {
+                (foreign.parent_columns == key).then(|| (ReferencedTarget::Key, name.to_string()))
+            })?;
+        }
         clear_index(txn, &self.table, &index)?;
         self.table.indexes.remove(at);
         Ok(())

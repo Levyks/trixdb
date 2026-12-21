@@ -2112,7 +2112,15 @@ pub(super) fn define_foreign_key(
         .chain(
             parent
                 .physical_indexes()
-                .filter(|index| index.unique && index.constraint.is_some() && index.state.enabled)
+                .filter(|index| {
+                    index.unique
+                        && index.state.enabled
+                        && (index.constraint.is_some() || dialect == Dialect::MySql)
+                        && index
+                            .columns
+                            .iter()
+                            .all(|column| !parent.columns[column.column_idx].hidden)
+                })
                 .map(|index| {
                     index
                         .columns
