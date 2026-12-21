@@ -213,6 +213,11 @@ async fn jdbc_thin_connects_and_executes_over_tns() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jdbc_thin_interleaves_identical_sql_with_different_fetch_sizes() {
+    run_probe("InterleavedCursorProbe", &[], &["TRIXDB"], "INTERLEAVE_OK").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jdbc_thin_reuses_cursor_with_zero_prefetch_and_fetches_all_rows() {
     run_probe("FetchReuseProbe", &[], &["TRIXDB"], "FETCH_REUSE_OK").await;
 }
