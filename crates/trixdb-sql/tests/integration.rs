@@ -251,3 +251,5 @@ mod uuids;
 #[cfg(feature = "test-support")]
 #[path = "suites/work_counts.rs"]
 mod work_counts;
+#[path = "suites/syntax_surface.rs"]
+mod syntax_surface;
