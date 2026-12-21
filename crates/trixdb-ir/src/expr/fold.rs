@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn fixed_calendar_models_fold_without_eager_errors() {
-        for func in [super::OracleFunc::ToDate, super::OracleFunc::ToTimestamp] {
+        for func in [crate::expr::OracleFunc::ToDate, crate::expr::OracleFunc::ToTimestamp] {
             let make = |value: &str, model: &str| {
                 call(
                     ScalarFunc::Oracle(func),
