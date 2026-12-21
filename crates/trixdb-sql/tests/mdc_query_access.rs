@@ -128,3 +128,55 @@ fn view_filter_reaches_join_input_without_crossing_limit() {
     assert_eq!(s.plan_stats().full_scans, 0, "{:?}", s.plan_stats());
     assert!(rows(&mut s, "SELECT id FROM limited WHERE id = 7", &[]).is_empty());
 }
+
+#[test]
+fn catalogue_join_uses_indexed_probes() {
+    let engine = Engine::in_memory().unwrap();
+    let mut s = engine.session(SessionConfig::mysql());
+    for sql in [
+        "CREATE TABLE installations (data_id VARCHAR(32) PRIMARY KEY)",
+        "CREATE TABLE meters (id VARCHAR(32) PRIMARY KEY, data_id VARCHAR(32), asset_no VARCHAR(50), box_id VARCHAR(32))",
+        "CREATE UNIQUE INDEX meters_data ON meters(data_id)",
+        "CREATE TABLE boxes (id VARCHAR(32) PRIMARY KEY, asset_no VARCHAR(50))",
+        "CREATE VIEW joined AS SELECT i.data_id AS data_id, m.asset_no AS meter_asset_no, b.asset_no AS ed_asset_no FROM installations i LEFT JOIN meters m ON m.data_id=i.data_id LEFT JOIN boxes b ON b.id=m.box_id",
+        "SET autocommit = 0",
+    ] {
+        s.execute(sql, &[]).unwrap();
+    }
+    let a = s.prepare("INSERT INTO installations VALUES (?)").unwrap();
+    let m = s.prepare("INSERT INTO meters VALUES (?,?,?,?)").unwrap();
+    let b = s.prepare("INSERT INTO boxes VALUES (?,?)").unwrap();
+    for i in 0..100 {
+        let v = |prefix| Value::Varchar(format!("{prefix}{i}"));
+        s.execute_prepared(&a, &[v("d")]).unwrap();
+        if i % 2 == 0 {
+            s.execute_prepared(&m, &[v("m"), v("d"), v("a"), v("b")])
+                .unwrap();
+            if i % 4 == 0 {
+                s.execute_prepared(&b, &[v("b"), v("z")]).unwrap();
+            }
+        }
+    }
+    s.commit().unwrap();
+    s.reset_plan_stats();
+    let result = rows(
+        &mut s,
+        "SELECT data_id, meter_asset_no, ed_asset_no FROM joined",
+        &[],
+    );
+    assert_eq!(result.len(), 100);
+    assert!(
+        result
+            .iter()
+            .any(|r| r[1] == Value::Null && r[2] == Value::Null)
+    );
+    assert!(
+        result
+            .iter()
+            .any(|r| r[1] != Value::Null && r[2] == Value::Null)
+    );
+    let stats = s.plan_stats();
+    eprintln!("catalogue join stats: {stats:?}");
+    assert!(stats.join_lookup_scans > 0, "{stats:?}");
+    assert!(stats.full_scans <= 1, "{stats:?}");
+}
