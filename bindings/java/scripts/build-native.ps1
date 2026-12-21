@@ -80,7 +80,7 @@ try {
     $ErrorActionPreference = "Continue"
     $cargoArgs = @("-B", (Join-Path $repoRoot "review/roadmap/check.py"), "root", "1800", "rustc",
         "--manifest-path", (Join-Path $crateDir "Cargo.toml"), "--lib", "--target", $target,
-        "--features", "native-allocator,listeners") + $profileArgs + @("--", "--print", "native-static-libs")
+        "--features", "native-package") + $profileArgs + @("--", "--print", "native-static-libs")
     $cargoOutput = & python @cargoArgs 2>&1
     $cargoExit = $LASTEXITCODE
     $ErrorActionPreference = $previousErrorAction

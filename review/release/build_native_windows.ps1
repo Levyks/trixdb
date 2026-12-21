@@ -35,7 +35,7 @@ try {
 } finally { Pop-Location }
 Push-Location $repo
 try {
-    $lines = & python -B review/roadmap/check.py root 3600 rustc --locked --manifest-path crates/trixdb-ffi/Cargo.toml --lib --target $target --release --features native-allocator,listeners -- --print native-static-libs 2>&1
+    $lines = & python -B review/roadmap/check.py root 3600 rustc --locked --manifest-path crates/trixdb-ffi/Cargo.toml --lib --target $target --release --features native-package -- --print native-static-libs 2>&1
     $exit = $LASTEXITCODE
     $lines | ForEach-Object { "$_" } | Set-Content -Encoding utf8 $log
     if ($exit -ne 0) { throw "Rust build failed. See $log" }

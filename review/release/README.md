@@ -2,7 +2,10 @@
 
 Build the C ABI and JNI libraries from the same TrixDB revision and pinned
 siblings `../tnswire` and `../mysqlwire`. The scripts use the release profile and
-`native-allocator,listeners` features. ABI 3 consumers must ship with matching native
+`native-package` feature. It includes both listeners and the native allocator.
+The standalone libraries install no Rust debug logger, so this feature caps
+release `log` output at INFO to avoid linking the recursive AST debug formatter.
+Rust applications can enable `listeners` independently for full logging. ABI 3 consumers must ship with matching native
 libraries. The JNI library statically links the same Rust library used to
 produce the C ABI library.
 

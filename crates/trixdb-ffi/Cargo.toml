@@ -21,7 +21,12 @@ native-allocator = ["dep:mimalloc"]
 # builds retain their synchronous dependency closure.
 listeners = ["trixdb/mysql", "trixdb/tns", "dep:tokio"]
 
+# Only standalone native packages have no Rust debug logger. Avoid pulling
+# the entire recursive AST formatter into those artifacts via parser traces.
+native-package = ["native-allocator", "listeners", "dep:log"]
+
 [dependencies]
+log = { version = "0.4", optional = true, features = ["release_max_level_info"] }
 boltffi = "=0.32.1"
 trixdb = { version = "0.1.7", path = "../trixdb" }
 mimalloc = { version = "0.1", optional = true, default-features = false }

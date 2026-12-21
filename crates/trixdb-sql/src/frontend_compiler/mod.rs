@@ -47,6 +47,46 @@ use trixdb_planner::logical::{self, PlanPayload};
 pub(crate) use program::{QueryProgram, outer_values};
 use trixdb_ir::expr::map_bound_children;
 
+// Report the SQL construct alone. Formatting the AST would echo arbitrary
+// predicates and literal values from the rejected statement to the client.
+fn unsupported_join(operator: &JoinOperator) -> DbError {
+    use JoinOperator::*;
+    let name = match operator {
+        Join(_) => "JOIN",
+        Inner(_) => "INNER JOIN",
+        Left(_) => "LEFT JOIN",
+        LeftOuter(_) => "LEFT OUTER JOIN",
+        Right(_) => "RIGHT JOIN",
+        RightOuter(_) => "RIGHT OUTER JOIN",
+        FullOuter(_) => "FULL OUTER JOIN",
+        CrossJoin(_) => "CROSS JOIN",
+        Semi(_) => "SEMI JOIN",
+        LeftSemi(_) => "LEFT SEMI JOIN",
+        RightSemi(_) => "RIGHT SEMI JOIN",
+        Anti(_) => "ANTI JOIN",
+        LeftAnti(_) => "LEFT ANTI JOIN",
+        RightAnti(_) => "RIGHT ANTI JOIN",
+        CrossApply => "CROSS APPLY",
+        OuterApply => "OUTER APPLY",
+        AsOf { .. } => "ASOF JOIN",
+        StraightJoin(_) => "STRAIGHT_JOIN",
+        ArrayJoin => "ARRAY JOIN",
+        LeftArrayJoin => "LEFT ARRAY JOIN",
+        InnerArrayJoin => "INNER ARRAY JOIN",
+    };
+    DbError::Unsupported(format!("join operator `{name}` is not supported"))
+}
+
+#[test]
+fn rejected_join_names_the_operator_without_echoing_the_predicate() {
+    let predicate = Expr::Identifier(sqlparser::ast::Ident::new("private_column"));
+    let operator = JoinOperator::LeftAnti(JoinConstraint::On(predicate));
+    let DbError::Unsupported(message) = unsupported_join(&operator) else {
+        panic!("expected an unsupported operator");
+    };
+    assert_eq!(message, "join operator `LEFT ANTI JOIN` is not supported");
+}
+
 /// What this frontend plans after binding: captured subquery syntax, the
 /// language state a view body was bound under, and the bodies evaluated while
 /// a plan is opened.

@@ -1443,9 +1443,20 @@ fn bind_set_branch<'t>(
                 bound.untyped_null_columns,
             )))
         }
-        other => Err(DbError::Unsupported(format!(
-            "set-operation branch shape {other:?} is not supported"
-        ))),
+        other => {
+            let name = match other {
+                SetExpr::Values(_) => "VALUES",
+                SetExpr::Insert(_) => "INSERT",
+                SetExpr::Update(_) => "UPDATE",
+                SetExpr::Delete(_) => "DELETE",
+                SetExpr::Merge(_) => "MERGE",
+                SetExpr::Table(_) => "TABLE",
+                _ => unreachable!("supported set-operation branch"),
+            };
+            Err(DbError::Unsupported(format!(
+                "set-operation branch shape {name} is not supported"
+            )))
+        }
     }
 }
 
@@ -3866,11 +3877,7 @@ fn bind_table_with_joins<'t>(
             }
             JoinOperator::FullOuter(constraint) => (JoinType::Full, constraint),
             JoinOperator::CrossJoin(constraint) => (JoinType::Cross, constraint),
-            other => {
-                return Err(DbError::Unsupported(format!(
-                    "join operator `{other:?}` is not supported"
-                )));
-            }
+            other => return Err(super::unsupported_join(other)),
         };
         // The right side of APPLY reads the left without saying LATERAL.
         let applied = matches!(

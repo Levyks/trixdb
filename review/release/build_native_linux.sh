@@ -27,7 +27,7 @@ cd "$repo"
 log="$out/scripts/$rid-build.log"
 if ! python3 -B review/roadmap/check.py root 3600 rustc --locked \
     --manifest-path crates/trixdb-ffi/Cargo.toml --lib --target "$target" \
-    --release --features native-allocator,listeners -- --print native-static-libs >"$log" 2>&1; then
+    --release --features native-package -- --print native-static-libs >"$log" 2>&1; then
     tail -n 50 "$log" >&2
     exit 1
 fi

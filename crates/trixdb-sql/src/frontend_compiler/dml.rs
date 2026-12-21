@@ -1154,11 +1154,7 @@ fn join_source_layout(
                 }
                 JoinOperator::FullOuter(constraint) => (JoinType::Full, constraint),
                 JoinOperator::CrossJoin(constraint) => (JoinType::Cross, constraint),
-                other => {
-                    return Err(DbError::Unsupported(format!(
-                        "join operator `{other:?}` is not supported"
-                    )));
-                }
+                other => return Err(super::unsupported_join(other)),
             };
             local = merge_join_source_scope(&local, &right, join_type, constraint, config)?;
         }
