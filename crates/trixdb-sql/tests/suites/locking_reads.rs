@@ -631,6 +631,12 @@ fn mysql_serializable_join_protects_both_inputs_from_read_committed_writers() {
     run(&mut reader, "ROLLBACK");
     run(&mut writer, "UPDATE a SET x = 8 WHERE id = 1");
     run(&mut writer, "UPDATE b SET y = 8 WHERE id = 1");
+    run(&mut reader, "START TRANSACTION");
+    run(&mut reader, "SELECT a.id FROM a JOIN b ON a.id = b.a_id WHERE b.id = 1 FOR UPDATE OF a");
+    let error = writer.execute("UPDATE b SET y = 9 WHERE id = 1", &[]).unwrap_err();
+    assert!(matches!(error, DbError::LockWaitTimeout), "{error:?}");
+    run(&mut reader, "ROLLBACK");
+    run(&mut writer, "UPDATE b SET y = 9 WHERE id = 1");
 }
 
 #[test]

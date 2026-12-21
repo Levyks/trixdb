@@ -1782,7 +1782,29 @@ fn bind_select<'t>(
     let input_scope = relation.scope.clone();
     let input_width = input_scope.columns.len();
     if !ctx.row_locks.is_empty() {
-        let targets = lock_targets(&relation, ctx)?;
+        let mut targets = lock_targets(&relation, ctx)?;
+        if ctx
+            .for_update
+            .as_ref()
+            .is_some_and(|lock| lock.implicit_shared)
+        {
+            // An explicit OF clause strengthens its named tables. Other
+            // inputs still need the shared locks required by SERIALIZABLE.
+            let shared = [RowLock {
+                of: None,
+                spec: LogicalLockSpec {
+                    exclusive: false,
+                    wait: RowLockWait::Wait(std::time::Duration::from_secs(5)),
+                },
+            }];
+            for target in lock_targets(&relation, &ctx.with_row_locks(&shared))? {
+                if !targets.iter().any(|existing| {
+                    existing.table.id == target.table.id && existing.columns == target.columns
+                }) {
+                    targets.push(target);
+                }
+            }
+        }
         if !targets.is_empty() {
             relation.plan = LogicalPlan::LockRows {
                 input: Box::new(relation.plan),
