@@ -33,6 +33,7 @@ enum IsTable {
     Columns,
     Statistics,
     TableConstraints,
+    CheckConstraints,
     KeyColumnUsage,
     ReferentialConstraints,
     Views,
@@ -53,6 +54,7 @@ fn relation_for_name(name: &str) -> Option<IsTable> {
         "COLUMNS" => Some(IsTable::Columns),
         "STATISTICS" => Some(IsTable::Statistics),
         "TABLE_CONSTRAINTS" => Some(IsTable::TableConstraints),
+        "CHECK_CONSTRAINTS" => Some(IsTable::CheckConstraints),
         "KEY_COLUMN_USAGE" => Some(IsTable::KeyColumnUsage),
         "REFERENTIAL_CONSTRAINTS" => Some(IsTable::ReferentialConstraints),
         "VIEWS" => Some(IsTable::Views),
@@ -159,6 +161,12 @@ fn schema(table: IsTable) -> Vec<ColumnMeta> {
             meta("TABLE_NAME", varchar()),
             meta("CONSTRAINT_TYPE", varchar()),
             meta("ENFORCED", varchar()),
+        ],
+        IsTable::CheckConstraints => vec![
+            meta("CONSTRAINT_CATALOG", varchar()),
+            meta("CONSTRAINT_SCHEMA", varchar()),
+            meta("CONSTRAINT_NAME", varchar()),
+            meta("CHECK_CLAUSE", varchar()),
         ],
         IsTable::ReferentialConstraints => vec![
             meta("CONSTRAINT_CATALOG", varchar()),
@@ -947,6 +955,7 @@ impl MysqlCursor {
             }
             IsTable::Statistics
             | IsTable::TableConstraints
+            | IsTable::CheckConstraints
             | IsTable::KeyColumnUsage
             | IsTable::ReferentialConstraints
             | IsTable::Partitions => {
@@ -1140,6 +1149,7 @@ impl MysqlCursor {
             IsTable::Columns => self.next_column(catalog),
             IsTable::Statistics => self.next_statistic(),
             IsTable::TableConstraints => self.next_table_constraint(),
+            IsTable::CheckConstraints => self.next_check_constraint(),
             IsTable::KeyColumnUsage => self.next_key_column_usage(catalog),
             IsTable::ReferentialConstraints => self.next_referential_constraint(catalog),
         }?;
@@ -1280,6 +1290,24 @@ impl MysqlCursor {
                     "YES"
                 }),
                 Value::Null,
+            ]));
+        }
+    }
+
+    fn next_check_constraint(&mut self) -> Option<Row> {
+        loop {
+            let table = self.tables.get(self.idx)?;
+            let Some(check) = table.checks.get(self.sub_idx) else {
+                self.idx += 1;
+                self.sub_idx = 0;
+                continue;
+            };
+            self.sub_idx += 1;
+            return Some(Row::new(vec![
+                v("def"),
+                v(shown(&table.schema)),
+                v(check.display_spelling()),
+                v(&check.expr_sql),
             ]));
         }
     }

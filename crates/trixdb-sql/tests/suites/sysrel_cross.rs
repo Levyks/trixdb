@@ -1261,3 +1261,22 @@ fn mysql_named_primary_key_reports_primary_in_index_and_reference_metadata() {
         "SELECT UNIQUE_CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE TABLE_NAME = 'named_child'",
     ), vec![vec![Value::Varchar("PRIMARY".into())]]);
 }
+
+#[test]
+fn mysql_check_constraints_are_visible_to_schema_tools() {
+    let engine = Engine::in_memory().unwrap();
+    let mut mysql = engine.session(SessionConfig::mysql());
+    mysql.execute(
+        "CREATE TABLE check_metadata (id INT PRIMARY KEY, amount INT, CONSTRAINT ck_amount CHECK (amount >= 0))",
+        &[],
+    ).unwrap();
+    let checks = rows(
+        &mut mysql,
+        "SELECT CONSTRAINT_CATALOG, CONSTRAINT_SCHEMA, CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_NAME = 'ck_amount'",
+    );
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0][0], Value::Varchar("def".into()));
+    assert_eq!(checks[0][1], Value::Varchar("default".into()));
+    assert_eq!(checks[0][2], Value::Varchar("ck_amount".into()));
+    assert!(matches!(&checks[0][3], Value::Varchar(clause) if clause.contains(">=")));
+}
