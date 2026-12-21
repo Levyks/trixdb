@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use crate::frontend::CatalogScope;
 use crate::frontend::expr_utils::expr_has_subquery_syntax;
-use crate::frontend::walk;
+use trixdb_syntax::visit;
 use trixdb_ir::expr::HierarchyExtras;
 use trixdb_ir::expr::{
     ExprKind, ExprRef, HierarchyPath, NullabilityInput, NullabilityRule, ScalarFunc, WindowFunc,
@@ -14,10 +14,10 @@ use trixdb_ir::expr::{
 };
 use trixdb_ir::spec::RowLimit;
 
-use sqlparser::ast::{
-    BinaryOperator, ConnectByKind, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator,
-    LimitClause, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    SetOperator, SetQuantifier, TableFactor, TableWithJoins, Value as AstValue,
+use trixdb_syntax::ast::{
+    BinaryOperator, ConnectByKind, Expr, GroupByExpr, JoinConstraint, JoinOperator,
+    LimitClause, LockWait, OrderByKind, Query, Select, SelectItem, SetExpr,
+    SetOperator, TableFactor, TableWithJoins, Value as AstValue,
 };
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
@@ -313,7 +313,6 @@ fn bind_query_typed<'t>(
     defer_binds: bool,
 ) -> Result<Option<(LogicalQuery, Vec<bool>)>, DbError> {
     let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Binding);
-    let query = &*pin_headings(query, ctx);
     let query = &*super::rewrite::lower_query(query, ctx.config.dialect())?;
     let query = &*ctx.config.frontend().lower_query(query, ctx)?;
     let query = &*crate::routine::lower_query(
@@ -323,11 +322,6 @@ fn bind_query_typed<'t>(
         ctx.config.schema(),
         ctx.config.routine_package(),
     )?;
-    if query.for_clause.is_some() || !query.pipe_operators.is_empty() {
-        return Err(DbError::Unsupported(
-            "FOR XML/JSON and pipe operators are not supported".into(),
-        ));
-    }
     let mut written = row_locks(query, ctx)?;
     if written.is_empty()
         && matches!(query.body.as_ref(), SetExpr::Select(_))
@@ -589,10 +583,11 @@ fn bind_query_typed<'t>(
 /// Whether `expr` contains an aggregate call in this query block, without
 /// descending into a nested subquery (whose aggregate is its own).
 fn expression_has_aggregate_call(expr: &Expr, frontend: &dyn crate::dialect::FrontendOps) -> bool {
-    let is_aggregate = |function: &sqlparser::ast::Function| {
+    let is_aggregate = |function: &trixdb_syntax::ast::Function| {
         let name = function.name.to_string().to_uppercase();
         function.over.is_none()
-            && (frontend.is_ordered_aggregate(&name)
+            && (function.keep.is_some()
+                || frontend.is_ordered_aggregate(&name)
                 || frontend
                     .builtin(&name)
                     .is_some_and(|def| matches!(def.kind, Builtin::Aggregate(_))))
@@ -603,13 +598,11 @@ fn expression_has_aggregate_call(expr: &Expr, frontend: &dyn crate::dialect::Fro
             if is_aggregate(function) {
                 return true;
             }
-            let sqlparser::ast::FunctionArguments::List(list) = &function.args else {
+            let trixdb_syntax::ast::FunctionArguments::List(list) = &function.args else {
                 return false;
             };
             list.args.iter().any(|arg| match arg {
-                sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(
-                    expr,
-                )) => expression_has_aggregate_call(expr, frontend),
+                trixdb_syntax::ast::FunctionArg::Unnamed(expr) => expression_has_aggregate_call(expr, frontend),
                 _ => false,
             })
         }
@@ -670,7 +663,7 @@ fn select_is_aggregated(select: &Select, frontend: &dyn crate::dialect::Frontend
         return true;
     }
     let item_expr = |item: &SelectItem| match item {
-        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+        SelectItem::UnnamedExpr { expr, .. } | SelectItem::ExprWithAlias { expr, .. } => {
             expression_has_aggregate_call(expr, frontend)
         }
         _ => false,
@@ -742,13 +735,14 @@ fn computed_order_keys<'q>(
     use std::borrow::Cow;
     let frontend = ctx.config.frontend();
     let computed = |key: &Expr| {
-        walk::visit_expressions(key, |expr| {
+        visit::visit_expressions(key, |expr| {
             let found = match expr {
                 Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
                 Expr::Function(function) => {
                     let name = function.name.to_string().to_uppercase();
                     function.over.is_some()
                         || name == "GROUPING"
+                        || function.keep.is_some()
                         || frontend.is_ordered_aggregate(&name)
                         || frontend
                             .builtin(&name)
@@ -818,26 +812,26 @@ fn computed_order_keys<'q>(
             .take_while(|item| {
                 matches!(
                     item,
-                    SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                    SelectItem::UnnamedExpr { .. } | SelectItem::ExprWithAlias { .. }
                 )
             })
             .position(|item| {
                 matches!(
                     item,
-                    SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }
+                    SelectItem::UnnamedExpr { expr, .. } | SelectItem::ExprWithAlias { expr, .. }
                         if *expr == key.expr
                 )
             });
         let position = match listed {
             Some(position) => position,
-            None if matches!(select.distinct, Some(Distinct::Distinct))
+            None if select.distinct
                 && !ctx.config.semantics().distinct_orders_by_unselected =>
             {
                 return Err(DbError::DistinctOrderByNotSelected(key.expr.to_string()));
             }
             None => {
                 let mut expr = key.expr.clone();
-                let _ = walk::visit_expressions_mut(&mut expr, |expr| {
+                let _ = visit::visit_expressions_mut(&mut expr, |expr| {
                     if let Expr::Identifier(ident) = expr {
                         let name = normalize_ident(ident, dialect);
                         if let Some((_, aliased)) = aliases.iter().find(|(alias, _)| *alias == name)
@@ -850,44 +844,43 @@ fn computed_order_keys<'q>(
                 let name = format!("__TRIXDB_ORDER_{hidden}");
                 select.projection.push(SelectItem::ExprWithAlias {
                     expr,
-                    alias: sqlparser::ast::Ident::with_quote('"', name.clone()),
+                    alias: trixdb_syntax::ast::Ident::with_quote('"', name.clone()),
                 });
                 hidden += 1;
-                key.expr = Expr::Identifier(sqlparser::ast::Ident::with_quote('"', name));
+                key.expr = Expr::Identifier(trixdb_syntax::ast::Ident::with_quote('"', name));
                 continue;
             }
         };
         key.expr =
-            Expr::Value(AstValue::Number((position + 1).to_string(), false).with_empty_span());
+            Expr::Value(AstValue::Number((position + 1).to_string().into()));
     }
     Ok((Cow::Owned(query), hidden))
 }
 
 /// The locking clauses of `query`.
 fn row_locks(query: &Query, ctx: &ReadContext<'_, '_>) -> Result<Vec<RowLock>, DbError> {
-    query
-        .locks
-        .iter()
-        .map(|lock| {
-            Ok(RowLock {
-                of: lock
-                    .of
-                    .as_ref()
-                    .map(|name| ctx.config.object_name_parts(name))
-                    .transpose()?,
-                spec: LogicalLockSpec {
-                    exclusive: matches!(lock.lock_type, sqlparser::ast::LockType::Update),
-                    // A `WAIT n` clause is not part of the syntax tree; lowering
-                    // applies it from the executing statement.
-                    wait: match lock.nonblock {
-                        Some(sqlparser::ast::NonBlock::Nowait) => RowLockWait::NoWait,
-                        Some(sqlparser::ast::NonBlock::SkipLocked) => RowLockWait::SkipLocked,
-                        None => RowLockWait::Wait(std::time::Duration::from_secs(5)),
-                    },
-                },
-            })
-        })
-        .collect()
+    let mut locks = Vec::with_capacity(query.locks.len());
+    for lock in &query.locks {
+        let spec = LogicalLockSpec {
+            exclusive: !lock.share,
+            wait: match lock.wait {
+                LockWait::Nowait => RowLockWait::NoWait,
+                LockWait::SkipLocked => RowLockWait::SkipLocked,
+                // The executing statement applies its own `WAIT n`.
+                LockWait::Default | LockWait::Seconds(_) => {
+                    RowLockWait::Wait(std::time::Duration::from_secs(5))
+                }
+            },
+        };
+        if lock.of.is_empty() {
+            locks.push(RowLock { of: None, spec });
+        }
+        for name in &lock.of {
+            let of = Some(ctx.config.object_name_parts(name)?);
+            locks.push(RowLock { of, spec });
+        }
+    }
+    Ok(locks)
 }
 
 fn locking_read(ctx: &ReadContext<'_, '_>) -> DbError {
@@ -1035,13 +1028,13 @@ fn selected_projection_ordinal(query: &Query, expr: &Expr) -> Option<usize> {
     if !select.projection.iter().all(|item| {
         matches!(
             item,
-            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+            SelectItem::UnnamedExpr { .. } | SelectItem::ExprWithAlias { .. }
         )
     }) {
         return None;
     }
     select.projection.iter().position(|item| match item {
-        SelectItem::UnnamedExpr(written) | SelectItem::ExprWithAlias { expr: written, .. } => {
+        SelectItem::UnnamedExpr { expr: written, .. } | SelectItem::ExprWithAlias { expr: written, .. } => {
             written == expr
         }
         _ => false,
@@ -1049,10 +1042,7 @@ fn selected_projection_ordinal(query: &Query, expr: &Expr) -> Option<usize> {
 }
 
 fn order_expr_as_usize(expr: &Expr, width: usize) -> Option<usize> {
-    let Expr::Value(value) = expr else {
-        return None;
-    };
-    let AstValue::Number(text, _) = &value.value else {
+    let Expr::Value(AstValue::Number(text)) = expr else {
         return None;
     };
     let index = text.parse::<usize>().ok()?;
@@ -1191,10 +1181,8 @@ fn names_cte_rows(relation: &TableFactor, ctx: &ReadContext<'_, '_>) -> bool {
     let [part] = name.0.as_slice() else {
         return false;
     };
-    part.as_ident().is_some_and(|ident| {
-        let name = normalize_ident(ident, ctx.config.dialect());
-        ctx.cte_rows.iter().any(|cte| cte.name == name)
-    })
+    let name = normalize_ident(part, ctx.config.dialect());
+    ctx.cte_rows.iter().any(|cte| cte.name == name)
 }
 
 /// The row limiting clause of a query block. An operand that is a constant is
@@ -1218,16 +1206,9 @@ pub(super) fn bind_row_limit(
         Some(LimitClause::LimitOffset {
             limit: count,
             offset,
-            limit_by,
         }) => {
-            if !limit_by.is_empty() {
-                return Err(DbError::Unsupported("LIMIT BY is not supported".into()));
-            }
             limit.count = count.as_ref().map(&mut operand).transpose()?;
-            limit.offset = offset
-                .as_ref()
-                .map(|offset| operand(&offset.value))
-                .transpose()?;
+            limit.offset = offset.as_ref().map(&mut operand).transpose()?;
         }
         Some(LimitClause::OffsetCommaLimit {
             offset,
@@ -1446,10 +1427,6 @@ fn bind_set_branch<'t>(
         other => {
             let name = match other {
                 SetExpr::Values(_) => "VALUES",
-                SetExpr::Insert(_) => "INSERT",
-                SetExpr::Update(_) => "UPDATE",
-                SetExpr::Delete(_) => "DELETE",
-                SetExpr::Merge(_) => "MERGE",
                 SetExpr::Table(_) => "TABLE",
                 _ => unreachable!("supported set-operation branch"),
             };
@@ -1469,7 +1446,7 @@ fn bind_set_operation_body<'t>(
     let SetExpr::SetOperation {
         left,
         op,
-        set_quantifier,
+        all,
         right,
     } = body
     else {
@@ -1477,15 +1454,6 @@ fn bind_set_operation_body<'t>(
             "bind_set_operation_body called with a non-set-operation body".into(),
         ));
     };
-    match set_quantifier {
-        SetQuantifier::None | SetQuantifier::All | SetQuantifier::Distinct => {}
-        other => {
-            return Err(DbError::Unsupported(format!(
-                "set-operation quantifier {other:?} is not supported"
-            )));
-        }
-    }
-
     // A locking clause after a set operation belongs to its last branch.
     let unlocked = ctx.with_row_locks(&[]);
     let Some((left_plan, left_schema, left_nulls)) =
@@ -1557,7 +1525,7 @@ fn bind_set_operation_body<'t>(
     let left_coercions = to_coerced(left_targets);
     let right_coercions = to_coerced(right_targets);
 
-    let distinct_default = !matches!(set_quantifier, SetQuantifier::All);
+    let distinct_default = !all;
     let plan = match op {
         SetOperator::Union => {
             let union_all = LogicalPlan::SetOp {
@@ -1590,7 +1558,7 @@ fn bind_set_operation_body<'t>(
             right_coercions,
             output_schema: output_schema.clone(),
         },
-        SetOperator::Except | SetOperator::Minus => LogicalPlan::SetOp {
+        SetOperator::Except => LogicalPlan::SetOp {
             left: Box::new(left_plan),
             right: Box::new(right_plan),
             op: if distinct_default {
@@ -1635,28 +1603,18 @@ fn bind_select<'t>(
             &select.from[0].relation,
             TableFactor::Table { name, .. }
                 if name.0.len() == 1
-                    && name.0[0].as_ident().is_some_and(|ident| {
-                        ident.quote_style.is_none()
-                            && ident.value.eq_ignore_ascii_case("DUAL")
-                    })
+                    && name.0[0].is_word("DUAL")
         )
         && select.projection.iter().any(|item| {
             matches!(
                 item,
-                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
             )
         })
     {
         return Err(DbError::Rule(trixdb_core::Rule::NoTablesUsed));
     }
-    if select.into.is_some()
-        || select.prewhere.is_some()
-        || !select.lateral_views.is_empty()
-        || !select.cluster_by.is_empty()
-        || !select.distribute_by.is_empty()
-        || !select.sort_by.is_empty()
-        || select.qualify.is_some()
-        || select.top.is_some()
+    if select.into.is_some() || select.qualify.is_some()
     {
         return Err(DbError::Unsupported(
             "unsupported SELECT clause in embedded Oracle v1".into(),
@@ -1895,7 +1853,7 @@ fn bind_select<'t>(
             .for_update
             .as_ref()
             .is_some_and(|lock| lock.implicit_shared)
-        && (grouped || select.distinct.is_some())
+        && (grouped || select.distinct)
     {
         return Err(locking_read(ctx));
     }
@@ -2087,7 +2045,7 @@ fn bind_select<'t>(
         && (grouped
             || !group_exprs.is_empty()
             || raw_having.is_some()
-            || matches!(select.distinct, Some(Distinct::Distinct)))
+            || select.distinct)
     {
         return Err(DbError::Unsupported(
             "sequence references are not supported in grouped, aggregate or DISTINCT queries"
@@ -2240,15 +2198,13 @@ fn bind_select<'t>(
         };
     }
 
-    if matches!(select.distinct, Some(Distinct::Distinct)) {
+    if select.distinct {
         let distinct_schema = relation.plan.output_schema().to_vec();
         relation.plan = LogicalPlan::Distinct {
             input: Box::new(relation.plan),
             width: (carry_input_for_order || hidden > 0).then_some(output_schema.len() - hidden),
             output_schema: distinct_schema,
         };
-    } else if matches!(select.distinct, Some(Distinct::On(_))) {
-        return Err(DbError::Unsupported("DISTINCT ON is not supported".into()));
     }
 
     let projection = if grouped {
@@ -2261,7 +2217,7 @@ fn bind_select<'t>(
         output_schema,
         input_scope,
         projection,
-        distinct: matches!(select.distinct, Some(Distinct::Distinct)),
+        distinct: select.distinct,
         has_grouping_sets,
         deferred_projection: None,
         untyped_null_columns,
@@ -2510,7 +2466,7 @@ type GroupingSets = Option<Vec<Vec<usize>>>;
 /// whose single implicit set is the whole expression list.
 fn bind_group_by(
     exprs: &[Expr],
-    modifiers: &[sqlparser::ast::GroupByWithModifier],
+    modifiers: &[trixdb_syntax::ast::GroupByWithModifier],
     binder: &mut Binder<'_>,
     scope: &Scope,
 ) -> Result<(Vec<BoundExpr>, GroupingSets), DbError> {
@@ -2539,7 +2495,7 @@ fn bind_group_by(
             ));
         }
         match &modifiers[0] {
-            sqlparser::ast::GroupByWithModifier::Rollup => {
+            trixdb_syntax::ast::GroupByWithModifier::Rollup => {
                 if exprs.is_empty() {
                     return Err(DbError::Syntax(
                         "GROUP BY ... WITH ROLLUP requires an expression".into(),
@@ -2553,14 +2509,8 @@ fn bind_group_by(
                     (0..group_exprs.len()).map(|index| vec![index]).collect();
                 Ok((group_exprs, Some(rollup_sets(&elements))))
             }
-            sqlparser::ast::GroupByWithModifier::Cube => Err(DbError::Syntax(
+            trixdb_syntax::ast::GroupByWithModifier::Cube => Err(DbError::Syntax(
                 "GROUP BY ... WITH CUBE is not supported".into(),
-            )),
-            sqlparser::ast::GroupByWithModifier::Totals => Err(DbError::Syntax(
-                "GROUP BY ... WITH TOTALS is not supported".into(),
-            )),
-            sqlparser::ast::GroupByWithModifier::GroupingSets(_) => Err(DbError::Syntax(
-                "GROUP BY ... WITH GROUPING SETS is not supported".into(),
             )),
         }
     } else {
@@ -2821,7 +2771,7 @@ fn validate_grouped_references(
 
 fn wrap_connect_by(
     mut relation: BoundRelation,
-    select: &sqlparser::ast::Select,
+    select: &trixdb_syntax::ast::Select,
     ctx: &ReadContext<'_, '_>,
     binder: &mut Binder<'_>,
     column_usage: &QueryColumnUsage,
@@ -2849,7 +2799,7 @@ fn wrap_connect_by(
                 nocycle = *nc;
                 relationships.extend(rels.iter().cloned());
             }
-            ConnectByKind::StartWith { condition, .. } => {
+            ConnectByKind::StartWith(condition) => {
                 if start_with.is_some() {
                     return Err(DbError::Unsupported(
                         "multiple START WITH clauses are not valid".into(),
@@ -2901,7 +2851,7 @@ fn wrap_connect_by(
     let condition = bound_result?;
 
     let mut has_prior = false;
-    let _ = walk::visit_expressions(&combined, |expr| {
+    let _ = visit::visit_expressions(&combined, |expr| {
         if matches!(expr, Expr::Prior(_)) {
             has_prior = true;
         }
@@ -2932,11 +2882,9 @@ fn wrap_connect_by(
         .iter()
         .any(|name| name.starts_with("CONNECT_BY_IS"));
     let mut path_error = None;
-    let _ = walk::visit_expressions(select, |expr| {
+    let _ = visit::visit_expressions(select, |expr| {
         let found = match expr {
-            Expr::Prefixed { prefix, value }
-                if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
-            {
+            Expr::ConnectByRoot(value) => {
                 Some(binder.bind(value, &child_scope).map(HierarchyPath::Root))
             }
             Expr::Function(function)
@@ -3012,16 +2960,16 @@ fn wrap_connect_by(
 }
 
 fn bind_path(
-    function: &sqlparser::ast::Function,
+    function: &trixdb_syntax::ast::Function,
     binder: &mut Binder<'_>,
     scope: &Scope,
 ) -> Result<HierarchyPath, DbError> {
     let args: Vec<&Expr> = match &function.args {
-        sqlparser::ast::FunctionArguments::List(list) => list
+        trixdb_syntax::ast::FunctionArguments::List(list) => list
             .args
             .iter()
             .filter_map(|arg| match arg {
-                sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(e)) => {
+                trixdb_syntax::ast::FunctionArg::Unnamed(e) => {
                     Some(e)
                 }
                 _ => None,
@@ -3042,22 +2990,20 @@ fn bind_path(
     ))
 }
 
-/// Take the `ORDER SIBLINGS BY` keys off a query (see the parser's marker).
+/// Take the `ORDER SIBLINGS BY` keys off a query.
 fn split_sibling_order(
     query: &Query,
 ) -> (
     std::borrow::Cow<'_, Query>,
-    Option<Vec<sqlparser::ast::OrderByExpr>>,
+    Option<Vec<trixdb_syntax::ast::OrderByExpr>>,
 ) {
     use std::borrow::Cow;
-    if let Some(OrderByKind::Expressions(keys)) = query.order_by.as_ref().map(|o| &o.kind)
-        && let Some(Expr::Identifier(first)) = keys.first().map(|k| &k.expr)
-        && first.value == "TRIXDB$SIBLINGS"
+    if let Some(order) = query.order_by.as_ref().filter(|order| order.siblings)
+        && let OrderByKind::Expressions(keys) = &order.kind
     {
-        let rest = keys[1..].to_vec();
         let mut unordered = query.clone();
         unordered.order_by = None;
-        return (Cow::Owned(unordered), Some(rest));
+        return (Cow::Owned(unordered), Some(keys.clone()));
     }
     (Cow::Borrowed(query), None)
 }
@@ -3143,7 +3089,6 @@ fn join_order_factor(factor: &TableFactor, ctx: &ReadContext<'_, '_>) -> Option<
         name,
         alias,
         args,
-        with_hints,
         partitions,
         index_hints,
         ..
@@ -3152,7 +3097,6 @@ fn join_order_factor(factor: &TableFactor, ctx: &ReadContext<'_, '_>) -> Option<
         return None;
     };
     if args.is_some()
-        || !with_hints.is_empty()
         || !partitions.is_empty()
         || !index_hints.is_empty()
         || alias
@@ -3189,7 +3133,7 @@ fn join_order_factor(factor: &TableFactor, ctx: &ReadContext<'_, '_>) -> Option<
 }
 
 fn join_order_plan<'a>(
-    table: &'a sqlparser::ast::TableWithJoins,
+    table: &'a trixdb_syntax::ast::TableWithJoins,
     selection: Option<&Expr>,
     ctx: &ReadContext<'_, '_>,
 ) -> Option<JoinOrderPlan<'a>> {
@@ -3212,8 +3156,7 @@ fn join_order_plan<'a>(
     let mut on_exprs = Vec::with_capacity(table.joins.len());
     for join in &table.joins {
         match &join.join_operator {
-            JoinOperator::Join(JoinConstraint::On(expr))
-            | JoinOperator::Inner(JoinConstraint::On(expr)) => on_exprs.push(expr),
+            JoinOperator::Inner(JoinConstraint::On(expr)) => on_exprs.push(expr),
             _ => return None,
         }
     }
@@ -3504,7 +3447,7 @@ fn join_order_plan<'a>(
 }
 
 fn bind_table_with_joins_ordered<'t>(
-    table: &sqlparser::ast::TableWithJoins,
+    table: &trixdb_syntax::ast::TableWithJoins,
     plan: JoinOrderPlan<'_>,
     ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
@@ -3516,7 +3459,7 @@ fn bind_table_with_joins_ordered<'t>(
         table.joins.iter().all(|join| {
             matches!(
                 join.join_operator,
-                JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
+                JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
             )
         })
     });
@@ -3689,14 +3632,12 @@ fn bind_right_join_candidate(
         name,
         alias,
         args,
-        with_hints,
         partitions,
         index_hints,
         ..
     } = factor
     {
         if args.is_some()
-            || !with_hints.is_empty()
             || !partitions.is_empty()
             || !index_hints.is_empty()
             || alias
@@ -3763,12 +3704,12 @@ fn is_lateral(factor: &TableFactor) -> bool {
 
 /// Whether a FROM item has a lateral body that can be joined to what precedes
 /// the item. A RIGHT or FULL join keeps the item apart.
-fn reads_sideways(table: &sqlparser::ast::TableWithJoins) -> bool {
+fn reads_sideways(table: &trixdb_syntax::ast::TableWithJoins) -> bool {
     (is_lateral(&table.relation) || table.joins.iter().any(|join| is_lateral(&join.relation)))
         && !table.joins.iter().any(|join| {
             matches!(
                 join.join_operator,
-                JoinOperator::Right(_) | JoinOperator::RightOuter(_) | JoinOperator::FullOuter(_)
+                JoinOperator::RightOuter(_) | JoinOperator::FullOuter(_)
             )
         })
 }
@@ -3776,7 +3717,7 @@ fn reads_sideways(table: &sqlparser::ast::TableWithJoins) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn bind_table_with_joins<'t>(
     before: Option<BoundRelation>,
-    table: &sqlparser::ast::TableWithJoins,
+    table: &trixdb_syntax::ast::TableWithJoins,
     ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
     selection: Option<&Expr>,
@@ -3801,7 +3742,7 @@ fn bind_table_with_joins<'t>(
         table.joins.iter().all(|join| {
             matches!(
                 join.join_operator,
-                JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
+                JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
             )
         })
     });
@@ -3811,10 +3752,8 @@ fn bind_table_with_joins<'t>(
         table.joins.iter().all(|join| {
             matches!(
                 join.join_operator,
-                JoinOperator::Join(_)
-                    | JoinOperator::Inner(_)
+                JoinOperator::Inner(_)
                     | JoinOperator::CrossJoin(_)
-                    | JoinOperator::Left(_)
                     | JoinOperator::LeftOuter(_)
             )
         })
@@ -3866,13 +3805,12 @@ fn bind_table_with_joins<'t>(
         let (join_type, constraint) = match &join.join_operator {
             JoinOperator::CrossApply => (JoinType::Cross, &no_constraint),
             JoinOperator::OuterApply => (JoinType::Left, &no_constraint),
-            JoinOperator::Join(constraint)
-            | JoinOperator::Inner(constraint)
+            JoinOperator::Inner(constraint)
             | JoinOperator::StraightJoin(constraint) => (JoinType::Inner, constraint),
-            JoinOperator::Left(constraint) | JoinOperator::LeftOuter(constraint) => {
+            JoinOperator::LeftOuter(constraint) => {
                 (JoinType::Left, constraint)
             }
-            JoinOperator::Right(constraint) | JoinOperator::RightOuter(constraint) => {
+            JoinOperator::RightOuter(constraint) => {
                 (JoinType::Right, constraint)
             }
             JoinOperator::FullOuter(constraint) => (JoinType::Full, constraint),
@@ -4073,7 +4011,7 @@ fn bind_table_with_joins<'t>(
 fn bind_lateral_join<'t>(
     left: BoundRelation,
     subquery: &Query,
-    alias: Option<&sqlparser::ast::TableAlias>,
+    alias: Option<&trixdb_syntax::ast::TableAlias>,
     join_type: JoinType,
     constraint: &JoinConstraint,
     ctx: &ReadContext<'_, 't>,
@@ -4103,7 +4041,7 @@ fn bind_lateral_join<'t>(
             return Err(DbError::Rule(trixdb_core::Rule::AliasColumnCount));
         }
         for (column, name) in right_schema.iter_mut().zip(&alias.columns) {
-            column.name = normalize_ident(&name.name, dialect);
+            column.name = normalize_ident(name, dialect);
         }
     }
     let qualifier = alias.map(|alias| normalize_ident(&alias.name, dialect));
@@ -4253,7 +4191,7 @@ fn ast_column_belongs_to_qualifier(
 
 fn constant_ast_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::Value(_) | Expr::TypedString(_) => true,
+        Expr::Value(_) | Expr::TypedString { .. } => true,
         Expr::Nested(inner) => constant_ast_expr(inner),
         Expr::UnaryOp { expr, .. } => constant_ast_expr(expr),
         Expr::Function(function)
@@ -4263,11 +4201,11 @@ fn constant_ast_expr(expr: &Expr) -> bool {
                     "UUID_V7_MIN" | "UUID_V7_MAX"
                 ) =>
         {
-            let sqlparser::ast::FunctionArguments::List(list) = &function.args else {
+            let trixdb_syntax::ast::FunctionArguments::List(list) = &function.args else {
                 return false;
             };
             matches!(list.args.as_slice(),
-                [sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(arg))]
+                [trixdb_syntax::ast::FunctionArg::Unnamed(arg)]
                     if constant_ast_expr(arg))
         }
         _ => false,
@@ -4400,16 +4338,16 @@ fn table_function_relation(
 }
 
 fn json_table_fallback(
-    handling: Option<&sqlparser::ast::JsonTableColumnErrorHandling>,
+    handling: Option<&trixdb_syntax::ast::JsonFallback>,
     binder: &mut Binder<'_>,
     args: &mut Vec<BoundExpr>,
 ) -> Result<JsonFallback, DbError> {
+    use trixdb_syntax::ast::JsonFallback as Written;
     Ok(match handling {
-        None | Some(sqlparser::ast::JsonTableColumnErrorHandling::Null) => JsonFallback::Null,
-        Some(sqlparser::ast::JsonTableColumnErrorHandling::Error) => JsonFallback::Error,
-        Some(sqlparser::ast::JsonTableColumnErrorHandling::Default(value)) => {
-            let expr = Expr::Value(value.clone());
-            let bound = binder.bind(&expr, &Scope::empty_row())?;
+        None | Some(Written::Null) => JsonFallback::Null,
+        Some(Written::Error) => JsonFallback::Error,
+        Some(Written::Default(value)) => {
+            let bound = binder.bind(value, &Scope::empty_row())?;
             let index = args.len();
             args.push(bound);
             JsonFallback::Default(index)
@@ -4417,8 +4355,16 @@ fn json_table_fallback(
     })
 }
 
+fn json_table_path(written: &AstValue) -> Result<String, DbError> {
+    let path = written
+        .as_string()
+        .ok_or_else(|| DbError::Syntax("JSON_TABLE path must be a string".into()))?;
+    validate_json_path(path)?;
+    Ok(path.to_string())
+}
+
 fn bind_json_table_columns(
-    columns: &[sqlparser::ast::JsonTableColumn],
+    columns: &[trixdb_syntax::ast::JsonTableColumn],
     ctx: &ReadContext<'_, '_>,
     binder: &mut Binder<'_>,
     args: &mut Vec<BoundExpr>,
@@ -4427,19 +4373,15 @@ fn bind_json_table_columns(
 ) -> Result<(), DbError> {
     for column in columns {
         match column {
-            sqlparser::ast::JsonTableColumn::ForOrdinality(ident) => {
+            trixdb_syntax::ast::JsonTableColumn::ForOrdinality(ident) => {
                 let name = normalize_ident(ident, ctx.config.dialect());
                 spec.push(JsonTableColumnSpec::Ordinality { name: name.clone() });
                 output.push(ColumnMeta::new(name, DataType::Int64, true));
             }
-            sqlparser::ast::JsonTableColumn::Named(named) => {
+            trixdb_syntax::ast::JsonTableColumn::Named(named) => {
                 let name = normalize_ident(&named.name, ctx.config.dialect());
-                let data_type = ctx.config.frontend().data_type(&named.r#type)?;
-                let path =
-                    named.path.value.clone().into_string().ok_or_else(|| {
-                        DbError::Syntax("JSON_TABLE path must be a string".into())
-                    })?;
-                validate_json_path(&path)?;
+                let data_type = ctx.config.frontend().data_type(&named.data_type)?;
+                let path = json_table_path(&named.path)?;
                 let on_empty = json_table_fallback(named.on_empty.as_ref(), binder, args)?;
                 let on_error = json_table_fallback(named.on_error.as_ref(), binder, args)?;
                 spec.push(JsonTableColumnSpec::Path {
@@ -4452,15 +4394,11 @@ fn bind_json_table_columns(
                 });
                 output.push(ColumnMeta::new(name, data_type, true));
             }
-            sqlparser::ast::JsonTableColumn::Nested(nested) => {
-                let path =
-                    nested.path.value.clone().into_string().ok_or_else(|| {
-                        DbError::Syntax("JSON_TABLE path must be a string".into())
-                    })?;
-                validate_json_path(&path)?;
+            trixdb_syntax::ast::JsonTableColumn::Nested { path, columns } => {
+                let path = json_table_path(path)?;
                 let mut nested_spec = Vec::new();
                 bind_json_table_columns(
-                    &nested.columns,
+                    columns,
                     ctx,
                     binder,
                     args,
@@ -4478,10 +4416,7 @@ fn bind_json_table_columns(
 }
 
 fn bind_json_table(
-    json_expr: &Expr,
-    json_path: &sqlparser::ast::ValueWithSpan,
-    columns: &[sqlparser::ast::JsonTableColumn],
-    alias: Option<&sqlparser::ast::TableAlias>,
+    table: &trixdb_syntax::ast::JsonTable,
     ctx: &ReadContext<'_, '_>,
     binder: &mut Binder<'_>,
 ) -> Result<Option<BoundRelation>, DbError> {
@@ -4490,17 +4425,20 @@ fn bind_json_table(
             "JSON_TABLE is implemented with Oracle semantics".into(),
         ));
     }
-    let document = binder.bind(json_expr, &Scope::empty_row())?;
-    let path = json_path
-        .value
-        .clone()
-        .into_string()
-        .ok_or_else(|| DbError::Syntax("JSON_TABLE path must be a string".into()))?;
-    validate_json_path(&path)?;
+    let document = binder.bind(&table.json_expr, &Scope::empty_row())?;
+    let path = json_table_path(&table.json_path)?;
     let mut args = vec![document];
     let mut specs = Vec::new();
     let mut output = Vec::new();
-    bind_json_table_columns(columns, ctx, binder, &mut args, &mut specs, &mut output)?;
+    bind_json_table_columns(
+        &table.columns,
+        ctx,
+        binder,
+        &mut args,
+        &mut specs,
+        &mut output,
+    )?;
+    let alias = table.alias.as_ref();
     let qualifier = alias.map(|alias| normalize_ident(&alias.name, ctx.config.dialect()));
     if let Some(alias) = alias
         && !alias.columns.is_empty()
@@ -4509,7 +4447,7 @@ fn bind_json_table(
             return Err(DbError::Rule(trixdb_core::Rule::AliasColumnCount));
         }
         for (column, name) in output.iter_mut().zip(&alias.columns) {
-            column.name = normalize_ident(&name.name, ctx.config.dialect());
+            column.name = normalize_ident(name, ctx.config.dialect());
         }
     }
     let plan = TableFunctionPlan {
@@ -4567,7 +4505,7 @@ fn bind_table_factor<'t>(
                 return Err(DbError::Rule(trixdb_core::Rule::AliasColumnCount));
             }
             for (column, name) in inner.output_schema.iter_mut().zip(&alias.columns) {
-                column.name = normalize_ident(&name.name, ctx.config.dialect());
+                column.name = normalize_ident(name, ctx.config.dialect());
             }
         }
         let mut scope = Scope::default();
@@ -4597,15 +4535,8 @@ fn bind_table_factor<'t>(
     }
 
     match factor {
-        TableFactor::JsonTable {
-            json_expr,
-            json_path,
-            columns,
-            alias,
-        } => {
-            return bind_json_table(json_expr, json_path, columns, alias.as_ref(), ctx, binder);
-        }
-        TableFactor::XmlTable { .. } => {
+        TableFactor::JsonTable(table) => return bind_json_table(table, ctx, binder),
+        TableFactor::XmlTable(_) => {
             return Err(DbError::Unsupported("XMLTABLE is not supported".into()));
         }
         _ => {}
@@ -4615,7 +4546,6 @@ fn bind_table_factor<'t>(
         name,
         alias,
         args,
-        with_hints,
         partitions,
         index_hints,
         ..
@@ -4625,7 +4555,7 @@ fn bind_table_factor<'t>(
             "unsupported FROM factor `{factor}`"
         )));
     };
-    if args.is_some() || !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty()
+    if args.is_some() || !partitions.is_empty() || !index_hints.is_empty()
     {
         return Err(DbError::Unsupported(
             "table functions, hints, and partition selection are not supported".into(),
@@ -4743,7 +4673,7 @@ fn bind_table_factor<'t>(
         let view_config = ctx.config.view_binding(&view.creation);
         let parsed = crate::parser::view_statement(ctx.catalog, &view)
             .map_err(|error| invalid_view_error(&view, error))?;
-        let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
+        let trixdb_syntax::ast::Statement::Query(query) = &parsed.statement else {
             return Err(DbError::InvalidObject(format!(
                 "view {} does not contain a SELECT query",
                 view.qualified_name()
@@ -5036,7 +4966,7 @@ fn expand_projection(
     let mut out = Vec::new();
     for item in projection {
         match item {
-            SelectItem::Wildcard(_) => {
+            SelectItem::Wildcard => {
                 for (index, column) in scope.columns.iter().enumerate() {
                     if column.hidden || column.invisible {
                         continue;
@@ -5047,21 +4977,11 @@ fn expand_projection(
                     ));
                 }
             }
-            SelectItem::QualifiedWildcard(kind, _) => {
-                let qualifier = match kind {
-                    SelectItemQualifiedWildcardKind::ObjectName(object) => {
-                        crate::dialect::Frontend::for_dialect(binder.dialect())
-                            .object_name_parts(object)?
-                            .last()
-                            .cloned()
-                            .unwrap_or_default()
-                    }
-                    SelectItemQualifiedWildcardKind::Expr(_) => {
-                        return Err(DbError::Unsupported(
-                            "expression qualified wildcards are not supported".into(),
-                        ));
-                    }
-                };
+            SelectItem::QualifiedWildcard(object) => {
+                let qualifier = crate::dialect::Frontend::for_dialect(binder.dialect())
+                    .object_name_parts(object)?
+                    .pop()
+                    .unwrap_or_default();
                 let mut matched = false;
                 for (index, column) in scope.columns.iter().enumerate() {
                     if column.hidden
@@ -5082,18 +5002,13 @@ fn expand_projection(
                     )));
                 }
             }
-            SelectItem::UnnamedExpr(expr) => {
-                let name = infer_expression_name(expr, binder);
+            SelectItem::UnnamedExpr { expr, text } => {
+                let name = heading(expr, text, binder.dialect());
                 out.push((binder.bind(expr, scope)?, name));
             }
             SelectItem::ExprWithAlias { expr, alias } => {
                 let name = normalize_ident(alias, binder.dialect());
                 out.push((binder.bind(expr, scope)?, name));
-            }
-            SelectItem::ExprWithAliases { .. } => {
-                return Err(DbError::Unsupported(
-                    "multi-column expression aliases are not supported".into(),
-                ));
             }
         }
     }
@@ -5103,112 +5018,16 @@ fn expand_projection(
     Ok(out)
 }
 
-/// A query that the lowering passes will rewrite (a stored function call, a
-/// `ROWID`) heads its unaliased expression columns with the text the client
-/// wrote, not the rewritten form. Give those columns the heading as an alias
-/// before the rewrite so the heading survives it.
-fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow::Cow<'a, Query> {
-    use sqlparser::ast::VisitorMut;
-    if !ctx.config.semantics().source_text_headings {
-        return std::borrow::Cow::Borrowed(query);
-    }
-    let mentions_rowid = walk::visit_expressions(query, |expr| {
-        let is_rowid = match expr {
-            Expr::Identifier(ident) => {
-                ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID")
-            }
-            Expr::CompoundIdentifier(parts) => parts.last().is_some_and(|ident| {
-                ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID")
-            }),
-            _ => false,
-        };
-        if is_rowid {
-            std::ops::ControlFlow::Break(())
-        } else {
-            std::ops::ControlFlow::Continue(())
-        }
-    })
-    .is_break();
-    // A WITH clause is inlined as derived tables, which would respell a
-    // subquery that names the CTE in the heading.
-    struct FindWith;
-    impl sqlparser::ast::Visitor for FindWith {
-        type Break = ();
-        fn pre_visit_query(&mut self, query: &Query) -> std::ops::ControlFlow<()> {
-            if query.with.is_some() {
-                std::ops::ControlFlow::Break(())
-            } else {
-                std::ops::ControlFlow::Continue(())
-            }
-        }
-    }
-    let mentions_with = walk::visit(query, &mut FindWith).is_break();
-    if !mentions_rowid
-        && !mentions_with
-        && !crate::routine::mentions_stored_function(
-            query,
-            ctx.catalog,
-            ctx.config.dialect(),
-            ctx.config.schema(),
-            ctx.config.routine_package(),
-        )
-    {
-        return std::borrow::Cow::Borrowed(query);
-    }
-    struct Pin<'l> {
-        layout: &'l crate::frontend::bind::BindLayout,
-        frontend: crate::dialect::Frontend,
-    }
-    fn pin_set(
-        set: &mut SetExpr,
-        layout: &crate::frontend::bind::BindLayout,
-        frontend: &crate::dialect::Frontend,
-    ) {
-        match set {
-            SetExpr::Select(select) => {
-                for item in &mut select.projection {
-                    if let SelectItem::UnnamedExpr(expr) = item
-                        && !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-                    {
-                        let heading = frontend.expression_heading(&expr.to_string(), layout);
-                        let expr = expr.clone();
-                        *item = SelectItem::ExprWithAlias {
-                            expr,
-                            alias: sqlparser::ast::Ident::with_quote('"', heading),
-                        };
-                    }
-                }
-            }
-            SetExpr::SetOperation { left, .. } => pin_set(left, layout, frontend),
-            _ => {}
-        }
-    }
-    impl VisitorMut for Pin<'_> {
-        type Break = ();
-        fn pre_visit_query(&mut self, query: &mut Query) -> std::ops::ControlFlow<()> {
-            pin_set(query.body.as_mut(), self.layout, &self.frontend);
-            std::ops::ControlFlow::Continue(())
-        }
-    }
-    let mut owned = query.clone();
-    let mut pin = Pin {
-        layout: ctx.layout,
-        frontend: crate::dialect::Frontend::for_dialect(ctx.config.dialect()),
-    };
-    let _ = walk::visit_mut(&mut owned, &mut pin);
-    std::borrow::Cow::Owned(owned)
-}
-
-fn infer_expression_name(expr: &Expr, binder: &Binder<'_>) -> String {
-    let dialect = binder.dialect();
+/// The heading of an item without an alias. A lowering pass may have replaced
+/// the expression, so anything but a name is headed by the text of the item.
+fn heading(expr: &Expr, text: &str, dialect: trixdb_core::Dialect) -> String {
     match expr {
         Expr::Identifier(ident) => normalize_ident(ident, dialect),
         Expr::CompoundIdentifier(parts) => parts
             .last()
             .map(|part| normalize_ident(part, dialect))
             .unwrap_or_else(|| "EXPR".into()),
-        other => crate::dialect::Frontend::for_dialect(dialect)
-            .expression_heading(&other.to_string(), binder.layout()),
+        _ => crate::dialect::Frontend::for_dialect(dialect).expression_heading(text),
     }
 }
 
@@ -5227,6 +5046,6 @@ fn scope_from_meta(meta: &[ColumnMeta]) -> Scope {
 }
 
 /// Normalize one parsed identifier under `dialect`.
-fn normalize_ident(ident: &sqlparser::ast::Ident, dialect: trixdb_core::Dialect) -> String {
+fn normalize_ident(ident: &trixdb_syntax::ast::Ident, dialect: trixdb_core::Dialect) -> String {
     crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident)
 }

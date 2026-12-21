@@ -1,11 +1,10 @@
 //! MySQL column and constraint lowering: declared types are kept and
 //! `AUTO_INCREMENT` makes an identity column.
 
-use sqlparser::ast::{
-    ColumnDef, ColumnOption, ColumnOptionDef, CreateTableOptions, DataType as AstDataType, Expr,
-    Ident, ObjectName, SqlOption, Statement, TableConstraint,
+use trixdb_syntax::ast::{
+    ColumnDef, ColumnOption, ColumnOptionDef, ConstraintAttributes, DataType as AstDataType, Expr,
+    Ident, Statement, TableConstraint,
 };
-use sqlparser::tokenizer::Token;
 use trixdb_catalog::Label;
 use trixdb_core::{CollationId, DataType, DbError};
 use crate::frontend::ddl::{
@@ -25,7 +24,7 @@ impl DdlRules for Rules {
     fn label(&self, ident: &Ident) -> Label {
         Label {
             key: self.name(ident),
-            spelling: ident.value.clone(),
+            spelling: ident.value.to_string(),
         }
     }
 
@@ -65,57 +64,33 @@ impl DdlRules for Rules {
     fn declared_type(&self, ast: &AstDataType) -> Option<String> {
         Some(crate::dialect::mysql::mysql_type::declared_type(ast).unwrap_or_default())
     }
-
-    fn is_auto_increment(&self, tokens: &[Token]) -> bool {
-        tokens
-            .iter()
-            .any(|t| t.to_string().eq_ignore_ascii_case("AUTO_INCREMENT"))
-    }
-
-    fn default_on_null(&self, _column: &str) -> bool {
-        false
-    }
-
-    fn identity_on_null(&self, _column: &str) -> bool {
-        false
-    }
 }
 
 pub fn column(column: &ColumnDef) -> Result<ColumnSpec, DbError> {
-    let mut plain = column.clone();
-    plain
-        .options
-        .retain(|option| !names_charset(&option.option));
-    let mut spec =
-        lower_column(&Rules, &plain).map_err(|error| named(error, &column.name.value))?;
-    let options = column.options.iter().map(|option| &option.option);
+    let mut spec = lower_column(&Rules, &without_charset(column))
+        .map_err(|error| named(error, &column.name.value))?;
     if let Some(data_type) = &mut spec.data_type {
-        apply_charset(data_type, options, &mut spec.declared_type)?;
+        apply_charset(data_type, column, &mut spec.declared_type)?;
     }
     Ok(spec)
 }
 
-pub fn change<'a>(
-    column: &Ident,
-    data_type: Option<&AstDataType>,
-    options: impl IntoIterator<Item = &'a ColumnOption> + Clone,
-    default_on_null: bool,
-) -> Result<ColumnChange, DbError> {
-    let mut change = lower_change(
-        &Rules,
-        column,
-        data_type,
-        options
-            .clone()
-            .into_iter()
-            .filter(|option| !names_charset(option)),
-        default_on_null,
-    )
-    .map_err(|error| named(error, &column.value))?;
+pub fn change(column: &ColumnDef) -> Result<ColumnChange, DbError> {
+    let mut change = lower_change(&Rules, &without_charset(column))
+        .map_err(|error| named(error, &column.name.value))?;
     if let Some(data_type) = &mut change.data_type {
-        apply_charset(data_type, options, &mut change.declared_type)?;
+        apply_charset(data_type, column, &mut change.declared_type)?;
     }
     Ok(change)
+}
+
+/// `column` without the options that belong to its type.
+fn without_charset(column: &ColumnDef) -> ColumnDef {
+    let mut plain = column.clone();
+    plain
+        .options
+        .retain(|option| !names_charset(&option.option));
+    plain
 }
 
 /// Whether `option` belongs to the column's type.
@@ -147,22 +122,13 @@ fn named(error: DbError, column: &str) -> DbError {
     }
 }
 
-/// The collation the `CHARACTER SET` and `COLLATE` among `options` give.
-fn collation<'a>(
-    options: impl IntoIterator<Item = &'a ColumnOption>,
-) -> Result<Option<CollationId>, DbError> {
-    let last = |name: &ObjectName| {
-        name.0
-            .last()
-            .and_then(|part| part.as_ident())
-            .map(|ident| ident.value.clone())
-            .unwrap_or_default()
-    };
+/// The collation the `CHARACTER SET` and `COLLATE` of `column` give.
+fn collation(column: &ColumnDef) -> Result<Option<CollationId>, DbError> {
     let (mut charset, mut collation) = (None, None);
-    for option in options {
-        match option {
-            ColumnOption::CharacterSet(name) => charset = Some(charset_named(&last(name))?),
-            ColumnOption::Collation(name) => collation = Some(collation_named(&last(name))?),
+    for option in &column.options {
+        match &option.option {
+            ColumnOption::CharacterSet(name) => charset = Some(charset_named(&name.value)?),
+            ColumnOption::Collation(name) => collation = Some(collation_named(&name.value)?),
             _ => {}
         }
     }
@@ -183,12 +149,12 @@ fn collation<'a>(
 
 /// Give a text type its column's collation. Text in the `binary` character set
 /// is bytes.
-fn apply_charset<'a>(
+fn apply_charset(
     data_type: &mut DataType,
-    options: impl IntoIterator<Item = &'a ColumnOption>,
+    column: &ColumnDef,
     declared: &mut Option<String>,
 ) -> Result<(), DbError> {
-    let Some(chosen) = collation(options)? else {
+    let Some(chosen) = collation(column)? else {
         return Ok(());
     };
     if let DataType::Collated { collation, .. } = data_type {
@@ -213,32 +179,18 @@ pub fn resolve_charsets(statement: &mut Statement) {
     let Statement::CreateTable(create) = statement else {
         return;
     };
-    let mut defaults = Vec::new();
-    if let CreateTableOptions::Plain(options) = &create.table_options {
-        for option in options {
-            let SqlOption::KeyValue { key, value } = option else {
-                continue;
-            };
-            let name = match value {
-                Expr::Identifier(ident) => ident.value.clone(),
-                Expr::Value(value) => match value.value.clone().into_string() {
-                    Some(text) => text,
-                    None => continue,
-                },
-                _ => continue,
-            };
-            let name = ObjectName::from(vec![Ident::new(name)]);
-            match key
-                .value
-                .to_ascii_uppercase()
-                .trim_start_matches("DEFAULT ")
-            {
-                "CHARSET" | "CHARACTER SET" => defaults.push(ColumnOption::CharacterSet(name)),
-                "COLLATE" => defaults.push(ColumnOption::Collation(name)),
-                _ => {}
+    let defaults: Vec<ColumnOption> = create
+        .options
+        .iter()
+        .filter_map(|option| {
+            let name = Ident::new(option.value.clone());
+            match option.name.as_str() {
+                "CHARSET" => Some(ColumnOption::CharacterSet(name)),
+                "COLLATE" => Some(ColumnOption::Collation(name)),
+                _ => None,
             }
-        }
-    }
+        })
+        .collect();
     if defaults.is_empty() {
         return;
     }
@@ -248,12 +200,13 @@ pub fn resolve_charsets(statement: &mut Statement) {
             .iter()
             .any(|option| names_charset(&option.option));
         if !names_one {
-            column.options.extend(
-                defaults
-                    .iter()
-                    .cloned()
-                    .map(|option| ColumnOptionDef { name: None, option }),
-            );
+            column
+                .options
+                .extend(defaults.iter().cloned().map(|option| ColumnOptionDef {
+                    name: None,
+                    option,
+                    state: ConstraintAttributes::default(),
+                }));
         }
     }
 }
@@ -267,17 +220,17 @@ mod tests {
     use super::*;
     use crate::frontend::ddl::IdentityKind;
 
-    #[test]
-    fn auto_increment_and_declared_type_are_mysql_rules() {
-        let statement = sqlparser::parser::Parser::parse_sql(
-            &sqlparser::dialect::MySqlDialect {},
-            "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY)",
-        )
-        .unwrap()
-        .remove(0);
-        let sqlparser::ast::Statement::CreateTable(create) = statement else {
+    fn table(sql: &str) -> trixdb_syntax::ast::CreateTable {
+        let parsed = crate::dialect::mysql::statement::parse(sql, trixdb_core::SqlModes::DEFAULT).unwrap();
+        let Statement::CreateTable(create) = parsed.statement else {
             panic!("expected CREATE TABLE");
         };
+        *create
+    }
+
+    #[test]
+    fn auto_increment_and_declared_type_are_mysql_rules() {
+        let create = table("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY)");
         let spec = column(&create.columns[0]).unwrap();
         assert_eq!(spec.declared_type.as_deref(), Some("int"));
         assert_eq!(
@@ -292,15 +245,7 @@ mod tests {
 
     #[test]
     fn spatial_index_lowers_with_spatial_attribute() {
-        let statement = sqlparser::parser::Parser::parse_sql(
-            &sqlparser::dialect::MySqlDialect {},
-            "CREATE TABLE t (g POINT NOT NULL, SPATIAL INDEX sp_g (g))",
-        )
-        .unwrap()
-        .remove(0);
-        let sqlparser::ast::Statement::CreateTable(create) = statement else {
-            panic!("expected CREATE TABLE");
-        };
+        let create = table("CREATE TABLE t (g POINT NOT NULL, SPATIAL INDEX sp_g (g))");
         let spec = constraint(&create.constraints[0]).unwrap();
         let ConstraintSpec::Index(index) = spec else {
             panic!("expected an index spec");

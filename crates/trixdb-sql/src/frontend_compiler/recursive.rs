@@ -5,12 +5,12 @@
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use crate::frontend::walk;
 
-use sqlparser::ast::{Cte, Query, SetExpr, SetOperator, SetQuantifier};
+use trixdb_syntax::ast::{Cte, Query, SetExpr, SetOperator};
 use trixdb_core::{ColumnMeta, DbError, Row, Rule, Value};
 use trixdb_executor::operators::DistinctRows;
 use crate::frontend::expr_bind::Binder;
+use trixdb_syntax::visit;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::spec::{FetchCount, RowLimit};
 
@@ -55,13 +55,13 @@ fn branches<'q>(
     match body {
         SetExpr::SetOperation {
             op: SetOperator::Union,
-            set_quantifier,
+            all,
             left,
             right,
-        } if may_drop || matches!(set_quantifier, SetQuantifier::All) => {
+        } if may_drop || *all => {
             let left = branches(left, may_drop, out)?;
             let right = branches(right, may_drop, out)?;
-            Ok(left || right || !matches!(set_quantifier, SetQuantifier::All))
+            Ok(left || right || !all)
         }
         SetExpr::SetOperation { .. } => Err(DbError::Rule(Rule::RecursiveWithoutUnionAll)),
         other => {
@@ -191,11 +191,9 @@ pub(super) fn compile(
     let mut all = Vec::new();
     let distinct = branches(&cte.query.body, bounded, &mut all)?;
     let (recursive, anchors): (Vec<_>, Vec<_>) = all.into_iter().partition(|branch| {
-        walk::visit_relations(*branch, |relation| {
+        visit::visit_relations(*branch, |relation| {
             let found = relation.0.len() == 1
-                && relation.0[0]
-                    .as_ident()
-                    .is_some_and(|ident| normalize_ident(ident, dialect) == name);
+                && normalize_ident(&relation.0[0], dialect) == name;
             if found {
                 std::ops::ControlFlow::Break(())
             } else {
@@ -246,7 +244,7 @@ pub(super) fn compile(
             return Err(DbError::Rule(Rule::AliasColumnCount));
         }
         for (column, alias) in table.columns.iter_mut().zip(&cte.alias.columns) {
-            column.name = normalize_ident(&alias.name, dialect);
+            column.name = normalize_ident(alias, dialect);
         }
     }
     // A later step may yield NULL where the anchor cannot.
@@ -349,6 +347,6 @@ pub(super) fn materialize(
 }
 
 /// Normalize one parsed identifier under `dialect`.
-fn normalize_ident(ident: &sqlparser::ast::Ident, dialect: trixdb_core::Dialect) -> String {
+fn normalize_ident(ident: &trixdb_syntax::ast::Ident, dialect: trixdb_core::Dialect) -> String {
     crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident)
 }

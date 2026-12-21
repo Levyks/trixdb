@@ -2,19 +2,20 @@
 //! calls, `SYS_CONTEXT`, `DBMS_LOB`, the hierarchy path forms, JSON clauses,
 //! ordered aggregates, `AT TIME ZONE` and `DATE` arithmetic.
 
-use sqlparser::ast::{
-    BinaryOperator, DataType as AstDataType, DateTimeField, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause, FunctionArguments, Ident,
-    Interval, JsonNullClause, Value as AstValue,
+use trixdb_syntax::ast::{
+    BinaryOperator, DateTimeField, Expr, Function, FunctionArg, FunctionArgOperator,
+    FunctionArgumentClause, FunctionArguments, Ident, Interval, JsonClauses, JsonResponse,
+    JsonWrapper, TemporalKind, UnaryOperator, Value as AstValue,
 };
 use trixdb_core::{
     DataType, DatetimeFault, DbError, FunctionFault, Release, TextKind, TextType, Value,
 };
 use crate::frontend::lower::{
-    LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call, reject_json_clauses,
+    LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call,
     string_literal,
 };
 use trixdb_ir::Scope;
+use trixdb_ir::json_spec::{Act, Spec, Wrapper};
 use trixdb_ir::expr::{
     AggregateFunc, AggregateSpec, BoundExpr, CONSTRUCTOR_MARK, ExprKind, ExtractField,
     IntervalField, JsonFunc, KeepInner, OracleFunc, OrderedAggregate, ScalarFunc, WindowOrderKey,
@@ -63,15 +64,12 @@ pub fn identifier<H: LowerHost + ?Sized>(
 fn refuse_newer_name(expr: &Expr) -> Result<(), DbError> {
     let name = match expr {
         Expr::Function(function) => match function.name.0.as_slice() {
-            [part] => part.as_ident().map(|ident| ident.value.to_uppercase()),
+            [ident] => Some(ident.value.to_uppercase()),
             _ => None,
         }
         .filter(|name| crate::dialect::oracle::release::is_newer_function(name)),
-        Expr::Value(value) => match value.value {
-            sqlparser::ast::Value::Boolean(true) => Some("TRUE".to_string()),
-            sqlparser::ast::Value::Boolean(false) => Some("FALSE".to_string()),
-            _ => None,
-        },
+        Expr::Value(AstValue::Boolean(true)) => Some("TRUE".to_string()),
+        Expr::Value(AstValue::Boolean(false)) => Some("FALSE".to_string()),
         _ => None,
     };
     match name {
@@ -96,30 +94,30 @@ pub fn expression<H: LowerHost + ?Sized>(
         Expr::OuterJoin(_) => Err(DbError::Unsupported(
             "Oracle (+) outer-join syntax is not supported; use ANSI OUTER JOIN".into(),
         )),
-        Expr::Prefixed { prefix, .. } if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") => {
-            host.hierarchy_column(expr, scope).map(Some)
-        }
+        Expr::ConnectByRoot(_) => host.hierarchy_column(expr, scope).map(Some),
         Expr::AtTimeZone {
             timestamp,
             time_zone,
         } => {
             let value = host.bind(timestamp, scope)?;
-            let zone = host.bind(time_zone, scope)?;
             let session = string_literal(host.time_zone());
+            // `AT LOCAL` reads the session's zone.
+            let zone = match time_zone {
+                Some(zone) => host.bind(zone, scope)?,
+                None => session.clone(),
+            };
             Ok(Some(BoundExpr::scalar(
                 ScalarFunc::Oracle(OracleFunc::AtTimeZone),
                 vec![value, zone, session],
             )))
         }
-        Expr::TypedString(typed)
-            if matches!(
-                typed.data_type,
-                AstDataType::Date | AstDataType::Timestamp(None, _)
-            ) =>
-        {
-            let text = typed.value.value.clone().into_string().unwrap_or_default();
-            let timestamp = typed.data_type != AstDataType::Date;
-            let value = datetime_literal(&text, timestamp)?;
+        Expr::TypedString {
+            kind: kind @ (TemporalKind::Date | TemporalKind::Timestamp),
+            value,
+        } => {
+            let text = value.as_string().map_or("", |text| text.as_str());
+            let timestamp = *kind == TemporalKind::Timestamp;
+            let value = datetime_literal(text, timestamp)?;
             let data_type = match value {
                 Value::TimestampTz { .. } => DataType::TimestampTz { precision: 9 },
                 _ if timestamp => DataType::Timestamp { precision: 9 },
@@ -127,46 +125,21 @@ pub fn expression<H: LowerHost + ?Sized>(
             };
             Ok(Some(BoundExpr::cast(BoundExpr::literal(value), data_type)))
         }
-        Expr::Value(value) => match &value.value {
-            AstValue::NationalStringLiteral(text) => Ok(Some(national_literal(text))),
-            AstValue::NationalQuoteDelimitedStringLiteral(text) => {
-                Ok(Some(national_literal(&text.value)))
-            }
-            _ => Ok(None),
-        },
+        Expr::Value(AstValue::National(text)) => Ok(Some(national_literal(text))),
         Expr::Interval(interval) => interval_expression(interval).map(Some),
         Expr::Extract { field, expr, .. } => {
             let value = host.bind(expr, scope)?;
             extract(field, value).map(Some)
         }
-        Expr::Substring {
-            shorthand: false, ..
-        } => Err(raise::unknown_function("SUBSTRING")),
         Expr::Position { .. } => Err(raise::unknown_function("POSITION")),
         Expr::Trim {
-            trim_what: Some(what),
-            ..
+            what: Some(what), ..
         } if matches!(
             what.as_ref(),
-            Expr::Value(value)
-                if value.value.clone().into_string().is_some_and(|set| set.chars().count() > 1)
+            Expr::Value(value) if value.as_string().is_some_and(|set| set.chars().count() > 1)
         ) =>
         {
             Err(raise::trim_set_too_long())
-        }
-        // `SUBSTR` parses to this node; `SUBSTRING` is no Oracle function.
-        Expr::Substring {
-            expr: text,
-            substring_from: Some(from),
-            substring_for,
-            shorthand: true,
-            ..
-        } => {
-            let mut args = vec![host.bind(text, scope)?, host.bind(from, scope)?];
-            if let Some(length) = substring_for {
-                args.push(host.bind(length, scope)?);
-            }
-            crate::dialect::oracle::builtins::call(host, "SUBSTR", args).transpose()
         }
         _ => Ok(None),
     }
@@ -190,9 +163,7 @@ fn call<H: LowerHost + ?Sized>(
     function: &Function,
     scope: &Scope,
 ) -> Result<Option<BoundExpr>, DbError> {
-    let Some((qualifier, name)) = call_name(function) else {
-        return Ok(None);
-    };
+    let (qualifier, name) = call_name(function);
     if let Some(bound) = json(host, function, &name, scope)? {
         return Ok(Some(bound));
     }
@@ -201,7 +172,7 @@ fn call<H: LowerHost + ?Sized>(
     }
     if name == "SYS_CONNECT_BY_PATH" {
         return host
-            .hierarchy_column(&Expr::Function(function.clone()), scope)
+            .hierarchy_column(&Expr::Function(Box::new(function.clone())), scope)
             .map(Some);
     }
     if function.over.is_some() {
@@ -240,24 +211,82 @@ fn json<H: LowerHost + ?Sized>(
     let Some((func, min, max)) = crate::dialect::oracle::functions::json_function(name) else {
         return Ok(None);
     };
-    reject_json_clauses(function, name)?;
-    let mut args = host.arguments(function, scope)?;
-    if let Some(ExprKind::Literal(Value::Varchar(text))) = args.get(2).map(BoundExpr::node)
-        && let Some(clauses) = crate::dialect::oracle::json_clause::lower(text)
-    {
-        let clauses = clauses?;
-        args.truncate(2);
-        args.push(string_literal(clauses.spec));
-        for default in &clauses.defaults {
-            args.push(host.bind(default, scope)?);
-        }
-        let call = BoundExpr::scalar(ScalarFunc::Json(func), args);
-        return Ok(Some(match &clauses.returning {
-            Some(data_type) => BoundExpr::cast(call, crate::dialect::oracle::types::convert_data_type(data_type)?),
-            None => call,
-        }));
+    let args = host.arguments(function, scope)?;
+    let clauses = match &function.args {
+        FunctionArguments::List(list) => match list.clauses.as_slice() {
+            [] => None,
+            [FunctionArgumentClause::Json(clauses)] => Some(&**clauses),
+            [other, ..] => {
+                return Err(DbError::Unsupported(format!(
+                    "{name} clause `{other}` is not supported"
+                )));
+            }
+        },
+        _ => None,
+    };
+    let Some(clauses) = clauses else {
+        return json_call(func, (min, max), name, args).map(Some);
+    };
+    let mut args = args;
+    let (spec, defaults) = json_spec(clauses)?;
+    args.push(string_literal(spec.encode()));
+    for default in &defaults {
+        args.push(host.bind(default, scope)?);
     }
-    json_call(func, (min, max), name, args).map(Some)
+    let call = json_call(func, (min + 1, max + 1 + defaults.len()), name, args)?;
+    Ok(Some(match &clauses.returning {
+        Some(data_type) => BoundExpr::cast(call, super::types::convert_data_type(data_type)?),
+        None => call,
+    }))
+}
+
+/// The clauses as the evaluator reads them, with the `DEFAULT` values of
+/// `ON EMPTY` and `ON ERROR`, in that order.
+fn json_spec<'t>(clauses: &'t JsonClauses) -> Result<(Spec, Vec<&'t Expr>), DbError> {
+    let mut defaults = Vec::new();
+    let mut act = |response: &'t Option<JsonResponse>| {
+        Ok(match response {
+            None => Act::Unset,
+            Some(JsonResponse::Error) => Act::Error,
+            Some(JsonResponse::Null) => Act::Null,
+            Some(JsonResponse::True) => Act::True,
+            Some(JsonResponse::False) => Act::False,
+            Some(JsonResponse::EmptyArray) => Act::EmptyArray,
+            Some(JsonResponse::EmptyObject) => Act::EmptyObject,
+            Some(JsonResponse::Default(value)) => {
+                if !constant_default(value) {
+                    return Err(DbError::Function(FunctionFault::JsonDefaultNotConstant));
+                }
+                defaults.push(value);
+                Act::Default
+            }
+        })
+    };
+    let spec = Spec {
+        wrapper: match clauses.wrapper {
+            None => Wrapper::Unset,
+            Some(JsonWrapper::Without) => Wrapper::Without,
+            Some(JsonWrapper::Unconditional) => Wrapper::Unconditional,
+            Some(JsonWrapper::Conditional) => Wrapper::Conditional,
+        },
+        on_empty: act(&clauses.on_empty)?,
+        on_error: act(&clauses.on_error)?,
+    };
+    Ok((spec, defaults))
+}
+
+/// Oracle accepts a constant `DEFAULT` value: a literal other than SQL NULL,
+/// or a number with a leading minus sign. Parentheses, arithmetic, binds and
+/// function calls are rejected with ORA-40455.
+fn constant_default(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(value) => !matches!(value, AstValue::Null | AstValue::Bind(_)),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => matches!(expr.as_ref(), Expr::Value(AstValue::Number(_))),
+        _ => false,
+    }
 }
 
 fn json_constructor<H: LowerHost + ?Sized>(
@@ -281,14 +310,23 @@ fn json_constructor<H: LowerHost + ?Sized>(
     let mut returning = None;
     for clause in &list.clauses {
         match clause {
-            FunctionArgumentClause::JsonNullClause(JsonNullClause::AbsentOnNull) => {
-                absent_on_null = true;
-            }
-            FunctionArgumentClause::JsonNullClause(JsonNullClause::NullOnNull) => {
-                absent_on_null = false;
-            }
-            FunctionArgumentClause::JsonReturningClause(clause) => {
-                returning = Some(crate::dialect::oracle::types::convert_data_type(&clause.data_type)?);
+            FunctionArgumentClause::JsonNull { absent } => absent_on_null = *absent,
+            FunctionArgumentClause::Json(clauses)
+                if matches!(
+                    &**clauses,
+                    JsonClauses {
+                        returning: Some(_),
+                        wrapper: None,
+                        on_empty: None,
+                        on_error: None,
+                    }
+                ) =>
+            {
+                returning = clauses
+                    .returning
+                    .as_ref()
+                    .map(super::types::convert_data_type)
+                    .transpose()?;
             }
             other => {
                 return Err(DbError::Unsupported(format!(
@@ -318,45 +356,17 @@ fn json_constructor<H: LowerHost + ?Sized>(
                         "JSON_OBJECT requires the VALUE keyword".into(),
                     ));
                 }
-                let FunctionArgExpr::Expr(value) = arg else {
-                    return Err(DbError::Unsupported(
-                        "JSON_OBJECT VALUE must be an expression".into(),
-                    ));
-                };
-                let key_expr = if key.quote_style == Some('\'') {
-                    string_literal(key.value.clone())
-                } else {
-                    host.bind(&Expr::Identifier(key.clone()), scope)?
-                };
-                args.push(key_expr);
-                args.push(host.bind(value, scope)?);
-            }
-            FunctionArg::ExprNamed {
-                name: key,
-                arg,
-                operator,
-            } => {
-                if !object || *operator != FunctionArgOperator::Value {
-                    return Err(DbError::Unsupported(
-                        "JSON_OBJECT requires KEY expression VALUE expression".into(),
-                    ));
-                }
-                let FunctionArgExpr::Expr(value) = arg else {
-                    return Err(DbError::Unsupported(
-                        "JSON_OBJECT VALUE must be an expression".into(),
-                    ));
-                };
                 args.push(host.bind(key, scope)?);
-                args.push(host.bind(value, scope)?);
+                args.push(host.bind(arg, scope)?);
             }
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+            FunctionArg::Unnamed(expr) => {
                 if object {
                     // Column-entry keys keep the spelling the query uses,
                     // even though column resolution folds unquoted names.
                     let key = match expr {
-                        Expr::Identifier(ident) => Some(ident.value.clone()),
+                        Expr::Identifier(ident) => Some(ident.value.as_str()),
                         Expr::CompoundIdentifier(parts) => {
-                            parts.last().map(|ident| ident.value.clone())
+                            parts.last().map(|ident| ident.value.as_str())
                         }
                         _ => None,
                     };
@@ -369,22 +379,17 @@ fn json_constructor<H: LowerHost + ?Sized>(
                     args.push(host.bind(expr, scope)?);
                 }
             }
-            FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => {
+            FunctionArg::Wildcard => {
                 if !object {
                     return Err(crate::dialect::oracle::raise::refused(936, "missing expression"));
                 }
                 add_wildcard_columns(host, &mut args, scope, None);
             }
-            FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(object_name)) => {
+            FunctionArg::QualifiedWildcard(object_name) => {
                 if !object {
                     return Err(crate::dialect::oracle::raise::refused(936, "missing expression"));
                 }
-                let Some(ident) = object_name.0.last().and_then(|part| part.as_ident()) else {
-                    return Err(DbError::Unsupported(
-                        "JSON_OBJECT wildcard qualifier".into(),
-                    ));
-                };
-                let qualifier = crate::dialect::oracle::naming::normalize_ident(ident);
+                let qualifier = super::naming::normalize_ident(object_name.last());
                 let before = args.len();
                 add_wildcard_columns(host, &mut args, scope, Some(&qualifier));
                 if args.len() == before {
@@ -392,11 +397,6 @@ fn json_constructor<H: LowerHost + ?Sized>(
                         "wildcard qualifier `{qualifier}`"
                     )));
                 }
-            }
-            FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(_)) => {
-                return Err(DbError::Unsupported(
-                    "JSON_OBJECT wildcard options are not supported".into(),
-                ));
             }
         }
     }
@@ -606,9 +606,7 @@ pub fn temporal_arithmetic(
 fn is_timestamp(written: &Expr, bound: &BoundExpr) -> bool {
     match written {
         Expr::Nested(inner) => return is_timestamp(inner, bound),
-        Expr::TypedString(typed) => {
-            return matches!(typed.data_type, AstDataType::Timestamp(..));
-        }
+        Expr::TypedString { kind, .. } => return *kind == TemporalKind::Timestamp,
         Expr::Identifier(Ident { value, .. })
             if value.eq_ignore_ascii_case("SYSTIMESTAMP")
                 || value.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
@@ -650,8 +648,8 @@ fn interval_expression(interval: &Interval) -> Result<BoundExpr, DbError> {
             }
         })
     };
-    let text = match interval.value.as_ref() {
-        Expr::Value(value) => value.value.clone().into_string(),
+    let text = match &interval.value {
+        Expr::Value(value) => value.as_string(),
         _ => None,
     }
     .ok_or_else(|| DbError::Syntax("INTERVAL takes a string literal".into()))?;
@@ -662,7 +660,7 @@ fn interval_expression(interval: &Interval) -> Result<BoundExpr, DbError> {
             .ok_or_else(|| DbError::Syntax("INTERVAL needs a field".into()))?,
     )?;
     let last = interval.last_field.as_ref().map_or(Ok(first), field)?;
-    let value = interval_literal(&text, first, last)?;
+    let value = interval_literal(text, first, last)?;
     let digits = |precision: Option<u64>, default: u8| {
         precision.map_or(Ok(default), |precision| {
             u8::try_from(precision)
@@ -758,6 +756,37 @@ pub fn ordered_aggregate<H: LowerHost + ?Sized>(
     })?;
     let wrong_arguments =
         || DbError::Rule(trixdb_core::Rule::FunctionArgumentCount(name.to_string()));
+    if let Some(keep) = &function.keep {
+        let inner = match name {
+            "COUNT" => KeepInner::Count,
+            "SUM" => KeepInner::Sum,
+            "MIN" => KeepInner::Min,
+            "MAX" => KeepInner::Max,
+            "AVG" => KeepInner::Avg,
+            _ => {
+                return Err(DbError::Unsupported(format!(
+                    "{name} with KEEP is not supported"
+                )));
+            }
+        };
+        if args.len() != 1 || keys.is_empty() {
+            return Err(wrong_arguments());
+        }
+        return Ok(AggregateSpec {
+            func: AggregateFunc::Keep {
+                first: !keep.last,
+                inner,
+            },
+            arg: Some(Box::new(args.remove(0))),
+            distinct,
+            ordered: Some(Box::new(OrderedAggregate {
+                separator: String::new(),
+                fraction: 0.0,
+                keys,
+                reverse_ties: false,
+            })),
+        });
+    }
     let (func, arg, separator, fraction, keys) = match name {
         "LISTAGG" => {
             if args.is_empty() || args.len() > 2 {
@@ -794,18 +823,6 @@ pub fn ordered_aggregate<H: LowerHost + ?Sized>(
             (func, arg, String::new(), 0.5, keys)
         }
         _ => {
-            if let Some((first, inner)) = keep_aggregate(name) {
-                if args.len() != 1 || keys.is_empty() {
-                    return Err(wrong_arguments());
-                }
-                (
-                    AggregateFunc::Keep { first, inner },
-                    args.remove(0),
-                    String::new(),
-                    0.0,
-                    keys,
-                )
-            } else {
                 if args.len() != 1 || keys.len() != 1 {
                     return Err(wrong_arguments());
                 }
@@ -823,7 +840,6 @@ pub fn ordered_aggregate<H: LowerHost + ?Sized>(
                     continuous: name == "PERCENTILE_CONT",
                 };
                 (func, keys[0].expr.clone(), String::new(), fraction, keys)
-            }
         }
     };
     Ok(AggregateSpec {
@@ -837,23 +853,4 @@ pub fn ordered_aggregate<H: LowerHost + ?Sized>(
             reverse_ties: false,
         })),
     })
-}
-
-/// `KEEP_FIRST_MAX` and its siblings: the internal spelling the grammar gives
-/// `MAX(x) KEEP (DENSE_RANK FIRST ORDER BY ...)`.
-fn keep_aggregate(name: &str) -> Option<(bool, KeepInner)> {
-    let (first, rest) = if let Some(rest) = name.strip_prefix("KEEP_FIRST_") {
-        (true, rest)
-    } else {
-        (false, name.strip_prefix("KEEP_LAST_")?)
-    };
-    let inner = match rest {
-        "COUNT" => KeepInner::Count,
-        "SUM" => KeepInner::Sum,
-        "MIN" => KeepInner::Min,
-        "MAX" => KeepInner::Max,
-        "AVG" => KeepInner::Avg,
-        _ => return None,
-    };
-    Some((first, inner))
 }

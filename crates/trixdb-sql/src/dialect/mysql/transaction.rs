@@ -1,7 +1,7 @@
 //! The grammar of MySQL transaction control.
 
-use sqlparser::tokenizer::Token;
 use trixdb_compiler_port::{SettingScope, TxnAction};
+use trixdb_syntax::Tk;
 use trixdb_core::{DbError, IsolationLevel};
 
 use crate::dialect::mysql::stored::lex::{Cursor, lex};
@@ -42,7 +42,7 @@ fn characteristics(cursor: &mut Cursor<'_>, start: bool) -> Result<Characteristi
         } else {
             return Err(cursor.error());
         }
-        if !cursor.take(&Token::Comma) {
+        if !cursor.take(Tk::Comma) {
             return Ok(found);
         }
     }
@@ -77,27 +77,27 @@ fn completion(cursor: &mut Cursor<'_>, commit: bool) -> Result<TxnAction, DbErro
 /// XA resource-manager condition, so malformed syntax still reports 1064.
 fn xa_xid(cursor: &mut Cursor<'_>) -> Result<(), DbError> {
     match cursor.peek() {
-        Some(Token::SingleQuotedString(_) | Token::DoubleQuotedString(_)) => {
+        Some(Tk::String) => {
             cursor.string()?;
         }
-        Some(Token::HexStringLiteral(_)) => cursor.at += 1,
+        Some(Tk::Hex) => cursor.at += 1,
         _ => return Err(cursor.error()),
     }
-    if cursor.take(&Token::Comma) {
+    if cursor.take(Tk::Comma) {
         match cursor.peek() {
-            Some(Token::SingleQuotedString(_) | Token::DoubleQuotedString(_)) => {
+            Some(Tk::String) => {
                 cursor.string()?;
             }
-            Some(Token::HexStringLiteral(_)) => cursor.at += 1,
+            Some(Tk::Hex) => cursor.at += 1,
             _ => return Err(cursor.error()),
         }
-        if cursor.take(&Token::Comma) {
+        if cursor.take(Tk::Comma) {
             match cursor.peek() {
-                Some(Token::Number(_, _)) => cursor.at += 1,
-                Some(Token::Minus) => {
+                Some(Tk::Number) => cursor.at += 1,
+                Some(Tk::Minus) => {
                     cursor.at += 1;
                     match cursor.peek() {
-                        Some(Token::Number(_, _)) => cursor.at += 1,
+                        Some(Tk::Number) => cursor.at += 1,
                         _ => return Err(cursor.error()),
                     }
                 }
@@ -109,7 +109,7 @@ fn xa_xid(cursor: &mut Cursor<'_>) -> Result<(), DbError> {
 }
 
 fn xa_finish(cursor: &mut Cursor<'_>) -> Result<(), DbError> {
-    cursor.take(&Token::SemiColon);
+    cursor.take(Tk::Semicolon);
     if cursor.done() {
         Ok(())
     } else {
@@ -197,8 +197,9 @@ pub fn parse(sql: &str) -> Result<Option<TxnAction>, DbError> {
     ) {
         return Ok(None);
     }
-    let lexemes = lex(sql, trixdb_core::SqlModes::DEFAULT)?;
-    let mut cursor = Cursor::new(sql, &lexemes);
+    let modes = trixdb_core::SqlModes::DEFAULT;
+    let lexemes = lex(sql, modes)?;
+    let mut cursor = Cursor::new(sql, &lexemes, modes);
     cursor.at += 1;
     if word == "XA" {
         return parse_xa(&mut cursor);
@@ -210,7 +211,7 @@ pub fn parse(sql: &str) -> Result<Option<TxnAction>, DbError> {
                 cursor.take_word("WORK");
             } else {
                 cursor.expect_word("TRANSACTION")?;
-                if !cursor.done() && cursor.peek() != Some(&Token::SemiColon) {
+                if !cursor.done() && cursor.peek() != Some(Tk::Semicolon) {
                     found = characteristics(&mut cursor, true)?;
                 }
             }
@@ -255,7 +256,7 @@ pub fn parse(sql: &str) -> Result<Option<TxnAction>, DbError> {
             }
         }
     };
-    cursor.take(&Token::SemiColon);
+    cursor.take(Tk::Semicolon);
     if !cursor.done() {
         return Err(cursor.error());
     }

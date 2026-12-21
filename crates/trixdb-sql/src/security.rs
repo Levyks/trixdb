@@ -4,10 +4,11 @@
 //! statement uses on a catalog cut and lists one requirement per use. The
 //! engine decides each of them against the grants current on that cut.
 
-use sqlparser::ast::{
-    AssignmentTarget, CreateTableLikeKind, FromTable, MergeAction, ObjectName, ObjectType,
-    Statement, TableFactor, TableObject, TableWithJoins, Visit,
+use trixdb_syntax::ast::{
+    AssignmentTarget, MergeAction, ObjectName, ObjectType, ShowKind, Statement, TableFactor,
+    TableWithJoins,
 };
+use trixdb_syntax::visit::Visit;
 use trixdb_catalog::{CatalogState, ProgramUnitKind, ViewDef};
 use trixdb_compiler_port::{AccessPlan, AccessRequirement, ViewAccess};
 use trixdb_core::DbError;
@@ -257,10 +258,10 @@ impl Plan<'_> {
 
     fn update_targets(
         &self,
-        update: &sqlparser::ast::Update,
+        update: &trixdb_syntax::ast::Update,
     ) -> Result<Option<std::collections::HashSet<(String, String)>>, DbError> {
         let mut factors = Vec::new();
-        self.collect_join_factor_keys(std::slice::from_ref(&update.table), &mut factors)?;
+        self.collect_join_factor_keys(&update.tables, &mut factors)?;
         let mut targets = std::collections::HashSet::new();
         for assignment in &update.assignments {
             let AssignmentTarget::ColumnName(object) = &assignment.target else {
@@ -298,30 +299,17 @@ impl Plan<'_> {
 
     fn delete_targets(
         &self,
-        delete: &sqlparser::ast::Delete,
+        delete: &trixdb_syntax::ast::Delete,
     ) -> Result<Option<std::collections::HashSet<(String, String)>>, DbError> {
-        let (from_tables, references): (&[TableWithJoins], &[TableWithJoins]) =
-            match (&delete.from, &delete.using) {
-                (
-                    FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from),
-                    Some(using),
-                ) => (from.as_slice(), using.as_slice()),
-                (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from), None) => {
-                    (from.as_slice(), from.as_slice())
-                }
-            };
+        let from_tables = delete.from.as_slice();
+        let references = delete.using.as_deref().unwrap_or(from_tables);
         let mut factors = Vec::new();
         self.collect_join_factor_keys(references, &mut factors)?;
         let mut targets = std::collections::HashSet::new();
         if !delete.tables.is_empty() {
             for name in &delete.tables {
                 let mut object = name.clone();
-                if object
-                    .0
-                    .last()
-                    .and_then(|part| part.as_ident())
-                    .is_some_and(|ident| ident.value == "*")
-                {
+                if object.last().value == "*" {
                     object.0.pop();
                 }
                 let parts = self.config.object_name_parts(&object)?;
@@ -391,20 +379,17 @@ impl Plan<'_> {
         match statement {
             Statement::Query(_) => self.data(statement, None)?,
             Statement::Insert(insert) => {
-                let TableObject::TableName(name) = &insert.table else {
-                    self.refuse("this DML target");
-                    return Ok(());
-                };
+                let name = &insert.table;
                 if insert.replace_into {
                     self.data(statement, Some((name, Action::Delete)))?;
                 }
-                if insert.on.is_some() {
+                if insert.on_duplicate.is_some() {
                     self.data(statement, Some((name, Action::Update)))?;
                 }
                 self.write(statement, name, Action::Insert, insert.returning.is_some())?;
             }
             Statement::Update(update) => {
-                if !update.table.joins.is_empty()
+                if (update.tables.len() > 1 || !update.tables[0].joins.is_empty())
                     && let Some(targets) = self.update_targets(update)?
                 {
                     self.write_targets(
@@ -413,18 +398,15 @@ impl Plan<'_> {
                         Action::Update,
                         update.returning.is_some(),
                     )?;
-                } else if let Some(name) = self.write_target(Some(&update.table.relation)) {
+                } else if let Some(name) = self.write_target(Some(&update.tables[0].relation)) {
                     self.write(statement, name, Action::Update, update.returning.is_some())?;
                 }
             }
             Statement::Delete(delete) => {
                 let multi = !delete.tables.is_empty()
                     || delete.using.is_some()
-                    || match &delete.from {
-                        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => {
-                            tables.len() != 1 || !tables[0].joins.is_empty()
-                        }
-                    };
+                    || delete.from.len() != 1
+                    || !delete.from[0].joins.is_empty();
                 if multi && let Some(targets) = self.delete_targets(delete)? {
                     self.write_targets(
                         statement,
@@ -433,10 +415,8 @@ impl Plan<'_> {
                         delete.returning.is_some(),
                     )?;
                 } else {
-                    let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) =
-                        &delete.from;
                     if let Some(name) =
-                        self.write_target(tables.first().map(|table| &table.relation))
+                        self.write_target(delete.from.first().map(|table| &table.relation))
                     {
                         self.write(statement, name, Action::Delete, delete.returning.is_some())?;
                     }
@@ -447,7 +427,7 @@ impl Plan<'_> {
                     return Ok(());
                 };
                 let target = names::resolved(name, self.config, self.catalog)?;
-                if merge.output.is_some() {
+                if merge.returning.is_some() {
                     self.relation_at(target.clone(), Action::Select);
                 }
                 for clause in &merge.clauses {
@@ -456,20 +436,17 @@ impl Plan<'_> {
                         match clause.action {
                             MergeAction::Insert(_) => Action::Insert,
                             MergeAction::Update(_) => Action::Update,
-                            MergeAction::Delete { .. } => Action::Delete,
+                            MergeAction::Delete => Action::Delete,
                         },
                     );
                 }
                 self.data(statement, None)?;
             }
-            Statement::Explain { statement, .. } => self.statement(statement)?,
+            Statement::Explain(explain) => self.statement(&explain.statement)?,
             Statement::CreateTable(table) => {
                 self.create(&table.name, "CREATE TABLE", "CREATE ANY TABLE")?;
-                if let Some(
-                    CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like),
-                ) = &table.like
-                {
-                    self.relation(&like.name, Action::Select)?;
+                if let Some(like) = &table.like {
+                    self.relation(like, Action::Select)?;
                 }
                 // The table being created is not in the catalog yet.
                 self.allow_invisible = table.query.is_none();
@@ -482,23 +459,21 @@ impl Plan<'_> {
                 }
             }
             Statement::CreateIndex(index) => self.own_or(&index.table_name, "CREATE ANY INDEX")?,
-            Statement::CreateSequence { name, .. } => {
-                self.create(name, "CREATE SEQUENCE", "CREATE ANY SEQUENCE")?;
+            Statement::CreateSequence(sequence) => {
+                self.create(&sequence.name, "CREATE SEQUENCE", "CREATE ANY SEQUENCE")?;
             }
-            Statement::Drop {
-                object_type, names, ..
-            } => {
-                let any = match object_type {
+            Statement::Drop(drop) => {
+                let any = match drop.object_type {
                     ObjectType::Table => "DROP ANY TABLE",
                     ObjectType::View => "DROP ANY VIEW",
                     ObjectType::Index => "DROP ANY INDEX",
                     ObjectType::Sequence => "DROP ANY SEQUENCE",
                     other => {
-                        self.refuse(format!("DROP {other}"));
+                        self.refuse(format!("DROP {}", other.text()));
                         return Ok(());
                     }
                 };
-                for name in names {
+                for name in &drop.names {
                     self.own_or(name, any)?;
                 }
             }
@@ -509,11 +484,7 @@ impl Plan<'_> {
                     self.create(&rename.new_name, "CREATE TABLE", "CREATE ANY TABLE")?;
                 }
             }
-            Statement::Truncate(truncate) => {
-                for table in &truncate.table_names {
-                    self.own_or(&table.name, "DROP ANY TABLE")?;
-                }
-            }
+            Statement::Truncate { name, .. } => self.own_or(name, "DROP ANY TABLE")?,
             Statement::LockTables { .. } => {
                 self.require(AccessRequirement::Owner {
                     schema: self.config.schema().to_string(),
@@ -521,7 +492,7 @@ impl Plan<'_> {
                 });
             }
             Statement::UnlockTables => {}
-            Statement::Analyze(analyze) => match &analyze.table_name {
+            Statement::Analyze(analyze) => match analyze {
                 // Same rule and same refusal as DBMS_STATS.GATHER_TABLE_STATS.
                 Some(name) => {
                     let (schema, name) = names::object(name, self.config)?;
@@ -529,28 +500,21 @@ impl Plan<'_> {
                 }
                 None => self.require(AccessRequirement::System("ANALYZE ANY")),
             },
-            Statement::ShowTables { .. }
-            | Statement::ShowStatus { .. }
-            | Statement::ShowVariables { .. }
-            | Statement::ShowCollation { .. }
-            | Statement::ShowCharset(_) => {}
-            // `DESCRIBE` and `SHOW COLUMNS` reveal an object's columns, `SHOW
-            // CREATE` its definition: any privilege on it for the first,
-            // `SELECT` for the second.
-            Statement::ShowColumns { show_options, .. } => {
-                if let Some(name) = show_options
-                    .show_in
-                    .as_ref()
-                    .and_then(|show| show.parent_name.as_ref())
-                {
+            Statement::Show(show) => match (show.kind, &show.object) {
+                // `DESCRIBE` and `SHOW COLUMNS` reveal an object's columns,
+                // `SHOW CREATE` its definition: any privilege on it for the
+                // first, `SELECT` for the second.
+                (ShowKind::Columns, Some(name)) => {
                     let (schema, name) = names::resolved(name, self.config, self.catalog)?;
                     self.require(AccessRequirement::Visible { schema, name });
                 }
-            }
-            Statement::ShowCreate { obj_name, .. } => {
-                let (schema, name) = names::resolved(obj_name, self.config, self.catalog)?;
-                self.require(AccessRequirement::Definition { schema, name });
-            }
+                (ShowKind::CreateTable | ShowKind::CreateView, Some(name)) => {
+                    let (schema, name) = names::resolved(name, self.config, self.catalog)?;
+                    self.require(AccessRequirement::Definition { schema, name });
+                }
+                (ShowKind::Databases, _) => self.refuse("SHOW"),
+                _ => {}
+            },
             other => self.refuse(crate::statement::family(other)),
         }
         Ok(())
@@ -614,9 +578,6 @@ impl Plan<'_> {
             OracleDdlCommand::AlterTrigger { name, .. } => {
                 self.own_or(name, "ALTER ANY TRIGGER")?;
             }
-            OracleDdlCommand::AlterTable(alter) => {
-                self.own_or(&alter.table_name, "ALTER ANY TABLE")?;
-            }
             OracleDdlCommand::LockTable { tables, .. } => {
                 for table in tables {
                     self.own_or(table, "LOCK ANY TABLE")?;
@@ -652,7 +613,7 @@ impl Plan<'_> {
                 schema: schema_of(name),
                 any: unit_privileges(*kind).2,
             },
-            MysqlCommand::Show(_) => return,
+            MysqlCommand::Show(_) | MysqlCommand::Role(_) => return,
         };
         self.require(requirement);
     }

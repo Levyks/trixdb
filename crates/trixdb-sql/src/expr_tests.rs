@@ -2,9 +2,7 @@
 mod builtin_tests {
     use crate::config::LanguageState;
     use crate::dialect::BindConfigExt as _;
-    use sqlparser::ast::{SelectItem, SetExpr, Statement};
-    use sqlparser::dialect::{MySqlDialect, OracleDialect};
-    use sqlparser::parser::Parser;
+    use trixdb_syntax::ast::{SelectItem, SetExpr, Statement};
     use trixdb_core::Dialect;
     use trixdb_core::{DbError, Decimal, Row, Value};
     use crate::frontend::bind::BindLayout;
@@ -16,18 +14,17 @@ mod builtin_tests {
             Dialect::Oracle => LanguageState::oracle(),
             Dialect::MySql => LanguageState::mysql(),
         };
-        let stmts = match dialect {
-            Dialect::Oracle => Parser::parse_sql(&OracleDialect {}, sql).unwrap(),
-            Dialect::MySql => Parser::parse_sql(&MySqlDialect {}, sql).unwrap(),
-        };
-        let Statement::Query(query) = &stmts[0] else {
+        let parsed = crate::parser::parse_statement(sql, dialect)?;
+        let Statement::Query(query) = &parsed.statement else {
             panic!("expected SELECT");
         };
         let SetExpr::Select(select) = query.body.as_ref() else {
             panic!("expected Select");
         };
-        let SelectItem::UnnamedExpr(expr) = &select.projection[0] else {
-            panic!("expected unnamed expr");
+        let (SelectItem::UnnamedExpr { expr, .. } | SelectItem::ExprWithAlias { expr, .. }) =
+            &select.projection[0]
+        else {
+            panic!("expected an expression");
         };
         let layout = BindLayout::default();
         let mut binder = Binder::new(&[], &config, config.frontend(), &layout);

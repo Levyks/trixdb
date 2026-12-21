@@ -98,7 +98,7 @@ impl std::fmt::Debug for SubqueryPlanCache {
 pub(crate) struct SemiJoinPlan {
     /// The subquery without its correlation: it selects the correlated inner
     /// columns, then the `IN` column.
-    pub(super) query: sqlparser::ast::Query,
+    pub(super) query: trixdb_syntax::ast::Query,
     /// `query` compiled once; `None` when each execution has to bind it.
     pub(super) program: Option<QueryProgram>,
     pub(super) usage: QueryColumnUsage,

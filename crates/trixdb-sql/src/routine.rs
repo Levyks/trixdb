@@ -9,14 +9,12 @@
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
-use crate::frontend::walk;
+use trixdb_syntax::visit::{self, Visit, VisitMut as _, VisitorMut};
 
-use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, SelectItem,
-    SetExpr, Value as AstValue, Visit, VisitorMut,
+use trixdb_syntax::ast::{
+    Expr, FunctionArg, FunctionArguments, Ident, Query, Select, SelectItem, SetExpr,
+    Value as AstValue,
 };
-use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
 use trixdb_catalog::CatalogState;
 use trixdb_compiler_port::procedure::StoredCode;
 use trixdb_core::{DbError, Dialect};
@@ -31,7 +29,6 @@ fn function_name(expr: &Expr, dialect: Dialect) -> Option<Vec<String>> {
         return None;
     };
     if function.over.is_some()
-        || function.filter.is_some()
         || !function.within_group.is_empty()
         || !matches!(
             function.args,
@@ -45,7 +42,7 @@ fn function_name(expr: &Expr, dialect: Dialect) -> Option<Vec<String>> {
         .0
         .iter()
         .map(|part| match part {
-            ObjectNamePart::Identifier(ident) => {
+            ident => {
                 crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident)
             }
             #[allow(unreachable_patterns)]
@@ -62,7 +59,7 @@ pub fn mentions_stored_function(
     schema: &str,
     package: Option<&str>,
 ) -> bool {
-    walk::visit_expressions(query, |expr| match function_name(expr, dialect) {
+    visit::visit_expressions(query, |expr| match function_name(expr, dialect) {
         Some(parts) if function_target(catalog, schema, package, &parts).is_some() => {
             ControlFlow::Break(())
         }
@@ -83,7 +80,7 @@ pub fn mentions_mysql_function<V: Visit>(
     if dialect != Dialect::MySql {
         return false;
     }
-    walk::visit_expressions(node, |expr| match function_name(expr, Dialect::MySql) {
+    visit::visit_expressions(node, |expr| match function_name(expr, Dialect::MySql) {
         Some(parts) => match function_target(catalog, schema, package, &parts)
             .and_then(|name| resolve_function(catalog, schema, &name))
         {
@@ -112,7 +109,7 @@ pub fn lower_query<'a>(
         schema,
         package,
     };
-    let _ = walk::visit_mut(&mut owned, &mut lowering);
+    let _ = owned.visit_mut(&mut lowering);
     Ok(Cow::Owned(owned))
 }
 
@@ -125,7 +122,7 @@ pub fn lower_expr<'a>(
     schema: &str,
     package: Option<&str>,
 ) -> Cow<'a, Expr> {
-    let mentions = walk::visit_expressions(expr, |node| match function_name(node, dialect) {
+    let mentions = visit::visit_expressions(expr, |node| match function_name(node, dialect) {
         Some(parts) if function_target(catalog, schema, package, &parts).is_some() => {
             ControlFlow::Break(())
         }
@@ -142,7 +139,7 @@ pub fn lower_expr<'a>(
         schema,
         package,
     };
-    let _ = walk::visit_mut(&mut owned, &mut lowering);
+    let _ = owned.visit_mut(&mut lowering);
     Cow::Owned(owned)
 }
 
@@ -154,8 +151,6 @@ struct Lowering<'a> {
 }
 
 impl VisitorMut for Lowering<'_> {
-    type Break = ();
-
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         let Some(parts) = function_name(expr, self.dialect) else {
             return ControlFlow::Continue(());
@@ -171,29 +166,30 @@ impl VisitorMut for Lowering<'_> {
         if let FunctionArguments::List(list) = &function.args {
             for arg in &list.args {
                 match arg {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)) => args.push(arg.clone()),
+                    FunctionArg::Unnamed(arg) => args.push(arg.clone()),
                     // Named and wildcard arguments are not supported from SQL.
                     _ => return ControlFlow::Continue(()),
                 }
             }
         }
-        let qualified = qualified.replace('\'', "''");
         // A marker query has no FROM clause: the binder's empty-FROM path
         // yields one row for both dialects, independent of the caller's
         // implicit-DUAL setting.
-        let marker = format!("SELECT '{qualified}' AS \"{MARKER}\"");
-        let Ok(mut query) = Parser::new(&GenericDialect)
-            .try_with_sql(&marker)
-            .and_then(|mut parser| parser.parse_query())
-        else {
-            return ControlFlow::Continue(());
-        };
-        if let SetExpr::Select(select) = query.body.as_mut() {
-            select
-                .projection
-                .extend(args.into_iter().map(SelectItem::UnnamedExpr));
-        }
-        *expr = Expr::Subquery(query);
+        let mut projection = vec![SelectItem::ExprWithAlias {
+            expr: Expr::Value(AstValue::String(qualified.into())),
+            alias: Ident::with_quote('"', MARKER),
+        }];
+        projection.extend(args.into_iter().map(|expr| SelectItem::UnnamedExpr {
+            expr,
+            text: Default::default(),
+        }));
+        *expr = Expr::Subquery(Box::new(
+            SetExpr::Select(Box::new(Select {
+                projection,
+                ..Select::default()
+            }))
+            .into(),
+        ));
         ControlFlow::Continue(())
     }
 }
@@ -221,7 +217,7 @@ pub fn split_marker(query: &Query) -> Option<(String, Query)> {
         return None;
     };
     let Some(SelectItem::ExprWithAlias {
-        expr: Expr::Value(value),
+        expr: Expr::Value(AstValue::String(name)),
         alias,
     }) = select.projection.first()
     else {
@@ -230,26 +226,18 @@ pub fn split_marker(query: &Query) -> Option<(String, Query)> {
     if alias.value != MARKER {
         return None;
     }
-    let AstValue::SingleQuotedString(name) = &value.value else {
-        return None;
-    };
     let mut args = query.clone();
     if let SetExpr::Select(select) = args.body.as_mut() {
         select.projection.remove(0);
         if select.projection.is_empty() {
             // A call with no arguments still needs one row from DUAL.
-            let Ok(mut one) = Parser::new(&GenericDialect)
-                .try_with_sql(&format!("SELECT 1 AS \"{NO_ARGS}\""))
-                .and_then(|mut parser| parser.parse_query())
-            else {
-                return None;
-            };
-            if let SetExpr::Select(one_select) = one.body.as_mut() {
-                select.projection = std::mem::take(&mut one_select.projection);
-            }
+            select.projection.push(SelectItem::ExprWithAlias {
+                expr: Expr::Value(AstValue::Number("1".into())),
+                alias: Ident::with_quote('"', NO_ARGS),
+            });
         }
     }
-    Some((name.clone(), args))
+    Some((name.to_string(), args))
 }
 
 use crate::stored::resolve_function;
@@ -296,7 +284,7 @@ fn function_target(
 /// functions, as `(owner, unit)`, resolved against `catalog` for a session in
 /// `schema`. Used to check `EXECUTE` before the statement runs; the call itself
 /// checks again when it executes.
-pub fn called_units<V: sqlparser::ast::Visit>(
+pub fn called_units<V: trixdb_syntax::visit::Visit>(
     tree: &V,
     catalog: &CatalogState,
     dialect: Dialect,
@@ -304,7 +292,7 @@ pub fn called_units<V: sqlparser::ast::Visit>(
     package: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut found = Vec::new();
-    let _ = walk::visit_expressions(tree, |expr| {
+    let _ = visit::visit_expressions(tree, |expr| {
         if let Some(parts) = function_name(expr, dialect)
             && let Some(name) = function_target(catalog, schema, package, &parts)
             && name != GET_DDL
@@ -364,8 +352,7 @@ pub fn return_type(
             })
             .ok_or_else(|| DbError::Syntax(format!("unknown column in return type `{text}`")));
     }
-    let ast = Parser::new(&sqlparser::dialect::OracleDialect {})
-        .try_with_sql(&text)
+    let ast = trixdb_syntax::Parser::new(&text, trixdb_syntax::Dialect::Oracle)
         .and_then(|mut parser| parser.parse_data_type())
         .map_err(|e| DbError::Syntax(format!("unsupported return type `{text}`: {e}")))?;
     crate::dialect::oracle::types::convert_data_type(&ast)

@@ -9,9 +9,8 @@
 
 use std::sync::Arc;
 
-use sqlparser::ast::{Query, Statement};
-use sqlparser::dialect::OracleDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use trixdb_syntax::ast::{Query, Statement};
+use trixdb_syntax::{Dialect, Tk, Token};
 use trixdb_compiler_port::schema::DefinitionTables;
 use trixdb_core::DbError;
 
@@ -147,38 +146,41 @@ pub(crate) fn view_tables(
         .collect())
 }
 
-/// The words and punctuation of a stored unit, with names folded as Oracle
-/// folds them.
+/// The tokens of a stored unit; none when it cannot be read.
 fn unit_tokens(source: &str) -> Vec<Token> {
-    Tokenizer::new(&OracleDialect {}, source)
-        .tokenize()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_)))
-        .collect()
+    trixdb_syntax::lex(source, Dialect::Oracle).unwrap_or_default()
 }
 
-fn name_at(tokens: &[Token], at: usize) -> Option<String> {
-    match tokens.get(at)? {
-        Token::Word(word) if word.quote_style.is_some() => Some(word.value.clone()),
-        Token::Word(word) => Some(word.value.to_uppercase()),
+/// The name at `at`, folded as Oracle folds it.
+fn name_at(source: &str, tokens: &[Token], at: usize) -> Option<String> {
+    let token = tokens.get(at)?;
+    match token.kind {
+        Tk::Word => Some(token.text(source).to_uppercase()),
+        Tk::QuotedName => trixdb_syntax::decode(source, *token, Dialect::Oracle)
+            .ok()
+            .map(Into::into),
         _ => None,
     }
+}
+
+fn is_kind(tokens: &[Token], at: usize, kinds: &[Tk]) -> bool {
+    tokens.get(at).is_some_and(|token| kinds.contains(&token.kind))
 }
 
 /// The base tables the text of a program unit names. PL/SQL is read as tokens,
 /// so a variable or column spelled like a table counts too: the result records
 /// possible dependencies and decides nothing.
 pub(crate) fn unit_tables(catalog: &CatalogState, unit: &ProgramUnitDef) -> DefinitionTables {
-    let tokens = unit_tokens(&unit.source);
+    let source = &*unit.source;
+    let tokens = unit_tokens(source);
     let mut found = DefinitionTables::new();
     for at in 0..tokens.len() {
-        let Some(first) = name_at(&tokens, at) else {
+        let Some(first) = name_at(source, &tokens, at) else {
             continue;
         };
         let mut candidates = vec![(unit.creation.schema.clone(), first.clone())];
-        if matches!(tokens.get(at + 1), Some(Token::Period))
-            && let Some(second) = name_at(&tokens, at + 2)
+        if is_kind(&tokens, at + 1, &[Tk::Period])
+            && let Some(second) = name_at(source, &tokens, at + 2)
         {
             candidates.push((first, second));
         }
@@ -223,24 +225,24 @@ pub(crate) fn unit_references(
     let mut found: Vec<(String, String)> = Vec::new();
     let mut at = 0;
     while at < tokens.len() {
-        let Some(first) = name_at(&tokens, at) else {
+        let Some(first) = name_at(source, &tokens, at) else {
             at += 1;
             continue;
         };
         let mut parts = vec![first];
         let mut end = at + 1;
-        while matches!(tokens.get(end), Some(Token::Period))
-            && let Some(part) = name_at(&tokens, end + 1)
+        while is_kind(&tokens, end, &[Tk::Period])
+            && let Some(part) = name_at(source, &tokens, end + 1)
         {
             parts.push(part);
             end += 2;
         }
-        let before = at.checked_sub(1).and_then(|at| name_at(&tokens, at));
+        let before = at.checked_sub(1).and_then(|at| name_at(source, &tokens, at));
         let relation = matches!(
             before.as_deref(),
             Some("FROM" | "JOIN" | "INTO" | "UPDATE" | "DELETE")
-        ) || matches!(tokens.get(end), Some(Token::Mod));
-        let call = matches!(tokens.get(end), Some(Token::LParen | Token::SemiColon));
+        ) || is_kind(&tokens, end, &[Tk::Percent]);
+        let call = is_kind(&tokens, end, &[Tk::LParen, Tk::Semicolon]);
         if relation || call || parts.len() > 1 {
             // `object`, `schema.object`, `package.member`, `table.column%TYPE`.
             let mut candidates = vec![(schema.to_string(), parts[0].clone())];

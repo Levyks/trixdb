@@ -1,7 +1,7 @@
 //! Binding of MySQL aggregates.
 
-use sqlparser::ast::{
-    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
+use trixdb_syntax::ast::{
+    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgumentClause,
     FunctionArguments, Value as AstValue,
 };
 use trixdb_core::{DbError, Value};
@@ -53,7 +53,7 @@ pub fn lower<H: LowerHost + ?Sized>(
     let wildcard = list.args.iter().any(|arg| {
         matches!(
             arg,
-            FunctionArg::Unnamed(FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_))
+            FunctionArg::Wildcard | FunctionArg::QualifiedWildcard(_)
         )
     });
     let mut args = arguments(function)
@@ -190,11 +190,10 @@ pub fn lower<H: LowerHost + ?Sized>(
             for clause in &list.clauses {
                 match clause {
                     FunctionArgumentClause::Separator(value) => {
-                        separator = match &value.value {
-                            AstValue::SingleQuotedString(text)
-                            | AstValue::DoubleQuotedString(text) => text.clone(),
-                            _ => return Err(syntax("SEPARATOR takes a string")),
-                        };
+                        separator = value
+                            .as_string()
+                            .ok_or_else(|| syntax("SEPARATOR takes a string"))?
+                            .to_string();
                     }
                     FunctionArgumentClause::OrderBy(order) => {
                         for key in order {
@@ -245,10 +244,7 @@ pub fn lower<H: LowerHost + ?Sized>(
 
 fn position(expr: &Expr) -> Option<usize> {
     match expr {
-        Expr::Value(value) => match &value.value {
-            AstValue::Number(text, _) => text.parse().ok(),
-            _ => None,
-        },
+        Expr::Value(AstValue::Number(text)) => text.parse().ok(),
         _ => None,
     }
 }

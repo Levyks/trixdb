@@ -1,10 +1,9 @@
-//! Oracle account and `ALTER SESSION` grammar, which sqlparser cannot read.
-//! The engine executes the statements.
+//! Oracle account and `ALTER SESSION` grammar, which is no part of
+//! the shared one. The engine executes the statements.
 
-use sqlparser::dialect::OracleDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
 use trixdb_catalog::{Action, SYSTEM_PRIVILEGES};
 use trixdb_core::{DbError, Password};
+use trixdb_syntax::{Kw, Parser, Tk, lexer};
 
 pub use trixdb_compiler_port::account::{AccountStatement, IsolationSetting, Item, SessionSetting};
 
@@ -104,43 +103,41 @@ fn syntax(message: impl std::fmt::Display) -> DbError {
     DbError::Syntax(message.to_string())
 }
 
-/// `None` when `sql` is not one of the statements handled here.
-pub fn parse(sql: &str) -> Option<Result<AccountStatement, DbError>> {
-    // Cheap rejection before tokenizing every ordinary statement.
-    let head = sql.trim_start();
-    let first = head
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or_default();
-    if !["CREATE", "DROP", "GRANT", "REVOKE", "ALTER"]
-        .iter()
-        .any(|keyword| first.eq_ignore_ascii_case(keyword))
-        && !head.starts_with("--")
-        && !head.starts_with("/*")
-    {
+/// `None` when `parser` holds none of the statements handled here.
+pub fn parse(parser: &Parser<'_>) -> Option<Result<AccountStatement, DbError>> {
+    let tokens = parser.tokens();
+    let sql = parser.sql();
+    let second = |words: &[&str]| words.iter().any(|word| tokens[1].is_word(sql, word));
+    let first = tokens[0];
+    let handled = match first.kw {
+        Kw::Create | Kw::Drop => second(&["USER", "ROLE"]),
+        Kw::Alter => second(&["USER", "SESSION"]),
+        _ => first.is_word(sql, "GRANT") || first.is_word(sql, "REVOKE"),
+    };
+    if !handled {
         return None;
     }
-    let tokens = Tokenizer::new(&OracleDialect {}, sql).tokenize().ok()?;
-    let mut words = Vec::new();
-    let mut written = Vec::new();
+    let mut words = Vec::with_capacity(tokens.len());
+    let mut written = Vec::with_capacity(tokens.len());
     for token in tokens {
-        if matches!(token, Token::Whitespace(_) | Token::SemiColon | Token::EOF) {
+        if matches!(token.kind, Tk::Semicolon | Tk::End) {
             continue;
         }
-        written.push(match &token {
-            Token::Word(word) => word.value.clone(),
-            _ => String::new(),
-        });
-        words.push(match token {
-            Token::Word(word) if word.quote_style.is_some() => Word::Quoted(word.value),
-            Token::Word(word) => Word::Plain(word.value.to_uppercase()),
-            Token::SingleQuotedString(text) => Word::Text(text),
-            Token::Number(number, _) => Word::Text(number),
-            Token::Comma => Word::Comma,
-            Token::Period => Word::Dot,
-            Token::Eq => Word::Equals,
-            _ => Word::Text(String::new()),
-        });
+        let text = match lexer::decode(sql, *token, parser.dialect()) {
+            Ok(text) => text.to_string(),
+            Err(error) => return Some(Err(error)),
+        };
+        let (word, name) = match token.kind {
+            Tk::QuotedName => (Word::Quoted(text.clone()), text),
+            Tk::Word => (Word::Plain(text.to_uppercase()), text),
+            Tk::String | Tk::Quoting | Tk::Number => (Word::Text(text), String::new()),
+            Tk::Comma => (Word::Comma, String::new()),
+            Tk::Period => (Word::Dot, String::new()),
+            Tk::Eq => (Word::Equals, String::new()),
+            _ => (Word::Text(String::new()), String::new()),
+        };
+        words.push(word);
+        written.push(name);
     }
     let mut cursor = Cursor {
         words,
@@ -372,6 +369,7 @@ mod tests {
 
     #[test]
     fn account_grammar_keeps_the_password_as_written() {
+        let parse = |sql| super::parse(&Parser::new(sql, trixdb_syntax::Dialect::Oracle).unwrap());
         let parsed = parse("CREATE USER Bob IDENTIFIED BY MixedCase")
             .unwrap()
             .unwrap();

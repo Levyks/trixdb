@@ -182,7 +182,7 @@ impl Compiler for SqlCompiler {
 
 /// Bind an expression over the rows of `table` in the context it was stored in.
 fn bind_row(
-    expr: &sqlparser::ast::Expr,
+    expr: &trixdb_syntax::ast::Expr,
     table: &TableDef,
     creation: &CreationContext,
 ) -> Result<BoundExpr, DbError> {

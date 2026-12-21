@@ -29,9 +29,9 @@ pub(crate) mod subquery;
 use crate::dialect::BindConfigExt as _;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
-use crate::frontend::walk;
+use trixdb_syntax::visit;
 
-use sqlparser::ast::{Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr};
+use trixdb_syntax::ast::{Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr};
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
@@ -52,34 +52,22 @@ use trixdb_ir::expr::map_bound_children;
 fn unsupported_join(operator: &JoinOperator) -> DbError {
     use JoinOperator::*;
     let name = match operator {
-        Join(_) => "JOIN",
         Inner(_) => "INNER JOIN",
-        Left(_) => "LEFT JOIN",
         LeftOuter(_) => "LEFT OUTER JOIN",
-        Right(_) => "RIGHT JOIN",
         RightOuter(_) => "RIGHT OUTER JOIN",
         FullOuter(_) => "FULL OUTER JOIN",
         CrossJoin(_) => "CROSS JOIN",
-        Semi(_) => "SEMI JOIN",
-        LeftSemi(_) => "LEFT SEMI JOIN",
-        RightSemi(_) => "RIGHT SEMI JOIN",
-        Anti(_) => "ANTI JOIN",
         LeftAnti(_) => "LEFT ANTI JOIN",
-        RightAnti(_) => "RIGHT ANTI JOIN",
         CrossApply => "CROSS APPLY",
         OuterApply => "OUTER APPLY",
-        AsOf { .. } => "ASOF JOIN",
         StraightJoin(_) => "STRAIGHT_JOIN",
-        ArrayJoin => "ARRAY JOIN",
-        LeftArrayJoin => "LEFT ARRAY JOIN",
-        InnerArrayJoin => "INNER ARRAY JOIN",
     };
     DbError::Unsupported(format!("join operator `{name}` is not supported"))
 }
 
 #[test]
 fn rejected_join_names_the_operator_without_echoing_the_predicate() {
-    let predicate = Expr::Identifier(sqlparser::ast::Ident::new("private_column"));
+    let predicate = Expr::Identifier(trixdb_syntax::ast::Ident::new("private_column"));
     let operator = JoinOperator::LeftAnti(JoinConstraint::On(predicate));
     let DbError::Unsupported(message) = unsupported_join(&operator) else {
         panic!("expected an unsupported operator");
@@ -110,7 +98,7 @@ pub(crate) type LogicalViewScan = logical::LogicalViewScan<SqlPayload>;
 /// direct plan); the engine supplies the runtime evaluator through
 /// [`SubqueryRunnerBuilder`].
 pub struct ScalarSubquerySpec {
-    pub query: sqlparser::ast::Query,
+    pub query: trixdb_syntax::ast::Query,
     /// Shared with every execution's context: a correlated subquery runs
     /// once per outer row.
     pub outer_scope: std::sync::Arc<trixdb_ir::Scope>,
@@ -488,8 +476,8 @@ pub(crate) fn build_operators(
 /// Plan and drain the joined source of a multi-table write from its syntax
 /// tree. Used when a template could not keep the shape with parameter slots.
 pub(crate) fn plan_write_source(
-    from: &[sqlparser::ast::TableWithJoins],
-    selection: Option<&sqlparser::ast::Expr>,
+    from: &[trixdb_syntax::ast::TableWithJoins],
+    selection: Option<&trixdb_syntax::ast::Expr>,
     ctx: &ReadContext<'_, '_>,
     usage: &QueryColumnUsage,
 ) -> Result<MaybeDeferredRows, DbError> {
@@ -551,10 +539,7 @@ fn projects_wildcard(query: &Query) -> bool {
     fn body(expr: &SetExpr) -> bool {
         match expr {
             SetExpr::Select(select) => select.projection.iter().any(|item| {
-                matches!(
-                    item,
-                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
-                )
+                matches!(item, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_))
             }),
             SetExpr::Query(query) => projects_wildcard(query),
             SetExpr::SetOperation { left, right, .. } => body(left) || body(right),
@@ -580,57 +565,24 @@ pub(crate) fn analyze_query_column_usage(
         ..Default::default()
     };
     if let SetExpr::Select(select) = query.body.as_ref() {
-        let has_natural_join = select.from.iter().any(|table| {
-            table.joins.iter().any(|join| {
-                matches!(
-                    join.join_operator,
-                    JoinOperator::Join(JoinConstraint::Natural)
-                        | JoinOperator::Inner(JoinConstraint::Natural)
-                        | JoinOperator::Left(JoinConstraint::Natural)
-                        | JoinOperator::LeftOuter(JoinConstraint::Natural)
-                        | JoinOperator::Right(JoinConstraint::Natural)
-                        | JoinOperator::RightOuter(JoinConstraint::Natural)
-                        | JoinOperator::FullOuter(JoinConstraint::Natural)
-                )
-            })
-        });
-        if has_natural_join {
-            usage.all_columns = true;
-        }
         for table in &select.from {
             for join in &table.joins {
-                let using = match &join.join_operator {
-                    JoinOperator::Join(JoinConstraint::Using(columns))
-                    | JoinOperator::Inner(JoinConstraint::Using(columns))
-                    | JoinOperator::Left(JoinConstraint::Using(columns))
-                    | JoinOperator::LeftOuter(JoinConstraint::Using(columns))
-                    | JoinOperator::Right(JoinConstraint::Using(columns))
-                    | JoinOperator::RightOuter(JoinConstraint::Using(columns))
-                    | JoinOperator::FullOuter(JoinConstraint::Using(columns)) => columns.as_slice(),
-                    _ => &[],
-                };
-                for column in using {
-                    if let Some(part) = column.0.last() {
-                        let text = match part {
-                            sqlparser::ast::ObjectNamePart::Identifier(ident) => Some(
-                                crate::dialect::Frontend::for_dialect(dialect)
-                                    .normalize_ident(ident),
-                            ),
-                            _ => None,
-                        };
-                        if let Some(text) = text {
-                            usage.unqualified.insert(text);
-                        } else {
-                            usage.all_columns = true;
+                match join.join_operator.constraint() {
+                    Some(JoinConstraint::Natural) => usage.all_columns = true,
+                    Some(JoinConstraint::Using(columns)) => {
+                        let frontend = crate::dialect::Frontend::for_dialect(dialect);
+                        for column in columns {
+                            usage
+                                .unqualified
+                                .insert(frontend.normalize_ident(column.last()));
                         }
-                    } else {
-                        usage.all_columns = true;
                     }
+                    _ => {}
                 }
             }
         }
     }
-    let _ = walk::visit_expressions(query, |expr| {
+    let _ = visit::visit_expressions(query, |expr| {
         match expr {
             // Oracle expands `JSON_OBJECT(*)` in the frontend, after this
             // syntactic usage pass. Its wildcard reads the row just as a
@@ -638,19 +590,16 @@ pub(crate) fn analyze_query_column_usage(
             Expr::Function(function)
                 if function
                     .name
-                    .0
                     .last()
-                    .and_then(|part| part.as_ident())
-                    .is_some_and(|ident| ident.value.eq_ignore_ascii_case("JSON_OBJECT"))
+                    .value
+                    .eq_ignore_ascii_case("JSON_OBJECT")
                     && matches!(
                         &function.args,
-                        sqlparser::ast::FunctionArguments::List(list)
+                        trixdb_syntax::ast::FunctionArguments::List(list)
                             if list.args.iter().any(|arg| matches!(
                                 arg,
-                                sqlparser::ast::FunctionArg::Unnamed(
-                                    sqlparser::ast::FunctionArgExpr::Wildcard
-                                        | sqlparser::ast::FunctionArgExpr::QualifiedWildcard(_)
-                                )
+                                trixdb_syntax::ast::FunctionArg::Wildcard
+                                    | trixdb_syntax::ast::FunctionArg::QualifiedWildcard(_)
                             ))
                     ) =>
             {
@@ -703,23 +652,11 @@ pub(crate) fn analyze_query_column_usage(
         if let SetExpr::Select(select) = blanked.body.as_mut() {
             for table in &mut select.from {
                 for join in &mut table.joins {
-                    let blank = |operator: &mut JoinOperator| {
-                        if let JoinOperator::Join(constraint)
-                        | JoinOperator::Inner(constraint)
-                        | JoinOperator::Left(constraint)
-                        | JoinOperator::LeftOuter(constraint)
-                        | JoinOperator::Right(constraint)
-                        | JoinOperator::RightOuter(constraint)
-                        | JoinOperator::FullOuter(constraint) = operator
-                        {
-                            *constraint =
-                                JoinConstraint::On(Expr::Value(sqlparser::ast::ValueWithSpan {
-                                    value: sqlparser::ast::Value::Boolean(true),
-                                    span: sqlparser::tokenizer::Span::empty(),
-                                }));
-                        }
-                    };
-                    blank(&mut join.join_operator);
+                    if let Some(constraint) = join.join_operator.constraint_mut() {
+                        *constraint = JoinConstraint::On(Expr::Value(
+                            trixdb_syntax::ast::Value::Boolean(true),
+                        ));
+                    }
                 }
             }
         }
@@ -727,7 +664,7 @@ pub(crate) fn analyze_query_column_usage(
     } else {
         query
     };
-    let _ = walk::visit_expressions(output_tree, |expr| {
+    let _ = visit::visit_expressions(output_tree, |expr| {
         match expr {
             Expr::Identifier(ident) => {
                 usage
@@ -820,7 +757,7 @@ pub(crate) fn needed_columns_for_table(
 /// The relations a frontend's query rewrites ask about, on the statement's
 /// catalog cut.
 impl crate::frontend::lower::RelationShapes for ReadContext<'_, '_> {
-    fn column_names(&self, name: &sqlparser::ast::ObjectName) -> Option<Vec<String>> {
+    fn column_names(&self, name: &trixdb_syntax::ast::ObjectName) -> Option<Vec<String>> {
         let parts = self.config.object_name_parts(name).ok()?;
         let (schema, table) = self.config.resolve_schema_name(&parts);
         let (schema, table) = self.catalog.resolve_object_name(&schema, &table);
@@ -831,7 +768,7 @@ impl crate::frontend::lower::RelationShapes for ReadContext<'_, '_> {
         Some(scope.columns.iter().map(|c| c.name.clone()).collect())
     }
 
-    fn output_columns(&self, query: &sqlparser::ast::Query) -> Result<Vec<String>, DbError> {
+    fn output_columns(&self, query: &trixdb_syntax::ast::Query) -> Result<Vec<String>, DbError> {
         let usage = analyze_query_column_usage(query, self.config.dialect());
         let bound = bind::bind_query(query, self, &usage)?;
         Ok(bound.output_schema.into_iter().map(|c| c.name).collect())
@@ -839,7 +776,7 @@ impl crate::frontend::lower::RelationShapes for ReadContext<'_, '_> {
 
     fn row_address(
         &self,
-        name: &sqlparser::ast::ObjectName,
+        name: &trixdb_syntax::ast::ObjectName,
     ) -> Option<crate::frontend::lower::RowAddress> {
         let parts = self.config.object_name_parts(name).ok()?;
         let (schema, table) = self.config.resolve_schema_name(&parts);

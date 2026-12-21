@@ -6,10 +6,10 @@
 //! The classification is conservative: whatever it does not recognize counts
 //! as a write.
 
-use crate::frontend::walk;
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, Query, Select, Set, Statement, Visitor};
+use trixdb_syntax::ast::{Expr, Query, Select, Statement};
+use trixdb_syntax::visit::{Visit as _, Visitor};
 
 pub use trixdb_compiler_port::Effects;
 
@@ -42,13 +42,12 @@ impl Classification {
                 Statement::CreateTable(_)
                     | Statement::CreateView(_)
                     | Statement::CreateIndex(_)
-                    | Statement::CreateSequence { .. }
+                    | Statement::CreateSequence(_)
                     | Statement::CreateDatabase { .. }
-                    | Statement::CreateSchema { .. }
-                    | Statement::Drop { .. }
+                    | Statement::Drop(_)
                     | Statement::AlterTable(_)
                     | Statement::RenameTable(_)
-                    | Statement::Truncate(_)
+                    | Statement::Truncate { .. }
                     | Statement::Analyze(_)
             ),
             temporary_ddl: false,
@@ -56,18 +55,14 @@ impl Classification {
                 statement,
                 Statement::Commit { .. }
                     | Statement::Rollback { .. }
-                    | Statement::StartTransaction { .. }
-                    | Statement::Savepoint { .. }
-                    | Statement::ReleaseSavepoint { .. }
-                    | Statement::Set(Set::SetTransaction { .. })
+                    | Statement::StartTransaction(_)
+                    | Statement::Savepoint(_)
+                    | Statement::ReleaseSavepoint(_)
+                    | Statement::SetTransaction(_)
             ),
             session_state: match statement {
-                Statement::Use(_) | Statement::LockTables { .. } | Statement::UnlockTables => true,
-                Statement::Set(Set::SingleAssignment { variable, .. }) => variable
-                    .0
-                    .last()
-                    .and_then(|part| part.as_ident())
-                    .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")),
+                Statement::Use(_) | Statement::LockTables(_) | Statement::UnlockTables => true,
+                Statement::SetVariables(_) => sets_autocommit(statement),
                 _ => false,
             },
             dml: matches!(
@@ -81,14 +76,17 @@ impl Classification {
                 Statement::Insert(insert) => insert.returning.is_some(),
                 Statement::Update(update) => update.returning.is_some(),
                 Statement::Delete(delete) => delete.returning.is_some(),
-                Statement::Merge(merge) => matches!(
-                    merge.output,
-                    Some(sqlparser::ast::OutputClause::Returning { .. })
-                ),
+                Statement::Merge(merge) => merge.returning.is_some(),
                 _ => false,
             },
         }
     }
+}
+
+fn sets_autocommit(statement: &Statement) -> bool {
+    matches!(statement, Statement::SetVariables(settings)
+        if matches!(settings.as_slice(), [setting]
+            if setting.name.last().value.eq_ignore_ascii_case("autocommit")))
 }
 
 /// Classify one parsed statement.
@@ -96,29 +94,14 @@ pub fn classify(statement: &Statement) -> Effects {
     match statement {
         Statement::Commit { .. }
         | Statement::Rollback { .. }
-        | Statement::Savepoint { .. }
-        | Statement::ReleaseSavepoint { .. }
-        | Statement::StartTransaction { .. }
-        | Statement::LockTables { .. }
+        | Statement::Savepoint(_)
+        | Statement::ReleaseSavepoint(_)
+        | Statement::StartTransaction(_)
+        | Statement::LockTables(_)
         | Statement::UnlockTables
-        | Statement::Set(Set::SetTransaction { .. }) => Effects::NONE,
-        Statement::Set(Set::SingleAssignment { variable, .. })
-            if variable
-                .0
-                .last()
-                .and_then(|part| part.as_ident())
-                .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
-        {
-            Effects::NONE
-        }
-        Statement::ShowTables { .. }
-        | Statement::ShowColumns { .. }
-        | Statement::ShowCreate { .. }
-        | Statement::ShowStatus { .. }
-        | Statement::ShowVariables { .. }
-        | Statement::ShowCollation { .. }
-        | Statement::ShowCharset(_)
-        | Statement::ShowViews { .. } => Effects::read(),
+        | Statement::SetTransaction(_) => Effects::NONE,
+        Statement::SetVariables(_) if sets_autocommit(statement) => Effects::NONE,
+        Statement::Show(_) => Effects::read(),
         Statement::Query(_)
         | Statement::Insert(_)
         | Statement::Update(_)
@@ -127,8 +110,8 @@ pub fn classify(statement: &Statement) -> Effects {
         // EXPLAIN plans the inner statement and never runs it: it takes no
         // locks and allocates nothing, but a statement that would write is
         // still a write.
-        Statement::Explain { statement, .. } => {
-            let mut inner = classify(statement);
+        Statement::Explain(explain) => {
+            let mut inner = classify(&explain.statement);
             inner.locks_rows = false;
             inner.allocates_sequence = false;
             inner.reads = true;
@@ -144,13 +127,12 @@ pub fn classify(statement: &Statement) -> Effects {
         Statement::CreateTable(_)
         | Statement::CreateView(_)
         | Statement::CreateIndex(_)
-        | Statement::CreateSequence { .. }
+        | Statement::CreateSequence(_)
         | Statement::CreateDatabase { .. }
-        | Statement::CreateSchema { .. }
-        | Statement::Drop { .. }
+        | Statement::Drop(_)
         | Statement::AlterTable(_)
         | Statement::RenameTable(_)
-        | Statement::Truncate(_) => Effects::schema(),
+        | Statement::Truncate { .. } => Effects::schema(),
         _ => Effects::write(),
     }
 }
@@ -163,7 +145,7 @@ fn scan(statement: &Statement) -> Effects {
             ..Effects::NONE
         },
     };
-    let _ = walk::visit(statement, &mut scan);
+    let _ = statement.visit(&mut scan);
     scan.effects
 }
 
@@ -172,7 +154,6 @@ struct Scan {
 }
 
 impl Visitor for Scan {
-    type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         if !query.locks.is_empty() {

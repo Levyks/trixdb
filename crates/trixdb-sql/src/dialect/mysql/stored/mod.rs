@@ -19,11 +19,11 @@ mod sql;
 #[cfg(test)]
 mod tests;
 
-use sqlparser::tokenizer::Token;
 use trixdb_catalog::{EventSchedule, EventTimes, IntervalField, ProgramUnitKind};
 use trixdb_compiler_port::procedure::StoredCode;
 use trixdb_compiler_port::{TriggerEvent, TriggerTiming};
 use trixdb_core::{DbError, SqlModes};
+use trixdb_syntax::Tk;
 
 use lex::{Cursor, lex};
 use parse::BodyParser;
@@ -125,32 +125,35 @@ impl CompiledRoutine {
 /// `'user'@'host'`, `user@host` or `CURRENT_USER[()]` (`None`).
 pub fn account(cursor: &mut Cursor<'_>) -> Result<Option<Account>, DbError> {
     if cursor.take_word("CURRENT_USER") {
-        if cursor.take(&Token::LParen) {
-            cursor.expect(&Token::RParen)?;
+        if cursor.take(Tk::LParen) {
+            cursor.expect(Tk::RParen)?;
         }
         return Ok(None);
     }
     let mut host = None;
-    let user = match cursor.peek() {
-        Some(Token::SingleQuotedString(text) | Token::DoubleQuotedString(text)) => text.clone(),
-        Some(Token::Word(word)) if word.quote_style.is_some() => word.value.clone(),
-        // The tokenizer reads `user@host` as one word.
-        Some(Token::Word(word)) => match word.value.split_once('@') {
+    let Some(token) = cursor.lexemes.get(cursor.at).copied() else {
+        return Err(cursor.error());
+    };
+    let user = match cursor.written(0) {
+        // The lexer reads `user@host` as one word.
+        Some(word) => match word.split_once('@') {
             Some((user, rest)) => {
                 host = Some(rest.to_string());
                 user.to_string()
             }
-            None => word.value.clone(),
+            None => word.to_string(),
         },
-        _ => return Err(cursor.error()),
+        None => cursor
+            .name_of(token)
+            .or_else(|| cursor.string_of(token))
+            .ok_or_else(|| cursor.error())?
+            .into(),
     };
     cursor.at += 1;
-    if host.is_none() && cursor.take(&Token::AtSign) {
+    if host.is_none() && cursor.take(Tk::At) {
         host = Some(String::new());
     } else if host.is_none()
-        && let Some(Token::Word(word)) = cursor.peek()
-        && word.quote_style.is_none()
-        && let Some(rest) = word.value.strip_prefix('@')
+        && let Some(rest) = cursor.written(0).and_then(|word| word.strip_prefix('@'))
     {
         host = Some(rest.to_string());
         cursor.at += 1;
@@ -169,28 +172,25 @@ pub fn account(cursor: &mut Cursor<'_>) -> Result<Option<Account>, DbError> {
             ) {
                 if previous.end != next.start
                     || !matches!(
-                        next.token,
-                        Token::Period | Token::Word(_) | Token::Number(..) | Token::Minus
+                        next.kind,
+                        Tk::Period | Tk::Word | Tk::QuotedName | Tk::Number | Tk::Minus
                     )
                 {
                     break;
                 }
-                rest.push_str(&cursor.text[next.start..next.end]);
+                rest.push_str(next.text(cursor.text));
                 cursor.at += 1;
             }
             rest
         }
-        Some(_) => match cursor.peek() {
-            Some(Token::SingleQuotedString(text) | Token::DoubleQuotedString(text)) => {
-                cursor.at += 1;
-                text.clone()
-            }
-            Some(Token::Word(word)) => {
-                cursor.at += 1;
-                word.value.clone()
-            }
-            _ => return Err(cursor.error()),
-        },
+        Some(_) => {
+            let token = cursor.lexemes.get(cursor.at).copied();
+            let host = token
+                .and_then(|token| cursor.name_of(token).or_else(|| cursor.string_of(token)))
+                .ok_or_else(|| cursor.error())?;
+            cursor.at += 1;
+            host.into()
+        }
     };
     Ok(Some(Account {
         user,
@@ -204,7 +204,7 @@ pub fn is_definition(text: &str) -> bool {
     let Ok(lexemes) = lex(text, SqlModes::DEFAULT) else {
         return false;
     };
-    let mut cursor = Cursor::new(text, &lexemes);
+    let mut cursor = Cursor::new(text, &lexemes, SqlModes::DEFAULT);
     (cursor.take_word("CREATE") || cursor.take_word("ALTER"))
         && take_definer(&mut cursor).is_ok()
         && cursor.word_at(0).is_some_and(|word| {
@@ -220,20 +220,18 @@ pub fn is_definition(text: &str) -> bool {
 pub fn definition_end(text: &str) -> Result<usize, DbError> {
     let lexemes = lex(text, SqlModes::DEFAULT)?;
     let mut blocks = 0usize;
-    for (at, lexeme) in lexemes.iter().enumerate() {
-        let word = |at: usize| match lexemes.get(at).map(|lexeme| &lexeme.token) {
-            Some(Token::Word(word)) if word.quote_style.is_none() => {
-                word.value.to_ascii_uppercase()
-            }
+    for (at, token) in lexemes.iter().enumerate() {
+        let word = |at: usize| match lexemes.get(at) {
+            Some(token) if token.kind == Tk::Word => token.text(text).to_ascii_uppercase(),
             _ => String::new(),
         };
-        let after = |token: &Token| at > 0 && lexemes[at - 1].token == *token;
-        match &lexeme.token {
-            Token::SemiColon if blocks == 0 => return Ok(lexeme.start),
-            Token::Word(_) if !after(&Token::Period) => {
+        let after = |kind: Tk| at > 0 && lexemes[at - 1].kind == kind;
+        match token.kind {
+            Tk::Semicolon if blocks == 0 => return Ok(token.start as usize),
+            Tk::Word if !after(Tk::Period) => {
                 // `IF`, `LOOP`, ... open a block only where a statement starts.
-                let starts = after(&Token::SemiColon)
-                    || after(&Token::Colon)
+                let starts = after(Tk::Semicolon)
+                    || after(Tk::Colon)
                     || matches!(
                         word(at.wrapping_sub(1)).as_str(),
                         "THEN" | "ELSE" | "DO" | "BEGIN" | "LOOP" | "REPEAT" | "ROW"
@@ -265,7 +263,7 @@ fn take_definer(cursor: &mut Cursor<'_>) -> Result<Option<Account>, DbError> {
     if !cursor.take_word("DEFINER") {
         return Ok(None);
     }
-    cursor.expect(&Token::Eq)?;
+    cursor.expect(Tk::Eq)?;
     account(cursor)
 }
 
@@ -273,7 +271,7 @@ fn take_definer(cursor: &mut Cursor<'_>) -> Result<Option<Account>, DbError> {
 /// `ALTER ... EVENT`. `None` when the statement is another one.
 pub fn definition(text: &str, modes: SqlModes) -> Result<Option<Definition>, DbError> {
     let lexemes = lex(text, modes)?;
-    let mut cursor = Cursor::new(text, &lexemes);
+    let mut cursor = Cursor::new(text, &lexemes, modes);
     let alter = !cursor.take_word("CREATE");
     if alter && !cursor.take_word("ALTER") {
         return Ok(None);
@@ -311,11 +309,11 @@ pub fn definition(text: &str, modes: SqlModes) -> Result<Option<Definition>, DbE
         let end = lexemes
             .iter()
             .rev()
-            .find(|lexeme| lexeme.token != Token::SemiColon)
-            .map_or(text.len(), |lexeme| lexeme.end);
+            .find(|lexeme| lexeme.kind != Tk::Semicolon)
+            .map_or(text.len(), |lexeme| lexeme.end as usize);
         text[cursor.offset()..end.max(cursor.offset())].to_string()
     } else {
-        cursor.take(&Token::SemiColon);
+        cursor.take(Tk::Semicolon);
         if !cursor.done() {
             return Err(cursor.error());
         }
@@ -338,11 +336,11 @@ fn routine_header(
     function: Option<&str>,
     modes: SqlModes,
 ) -> Result<Header, DbError> {
-    cursor.expect(&Token::LParen)?;
+    cursor.expect(Tk::LParen)?;
     let from = cursor.offset();
     cursor.skip_until(|_| false);
     let parameters = cursor.text[from..cursor.offset()].trim().to_string();
-    cursor.expect(&Token::RParen)?;
+    cursor.expect(Tk::RParen)?;
     let returns = if let Some(function) = function {
         cursor.expect_word("RETURNS")?;
         let compiler = NoStatements(modes);
@@ -459,7 +457,7 @@ fn event_header(cursor: &mut Cursor<'_>, alter: bool) -> Result<(EventHeader, bo
         .iter()
         .any(|word| cursor.is_word(0, word))
             || (cursor.is_word(0, "ON") && cursor.is_word(1, "COMPLETION"))
-            || cursor.peek() == Some(&Token::SemiColon)
+            || cursor.peek() == Some(Tk::Semicolon)
     };
     let expression = |cursor: &mut Cursor<'_>| {
         let from = cursor.at;
@@ -694,12 +692,12 @@ pub fn event_text(
 pub fn parameters(text: &str, modes: SqlModes) -> Result<Vec<(Mode, Local)>, DbError> {
     let lexemes = lex(text, modes)?;
     let compiler = NoStatements(modes);
-    let mut parser = BodyParser::new(Cursor::new(text, &lexemes), &compiler, Kind::Procedure);
+    let mut parser = BodyParser::new(Cursor::new(text, &lexemes, modes), &compiler, Kind::Procedure);
     let mut found = Vec::new();
     while !parser.cursor.done() {
         let (mode, name) = parameter(&mut parser.cursor, true)?;
         found.push((mode, parser.declared_type(&name)?));
-        if !parser.cursor.take(&Token::Comma) {
+        if !parser.cursor.take(Tk::Comma) {
             break;
         }
     }
@@ -723,7 +721,7 @@ fn parameter(cursor: &mut Cursor<'_>, modes: bool) -> Result<(Mode, String), DbE
         && ["IN", "OUT", "INOUT"]
             .iter()
             .any(|word| cursor.is_word(0, word))
-        && matches!(cursor.peek_at(2), Some(Token::Word(_)))
+        && cursor.name_at(2).is_some()
     {
         return Err(cursor.error());
     }
@@ -755,11 +753,11 @@ pub fn compile(
     } = &definition.header
     {
         let lexemes = lex(text, compiler.modes())?;
-        let mut parser = BodyParser::new(Cursor::new(text, &lexemes), compiler, kind);
+        let mut parser = BodyParser::new(Cursor::new(text, &lexemes, compiler.modes()), compiler, kind);
         while !parser.cursor.done() {
             let (mode, name) = parameter(&mut parser.cursor, kind == Kind::Procedure)?;
             declared.push((mode, name.clone(), parser.declared_type(&name)?));
-            if !parser.cursor.take(&Token::Comma) {
+            if !parser.cursor.take(Tk::Comma) {
                 break;
             }
         }
@@ -769,7 +767,7 @@ pub fn compile(
         returns = returned.as_deref().cloned();
     }
     let lexemes = lex(&definition.body, compiler.modes())?;
-    let mut parser = BodyParser::new(Cursor::new(&definition.body, &lexemes), compiler, kind);
+    let mut parser = BodyParser::new(Cursor::new(&definition.body, &lexemes, compiler.modes()), compiler, kind);
     parser.set_row_columns(columns);
     let parameters = declared
         .into_iter()
@@ -781,7 +779,7 @@ pub fn compile(
         })
         .collect::<Result<Vec<_>, DbError>>()?;
     let body = parser.statement()?;
-    parser.cursor.take(&Token::SemiColon);
+    parser.cursor.take(Tk::Semicolon);
     if !parser.cursor.done() {
         return Err(parser.cursor.error());
     }
@@ -820,7 +818,7 @@ pub fn client_statement(
         return Ok(None);
     }
     let lexemes = lex(text, compiler.modes())?;
-    let cursor = Cursor::new(text, &lexemes);
+    let cursor = Cursor::new(text, &lexemes, compiler.modes());
     if word == "DROP" && !cursor.is_word(1, "PREPARE") {
         return Ok(None);
     }
@@ -829,7 +827,7 @@ pub fn client_statement(
         return Ok(None);
     }
     let body = parser.statement()?;
-    parser.cursor.take(&Token::SemiColon);
+    parser.cursor.take(Tk::Semicolon);
     if !parser.cursor.done() {
         return Err(parser.cursor.error());
     }

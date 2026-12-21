@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use sqlparser::ast::{Query, TableWithJoins};
+use trixdb_syntax::ast::{Query, TableWithJoins};
 use trixdb_compiler_port::Frame;
 use trixdb_core::{ColumnMeta, DbError, Value};
 use trixdb_executor::PlannedQuery;
@@ -77,7 +77,7 @@ impl QueryProgram {
     /// and session slots deferred until each execution.
     pub(crate) fn compile_write_source(
         from: &[TableWithJoins],
-        selection: Option<&sqlparser::ast::Expr>,
+        selection: Option<&trixdb_syntax::ast::Expr>,
         ctx: &ReadContext<'_, '_>,
         usage: &QueryColumnUsage,
     ) -> Result<Option<Self>, DbError> {

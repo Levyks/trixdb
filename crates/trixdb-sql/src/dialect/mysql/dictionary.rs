@@ -15,6 +15,9 @@
 
 use std::sync::Arc;
 
+use trixdb_syntax::Parser;
+use trixdb_syntax::ast::{Show, ShowKind};
+
 use trixdb_catalog::{
     BoundRequest, CatalogState, ConstraintProvenance, DeleteRule, ObjectClass, ObjectRef,
     RelationCursor, RelationHost, RelationRequest, TableDef, ViewDef, VirtualRelation,
@@ -810,6 +813,9 @@ fn visible_schemas(
     schemas
 }
 
+/// Stored text is written in the default modes.
+const MYSQL: trixdb_syntax::Dialect = trixdb_syntax::Dialect::MySql(trixdb_core::SqlModes::DEFAULT);
+
 /// MySQL exposes literal defaults as values, without SQL string delimiters.
 fn column_default(column: &trixdb_catalog::ColumnDef, auto_increment: bool) -> Value {
     if auto_increment {
@@ -821,15 +827,11 @@ fn column_default(column: &trixdb_catalog::ColumnDef, auto_increment: bool) -> V
     if sql.eq_ignore_ascii_case("NULL") {
         return Value::Null;
     }
-    if sql.starts_with("'") {
-        let dialect = sqlparser::dialect::MySqlDialect {};
-        if let Ok(mut parser) = sqlparser::parser::Parser::new(&dialect).try_with_sql(sql) {
-            if let Ok(sqlparser::ast::Expr::Value(value)) = parser.parse_expr() {
-                if let Some(text) = value.value.into_string() {
-                    return v(text);
-                }
-            }
-        }
+    if sql.starts_with("'")
+        && let Ok(mut parser) = Parser::new(sql, MYSQL)
+        && let Ok(text) = parser.parse_string()
+    {
+        return v(text.as_str());
     }
     v(sql)
 }
@@ -1658,38 +1660,17 @@ fn like_matches(pattern: &str, text: &str) -> bool {
     inner(&pattern, &text)
 }
 
-fn show_filter(
-    options: &sqlparser::ast::ShowStatementOptions,
-) -> Result<Option<ShowFilter>, DbError> {
-    use sqlparser::ast::ShowStatementFilterPosition;
-    let filter = match &options.filter_position {
-        None => return Ok(None),
-        Some(ShowStatementFilterPosition::Infix(f))
-        | Some(ShowStatementFilterPosition::Suffix(f)) => f,
-    };
-    filter_from_ast(filter)
-}
-
-pub fn filter_from_ast(
-    filter: &sqlparser::ast::ShowStatementFilter,
-) -> Result<Option<ShowFilter>, DbError> {
-    use sqlparser::ast::ShowStatementFilter;
-    match filter {
-        ShowStatementFilter::Like(pattern) => Ok(Some(ShowFilter::Like(pattern.clone()))),
-        ShowStatementFilter::Where(expr) => Ok(Some(ShowFilter::Where(Box::new(expr.clone())))),
-        other => Err(DbError::Unsupported(format!(
-            "SHOW filter form `{other}` is not implemented"
-        ))),
-    }
+fn show_filter(show: &Show) -> Option<ShowFilter> {
+    show.filter.as_ref().map(ShowFilter::written)
 }
 
 #[derive(Debug, Clone)]
 pub enum ShowFilter {
     Like(String),
-    Where(Box<sqlparser::ast::Expr>),
+    Where(Box<trixdb_syntax::ast::Expr>),
 }
 
-/// The SHOW forms outside sqlparser's tree.
+/// The SHOW forms outside the shared tree.
 #[derive(Debug, Clone)]
 pub enum ShowCommand {
     Index {
@@ -1714,6 +1695,13 @@ pub enum ShowCommand {
 }
 
 impl ShowFilter {
+    pub fn written(filter: &trixdb_syntax::ast::ShowFilter) -> Self {
+        match filter {
+            trixdb_syntax::ast::ShowFilter::Like(pattern) => Self::Like(pattern.to_string()),
+            trixdb_syntax::ast::ShowFilter::Where(expr) => Self::Where(Box::new(expr.clone())),
+        }
+    }
+
     fn like_pattern(&self) -> Option<&str> {
         match self {
             Self::Like(pattern) => Some(pattern),
@@ -1747,11 +1735,11 @@ impl ShowFilter {
 }
 
 fn show_value(
-    expr: &sqlparser::ast::Expr,
+    expr: &trixdb_syntax::ast::Expr,
     columns: &[ColumnMeta],
     row: &Row,
 ) -> Result<Value, DbError> {
-    use sqlparser::ast::{Expr, Value as AstValue};
+    use trixdb_syntax::ast::{Expr, Value as AstValue};
     Ok(match expr {
         Expr::Identifier(ident) => {
             let name = ident.value.trim_matches('`');
@@ -1769,16 +1757,12 @@ fn show_value(
                 .and_then(|at| row.values.get(at).cloned())
                 .unwrap_or(Value::Null)
         }
-        Expr::Value(value) => match &value.value {
-            AstValue::SingleQuotedString(text) | AstValue::DoubleQuotedString(text) => {
-                Value::Varchar(text.clone())
-            }
-            AstValue::Number(number, _) => number
+        Expr::Value(value) => match value {
+            AstValue::String(text) | AstValue::National(text) => Value::Varchar(text.to_string()),
+            AstValue::Number(number) => number
                 .parse::<i64>()
                 .map(Value::Int64)
                 .unwrap_or(Value::Null),
-            AstValue::SingleQuotedByteStringLiteral(text) => Value::Varchar(text.clone()),
-            AstValue::Null => Value::Null,
             _ => Value::Null,
         },
         _ => Value::Null,
@@ -1807,11 +1791,11 @@ fn compare_show(left: &Value, right: &Value) -> std::cmp::Ordering {
 }
 
 fn eval_show_expr(
-    expr: &sqlparser::ast::Expr,
+    expr: &trixdb_syntax::ast::Expr,
     columns: &[ColumnMeta],
     row: &Row,
 ) -> Result<bool, DbError> {
-    use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator};
+    use trixdb_syntax::ast::{BinaryOperator, Expr, UnaryOperator};
     Ok(match expr {
         Expr::Nested(inner) => eval_show_expr(inner, columns, row)?,
         Expr::UnaryOp {
@@ -1877,15 +1861,14 @@ fn unsupported_show(detail: &str) -> DbError {
     ))
 }
 
-fn show_name_parts(name: &sqlparser::ast::ObjectName) -> Vec<String> {
+fn show_name_parts(name: &trixdb_syntax::ast::ObjectName) -> Vec<String> {
     name.0
         .iter()
-        .filter_map(|part| part.as_ident())
         .map(crate::dialect::mysql::naming::normalize_ident)
         .collect()
 }
 
-fn show_table_key(name: &sqlparser::ast::ObjectName, current_schema: &str) -> (String, String) {
+fn show_table_key(name: &trixdb_syntax::ast::ObjectName, current_schema: &str) -> (String, String) {
     match show_name_parts(name).as_slice() {
         [schema, table] => (schema.clone(), table.clone()),
         [table] => (current_schema.to_string(), table.clone()),
@@ -1898,43 +1881,28 @@ fn show_table_key(name: &sqlparser::ast::ObjectName, current_schema: &str) -> (S
 /// information_schema relations but derived from the same catalog. Returns
 /// `(columns, rows)` for the session layer to wrap in a cursor.
 pub fn execute_show(
-    statement: &sqlparser::ast::Statement,
+    show: &Show,
     catalog: &CatalogState,
     host: &dyn RelationHost,
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
-    use sqlparser::ast::{ShowCreateObject, Statement};
     let session_schema = host.current_schema();
-    match statement {
-        Statement::ShowStatus { filter, global, .. } => {
-            let filter = match filter {
-                Some(filter) => filter_from_ast(filter)?,
-                None => None,
-            };
-            execute_show_command(
-                &ShowCommand::Status {
-                    global: *global,
-                    filter,
-                },
-                catalog,
-                host,
-            )
-        }
-        Statement::ShowTables {
-            terse,
-            history,
-            extended,
-            full,
-            external,
-            show_options,
-        } => {
-            if *terse || *history || *extended || *external {
+    match show.kind {
+        ShowKind::Status => execute_show_command(
+            &ShowCommand::Status {
+                global: show.global,
+                filter: show_filter(show),
+            },
+            catalog,
+            host,
+        ),
+        ShowKind::Tables => {
+            if show.extended {
                 return Err(unsupported_show("TERSE/HISTORY/EXTENDED/EXTERNAL options"));
             }
-            let filter = show_filter(show_options)?;
-            let schema = show_options
-                .show_in
+            let filter = show_filter(show);
+            let schema = show
+                .schema
                 .as_ref()
-                .and_then(|show| show.parent_name.as_ref())
                 .and_then(|name| show_name_parts(name).into_iter().next())
                 .unwrap_or_else(|| session_schema.to_string());
             let column_name = match filter.as_ref().and_then(ShowFilter::like_pattern) {
@@ -1942,7 +1910,7 @@ pub fn execute_show(
                 None => format!("Tables_in_{}", shown(&schema)),
             };
             let mut columns = vec![meta(&column_name, varchar())];
-            if *full {
+            if show.full {
                 columns.push(meta("Table_type", varchar()));
             }
             let mut rows = Vec::new();
@@ -1952,7 +1920,7 @@ pub fn execute_show(
                 }
                 let name = table.display_spelling().to_string();
                 let mut values = vec![v(name)];
-                if *full {
+                if show.full {
                     values.push(v("BASE TABLE"));
                 }
                 let row = Row::new(values);
@@ -1969,7 +1937,7 @@ pub fn execute_show(
                 }
                 let name = view.display_spelling().to_string();
                 let mut values = vec![v(name)];
-                if *full {
+                if show.full {
                     values.push(v("VIEW"));
                 }
                 let row = Row::new(values);
@@ -1987,25 +1955,28 @@ pub fn execute_show(
             });
             Ok((columns, rows))
         }
-        Statement::ShowColumns {
-            extended,
-            full,
-            show_options,
-        } => {
-            if *extended {
+        ShowKind::Columns => {
+            if show.extended {
                 return Err(unsupported_show("EXTENDED SHOW COLUMNS"));
             }
-            let table_name = show_options
-                .show_in
+            let Some((table_schema, table_key)) = show
+                .object
                 .as_ref()
-                .and_then(|show_in| show_in.parent_name.as_ref())
-                .map(|name| show_table_key(name, session_schema));
-            let Some((table_schema, table_key)) = table_name.filter(|(_, key)| !key.is_empty()) else {
+                .map(|name| match &show.schema {
+                    // `FROM table FROM schema`
+                    Some(schema) => (
+                        crate::dialect::mysql::naming::normalize_ident(schema.last()),
+                        crate::dialect::mysql::naming::normalize_ident(name.last()),
+                    ),
+                    None => show_table_key(name, session_schema),
+                })
+                .filter(|(_, key)| !key.is_empty())
+            else {
                 return Err(DbError::Syntax("SHOW COLUMNS requires a table name".into()));
             };
-            let filter = show_filter(show_options)?;
+            let filter = show_filter(show);
             let mut columns = vec![nullable("Field", varchar()), meta("Type", varchar())];
-            if *full {
+            if show.full {
                 columns.push(nullable("Collation", varchar()));
             }
             columns.extend([
@@ -2014,7 +1985,7 @@ pub fn execute_show(
                 nullable("Default", varchar()),
                 nullable("Extra", varchar()),
             ]);
-            if *full {
+            if show.full {
                 columns.extend([
                     nullable("Privileges", varchar()),
                     meta("Comment", varchar()),
@@ -2057,7 +2028,7 @@ pub fn execute_show(
                             id.generation == trixdb_catalog::IdentityGeneration::AutoIncrement
                         });
                     let mut values = vec![v(column.display_spelling()), v(column_type_of(column))];
-                    if *full {
+                    if show.full {
                         let collation = match &column.data_type {
                             DataType::Collated { collation, .. } => v(collation.name()),
                             _ => Value::Null,
@@ -2070,7 +2041,7 @@ pub fn execute_show(
                         column_default(column, auto),
                         v(if auto { "auto_increment" } else { "" }),
                     ]);
-                    if *full {
+                    if show.full {
                         values.extend([v("select,insert,update,references"), v("")]);
                     }
                     let row = Row::new(values);
@@ -2084,7 +2055,7 @@ pub fn execute_show(
             } else if let Some(view) = visible_view {
                 for column in &view.columns {
                     let mut values = vec![v(column.display_spelling()), v(column_type_of(column))];
-                    if *full {
+                    if show.full {
                         let collation = match &column.data_type {
                             DataType::Collated { collation, .. } => v(collation.name()),
                             _ => Value::Null,
@@ -2101,7 +2072,7 @@ pub fn execute_show(
                             .unwrap_or(Value::Null),
                         v(""),
                     ]);
-                    if *full {
+                    if show.full {
                         values.extend([v("select,insert,update,references"), v("")]);
                     }
                     let row = Row::new(values);
@@ -2119,10 +2090,11 @@ pub fn execute_show(
             }
             Ok((columns, rows))
         }
-        Statement::ShowCreate { obj_type, obj_name } => {
-            if *obj_type != ShowCreateObject::Table {
-                return Err(unsupported_show("only SHOW CREATE TABLE"));
-            }
+        ShowKind::CreateView => Err(unsupported_show("only SHOW CREATE TABLE")),
+        ShowKind::CreateTable => {
+            let Some(obj_name) = &show.object else {
+                return Err(DbError::Syntax("SHOW CREATE TABLE requires a table name".into()));
+            };
             let (table_schema, table_key) = show_table_key(obj_name, session_schema);
             let table = catalog
                 .table(&table_schema, &table_key)
@@ -2292,7 +2264,7 @@ pub fn execute_show(
     }
 }
 
-/// Execute one SHOW command outside sqlparser's tree.
+/// Execute one SHOW command outside the shared tree.
 pub fn execute_show_command(
     command: &ShowCommand,
     catalog: &CatalogState,
@@ -2643,50 +2615,38 @@ pub fn canonical_view_definition(
     schema: &str,
     include_schema: bool,
 ) -> Result<String, DbError> {
-    let grammar = crate::dialect::mysql::lexical::grammar(trixdb_core::SqlModes::DEFAULT);
-    let mut statements = sqlparser::parser::Parser::parse_sql(grammar, sql)
-        .map_err(|error| DbError::Syntax(error.to_string()))?;
-    let Some(sqlparser::ast::Statement::Query(query)) = statements.pop() else {
+    let trixdb_syntax::ast::Statement::Query(query) = Parser::new(sql, MYSQL)?.parse_statement()?
+    else {
         return Ok(sql.trim().to_string());
     };
-    let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() else {
+    let trixdb_syntax::ast::SetExpr::Select(select) = query.body.as_ref() else {
         return Ok(sql.trim().to_string());
     };
-    let Some(sqlparser::ast::TableWithJoins { relation, joins }) = select.from.first() else {
+    let Some(trixdb_syntax::ast::TableWithJoins { relation, joins }) = select.from.first() else {
         return Ok(sql.trim().to_string());
     };
     if !joins.is_empty() || select.from.len() != 1 {
         return Ok(sql.trim().to_string());
     }
-    let sqlparser::ast::TableFactor::Table { name, .. } = relation else {
+    let trixdb_syntax::ast::TableFactor::Table { name, .. } = relation else {
         return Ok(sql.trim().to_string());
     };
-    let table = name
-        .0
-        .last()
-        .and_then(|part| part.as_ident())
-        .map(|ident| ident.value.clone())
-        .unwrap_or_default();
+    let table = &name.last().value;
     let prefix = if include_schema {
         format!("`{}`.`{table}`", schema.to_lowercase())
     } else {
         format!("`{table}`")
     };
-    fn render_expr(expr: &sqlparser::ast::Expr, prefix: &str) -> String {
-        use sqlparser::ast::{BinaryOperator, Expr, Value as AstValue};
-        let qualify = |ident: &sqlparser::ast::Ident| format!("{prefix}.`{}`", ident.value);
+    fn render_expr(expr: &trixdb_syntax::ast::Expr, prefix: &str) -> String {
+        use trixdb_syntax::ast::{BinaryOperator, Expr, Value as AstValue};
+        let qualify = |ident: &trixdb_syntax::ast::Ident| format!("{prefix}.`{}`", ident.value);
         match expr {
             Expr::Identifier(ident) => qualify(ident),
             Expr::CompoundIdentifier(parts) => match parts.last() {
                 Some(last) => qualify(last),
                 None => expr.to_string(),
             },
-            Expr::Value(value) => match &value.value {
-                AstValue::SingleQuotedString(text) | AstValue::DoubleQuotedString(text) => {
-                    format!("'{}'", text.replace('\'', "''"))
-                }
-                other => other.to_string(),
-            },
+            Expr::Value(AstValue::String(text)) => format!("'{}'", text.replace('\'', "''")),
             Expr::Nested(inner) if !matches!(inner.as_ref(), Expr::BinaryOp { .. }) => {
                 format!("({})", render_expr(inner, prefix))
             }
@@ -2716,20 +2676,21 @@ pub fn canonical_view_definition(
         .projection
         .iter()
         .map(|item| {
-            use sqlparser::ast::{Expr, SelectItem};
-            let (expr, alias) = match item {
-                SelectItem::UnnamedExpr(expr) => (expr, None),
-                SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+            use trixdb_syntax::ast::{Expr, SelectItem};
+            let (expr, heading) = match item {
+                SelectItem::UnnamedExpr { expr, text } => (
+                    expr,
+                    match expr {
+                        Expr::Identifier(ident) => &ident.value,
+                        Expr::CompoundIdentifier(parts) => {
+                            parts.last().map_or(text, |ident| &ident.value)
+                        }
+                        _ => text,
+                    },
+                ),
+                SelectItem::ExprWithAlias { expr, alias } => (expr, &alias.value),
                 other => return other.to_string(),
             };
-            let heading = alias.unwrap_or_else(|| match expr {
-                Expr::Identifier(ident) => ident.value.clone(),
-                Expr::CompoundIdentifier(parts) => parts
-                    .last()
-                    .map(|ident| ident.value.clone())
-                    .unwrap_or_default(),
-                other => other.to_string(),
-            });
             format!("{} AS `{heading}`", render_expr(expr, &prefix))
         })
         .collect();

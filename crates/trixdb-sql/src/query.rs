@@ -1,12 +1,11 @@
 //! The programs of statements that return rows: queries, `EXPLAIN` and `SHOW`.
 
 use std::sync::{Arc, Mutex};
-use crate::frontend::walk;
-
-use sqlparser::ast::{
-    AnalyzeFormat, AnalyzeFormatKind, Expr, Query, SelectItem, SetExpr, Statement as Ast,
+use trixdb_syntax::ast::{
+    Expr, LockWait, Query, SelectItem, SetExpr, Statement as Ast,
     Value as AstValue,
 };
+use trixdb_syntax::visit;
 use trixdb_compiler_port::{
     BindLayout, CompileInput, QueryContext, QueryOutput, QueryProgram as QueryPort, SnapshotRead,
 };
@@ -354,9 +353,11 @@ impl QueryPort for SqlQuery {
     }
 
     fn row_locks(&self) -> Option<Option<u64>> {
-        query_of(&self.parsed)
-            .is_ok_and(|query| !query.locks.is_empty())
-            .then_some(self.parsed.for_update_wait)
+        let lock = query_of(&self.parsed).ok()?.locks.first()?;
+        Some(match lock.wait {
+            LockWait::Seconds(seconds) => Some(seconds),
+            _ => None,
+        })
     }
 
     fn bound_columns(&self) -> &[(usize, usize)] {
@@ -392,18 +393,15 @@ fn bound_columns(query: &Query, layout: &BindLayout) -> Vec<(usize, usize)> {
     let mut found = Vec::new();
     for (column, item) in select.projection.iter().enumerate() {
         let mut expr = match item {
-            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
-            SelectItem::ExprWithAliases { .. } => continue,
+            SelectItem::UnnamedExpr { expr, .. } | SelectItem::ExprWithAlias { expr, .. } => expr,
             // A wildcard takes an unknown number of positions.
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => return Vec::new(),
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => return Vec::new(),
         };
         while let Expr::Nested(inner) = expr {
             expr = inner;
         }
-        if let Expr::Value(value) = expr
-            && let AstValue::Placeholder(text) = &value.value
-            && let Some(occurrence) =
-                BindLayout::decode_internal(text).and_then(|id| layout.occurrence(id))
+        if let Expr::Value(AstValue::Bind(id)) = expr
+            && let Some(occurrence) = layout.occurrence(*id)
             && layout.declared_type(occurrence.slot as usize).is_none()
         {
             found.push((column, occurrence.slot as usize));
@@ -421,19 +419,16 @@ fn compared_slots(query: &Query, layout: &BindLayout) -> Vec<bool> {
             expr = inner;
         }
         match expr {
-            Expr::Value(value) => match &value.value {
-                AstValue::Placeholder(text) => BindLayout::decode_internal(text)
-                    .and_then(|id| layout.occurrence(id))
-                    .map(|occurrence| occurrence.slot as usize),
-                _ => None,
-            },
+            Expr::Value(AstValue::Bind(id)) => layout
+                .occurrence(*id)
+                .map(|occurrence| occurrence.slot as usize),
             _ => None,
         }
     };
     let column = |expr: &Expr| matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
     let mut total = vec![0usize; layout.arity];
     let mut compared = vec![0usize; layout.arity];
-    let _ = walk::visit_expressions(query, |expr| {
+    let _ = visit::visit_expressions(query, |expr| {
         if let Some(at) = slot(expr).filter(|at| *at < total.len()) {
             total[at] += 1;
         }
@@ -446,12 +441,12 @@ fn compared_slots(query: &Query, layout: &BindLayout) -> Vec<bool> {
             Expr::BinaryOp {
                 left,
                 op:
-                    sqlparser::ast::BinaryOperator::Eq
-                    | sqlparser::ast::BinaryOperator::NotEq
-                    | sqlparser::ast::BinaryOperator::Lt
-                    | sqlparser::ast::BinaryOperator::LtEq
-                    | sqlparser::ast::BinaryOperator::Gt
-                    | sqlparser::ast::BinaryOperator::GtEq,
+                    trixdb_syntax::ast::BinaryOperator::Eq
+                    | trixdb_syntax::ast::BinaryOperator::NotEq
+                    | trixdb_syntax::ast::BinaryOperator::Lt
+                    | trixdb_syntax::ast::BinaryOperator::LtEq
+                    | trixdb_syntax::ast::BinaryOperator::Gt
+                    | trixdb_syntax::ast::BinaryOperator::GtEq,
                 right,
             } => {
                 if column(left) {
@@ -521,52 +516,34 @@ pub(crate) struct Explain {
 
 impl Explain {
     pub(crate) fn compile(parsed: Arc<ParsedStatement>) -> Result<Self, DbError> {
-        let Ast::Explain {
-            analyze,
-            verbose,
-            estimate,
-            statement,
-            format,
-            options,
-            ..
-        } = &parsed.statement
-        else {
+        let Ast::Explain(explain) = &parsed.statement else {
             return Err(DbError::Internal("EXPLAIN without its statement".into()));
         };
-        if *estimate || options.is_some() {
-            return Err(DbError::Unsupported(
-                "EXPLAIN ESTIMATE and utility options are not supported".into(),
-            ));
-        }
-        let format = match format {
+        let format = match explain.format.as_deref() {
             None => ExplainFormat::Text,
-            Some(AnalyzeFormatKind::Keyword(kind) | AnalyzeFormatKind::Assignment(kind)) => {
-                match kind {
-                    AnalyzeFormat::TEXT | AnalyzeFormat::TRADITIONAL | AnalyzeFormat::TREE => {
-                        ExplainFormat::Text
-                    }
-                    AnalyzeFormat::JSON => ExplainFormat::Json,
-                    other => {
-                        return Err(DbError::Unsupported(format!(
-                            "EXPLAIN format {other} is not supported"
-                        )));
-                    }
+            Some(name) => match name.to_ascii_uppercase().as_str() {
+                "TEXT" | "TRADITIONAL" | "TREE" => ExplainFormat::Text,
+                "JSON" => ExplainFormat::Json,
+                other => {
+                    return Err(DbError::Unsupported(format!(
+                        "EXPLAIN format {other} is not supported"
+                    )));
                 }
-            }
+            },
         };
-        let Ast::Query(query) = statement.as_ref() else {
+        let Ast::Query(query) = &explain.statement else {
             return Err(DbError::Unsupported(
                 "EXPLAIN currently supports SELECT queries".into(),
             ));
         };
-        if *analyze && !query.locks.is_empty() {
+        if explain.analyze && !query.locks.is_empty() {
             return Err(DbError::Unsupported(
                 "EXPLAIN ANALYZE does not execute locking reads".into(),
             ));
         }
         Ok(Self {
-            analyze: *analyze,
-            verbose: *verbose,
+            analyze: explain.analyze,
+            verbose: explain.verbose,
             format,
             output: [ColumnMeta::new(
                 "PLAN_OUTPUT",
@@ -579,11 +556,11 @@ impl Explain {
         })
     }
 
-    fn explained(&self) -> Result<(&Ast, &Query), DbError> {
-        if let Ast::Explain { statement, .. } = &self.parsed.statement
-            && let Ast::Query(query) = statement.as_ref()
+    fn explained(&self) -> Result<(&str, &Query), DbError> {
+        if let Ast::Explain(explain) = &self.parsed.statement
+            && let Ast::Query(query) = &explain.statement
         {
-            Ok((statement, query))
+            Ok((explain.span.text(&self.parsed.original_sql), query))
         } else {
             Err(DbError::Internal("EXPLAIN without its query".into()))
         }
@@ -689,7 +666,7 @@ fn or(value: Option<impl ToString>, missing: &str) -> String {
 }
 
 impl Explain {
-    fn text(&self, statement: &Ast, report: &Report) -> String {
+    fn text(&self, statement: &str, report: &Report) -> String {
         let mut lines = vec!["TRIXDB QUERY PLAN v1".to_string()];
         if self.verbose {
             lines.push(format!("STATEMENT {statement}"));
@@ -759,7 +736,7 @@ impl Explain {
         lines.join("\n")
     }
 
-    fn json(&self, statement: &Ast, report: &Report) -> String {
+    fn json(&self, statement: &str, report: &Report) -> String {
         let scans: Vec<String> = report
             .trace
             .iter()
@@ -853,7 +830,7 @@ impl Explain {
         format!(
             "{{\"version\":1,\"verbose\":{},\"statement\":{},\"analyze\":{},\"rows_actual\":{},\"elapsed_us\":{},\"partition_scans\":[{}],\"counters\":{{{}}}}}",
             self.verbose,
-            json_string(&statement.to_string()),
+            json_string(statement),
             self.analyze,
             or(report.actual_rows, "null"),
             report.elapsed_us,
@@ -891,11 +868,10 @@ impl QueryPort for Show {
             rights: crate::rights::concrete_plan_rights(&ctx.rights)?,
         };
         let (schema, rows) = crate::sysrel::with_host(&scan, |host| {
-            crate::dialect::mysql::dictionary::execute_show(
-                &self.parsed.statement,
-                ctx.catalog,
-                host,
-            )
+            let Ast::Show(show) = &self.parsed.statement else {
+                return Err(DbError::Internal("a SHOW plan over another statement".into()));
+            };
+            crate::dialect::mysql::dictionary::execute_show(show, ctx.catalog, host)
         })?;
         Ok(QueryOutput::Rows {
             schema: schema.into(),
@@ -908,7 +884,7 @@ impl QueryPort for Show {
     }
 }
 
-/// MySQL `SHOW` forms outside sqlparser's tree.
+/// MySQL `SHOW` forms outside the shared tree.
 pub(crate) struct MysqlShow {
     command: crate::dialect::mysql::dictionary::ShowCommand,
 }

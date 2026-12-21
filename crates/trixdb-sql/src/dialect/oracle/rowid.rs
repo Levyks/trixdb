@@ -14,11 +14,12 @@
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
-use crate::frontend::walk;
+use trixdb_syntax::visit::{self, VisitMut as _, VisitorMut};
 
-use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, SetExpr, TableFactor, VisitorMut};
-use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
+use trixdb_syntax::ast::{
+    BinaryOperator, Expr, Function, Ident, Query, SelectItem, SetExpr, TableFactor,
+    Value,
+};
 use trixdb_core::DbError;
 
 use crate::frontend::lower::{RelationShapes, RowAddress};
@@ -30,7 +31,7 @@ fn is_rowid(ident: &Ident) -> bool {
 }
 
 fn mentions_rowid(query: &Query) -> bool {
-    walk::visit_expressions(query, |expr| match expr {
+    visit::visit_expressions(query, |expr| match expr {
         Expr::Identifier(ident) if is_rowid(ident) => ControlFlow::Break(()),
         Expr::CompoundIdentifier(parts) if parts.last().is_some_and(is_rowid) => {
             ControlFlow::Break(())
@@ -41,7 +42,7 @@ fn mentions_rowid(query: &Query) -> bool {
 }
 
 fn has_call(query: &Query) -> bool {
-    walk::visit_expressions(query, |expr| match expr {
+    visit::visit_expressions(query, |expr| match expr {
         Expr::Function(_) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     })
@@ -51,11 +52,11 @@ fn has_call(query: &Query) -> bool {
 struct NoShapes;
 
 impl RelationShapes for NoShapes {
-    fn column_names(&self, _: &sqlparser::ast::ObjectName) -> Option<Vec<String>> {
+    fn column_names(&self, _: &trixdb_syntax::ast::ObjectName) -> Option<Vec<String>> {
         None
     }
 
-    fn row_address(&self, _: &sqlparser::ast::ObjectName) -> Option<RowAddress> {
+    fn row_address(&self, _: &trixdb_syntax::ast::ObjectName) -> Option<RowAddress> {
         None
     }
 
@@ -72,7 +73,7 @@ pub fn lower_table_expr<'a>(
     address: RowAddress,
     alias: Option<&str>,
 ) -> Cow<'a, Expr> {
-    let mentions = walk::visit_expressions(expr, |node| match node {
+    let mentions = visit::visit_expressions(expr, |node| match node {
         Expr::Identifier(ident) if is_rowid(ident) => ControlFlow::Break(()),
         Expr::CompoundIdentifier(parts) if parts.last().is_some_and(is_rowid) => {
             ControlFlow::Break(())
@@ -100,7 +101,7 @@ pub fn lower_table_expr<'a>(
         frames: vec![vec![frame]],
     };
     let mut owned = expr.clone();
-    let _ = walk::visit_mut(&mut owned, &mut lowering);
+    let _ = owned.visit_mut(&mut lowering);
     Cow::Owned(owned)
 }
 
@@ -118,7 +119,7 @@ pub fn lower_query<'a>(
         shapes,
         frames: Vec::new(),
     };
-    let _ = walk::visit_mut(&mut owned, &mut lowering);
+    let _ = owned.visit_mut(&mut lowering);
     Ok(Cow::Owned(owned))
 }
 
@@ -142,15 +143,9 @@ fn is_rowid_expr(expr: &Expr) -> bool {
     }
 }
 
-fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-fn parse(sql: &str) -> Expr {
-    Parser::new(&GenericDialect)
-        .try_with_sql(sql)
-        .and_then(|mut parser| parser.parse_expr())
-        .expect("generated ROWID expression parses")
+/// A call over the key columns, or over a row address and a position in it.
+fn call(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Function(Box::new(Function::call(Ident::new(name), args)))
 }
 
 impl Lowering<'_> {
@@ -211,22 +206,38 @@ impl Lowering<'_> {
         self.rowid_frame(expr).is_some()
     }
 
-    fn qualified_keys(frame: &Frame) -> Vec<String> {
+    fn qualified_keys(frame: &Frame) -> Vec<Expr> {
         frame
             .address
             .key
             .iter()
-            .map(|key| format!("{}.{}", quoted(&frame.qualifier), quoted(key)))
+            .map(|key| {
+                Expr::CompoundIdentifier(vec![
+                    Ident::with_quote('"', frame.qualifier.as_str()),
+                    Ident::with_quote('"', key.as_str()),
+                ])
+            })
             .collect()
     }
 }
 
 impl VisitorMut for Lowering<'_> {
-    type Break = ();
-
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         let frames = self.frames_for_query(query);
         self.frames.push(frames);
+        // The column keeps its heading whatever replaces it.
+        if let SetExpr::Select(select) = query.body.as_mut() {
+            for item in &mut select.projection {
+                if let SelectItem::UnnamedExpr { expr, .. } = item
+                    && is_rowid_expr(expr)
+                {
+                    *item = SelectItem::ExprWithAlias {
+                        expr: expr.clone(),
+                        alias: Ident::with_quote('"', "ROWID"),
+                    };
+                }
+            }
+        }
         ControlFlow::Continue(())
     }
 
@@ -256,7 +267,7 @@ impl VisitorMut for Lowering<'_> {
                 .iter()
                 .find(|(wanted, _)| *wanted == text)
             {
-                *expr = Expr::Identifier(Ident::with_quote('"', column.clone()));
+                *expr = Expr::Identifier(Ident::with_quote('"', column.as_str()));
                 return ControlFlow::Continue(());
             }
         }
@@ -286,20 +297,28 @@ impl VisitorMut for Lowering<'_> {
                 if probe_frame.address.key.is_empty() {
                     return ControlFlow::Continue(());
                 }
-                let keys = Self::qualified_keys(&probe_frame);
-                let terms: Vec<String> = keys
-                    .iter()
+                let lowered = Self::qualified_keys(&probe_frame)
+                    .into_iter()
                     .enumerate()
-                    .map(|(i, k)| format!("{k} = ROWID_DEC(__ROWID_ARG, {i})"))
-                    .collect();
-                let mut lowered = parse(&terms.join(" AND "));
-                let _ = walk::visit_expressions_mut(&mut lowered, |e| {
-                    if matches!(e, Expr::Identifier(id) if id.value == "__ROWID_ARG") {
-                        *e = other.clone();
-                    }
-                    ControlFlow::<()>::Continue(())
-                });
-                *expr = Expr::Nested(Box::new(lowered));
+                    .map(|(position, key)| Expr::BinaryOp {
+                        left: Box::new(key),
+                        op: BinaryOperator::Eq,
+                        right: Box::new(call(
+                            "ROWID_DEC",
+                            vec![
+                                other.clone(),
+                                Expr::Value(Value::Number(position.to_string().into())),
+                            ],
+                        )),
+                    })
+                    .reduce(|left, right| Expr::BinaryOp {
+                        left: Box::new(left),
+                        op: BinaryOperator::And,
+                        right: Box::new(right),
+                    });
+                if let Some(lowered) = lowered {
+                    *expr = Expr::Nested(Box::new(lowered));
+                }
                 return ControlFlow::Continue(());
             }
             if !probe {
@@ -315,7 +334,7 @@ impl VisitorMut for Lowering<'_> {
         let key = Self::qualified_keys(&frame);
         // A ROWID reference projected or compared against another ROWID.
         if is_rowid_expr(expr) {
-            *expr = parse(&format!("ROWID_ENC({})", key.join(", ")));
+            *expr = call("ROWID_ENC", key);
         }
         ControlFlow::Continue(())
     }

@@ -6,12 +6,12 @@
 //! the shared identifier policy. A case-sensitive MySQL profile is a future
 //! resolution-policy variant, not a parse-fold change.
 
-use sqlparser::ast::Ident;
+use trixdb_syntax::ast::Ident;
 
 /// Normalize one parsed MySQL identifier to its canonical lookup key.
 pub fn normalize_ident(ident: &Ident) -> String {
     match ident.quote_style {
-        Some('"') => ident.value.clone(),
+        Some('"') => ident.value.to_string(),
         _ => ident.value.to_uppercase(),
     }
 }

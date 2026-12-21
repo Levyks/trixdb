@@ -1,5 +1,4 @@
-#[allow(unused_imports)]
-use sqlparser::ast::Statement;
+use trixdb_syntax::ast::Statement;
 use trixdb_core::Dialect;
 use trixdb_core::{DataType, Row, Value};
 use trixdb_executor::operators::collect;
@@ -100,10 +99,9 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
     let txn = storage.begin().unwrap();
     let cfg = trixdb_sql::LanguageState::from_config(&config());
     let state = catalog.pin();
-    let query = sqlparser::parser::Parser::parse_sql(trixdb_sql::dialect::oracle::grammar_dialect(), sql)
+    let query = trixdb_syntax::Parser::new(sql, trixdb_syntax::Dialect::Oracle)
         .unwrap()
-        .into_iter()
-        .next()
+        .parse_statement()
         .unwrap();
     let Statement::Query(query) = query else {
         panic!("not a query");

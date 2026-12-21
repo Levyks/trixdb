@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use sqlparser::ast::{ColumnDef as AstColumn, Ident};
-use sqlparser::tokenizer::Token;
+use trixdb_syntax::ast::{ColumnDef as AstColumn, Ident};
+use trixdb_syntax::{Dialect, Kw, Parser, Tk, Token};
 use trixdb_catalog::ColumnDef;
 use trixdb_compiler_port::{Statement, TriggerEvent};
 use trixdb_core::{DataType, DbError, Value};
@@ -167,11 +167,11 @@ fn find<'n, T>(list: &'n [(String, T)], name: &str) -> Option<&'n T> {
 }
 
 fn at_semicolon(cursor: &Cursor<'_>) -> bool {
-    cursor.peek() == Some(&Token::SemiColon)
+    cursor.peek() == Some(Tk::Semicolon)
 }
 
 fn at_list_end(cursor: &Cursor<'_>) -> bool {
-    matches!(cursor.peek(), Some(Token::SemiColon | Token::Comma))
+    matches!(cursor.peek(), Some(Tk::Semicolon | Tk::Comma))
 }
 
 /// Programs and scopes.
@@ -225,18 +225,19 @@ impl<'a> BodyParser<'a> {
     pub fn sets_several(&self) -> bool {
         let mut depth = 0i32;
         let mut targets = 1;
-        for (at, lexeme) in self.cursor.lexemes.iter().enumerate().skip(1) {
+        for (at, token) in self.cursor.lexemes.iter().enumerate().skip(1) {
             let at_target =
-                at == 1 || (depth == 0 && self.cursor.lexemes[at - 1].token == Token::Comma);
-            match &lexeme.token {
-                Token::LParen => depth += 1,
-                Token::RParen => depth -= 1,
-                Token::Comma if depth == 0 => targets += 1,
-                Token::Word(word)
-                    if at_target
-                        && (!word.value.starts_with('@') || word.value.starts_with("@@")) =>
-                {
-                    return false;
+                at == 1 || (depth == 0 && self.cursor.lexemes[at - 1].kind == Tk::Comma);
+            match token.kind {
+                Tk::LParen => depth += 1,
+                Tk::RParen => depth -= 1,
+                Tk::Comma if depth == 0 => targets += 1,
+                Tk::QuotedName if at_target => return false,
+                Tk::Word if at_target => {
+                    let name = token.text(self.cursor.text);
+                    if !name.starts_with('@') || name.starts_with("@@") {
+                        return false;
+                    }
                 }
                 _ => {}
             }
@@ -298,16 +299,14 @@ impl<'a> BodyParser<'a> {
     /// A declared type with its character set and collation, as a local named
     /// `name`.
     pub fn declared_type(&mut self, name: &str) -> Result<Local, DbError> {
-        let tokens: Vec<Token> = self.cursor.lexemes[self.cursor.at..]
-            .iter()
-            .take(1024)
-            .map(|lexeme| lexeme.token.clone())
-            .collect();
-        let mut parser =
-            sqlparser::parser::Parser::new(crate::dialect::mysql::lexical::grammar(self.compiler.modes()))
-                .with_tokens(tokens);
+        let rest = &self.cursor.lexemes[self.cursor.at..];
+        let mut parser = Parser::over(
+            self.cursor.text,
+            Dialect::MySql(self.compiler.modes()),
+            &rest[..rest.len().min(1024)],
+        );
         let data_type = parser.parse_data_type().map_err(|_| self.cursor.error())?;
-        self.cursor.at += parser.index();
+        self.cursor.at += parser.position();
         loop {
             if self.cursor.take_words(&["CHARACTER", "SET"])
                 || self.cursor.take_word("CHARSET")
@@ -323,7 +322,7 @@ impl<'a> BodyParser<'a> {
         }
         let spec = crate::dialect::mysql::table::column(&AstColumn {
             name: Ident::with_quote('`', name),
-            data_type,
+            data_type: Some(data_type),
             options: Vec::new(),
         })?;
         let data_type = spec
@@ -352,18 +351,15 @@ impl BodyParser<'_> {
         })
     }
 
-    fn read_of(&self, token: &Token) -> Option<Read> {
-        match token {
-            Token::Word(word) => self.slot(&word.value).map(Read::Local),
-            _ => None,
-        }
+    fn read_of(&self, token: Token) -> Option<Read> {
+        self.slot(&self.cursor.name_of(token)?).map(Read::Local)
     }
 
     /// The text of the tokens `from..to`.
     fn text(&self, from: usize, to: usize) -> &str {
         match (self.cursor.lexemes.get(from), to.checked_sub(1)) {
             (Some(first), Some(last)) if last >= from => {
-                &self.cursor.text[first.start..self.cursor.lexemes[last].end]
+                &self.cursor.text[first.start as usize..self.cursor.lexemes[last].end as usize]
             }
             _ => "",
         }
@@ -381,26 +377,23 @@ impl BodyParser<'_> {
             return Err(self.cursor.error());
         }
         match &self.cursor.lexemes[from..to] {
-            [only] => match &only.token {
-                Token::Number(digits, _) => {
-                    if let Ok(value) = digits.parse::<i64>() {
+            [only] => match only.kind {
+                Tk::Number => {
+                    if let Ok(value) = only.text(self.cursor.text).parse::<i64>() {
                         return Ok(Expr::Literal(Value::Int64(value)));
                     }
                 }
-                Token::Word(word)
-                    if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("NULL") =>
-                {
-                    return Ok(Expr::Literal(Value::Null));
-                }
-                token => {
-                    if let Some(read) = self.read_of(token) {
+                Tk::Word if only.is(Kw::Null) => return Ok(Expr::Literal(Value::Null)),
+                _ => {
+                    if let Some(read) = self.read_of(*only) {
                         return Ok(Expr::Read(read));
                     }
                 }
             },
-            [row, dot, column] if dot.token == Token::Period => {
-                if let (Token::Word(row), Token::Word(column)) = (&row.token, &column.token)
-                    && let Some(read) = self.row_column(&row.value, &column.value)
+            [row, dot, column] if dot.kind == Tk::Period => {
+                if let (Some(row), Some(column)) =
+                    (self.cursor.name_of(*row), self.cursor.name_of(*column))
+                    && let Some(read) = self.row_column(&row, &column)
                 {
                     return read.map(Expr::Read);
                 }
@@ -417,7 +410,7 @@ impl BodyParser<'_> {
         let first = self.cursor.word_at(0).unwrap_or_default();
         let second = self.cursor.word_at(1).unwrap_or_default();
         let starts_query = matches!(first.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE")
-            || self.cursor.peek() == Some(&Token::LParen);
+            || self.cursor.peek() == Some(Tk::LParen);
         if self.kind != Kind::Client {
             refuse_in_stored_code(&first, &second)?;
         }
@@ -457,43 +450,37 @@ impl BodyParser<'_> {
     /// `SELECT ... INTO target, ...` wherever the clause stands.
     fn select_into(&self, from: usize, to: usize) -> Result<Option<Stmt>, DbError> {
         let mut depth = 0usize;
-        let into = (from..to).find(|at| match &self.cursor.lexemes[*at].token {
-            Token::LParen => {
+        let into = (from..to).find(|at| match self.cursor.lexemes[*at].kind {
+            Tk::LParen => {
                 depth += 1;
                 false
             }
-            Token::RParen => {
+            Tk::RParen => {
                 depth = depth.saturating_sub(1);
                 false
             }
-            Token::Word(word) => {
-                depth == 0 && word.quote_style.is_none() && word.value.eq_ignore_ascii_case("INTO")
-            }
+            Tk::Word => depth == 0 && self.cursor.lexemes[*at].is(Kw::Into),
             _ => false,
         });
         let Some(into) = into else {
             return Ok(None);
         };
-        let mut cursor = Cursor {
-            at: into + 1,
-            lexemes: &self.cursor.lexemes[..to],
-            text: self.cursor.text,
-        };
+        let mut cursor = self.cursor.within(into + 1, to);
         if cursor.is_word(0, "OUTFILE") || cursor.is_word(0, "DUMPFILE") {
             return Ok(None);
         }
         let mut targets = Vec::new();
         loop {
             targets.push(self.variable_target(&mut cursor)?);
-            if !cursor.take(&Token::Comma) {
+            if !cursor.take(Tk::Comma) {
                 break;
             }
         }
         let start = self.cursor.lexemes[from].start;
         let text = sql::without(
             self.text(from, to),
-            self.cursor.lexemes[into].start - start,
-            self.cursor.lexemes[cursor.at - 1].end - start,
+            (self.cursor.lexemes[into].start - start) as usize,
+            (self.cursor.lexemes[cursor.at - 1].end - start) as usize,
         );
         Ok(Some(Stmt::SelectInto {
             query: self.embedded(sql::statement(&text, self.compiler.modes(), self)?, &text)?,
@@ -537,7 +524,7 @@ impl BodyParser<'_> {
                 return Ok(found);
             }
             found.push(self.statement()?);
-            self.cursor.expect(&Token::SemiColon)?;
+            self.cursor.expect(Tk::Semicolon)?;
         }
     }
 
@@ -552,7 +539,7 @@ impl BodyParser<'_> {
     pub fn statement(&mut self) -> Result<Stmt, DbError> {
         self.depth += 1;
         if self.depth > MAX_BLOCK_DEPTH {
-            return Err(crate::frontend::shape::too_deep());
+            return Err(trixdb_syntax::too_deep());
         }
         let parsed = self.statement_inner();
         self.depth -= 1;
@@ -562,8 +549,8 @@ impl BodyParser<'_> {
     fn statement_inner(&mut self) -> Result<Stmt, DbError> {
         let stored = self.kind != Kind::Client;
         if stored
-            && self.cursor.peek_at(1) == Some(&Token::Colon)
-            && matches!(self.cursor.peek(), Some(Token::Word(_)))
+            && self.cursor.peek_at(1) == Some(Tk::Colon)
+            && self.cursor.name_at(0).is_some()
         {
             return self.labelled();
         }
@@ -637,7 +624,7 @@ impl BodyParser<'_> {
 
     /// The label after `END`, which has to repeat the opening one.
     fn end_label(&mut self, label: Option<&str>) -> Result<(), DbError> {
-        if !matches!(self.cursor.peek(), Some(Token::Word(_))) {
+        if !self.cursor.name_at(0).is_some() {
             return Ok(());
         }
         let Some(label) = label else {
@@ -671,7 +658,7 @@ impl BodyParser<'_> {
         };
         while self.cursor.take_word("DECLARE") {
             self.declaration(&mut block)?;
-            self.cursor.expect(&Token::SemiColon)?;
+            self.cursor.expect(Tk::Semicolon)?;
         }
         block.body = self.statements(&["END"])?;
         self.cursor.expect_word("END")?;
@@ -824,7 +811,7 @@ impl BodyParser<'_> {
                 self.slot(&name)
                     .ok_or_else(|| raise::undeclared_variable(&name))?,
             );
-            if !self.cursor.take(&Token::Comma) {
+            if !self.cursor.take(Tk::Comma) {
                 return Ok(Stmt::Fetch { cursor, targets });
             }
         }
@@ -864,7 +851,7 @@ impl BodyParser<'_> {
             return self.cursor_declaration(block);
         }
         let mut names = vec![self.cursor.name()?];
-        while self.cursor.take(&Token::Comma) {
+        while self.cursor.take(Tk::Comma) {
             names.push(self.cursor.name()?);
         }
         let at = self.cursor.at;
@@ -930,7 +917,10 @@ impl BodyParser<'_> {
                 Err(raise::bad_sqlstate(&state))
             };
         }
-        if let Some(Token::Number(digits, _)) = self.cursor.peek() {
+        if let Some(token) = self.cursor.lexemes.get(self.cursor.at)
+            && token.kind == Tk::Number
+        {
+            let digits = token.text(self.cursor.text);
             self.cursor.at += 1;
             return digits
                 .parse::<u16>()
@@ -968,7 +958,7 @@ impl BodyParser<'_> {
                 return Err(raise::duplicate_handler());
             }
             conditions.push(condition);
-            if !self.cursor.take(&Token::Comma) {
+            if !self.cursor.take(Tk::Comma) {
                 break;
             }
         }
@@ -1001,7 +991,7 @@ impl BodyParser<'_> {
             || (first == "DEFAULT" && second == "ROLE")
             || (scoped && second == "TRANSACTION")
             || (first == "PASSWORD"
-                && (second == "FOR" || self.cursor.peek_at(1) == Some(&Token::Eq)));
+                && (second == "FOR" || self.cursor.peek_at(1) == Some(Tk::Eq)));
         if other_statement {
             self.cursor.at = start;
             return self.sql_statement();
@@ -1013,7 +1003,7 @@ impl BodyParser<'_> {
             if let Target::System(name) = &target {
                 self.compiler.validate_system_variable(name)?;
             }
-            if !self.cursor.take(&Token::Eq) && !self.cursor.take(&Token::Assignment) {
+            if !self.cursor.take(Tk::Eq) && !self.cursor.take(Tk::Assign) {
                 return Err(self.cursor.error());
             }
             system |= matches!(target, Target::System(_));
@@ -1023,7 +1013,7 @@ impl BodyParser<'_> {
                 return Err(self.cursor.error());
             }
             assignments.push((target, from, self.cursor.at));
-            if !self.cursor.take(&Token::Comma) {
+            if !self.cursor.take(Tk::Comma) {
                 break;
             }
         }
@@ -1050,22 +1040,23 @@ impl BodyParser<'_> {
     /// text.
     fn assigned(&self, target: &Target, from: usize, to: usize) -> Result<Expr, DbError> {
         if let ([only], Target::System(_)) = (&self.cursor.lexemes[from..to], target)
-            && let Token::Word(word) = &only.token
-            && self.slot(&word.value).is_none()
-            && !word.value.starts_with('@')
+            && let Some(word) = self.cursor.name_of(*only)
+            && self.slot(&word).is_none()
+            && !word.starts_with('@')
         {
-            return Ok(Expr::Literal(Value::Varchar(word.value.clone())));
+            return Ok(Expr::Literal(Value::Varchar(word.to_string())));
         }
         self.expression_between(from, to)
     }
 
     fn names_used(&self, from: usize, to: usize) -> bool {
-        self.cursor.lexemes[from..to].iter().any(|lexeme| {
-            matches!(&lexeme.token, Token::Word(word)
-                if self.slot(&word.value).is_some()
-                    || (matches!(self.kind, Kind::Trigger { .. })
-                        && (word.value.eq_ignore_ascii_case("NEW")
-                            || word.value.eq_ignore_ascii_case("OLD"))))
+        let row = matches!(self.kind, Kind::Trigger { .. });
+        self.cursor.lexemes[from..to].iter().any(|token| {
+            self.cursor.name_of(*token).is_some_and(|name| {
+                self.slot(&name).is_some()
+                    || row
+                        && (name.eq_ignore_ascii_case("NEW") || name.eq_ignore_ascii_case("OLD"))
+            })
         })
     }
 
@@ -1073,18 +1064,17 @@ impl BodyParser<'_> {
         if let Some(name) = user_variable(&mut self.cursor) {
             return Ok(Target::User(name));
         }
-        let Some(Token::Word(word)) = self.cursor.peek() else {
+        let Some(first) = self.cursor.name_at(0) else {
             return Err(self.cursor.error());
         };
-        let first = &word.value;
-        if self.cursor.peek_at(1) == Some(&Token::Period) {
+        if self.cursor.peek_at(1) == Some(Tk::Period) {
             self.cursor.at += 2;
-            let Some(Token::Word(column)) = self.cursor.peek() else {
+            let Some(column) = self.cursor.name_at(0) else {
                 return Err(self.cursor.error());
             };
             self.cursor.at += 1;
             if let Kind::Trigger { before, .. } = self.kind
-                && let Some(read) = self.row_column(first, &column.value)
+                && let Some(read) = self.row_column(&first, &column)
             {
                 return match read? {
                     Read::New(column) if before => Ok(Target::New(column)),
@@ -1092,43 +1082,44 @@ impl BodyParser<'_> {
                     _ => Err(raise::assign_old_or_after("OLD", "")),
                 };
             }
-            return Ok(Target::System(format!("{first}.{}", column.value)));
+            return Ok(Target::System(format!("{first}.{column}")));
         }
+        let written = self.cursor.written(0).is_some();
         self.cursor.at += 1;
-        if let Some(slot) = self.slot(first) {
+        if let Some(slot) = self.slot(&first) {
             return Ok(Target::Local(slot));
         }
-        if word.quote_style.is_none()
+        if written
             && matches!(
                 first.to_ascii_uppercase().as_str(),
                 "SESSION" | "GLOBAL" | "LOCAL" | "PERSIST" | "PERSIST_ONLY"
             )
-            && let Some(Token::Word(name)) = self.cursor.peek()
+            && let Some(name) = self.cursor.name_at(0)
         {
             self.cursor.at += 1;
-            return Ok(Target::System(format!("@@{first}.{}", name.value)));
+            return Ok(Target::System(format!("@@{first}.{name}")));
         }
-        Ok(Target::System(first.clone()))
+        Ok(Target::System(first.into()))
     }
 
     fn call(&mut self) -> Result<Stmt, DbError> {
         self.cursor.expect_word("CALL")?;
         let name = self.cursor.qualified_name()?;
         let mut arguments = Vec::new();
-        if self.cursor.take(&Token::LParen) && !self.cursor.take(&Token::RParen) {
+        if self.cursor.take(Tk::LParen) && !self.cursor.take(Tk::RParen) {
             loop {
                 let from = self.cursor.at;
                 self.cursor
-                    .skip_until(|cursor| cursor.peek() == Some(&Token::Comma));
+                    .skip_until(|cursor| cursor.peek() == Some(Tk::Comma));
                 let to = self.cursor.at;
                 arguments.push((
                     self.expression_between(from, to)?,
                     self.argument_target(from, to),
                 ));
-                if self.cursor.take(&Token::RParen) {
+                if self.cursor.take(Tk::RParen) {
                     break;
                 }
-                self.cursor.expect(&Token::Comma)?;
+                self.cursor.expect(Tk::Comma)?;
             }
         }
         Ok(Stmt::Call(Call { name, arguments }))
@@ -1136,29 +1127,24 @@ impl BodyParser<'_> {
 
     /// The variable an argument is, if an `OUT` parameter may write to it.
     fn argument_target(&self, from: usize, to: usize) -> Option<Target> {
-        let mut cursor = Cursor {
-            at: from,
-            lexemes: &self.cursor.lexemes[..to],
-            text: self.cursor.text,
-        };
+        let mut cursor = self.cursor.within(from, to);
         if let Some(name) = user_variable(&mut cursor) {
             return (cursor.at == to).then_some(Target::User(name));
         }
         match &self.cursor.lexemes[from..to] {
-            [only] if sql::is_placeholder(&only.token) => Some(Target::Bind(
+            [only] if only.kind == Tk::Bind => Some(Target::Bind(
                 self.cursor.lexemes[..from]
                     .iter()
-                    .filter(|lexeme| sql::is_placeholder(&lexeme.token))
+                    .filter(|token| token.kind == Tk::Bind)
                     .count(),
             )),
-            [only] => match self.read_of(&only.token)? {
+            [only] => match self.read_of(*only)? {
                 Read::Local(slot) => Some(Target::Local(slot)),
                 _ => None,
             },
-            [row, dot, column] if dot.token == Token::Period => {
-                let (Token::Word(row), Token::Word(column)) = (&row.token, &column.token) else {
-                    return None;
-                };
+            [row, dot, column] if dot.kind == Tk::Period => {
+                let row = self.cursor.name_of(*row)?;
+                let column = self.cursor.name_of(*column)?;
                 let Kind::Trigger {
                     before: true,
                     event,
@@ -1166,7 +1152,7 @@ impl BodyParser<'_> {
                 else {
                     return None;
                 };
-                match row_image(event, &row.value, &column.value)? {
+                match row_image(event, &row, &column)? {
                     Ok(Read::New(column)) => Some(Target::New(column)),
                     _ => None,
                 }
@@ -1178,7 +1164,7 @@ impl BodyParser<'_> {
     fn signal(&mut self, required: bool) -> Result<Signal, DbError> {
         let condition = if self.cursor.is_word(0, "SQLSTATE") {
             Some(self.condition_value(false)?)
-        } else if matches!(self.cursor.peek(), Some(Token::Word(_)))
+        } else if self.cursor.name_at(0).is_some()
             && !self.cursor.is_word(0, "SET")
         {
             let name = self.cursor.name()?;
@@ -1207,9 +1193,9 @@ impl BodyParser<'_> {
                 if items.iter().any(|(known, _)| *known == item) {
                     return Err(raise::duplicate_signal_item(item));
                 }
-                self.cursor.expect(&Token::Eq)?;
+                self.cursor.expect(Tk::Eq)?;
                 items.push((item, self.expression(at_list_end)?));
-                if !self.cursor.take(&Token::Comma) {
+                if !self.cursor.take(Tk::Comma) {
                     break;
                 }
             }
@@ -1242,7 +1228,7 @@ impl BodyParser<'_> {
                 };
                 self.cursor.at += 1;
                 items.push((target, item));
-                if !self.cursor.take(&Token::Comma) {
+                if !self.cursor.take(Tk::Comma) {
                     break;
                 }
             }
@@ -1258,7 +1244,7 @@ impl BodyParser<'_> {
                     StatementItem::RowCount
                 };
                 items.push((target, item));
-                if !self.cursor.take(&Token::Comma) {
+                if !self.cursor.take(Tk::Comma) {
                     break;
                 }
             }
@@ -1271,7 +1257,7 @@ impl BodyParser<'_> {
         let mut cursor = self.cursor.clone();
         let target = self.variable_target(&mut cursor)?;
         self.cursor.at = cursor.at;
-        self.cursor.expect(&Token::Eq)?;
+        self.cursor.expect(Tk::Eq)?;
         Ok(target)
     }
 
@@ -1299,7 +1285,7 @@ impl BodyParser<'_> {
                             return Err(self.cursor.error());
                         };
                         using.push(variable);
-                        if !self.cursor.take(&Token::Comma) {
+                        if !self.cursor.take(Tk::Comma) {
                             break;
                         }
                     }
@@ -1318,30 +1304,29 @@ impl BodyParser<'_> {
 pub fn user_variable(cursor: &mut Cursor<'_>) -> Option<String> {
     let name = match cursor.peek()? {
         // The sign stands alone before a quoted name.
-        Token::AtSign => "",
-        Token::Word(word) if word.quote_style.is_none() => word.value.strip_prefix('@')?,
-        _ => return None,
+        Tk::At => "",
+        _ => cursor.written(0)?.strip_prefix('@')?,
     };
     if name.starts_with('@') {
         return None;
     }
     if name.is_empty() {
-        let quoted = match cursor.peek_at(1)? {
-            Token::Word(word) if word.quote_style.is_some() => word.value.clone(),
-            Token::SingleQuotedString(text) | Token::DoubleQuotedString(text) => text.clone(),
-            _ => return None,
+        let quoted = *cursor.lexemes.get(cursor.at + 1)?;
+        let quoted = match quoted.kind {
+            Tk::QuotedName => cursor.name_of(quoted)?,
+            _ => cursor.string_of(quoted)?,
         };
         cursor.at += 2;
-        return Some(quoted);
+        return Some(quoted.into());
     }
     let mut name = name.to_string();
     cursor.at += 1;
     // A dot belongs to the name of a user variable.
-    while cursor.peek() == Some(&Token::Period)
-        && let Some(Token::Word(rest)) = cursor.peek_at(1)
+    while cursor.peek() == Some(Tk::Period)
+        && let Some(rest) = cursor.name_at(1)
     {
         name.push('.');
-        name.push_str(&rest.value);
+        name.push_str(&rest);
         cursor.at += 2;
     }
     Some(name)

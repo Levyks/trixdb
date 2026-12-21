@@ -2,7 +2,7 @@
 //! string argument which the evaluator decodes.
 
 /// Marks the folded clause argument.
-pub const MARK: &str = "TRIX$JSON:";
+const MARK: &str = "TRIX$JSON:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Act {
@@ -26,15 +26,11 @@ pub enum Wrapper {
     Conditional,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Spec {
-    /// The `RETURNING` data type, as written.
-    pub returning: Option<String>,
     pub wrapper: Wrapper,
     pub on_empty: Act,
     pub on_error: Act,
-    pub default_empty: Option<String>,
-    pub default_error: Option<String>,
 }
 
 impl Spec {

@@ -2,8 +2,8 @@
 //! `information_schema`, so filters and visibility are those of any query; the
 //! user's `LIKE` pattern or `WHERE` condition is placed into its tree.
 
-use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, SelectItem, SetExpr, Value as AstValue};
-use sqlparser::tokenizer::Token;
+use trixdb_syntax::Tk;
+use trixdb_syntax::ast::{BinaryOperator, Expr, Ident, Query, SelectItem, SetExpr, Value as AstValue};
 use trixdb_catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind};
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, SqlModes, Value};
 
@@ -61,7 +61,7 @@ fn set_filter(query: &mut Query, filter: Expr) {
 /// The `SHOW` statement `sql` is, if it is one of these.
 pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
     let lexemes = lex(sql, modes)?;
-    let mut cursor = Cursor::new(sql, &lexemes);
+    let mut cursor = Cursor::new(sql, &lexemes, modes);
     if !cursor.take_word("SHOW") {
         return Ok(None);
     }
@@ -92,7 +92,7 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
     }
     if cursor.take_word("GRANTS") {
         if cursor.take_word("FOR") {
-            cursor.skip_until(|cursor| cursor.peek() == Some(&Token::SemiColon));
+            cursor.skip_until(|cursor| cursor.peek() == Some(Tk::Semicolon));
         }
         finish(&mut cursor)?;
         return Ok(Some(Show::Command(ShowCommand::Grants)));
@@ -137,7 +137,7 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
     let mut inner = crate::dialect::mysql::statement::parse_select_query(&inner, SqlModes::DEFAULT)?;
     if let Some(column) = schema {
         let database = if cursor.take_word("FROM") || cursor.take_word("IN") {
-            Expr::value(AstValue::SingleQuotedString(cursor.name()?.to_lowercase()))
+            Expr::Value(AstValue::String(cursor.name()?.to_lowercase().into()))
         } else {
             crate::dialect::mysql::statement::parse_scalar_expression("DATABASE()", SqlModes::DEFAULT)?
         };
@@ -154,14 +154,14 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
         let pattern = cursor.string()?;
         Some(Expr::Like {
             negated: false,
-            any: false,
             expr: Box::new(Expr::Identifier(Ident::with_quote('`', like))),
-            pattern: Box::new(Expr::value(AstValue::SingleQuotedString(pattern))),
-            escape_char: None,
+            pattern: Box::new(Expr::Value(AstValue::String(pattern.into()))),
+            fold: false,
+            escape: None,
         })
     } else if cursor.take_word("WHERE") {
         let from = cursor.at;
-        cursor.skip_until(|cursor| cursor.peek() == Some(&Token::SemiColon));
+        cursor.skip_until(|cursor| cursor.peek() == Some(Tk::Semicolon));
         let (start, end) = cursor.span(from);
         Some(crate::dialect::mysql::statement::parse_scalar_expression(
             &sql[start..end],
@@ -197,8 +197,8 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
             .iter()
             .filter_map(|item| match item {
                 SelectItem::ExprWithAlias { alias, .. } => Some(SelectItem::ExprWithAlias {
-                    expr: Expr::Identifier(Ident::new(&alias.value)),
-                    alias: Ident::with_quote('"', &alias.value),
+                    expr: Expr::Identifier(Ident::new(alias.value.clone())),
+                    alias: Ident::with_quote('"', alias.value.clone()),
                 }),
                 _ => None,
             })
@@ -206,7 +206,7 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
     }
     if let SetExpr::Select(select) = outer.body.as_mut()
         && let Some(from) = select.from.first_mut()
-        && let sqlparser::ast::TableFactor::Derived { subquery, .. } = &mut from.relation
+        && let trixdb_syntax::ast::TableFactor::Derived { subquery, .. } = &mut from.relation
     {
         **subquery = inner;
     }
@@ -221,7 +221,7 @@ fn show_filter(cursor: &mut Cursor<'_>, modes: SqlModes) -> Result<Option<ShowFi
     }
     if cursor.take_word("WHERE") {
         let from = cursor.at;
-        cursor.skip_until(|cursor| cursor.peek() == Some(&Token::SemiColon));
+        cursor.skip_until(|cursor| cursor.peek() == Some(Tk::Semicolon));
         let (start, end) = cursor.span(from);
         let expr = crate::dialect::mysql::statement::parse_scalar_expression(&cursor.text[start..end], modes)?;
         return Ok(Some(ShowFilter::Where(Box::new(expr))));
@@ -230,7 +230,7 @@ fn show_filter(cursor: &mut Cursor<'_>, modes: SqlModes) -> Result<Option<ShowFi
 }
 
 fn finish(cursor: &mut Cursor<'_>) -> Result<(), DbError> {
-    cursor.take(&Token::SemiColon);
+    cursor.take(Tk::Semicolon);
     if cursor.done() {
         Ok(())
     } else {

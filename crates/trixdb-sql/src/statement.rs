@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use sqlparser::ast::{
-    Expr, Set, Statement as Ast, TransactionAccessMode, TransactionIsolationLevel, TransactionMode,
+use trixdb_syntax::ast::{
+    Expr, ShowKind, Statement as Ast, TransactionMode,
     Value as AstValue,
 };
 use trixdb_compiler_port::dml::Mutation;
@@ -66,12 +66,9 @@ pub(crate) fn from_parsed(parsed: ParsedStatement) -> Result<Arc<Statement>, DbE
         let action = StatementAction::Account(account.as_ref().clone());
         return Ok(Arc::new(described(&parsed, "account", action)));
     }
-    if let Some(action) = mysql_account_action(&parsed.statement)? {
-        return Ok(Arc::new(described(
-            &parsed,
-            family(&parsed.statement),
-            StatementAction::Account(action),
-        )));
+    if let Some(MysqlCommand::Role(action)) = parsed.command.as_deref() {
+        let action = StatementAction::Account(action.clone());
+        return Ok(Arc::new(described(&parsed, "account", action)));
     }
     if let Some(action) = transaction_action(&parsed.statement)? {
         return Ok(Arc::new(described(
@@ -81,34 +78,6 @@ pub(crate) fn from_parsed(parsed: ParsedStatement) -> Result<Arc<Statement>, DbE
         )));
     }
     Ok(Arc::new(compiled(parsed)))
-}
-
-/// MySQL account statements sqlparser can read as AST nodes.
-fn mysql_account_action(
-    statement: &Ast,
-) -> Result<Option<trixdb_compiler_port::account::AccountStatement>, DbError> {
-    use trixdb_compiler_port::account::AccountStatement;
-    let role_name = |name: &sqlparser::ast::ObjectName| {
-        name.0
-            .last()
-            .map(|part| {
-                part.to_string()
-                    .trim_matches(['`', '"', '\''])
-                    .to_lowercase()
-            })
-            .unwrap_or_default()
-    };
-    Ok(match statement {
-        Ast::CreateRole(role) if role.names.len() == 1 => {
-            Some(AccountStatement::CreateRole(role_name(&role.names[0])))
-        }
-        Ast::Drop {
-            object_type: sqlparser::ast::ObjectType::Role,
-            names,
-            ..
-        } if names.len() == 1 => Some(AccountStatement::DropRole(role_name(&names[0]))),
-        _ => None,
-    })
 }
 
 /// A statement the engine asks this frontend to compile.
@@ -155,11 +124,7 @@ fn described(parsed: &ParsedStatement, family: &'static str, action: StatementAc
                     parsed.extension.is_none()
                         && matches!(
                             parsed.statement,
-                            Ast::Query(_)
-                                | Ast::Explain { .. }
-                                | Ast::ShowTables { .. }
-                                | Ast::ShowColumns { .. }
-                                | Ast::ShowCreate { .. }
+                            Ast::Query(_) | Ast::Explain(_) | Ast::Show(_)
                         )
                 }
             },
@@ -184,10 +149,9 @@ fn session_statement(
                 .map(|(target, value)| {
                     let assigned = match &value {
                         None => Assigned::Default,
-                        Some(Expr::Value(literal)) => match &literal.value {
-                            AstValue::SingleQuotedString(text)
-                            | AstValue::DoubleQuotedString(text) => {
-                                Assigned::Literal(Value::Varchar(text.clone()))
+                        Some(Expr::Value(literal)) => match literal {
+                            AstValue::String(text) => {
+                                Assigned::Literal(Value::Varchar(text.to_string()))
                             }
                             AstValue::Null => Assigned::Literal(Value::Null),
                             _ => value_of(&value, modes, sql)?,
@@ -288,22 +252,18 @@ fn value_of(value: &Option<Expr>, modes: SqlModes, sql: &str) -> Result<Assigned
 
 fn transaction_modes(
     modes: &[TransactionMode],
-    refuse: impl Fn(&TransactionIsolationLevel) -> DbError,
+    refuse: impl Fn(&str) -> DbError,
 ) -> Result<(bool, Option<IsolationLevel>), DbError> {
     let mut read_only = false;
     let mut isolation = None;
     for mode in modes {
         match mode {
-            TransactionMode::AccessMode(access) => {
-                read_only |= matches!(access, TransactionAccessMode::ReadOnly);
-            }
-            TransactionMode::IsolationLevel(TransactionIsolationLevel::ReadCommitted) => {
-                isolation = Some(IsolationLevel::ReadCommitted);
-            }
-            TransactionMode::IsolationLevel(TransactionIsolationLevel::Serializable) => {
-                isolation = Some(IsolationLevel::Snapshot);
-            }
-            TransactionMode::IsolationLevel(level) => return Err(refuse(level)),
+            TransactionMode::ReadOnly => read_only = true,
+            TransactionMode::ReadWrite => {}
+            TransactionMode::ReadCommitted => isolation = Some(IsolationLevel::ReadCommitted),
+            TransactionMode::Serializable => isolation = Some(IsolationLevel::Snapshot),
+            TransactionMode::ReadUncommitted => return Err(refuse("READ UNCOMMITTED")),
+            TransactionMode::RepeatableRead => return Err(refuse("REPEATABLE READ")),
         }
     }
     Ok((read_only, isolation))
@@ -316,11 +276,11 @@ fn transaction_action(statement: &Ast) -> Result<Option<TxnAction>, DbError> {
         Ast::Rollback {
             savepoint: Some(name),
             ..
-        } => TxnAction::RollbackToSavepoint(name.value.clone()),
+        } => TxnAction::RollbackToSavepoint(name.value.to_string()),
         Ast::Rollback { .. } => TxnAction::Rollback,
-        Ast::Savepoint { name } => TxnAction::Savepoint(name.value.clone()),
-        Ast::ReleaseSavepoint { name } => TxnAction::ReleaseSavepoint(name.value.clone()),
-        Ast::StartTransaction { modes, .. } => {
+        Ast::Savepoint(name) => TxnAction::Savepoint(name.value.to_string()),
+        Ast::ReleaseSavepoint(name) => TxnAction::ReleaseSavepoint(name.value.to_string()),
+        Ast::StartTransaction(modes) => {
             let (read_only, isolation) = transaction_modes(modes, |level| {
                 DbError::Unsupported(format!(
                     "transaction characteristics are not supported: {level}"
@@ -332,7 +292,7 @@ fn transaction_action(statement: &Ast) -> Result<Option<TxnAction>, DbError> {
                 consistent_snapshot: false,
             }
         }
-        Ast::Set(Set::SetTransaction { modes, .. }) => {
+        Ast::SetTransaction(modes) => {
             let (read_only, isolation) = transaction_modes(modes, |level| {
                 DbError::Unsupported(format!(
                     "SET TRANSACTION ISOLATION LEVEL {level} is not supported"
@@ -344,27 +304,29 @@ fn transaction_action(statement: &Ast) -> Result<Option<TxnAction>, DbError> {
                 isolation,
             }
         }
-        Ast::Set(Set::SingleAssignment {
-            variable, values, ..
-        }) if variable
-            .0
-            .last()
-            .and_then(|part| part.as_ident())
-            .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
+        Ast::SetVariables(settings)
+            if settings
+                .iter()
+                .any(|setting| setting.name.last().value.eq_ignore_ascii_case("autocommit")) =>
         {
-            let [Expr::Value(value)] = values.as_slice() else {
+            let [setting] = settings.as_slice() else {
                 return Err(DbError::Unsupported(
                     "autocommit accepts a single 0/1 value".into(),
                 ));
             };
-            TxnAction::SetAutocommit(match &value.value {
-                AstValue::Number(number, _) if number == "1" => true,
-                AstValue::Number(number, _) if number == "0" => false,
+            let Expr::Value(value) = &setting.value else {
+                return Err(DbError::Unsupported(
+                    "autocommit accepts a single 0/1 value".into(),
+                ));
+            };
+            TxnAction::SetAutocommit(match value {
+                AstValue::Number(number) if number == "1" => true,
+                AstValue::Number(number) if number == "0" => false,
                 AstValue::Boolean(enabled) => *enabled,
                 _ => {
                     return Err(DbError::Rule(trixdb_core::Rule::WrongVariableValue {
                         name: "autocommit".into(),
-                        value: value.value.to_string().trim_matches('\'').to_string(),
+                        value: value.to_string().trim_matches('\'').to_string(),
                     }));
                 }
             })
@@ -384,20 +346,22 @@ pub(crate) fn family(statement: &Ast) -> &'static str {
         Ast::CreateTable(_) => "CREATE TABLE",
         Ast::CreateView(_) => "CREATE VIEW",
         Ast::CreateIndex(_) => "CREATE INDEX",
-        Ast::CreateSequence { .. } => "CREATE SEQUENCE",
-        Ast::Drop { .. } => "DROP",
+        Ast::CreateSequence(_) => "CREATE SEQUENCE",
+        Ast::Drop(_) => "DROP",
         Ast::AlterTable(_) => "ALTER TABLE",
         Ast::RenameTable(_) => "RENAME TABLE",
-        Ast::Truncate(_) => "TRUNCATE",
+        Ast::Truncate { .. } => "TRUNCATE",
         Ast::Analyze(_) => "ANALYZE",
-        Ast::Savepoint { .. } | Ast::ReleaseSavepoint { .. } => "savepoint control",
-        Ast::Commit { .. } | Ast::Rollback { .. } | Ast::StartTransaction { .. } | Ast::Set(_) => {
-            "transaction control"
-        }
-        Ast::LockTables { .. } => "LOCK TABLES",
+        Ast::Savepoint(_) | Ast::ReleaseSavepoint(_) => "savepoint control",
+        Ast::Commit { .. }
+        | Ast::Rollback { .. }
+        | Ast::StartTransaction(_)
+        | Ast::SetTransaction(_)
+        | Ast::SetVariables(_) => "transaction control",
+        Ast::LockTables(_) => "LOCK TABLES",
         Ast::UnlockTables => "UNLOCK TABLES",
-        Ast::Explain { .. } => "EXPLAIN",
-        Ast::ShowTables { .. } | Ast::ShowColumns { .. } | Ast::ShowCreate { .. } => "SHOW",
+        Ast::Explain(_) => "EXPLAIN",
+        Ast::Show(_) | Ast::ExplainTable(_) => "SHOW",
         _ => "this",
     }
 }
@@ -410,7 +374,6 @@ fn command_family(command: &OracleDdlCommand) -> &'static str {
         OracleDdlCommand::CreateSynonym { .. } => "CREATE SYNONYM",
         OracleDdlCommand::DropSynonym { .. } => "DROP SYNONYM",
         OracleDdlCommand::AlterSequence { .. } => "ALTER SEQUENCE",
-        OracleDdlCommand::AlterTable(_) => "ALTER TABLE",
         OracleDdlCommand::LockTable { .. } => "LOCK TABLE",
         OracleDdlCommand::CreateProgramUnit { .. } => "CREATE program unit",
         OracleDdlCommand::DropProgramUnit { .. } => "DROP program unit",
@@ -452,14 +415,19 @@ impl SqlStatement {
                 Arc::clone(parsed),
                 input,
             )?)),
-            Ast::Explain { .. } => {
+            Ast::Explain(_) => {
                 Command::Query(Arc::new(query::Explain::compile(Arc::clone(parsed))?))
             }
-            Ast::ShowTables { .. }
-            | Ast::ShowColumns { .. }
-            | Ast::ShowCreate { .. }
-            | Ast::ShowStatus { .. }
-                if config.semantics().session_commands =>
+            Ast::Show(show)
+                if config.semantics().session_commands
+                    && matches!(
+                        show.kind,
+                        ShowKind::Tables
+                            | ShowKind::Columns
+                            | ShowKind::CreateTable
+                            | ShowKind::CreateView
+                            | ShowKind::Status
+                    ) =>
             {
                 Command::Query(Arc::new(query::Show::new(Arc::clone(parsed))))
             }
@@ -476,7 +444,8 @@ impl SqlStatement {
             }
             other => {
                 return Err(DbError::Unsupported(format!(
-                    "unsupported SQL statement `{other}`"
+                    "unsupported SQL statement `{}`",
+                    family(other)
                 )));
             }
         })
@@ -487,7 +456,7 @@ impl SqlStatement {
 fn used(
     parsed: &ParsedStatement,
     config: &dyn BindConfig,
-) -> (Vec<sqlparser::ast::ObjectName>, Vec<(String, String)>) {
+) -> (Vec<trixdb_syntax::ast::ObjectName>, Vec<(String, String)>) {
     match parsed.extension.as_deref() {
         Some(StatementExtension::InsertAll(insert)) => {
             let (mut named, sources) = crate::dialect::oracle::insert_all::objects(insert);
@@ -580,18 +549,13 @@ impl StatementSource for SqlStatement {
         if self.parsed.is_temporary_ddl() {
             return true;
         }
-        let Ast::Drop {
-            object_type: sqlparser::ast::ObjectType::Table,
-            names,
-            temporary: false,
-            ..
-        } = &self.parsed.statement
-        else {
+        let Ast::Drop(drop) = &self.parsed.statement else {
             return false;
         };
         config.dialect() == Dialect::MySql
-            && !names.is_empty()
-            && names.iter().all(|name| {
+            && drop.object_type == trixdb_syntax::ast::ObjectType::Table
+            && !drop.temporary
+            && drop.names.iter().all(|name| {
                 names::object(name, config)
                     .ok()
                     .and_then(|(schema, name)| catalog.table(&schema, &name))
@@ -611,11 +575,8 @@ impl ParsedStatement {
             original_sql: Arc::from(skip_leading_comments(source)),
             bind_layout: Default::default(),
             account: None,
-            for_update_wait: None,
             extension: None,
             command: None,
-            view_check_option: None,
-            create_hints: Default::default(),
         }
     }
 }

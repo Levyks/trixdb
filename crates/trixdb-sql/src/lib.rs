@@ -57,7 +57,7 @@ pub mod planner {
             ctx: &ReadContext<'_, '_>,
         ) -> Result<trixdb_executor::PlannedQuery, trixdb_core::DbError> {
             match &self.0.statement {
-                sqlparser::ast::Statement::Query(query) => plan_query(query, ctx),
+                trixdb_syntax::ast::Statement::Query(query) => plan_query(query, ctx),
                 _ => Err(trixdb_core::DbError::Unsupported(
                     "only a query can be planned".into(),
                 )),

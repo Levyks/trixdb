@@ -3,10 +3,10 @@
 //! DML mutation pipeline.
 
 use crate::dialect::BindConfigExt as _;
-use sqlparser::ast::{
-    AssignmentTarget, Delete, Expr, FromTable, Insert, JoinConstraint, JoinOperator, Merge,
-    MergeAction, MergeClauseKind, MergeInsertKind, ObjectName, OutputClause, SelectItem, SetExpr,
-    TableFactor, TableObject, TableWithJoins, Update,
+use trixdb_syntax::ast::{
+    AssignmentTarget, Delete, Expr, Insert, JoinConstraint, JoinOperator, Merge,
+    MergeAction, MergeClauseKind, ObjectName, Select, SelectItem, SetExpr,
+    TableFactor, TableWithJoins, Update,
 };
 use trixdb_catalog::{CatalogState, TableDef};
 use trixdb_compiler_port::BindConfig;
@@ -21,7 +21,7 @@ use trixdb_compiler_port::dml::{
 use trixdb_core::{DbError, Dialect};
 use crate::frontend::CatalogScope;
 use crate::frontend::expr_bind::{Binder, bind_order_limit};
-use crate::frontend::walk;
+use trixdb_syntax::visit;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::spec::JoinType;
@@ -30,7 +30,7 @@ const NEW_ROW: &str = "__NEW_ROW";
 
 use std::sync::Arc;
 
-use sqlparser::ast::Statement as Ast;
+use trixdb_syntax::ast::Statement as Ast;
 use crate::dialect::oracle::insert_all::{
     MultiTableInsertAst, MultiTableIntoAst, MultiTableWhenAst,
 };
@@ -51,18 +51,13 @@ pub(crate) fn lower(
             Mutation::Insert(Arc::new(InsertLowering(parsed)))
         }
         Ast::Update(update) => {
-            if update.from.is_some()
-                || update.output.is_some()
-                || update
-                    .or
-                    .as_ref()
-                    .is_some_and(|or| *or != sqlparser::ast::SqliteOnConflict::Ignore)
+            if !update.from.is_empty()
                 || (!config.semantics().ordered_dml
                     && (!update.order_by.is_empty() || update.limit.is_some()))
             {
                 return Err(DbError::Unsupported("unsupported UPDATE form".into()));
             }
-            if !update.table.joins.is_empty() {
+            if update.tables.len() > 1 || !update.tables[0].joins.is_empty() {
                 if config.dialect() != Dialect::MySql {
                     return Err(DbError::Unsupported(
                         "joined UPDATE targets are not supported".into(),
@@ -84,12 +79,7 @@ pub(crate) fn lower(
             }
         }
         Ast::Delete(delete) => {
-            if delete.output.is_some() {
-                return Err(DbError::Unsupported("unsupported DELETE form".into()));
-            }
-            let from = match &delete.from {
-                FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
-            };
+            let from = &delete.from;
             let simple = delete.tables.is_empty()
                 && delete.using.is_none()
                 && from.len() == 1
@@ -122,7 +112,6 @@ pub(crate) fn lower(
             if merge.clauses.is_empty() {
                 return Err(DbError::Syntax("MERGE requires a WHEN clause".into()));
             }
-            returning_items(merge)?;
             Mutation::Merge(Arc::new(MergeLowering(parsed)))
         }
         _ => return Err(not_a_write()),
@@ -151,14 +140,14 @@ pub(crate) fn lower_view(
             }))
         }
         Ast::Update(update) => {
-            if update.from.is_some()
-                || update.output.is_some()
-                || update
-                    .or
-                    .as_ref()
-                    .is_some_and(|or| *or != sqlparser::ast::SqliteOnConflict::Ignore)
-                || !update.table.joins.is_empty()
-                || !matches!(update.table.relation, TableFactor::Table { .. })
+            if !update.from.is_empty()
+                || !matches!(
+                    update.tables.as_slice(),
+                    [TableWithJoins {
+                        relation: TableFactor::Table { .. },
+                        joins,
+                    }] if joins.is_empty()
+                )
                 || (!_config.semantics().ordered_dml
                     && (!update.order_by.is_empty() || update.limit.is_some()))
             {
@@ -170,11 +159,8 @@ pub(crate) fn lower_view(
             }))
         }
         Ast::Delete(delete) => {
-            let tables = match &delete.from {
-                FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
-            };
-            if delete.output.is_some()
-                || delete.using.is_some()
+            let tables = &delete.from;
+            if delete.using.is_some()
                 || (!_config.semantics().ordered_dml
                     && (!delete.order_by.is_empty() || delete.limit.is_some()))
                 || !delete.tables.is_empty()
@@ -325,7 +311,7 @@ fn view_insert_target_columns(
     let positions: Vec<usize> = if insert.columns.is_empty() {
         if let Some(source) = &insert.source
             && let SetExpr::Values(values) = source.body.as_ref()
-            && values.rows.iter().all(|row| row.content.is_empty())
+            && values.rows.iter().all(|row| row.is_empty())
         {
             return Ok(Vec::new());
         }
@@ -385,7 +371,7 @@ impl UpdatePlanSource for ViewUpdateLowering {
 
     fn ignore(&self) -> bool {
         self.update()
-            .is_ok_and(|update| update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore))
+            .is_ok_and(|update| update.ignore)
     }
 
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
@@ -396,9 +382,9 @@ impl UpdatePlanSource for ViewUpdateLowering {
                 "RETURNING from an UPDATE of a view".into(),
             ));
         }
-        let ignore = update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore);
+        let ignore = update.ignore;
         let bound = bind_view_target(context, ViewDmlEvent::Update, &self.view)?;
-        let qualifier = view_relation_qualifier(&update.table.relation, config)?;
+        let qualifier = view_relation_qualifier(&update.tables[0].relation, config)?;
         let scope = bound.view.scope(Some(qualifier));
         let mut binder = binder_of(context);
         binder.allow_sequence_refs = true;
@@ -517,9 +503,7 @@ impl DeletePlanSource for ViewDeleteLowering {
             ));
         }
         let bound = bind_view_target(context, ViewDmlEvent::Delete, &self.view)?;
-        let tables = match &delete.from {
-            FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
-        };
+        let tables = &delete.from;
         let Some(table) = tables.first() else {
             return Err(DbError::Unsupported("DELETE requires a target".into()));
         };
@@ -626,7 +610,7 @@ fn bind_returning_exprs(
         .unwrap_or_default()
         .iter()
         .map(|item| match item {
-            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+            SelectItem::UnnamedExpr { expr, .. } | SelectItem::ExprWithAlias { expr, .. } => {
                 binder.bind(expr, scope)
             }
             _ => Err(DbError::Unsupported("RETURNING takes expressions".into())),
@@ -640,7 +624,7 @@ fn returning_names(items: &[SelectItem], exprs: &[BoundExpr]) -> Vec<String> {
         .zip(exprs)
         .map(|(item, _expr)| {
             let name = match item {
-                SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
+                SelectItem::ExprWithAlias { alias, .. } => alias.value.to_string(),
                 other => other.to_string(),
             };
             name.to_ascii_uppercase()
@@ -791,15 +775,15 @@ impl UpdatePlanSource for UpdateLowering {
 
     fn ignore(&self) -> bool {
         self.update()
-            .is_ok_and(|update| update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore))
+            .is_ok_and(|update| update.ignore)
     }
 
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
         let (catalog, config) = (context.catalog, context.config);
         let update = self.update()?;
-        let ignore = update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore);
-        let (bound_table, table, scope) = single_write_table(&update.table, catalog, config)?;
-        let rowid_alias = match &update.table.relation {
+        let ignore = update.ignore;
+        let (bound_table, table, scope) = single_write_table(&update.tables[0], catalog, config)?;
+        let rowid_alias = match &update.tables[0].relation {
             TableFactor::Table { alias, .. } => alias
                 .as_ref()
                 .map(|a| config.frontend().normalize_ident(&a.name)),
@@ -913,9 +897,7 @@ impl DeletePlanSource for DeleteLowering {
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
         let (catalog, config) = (context.catalog, context.config);
         let delete = self.delete()?;
-        let tables = match &delete.from {
-            FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
-        };
+        let tables = &delete.from;
         if tables.len() != 1 {
             return Err(DbError::Unsupported(
                 "multi-table DELETE is not supported".into(),
@@ -1000,7 +982,6 @@ fn add_join_factor(
         name,
         alias,
         args,
-        with_hints,
         partitions,
         index_hints,
         ..
@@ -1010,7 +991,7 @@ fn add_join_factor(
             "joined UPDATE/DELETE FROM requires base tables".into(),
         ));
     };
-    if args.is_some() || !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty()
+    if args.is_some() || !partitions.is_empty() || !index_hints.is_empty()
     {
         return Err(DbError::Unsupported(
             "table functions, hints, and partition selection are not supported".into(),
@@ -1143,13 +1124,13 @@ fn join_source_layout(
         for join in &item.joins {
             let right = add_join_factor(&join.relation, catalog, config, &mut tables)?;
             let (join_type, constraint): (JoinType, &JoinConstraint) = match &join.join_operator {
-                JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => {
+                JoinOperator::Inner(constraint) => {
                     (JoinType::Inner, constraint)
                 }
-                JoinOperator::Left(constraint) | JoinOperator::LeftOuter(constraint) => {
+                JoinOperator::LeftOuter(constraint) => {
                     (JoinType::Left, constraint)
                 }
-                JoinOperator::Right(constraint) | JoinOperator::RightOuter(constraint) => {
+                JoinOperator::RightOuter(constraint) => {
                     (JoinType::Right, constraint)
                 }
                 JoinOperator::FullOuter(constraint) => (JoinType::Full, constraint),
@@ -1232,12 +1213,11 @@ fn delete_target_name(name: &ObjectName, config: &dyn BindConfig) -> Result<Stri
     let mut parts = &name.0[..];
     if parts
         .last()
-        .and_then(|part| part.as_ident())
         .is_some_and(|ident| ident.value == "*")
     {
         parts = &parts[..parts.len() - 1];
     }
-    let Some(ident) = parts.last().and_then(|part| part.as_ident()) else {
+    let Some(ident) = parts.last() else {
         return Err(DbError::Unsupported(
             "DELETE target must name a table or alias".into(),
         ));
@@ -1249,9 +1229,7 @@ fn delete_using_target_names(
     delete: &Delete,
     config: &dyn BindConfig,
 ) -> Result<Vec<String>, DbError> {
-    let from = match &delete.from {
-        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
-    };
+    let from = &delete.from;
     let mut names = Vec::with_capacity(from.len());
     for item in from {
         if !item.joins.is_empty() {
@@ -1294,7 +1272,7 @@ impl UpdatePlanSource for MultiUpdateLowering {
 
     fn ignore(&self) -> bool {
         self.update()
-            .is_ok_and(|update| update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore))
+            .is_ok_and(|update| update.ignore)
     }
 
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
@@ -1305,8 +1283,8 @@ impl UpdatePlanSource for MultiUpdateLowering {
                 "RETURNING is not supported for a multi-table UPDATE".into(),
             ));
         }
-        let layout = join_source_layout(std::slice::from_ref(&update.table), catalog, config)?;
-        let ignore = update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore);
+        let layout = join_source_layout(&update.tables, catalog, config)?;
+        let ignore = update.ignore;
         let mut binder = binder_of(context);
         binder.allow_sequence_refs = true;
         binder.allow_scalar_subqueries = true;
@@ -1367,7 +1345,7 @@ impl UpdatePlanSource for MultiUpdateLowering {
                 assignments,
             });
         }
-        let source = join_source_query(vec![update.table.clone()], update.selection.clone());
+        let source = join_source_query(update.tables.clone(), update.selection.clone());
         Ok(BoundWritePlan::Join(BoundJoinWrite {
             source,
             targets,
@@ -1401,9 +1379,7 @@ impl DeletePlanSource for MultiDeleteLowering {
                 "RETURNING is not supported for a multi-table DELETE".into(),
             ));
         }
-        let from = match &delete.from {
-            FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
-        };
+        let from = &delete.from;
         let (references, names): (Vec<TableWithJoins>, Vec<String>) = match &delete.using {
             Some(using) => (using.clone(), delete_using_target_names(delete, config)?),
             None => {
@@ -1463,8 +1439,8 @@ fn insert_target_columns(
     if insert.columns.is_empty() {
         // `VALUES ()` supplies nothing: every column takes its default.
         if let Some(source) = &insert.source
-            && let sqlparser::ast::SetExpr::Values(values) = source.body.as_ref()
-            && values.rows.iter().all(|row| row.content.is_empty())
+            && let trixdb_syntax::ast::SetExpr::Values(values) = source.body.as_ref()
+            && values.rows.iter().all(|row| row.is_empty())
         {
             return Ok(Vec::new());
         }
@@ -1495,16 +1471,7 @@ fn insert_target_columns(
 }
 
 fn check_insert_form(insert: &Insert) -> Result<(), DbError> {
-    if insert.overwrite
-        || insert.partitioned.is_some()
-        || !insert.after_columns.is_empty()
-        || insert.output.is_some()
-        || !insert.assignments.is_empty()
-        || insert.multi_table_insert_type.is_some()
-        || !insert.multi_table_into_clauses.is_empty()
-        || !insert.multi_table_when_clauses.is_empty()
-        || insert.multi_table_else_clause.is_some()
-    {
+    if !insert.partitions.is_empty() {
         return Err(DbError::Unsupported("unsupported INSERT form".into()));
     }
     Ok(())
@@ -1534,12 +1501,7 @@ impl InsertPlanSource for InsertLowering {
     fn lower_target(&self, context: &LowerContext<'_>) -> Result<BoundInsertTarget, DbError> {
         let (catalog, config) = (context.catalog, context.config);
         let insert = self.insert()?;
-        let TableObject::TableName(table_name) = &insert.table else {
-            return Err(DbError::Unsupported(
-                "INSERT into table functions/subqueries is not supported".into(),
-            ));
-        };
-        let parts = config.object_name_parts(table_name)?;
+        let parts = config.object_name_parts(&insert.table)?;
         let (schema, name) = config.resolve_schema_name(&parts);
         let (schema, name) = catalog.resolve_object_name(&schema, &name);
         if catalog.table(&schema, &name).is_none() && catalog.view(&schema, &name).is_some() {
@@ -1584,12 +1546,12 @@ impl InsertPlanSource for InsertLowering {
                 let empty_scope = Scope::default();
                 let mut rows = Vec::with_capacity(values.rows.len());
                 for row in &values.rows {
-                    if row.content.len() != width {
-                        return Err(insert_arity_error(row.content.len(), width));
+                    if row.len() != width {
+                        return Err(insert_arity_error(row.len(), width));
                     }
                     let mut cells = Vec::with_capacity(width);
-                    for expr in &row.content {
-                        // sqlparser surfaces the DEFAULT keyword as a bare
+                    for expr in row {
+                        // The parser gives the DEFAULT keyword as a bare
                         // identifier; in Oracle `DEFAULT` is reserved and can
                         // never be a column reference, so the keyword meaning is
                         // unambiguous in this scope-free position.
@@ -1701,16 +1663,6 @@ impl InsertPlanSource for InsertLowering {
     }
 }
 
-fn returning_items(merge: &Merge) -> Result<Option<&[SelectItem]>, DbError> {
-    match &merge.output {
-        None => Ok(None),
-        Some(OutputClause::Returning { select_items, .. }) => Ok(Some(select_items)),
-        Some(_) => Err(DbError::Unsupported(
-            "MERGE OUTPUT clause is not supported".into(),
-        )),
-    }
-}
-
 /// Lowering source for one parsed MERGE.
 struct MergeLowering(Arc<ParsedStatement>);
 
@@ -1725,7 +1677,7 @@ impl MergeLowering {
 
 impl MergePlanSource for MergeLowering {
     fn returning_requested(&self) -> bool {
-        self.merge().is_ok_and(|merge| merge.output.is_some())
+        self.merge().is_ok_and(|merge| merge.returning.is_some())
     }
 
     fn lower_target(&self, context: &LowerContext<'_>) -> Result<BoundTable, DbError> {
@@ -1749,7 +1701,7 @@ impl MergePlanSource for MergeLowering {
         table: &TableDef,
         qualifier: &str,
     ) -> Result<Option<BoundReturning>, DbError> {
-        let Some(items) = returning_items(self.merge()?)? else {
+        let Some(items) = self.merge()?.returning.as_deref() else {
             return Ok(None);
         };
         let scope = table.scope(Some(qualifier.to_string()));
@@ -1763,19 +1715,14 @@ impl MergePlanSource for MergeLowering {
     fn lower_source(&self, context: &LowerContext<'_>) -> Result<BoundMergeSource, DbError> {
         let config = context.config;
         let merge = self.merge()?;
-        let mut dummy_query = config
-            .frontend()
-            .parse_select_query("SELECT * FROM DUAL")
-            .map_err(|_| DbError::Internal("synthetic MERGE source query failed".into()))?;
-        let SetExpr::Select(select) = dummy_query.body.as_mut() else {
-            return Err(DbError::Internal(
-                "synthetic MERGE source SELECT failed".into(),
-            ));
-        };
-        select.from = vec![TableWithJoins {
-            relation: merge.source.clone(),
-            joins: Vec::new(),
-        }];
+        let rows = SetExpr::Select(Box::new(Select {
+            projection: vec![SelectItem::Wildcard],
+            from: vec![TableWithJoins {
+                relation: merge.source.clone(),
+                joins: Vec::new(),
+            }],
+            ..Select::default()
+        }));
         let src_qualifier = match &merge.source {
             TableFactor::Table { name, alias, .. } => {
                 if let Some(a) = alias {
@@ -1793,7 +1740,7 @@ impl MergePlanSource for MergeLowering {
             _ => None,
         };
         Ok(BoundMergeSource {
-            query: source_query(dummy_query, config),
+            query: source_query(rows.into(), config),
             qualifier: src_qualifier,
         })
     }
@@ -1823,7 +1770,7 @@ impl MergePlanSource for MergeLowering {
         )?;
         let on_columns: std::collections::HashSet<usize> = {
             let mut columns = std::collections::HashSet::new();
-            let _ = walk::visit_expressions(&merge.on, |expr| {
+            let _ = visit::visit_expressions(&merge.on, |expr| {
                 let parts = match expr {
                     Expr::Identifier(ident) => std::slice::from_ref(ident),
                     Expr::CompoundIdentifier(parts) => parts.as_slice(),
@@ -1908,48 +1855,39 @@ impl MergePlanSource for MergeLowering {
                         assignments,
                     });
                 }
-                (MergeClauseKind::Matched, MergeAction::Delete { .. }) => {
+                (MergeClauseKind::Matched, MergeAction::Delete) => {
                     clauses.push(BoundMergeClause::MatchedDelete { clause_pred });
                 }
                 (
-                    MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget,
+                    MergeClauseKind::NotMatched,
                     MergeAction::Insert(ins),
                 ) => {
                     let target_cols = resolve_target_columns(table, &ins.columns, config)?;
-                    let MergeInsertKind::Values(values) = &ins.kind else {
-                        return Err(DbError::Unsupported(
-                            "MERGE INSERT ROW syntax is not supported".into(),
-                        ));
-                    };
-                    let mut values_rows = Vec::with_capacity(values.rows.len());
-                    for vrow in &values.rows {
-                        if vrow.content.len() != target_cols.len() {
-                            return Err(insert_arity_error(vrow.content.len(), target_cols.len()));
+                    if ins.values.len() != target_cols.len() {
+                        return Err(insert_arity_error(ins.values.len(), target_cols.len()));
+                    }
+                    let mut cells = Vec::with_capacity(ins.values.len());
+                    for expr in &ins.values {
+                        if let Expr::Identifier(ident) = expr
+                            && ident.quote_style.is_none()
+                            && ident.value.eq_ignore_ascii_case("DEFAULT")
+                        {
+                            cells.push(ValuesCell::Default);
+                            continue;
                         }
-                        let mut cells = Vec::with_capacity(vrow.content.len());
-                        for expr in &vrow.content {
-                            if let Expr::Identifier(ident) = expr
-                                && ident.quote_style.is_none()
-                                && ident.value.eq_ignore_ascii_case("DEFAULT")
-                            {
-                                cells.push(ValuesCell::Default);
-                                continue;
-                            }
-                            let bound = bind_dml_expr(
-                                &mut binder,
-                                expr,
-                                &combined_scope,
-                                catalog,
-                                config,
-                                None,
-                            )?;
-                            let bound = resolve_dml_sequence_refs(vec![bound], catalog)?
-                                .into_iter()
-                                .next()
-                                .expect("one in one out");
-                            cells.push(ValuesCell::Expr(bound));
-                        }
-                        values_rows.push(cells);
+                        let bound = bind_dml_expr(
+                            &mut binder,
+                            expr,
+                            &combined_scope,
+                            catalog,
+                            config,
+                            None,
+                        )?;
+                        let bound = resolve_dml_sequence_refs(vec![bound], catalog)?
+                            .into_iter()
+                            .next()
+                            .expect("one in one out");
+                        cells.push(ValuesCell::Expr(bound));
                     }
                     let insert_pred = ins
                         .insert_predicate
@@ -1969,7 +1907,7 @@ impl MergePlanSource for MergeLowering {
                             },
                             target_columns: target_cols,
                         },
-                        values_rows,
+                        values_rows: vec![cells],
                     });
                 }
                 _ => {

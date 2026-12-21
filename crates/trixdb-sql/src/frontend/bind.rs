@@ -1,105 +1,25 @@
 //! Lexical bind-parameter layout.
 //!
 //! Every placeholder occurrence in a statement receives its slot here, once,
-//! from the token stream, before the planner visits any expression. Join
+//! in the order of the text, before the planner visits any expression. Join
 //! pushdown, projection pruning, binder cloning, statement reuse and constant
-//! folding can duplicate or reorder expressions — none of that can change a
+//! folding can duplicate or reorder expressions; none of that can change a
 //! slot, because slots are a pure function of the SQL text.
 //!
-//! Which spellings are placeholders and how occurrences are numbered are rules
-//! of the frontend that reads the statement, passed in as [`BindRules`].
-//!
-//! Occurrences carry an internal id embedded in the rewritten token stream as
-//! a placeholder token whose spelling no user input can produce: the tokenizer
-//! only ever generates placeholder tokens starting with `?` or `$`, never with
-//! the control prefix used here.
+//! The parser counts the placeholders it reads, and the tree names each by
+//! that number ([`trixdb_syntax::ast::Value::Bind`]). How occurrences are
+//! numbered is a rule of the frontend that reads the statement.
 
-use sqlparser::dialect::Dialect as SqlpDialect;
-use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer};
 use trixdb_core::DbError;
+use trixdb_syntax::ast::Span;
+use trixdb_syntax::{Dialect, Parser, Tk};
 
 pub use trixdb_compiler_port::bind::{
     BindInputs, BindLabel, BindLayout, MAX_BIND_SLOTS, Occurrence,
 };
 
-/// Maps 1-based line/character-column locations to byte offsets. Columns are
-/// Unicode scalar values as counted by the sqlparser tokenizer; CRLF is a
-/// single line terminator.
-#[derive(Debug)]
-pub struct LineIndex {
-    /// Byte offset of the first byte of each 1-based line.
-    line_starts: Vec<usize>,
-    text_len: usize,
-}
-
-impl LineIndex {
-    pub fn new(sql: &str) -> Self {
-        let mut line_starts = vec![0];
-        let bytes = sql.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\n' {
-                line_starts.push(i + 1);
-            }
-            i += 1;
-        }
-        Self {
-            line_starts,
-            text_len: sql.len(),
-        }
-    }
-
-    /// Byte offset of a 1-based line/column location, or `None` when the
-    /// location is outside the text.
-    pub fn byte_offset(&self, sql: &str, location: Location) -> Option<usize> {
-        if location.line == 0 || location.column == 0 {
-            return None;
-        }
-        let line_start = *self.line_starts.get(location.line as usize - 1)?;
-        let line_text = sql.get(line_start..)?;
-        let mut chars_seen = 0u64;
-        for (byte_in_line, ch) in line_text.char_indices() {
-            if chars_seen == location.column - 1 {
-                return Some(line_start + byte_in_line);
-            }
-            if ch == '\n' {
-                break;
-            }
-            chars_seen += 1;
-        }
-        // A location one past the final character of the line is valid as an
-        // exclusive end.
-        if chars_seen == location.column - 1 {
-            let line_end = line_text
-                .find('\n')
-                .map(|idx| line_start + idx)
-                .unwrap_or(self.text_len);
-            return Some(line_end);
-        }
-        None
-    }
-}
-
-/// Raw placeholder candidate found in the token stream, before slot
-/// assignment.
-#[derive(Debug)]
-struct RawOccurrence {
-    label: BindLabel,
-    byte_start: usize,
-    byte_end: usize,
-}
-
-/// The placeholder spellings a frontend reads and how it numbers them.
-/// `?` is read by every frontend.
-#[derive(Debug, Clone, Copy)]
-pub struct BindRules {
-    /// `:N` and `:name`.
-    pub colon: bool,
-    /// `$name`.
-    pub dollar: bool,
-    /// The slot of every occurrence, in lexical order.
-    pub number: fn(&[RawLabel]) -> Result<Vec<u32>, DbError>,
-}
+/// The slot of every occurrence, in lexical order.
+pub type NumberBinds = fn(&[BindLabel]) -> Result<Vec<u32>, DbError>;
 
 /// Slot bookkeeping shared by the frontends' numbering rules.
 #[derive(Debug, Default)]
@@ -135,229 +55,70 @@ impl SlotAllocator {
     }
 }
 
-/// A placeholder as written, before slot assignment.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RawLabel {
-    Numbered(u32),
-    Named { key: String, quoted: bool },
-    Anonymous,
+/// The layout of what `parser` read, whose placeholders it hands over.
+pub fn layout_of(parser: &mut Parser<'_>, number: NumberBinds) -> Result<BindLayout, DbError> {
+    layout(parser.sql(), &parser.take_binds(), number)
 }
 
-/// Outcome of scanning and rewriting one statement's token stream.
-pub struct ScannedStatement {
-    /// Token stream with every recognized placeholder replaced by an internal
-    /// occurrence token. Ready for `Parser::with_tokens_with_locations`.
-    pub tokens: Vec<TokenWithSpan>,
-    pub layout: BindLayout,
-}
-
-/// Tokenize `sql` with the frontend's `grammar`, recognize placeholder
-/// occurrences and rewrite the token stream so every occurrence is a single
-/// placeholder token carrying its internal id. Byte ranges refer to `sql` as
-/// passed here.
-pub fn scan_statement(
-    sql: &str,
-    grammar: &dyn SqlpDialect,
-    rules: &BindRules,
-) -> Result<ScannedStatement, DbError> {
-    scan_tokens(sql, tokenize(sql, grammar)?, rules)
-}
-
-fn tokenize(sql: &str, grammar: &dyn SqlpDialect) -> Result<Vec<TokenWithSpan>, DbError> {
-    Tokenizer::new(grammar, sql)
-        .tokenize_with_location()
-        .map_err(|error| DbError::Syntax(error.to_string()))
-}
-
-/// Separated from [`scan_statement`] for tests: scan an already-tokenized
-/// stream. `sql` must be the exact text the tokens were produced from.
-pub fn scan_tokens(
-    sql: &str,
-    tokens: Vec<TokenWithSpan>,
-    rules: &BindRules,
-) -> Result<ScannedStatement, DbError> {
-    let index = LineIndex::new(sql);
-    let byte_of = |location: Location| -> Option<usize> { index.byte_offset(sql, location) };
-
-    // First pass: collect raw occurrences in lexical order. Colon tokens only
-    // form a bind when the immediately following bytes are a number or word
-    // token with no gap.
-    let mut raw: Vec<RawOccurrence> = Vec::new();
-    let mut consume: Vec<(usize, usize)> = Vec::new(); // token-index ranges to replace
-    let mut i = 0usize;
-    while i < tokens.len() {
-        let tws = &tokens[i];
-        match &tws.token {
-            Token::Placeholder(text) => {
-                let start = byte_of(tws.span.start).ok_or_else(|| {
-                    DbError::Internal("placeholder token outside statement text".into())
-                })?;
-                let end = byte_of(tws.span.end).ok_or_else(|| {
-                    DbError::Internal("placeholder token outside statement text".into())
-                })?;
-                if text == "?" {
-                    raw.push(RawOccurrence {
-                        label: BindLabel::Anonymous,
-                        byte_start: start,
-                        byte_end: end,
-                    });
-                    consume.push((i, i));
-                } else if let Some(name) = text.strip_prefix('$').filter(|_| rules.dollar) {
-                    if name.is_empty() {
-                        return Err(DbError::Syntax(
-                            "unsupported empty dollar placeholder".into(),
-                        ));
-                    }
-                    raw.push(RawOccurrence {
-                        label: BindLabel::Named {
-                            spelling: format!("${name}"),
-                            quoted: false,
-                        },
-                        byte_start: start,
-                        byte_end: end,
-                    });
-                    consume.push((i, i));
-                } else {
-                    return Err(DbError::Syntax(format!(
-                        "unsupported bind placeholder `{text}`"
-                    )));
-                }
-            }
-            Token::Colon if rules.colon => {
-                let colon_start = byte_of(tws.span.start).ok_or_else(|| {
-                    DbError::Internal("colon token outside statement text".into())
-                })?;
-                let colon_end = byte_of(tws.span.end).ok_or_else(|| {
-                    DbError::Internal("colon token outside statement text".into())
-                })?;
-                // The follower must start exactly where the colon ends: any
-                // whitespace or comment in between means this is not a bind.
-                if let Some(follower) = tokens.get(i + 1) {
-                    let follower_start = byte_of(follower.span.start);
-                    let follower_end = byte_of(follower.span.end);
-                    if follower_start == Some(colon_end) {
-                        let label = match &follower.token {
-                            Token::Number(text, _) => {
-                                match text.parse::<u32>() {
-                                    Ok(number) => Some((BindLabel::Numbered(number), true)),
-                                    Err(_) => None, // e.g. `1.5` — not a bind
-                                }
-                            }
-                            Token::Word(word) => {
-                                let quoted = word.quote_style.is_some();
-                                let spelling = if quoted {
-                                    word.value.clone()
-                                } else {
-                                    word.value.to_uppercase()
-                                };
-                                Some((
-                                    BindLabel::Named {
-                                        spelling: if quoted {
-                                            format!("\"{spelling}\"")
-                                        } else {
-                                            spelling
-                                        },
-                                        quoted,
-                                    },
-                                    true,
-                                ))
-                            }
-                            _ => None,
-                        };
-                        if let Some((label, true)) = label {
-                            // Pure integers only: `Number` tokens containing
-                            // a fraction or exponent are not valid positions.
-                            let valid = match &label {
-                                BindLabel::Numbered(_) => {
-                                    matches!(&follower.token, Token::Number(text, _) if text.chars().all(|c| c.is_ascii_digit()))
-                                }
-                                _ => true,
-                            };
-                            if valid {
-                                let end = follower_end.ok_or_else(|| {
-                                    DbError::Internal("bind follower outside statement text".into())
-                                })?;
-                                raw.push(RawOccurrence {
-                                    label,
-                                    byte_start: colon_start,
-                                    byte_end: end,
-                                });
-                                consume.push((i, i + 1));
-                                i += 2;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                // Not a bind: leave the colon token untouched. In the
-                // supported subset the parser will reject it, which is the
-                // correct outcome for unsupported syntax.
-            }
-            _ => {}
-        }
-        i += 1;
+/// The layout of the placeholders at `places` in `sql`.
+pub fn layout(sql: &str, places: &[Span], number: NumberBinds) -> Result<BindLayout, DbError> {
+    if places.is_empty() {
+        return Ok(BindLayout::default());
     }
-
-    // Slot assignment over the lexical sequence.
-    let labels: Vec<RawLabel> = raw
+    let labels: Vec<BindLabel> = places
         .iter()
-        .map(|occ| match &occ.label {
-            BindLabel::Numbered(n) => RawLabel::Numbered(*n),
-            BindLabel::Named { spelling, quoted } => RawLabel::Named {
-                key: spelling.clone(),
-                quoted: *quoted,
-            },
-            BindLabel::Anonymous => RawLabel::Anonymous,
+        .map(|place| label(place.text(sql)))
+        .collect::<Result<_, _>>()?;
+    let slots = number(&labels)?;
+    let arity = slots.iter().max().map_or(0, |slot| *slot as usize + 1);
+    let occurrences = labels
+        .into_iter()
+        .zip(slots)
+        .zip(places)
+        .enumerate()
+        .map(|(id, ((label, slot), place))| Occurrence {
+            id: id as u32,
+            slot,
+            label,
+            byte_start: place.start as usize,
+            byte_end: place.end as usize,
         })
         .collect();
-    let slots = (rules.number)(&labels)?;
-
-    let mut occurrences = Vec::with_capacity(raw.len());
-    let mut arity = 0usize;
-    for (index, (occ, slot)) in raw.into_iter().zip(slots).enumerate() {
-        arity = arity.max(slot as usize + 1);
-        occurrences.push(Occurrence {
-            id: index as u32,
-            slot,
-            label: occ.label,
-            byte_start: occ.byte_start,
-            byte_end: occ.byte_end,
-        });
-    }
-
-    // Second pass: rebuild the token stream, collapsing each occurrence into
-    // one internal placeholder token spanning the original bytes.
-    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
-    let mut consumed_until = 0usize;
-    for (occurrence_index, (start_token, end_token)) in consume.iter().enumerate() {
-        for token in tokens.iter().take(*start_token).skip(consumed_until) {
-            out.push(token.clone());
-        }
-        let span = Span::new(tokens[*start_token].span.start, tokens[*end_token].span.end);
-        out.push(TokenWithSpan::new(
-            Token::Placeholder(BindLayout::internal_spelling(occurrence_index as u32)),
-            span,
-        ));
-        consumed_until = end_token + 1;
-    }
-    for token in tokens.iter().skip(consumed_until) {
-        out.push(token.clone());
-    }
-
-    Ok(ScannedStatement {
-        tokens: out,
-        layout: BindLayout {
-            occurrences,
-            arity,
-            declared: Vec::new(),
-            value_typed: false,
-        },
+    Ok(BindLayout {
+        occurrences,
+        arity,
+        declared: Vec::new(),
+        value_typed: false,
     })
 }
 
-/// Refuse client text that spells a name the grammar passes add for themselves:
-/// accepted, it would be read as the engine's own marker.
-pub fn reject_reserved_markers(sql: &str, grammar: &dyn SqlpDialect) -> Result<(), DbError> {
+fn label(written: &str) -> Result<BindLabel, DbError> {
+    let named = |spelling: String, quoted| Ok(BindLabel::Named { spelling, quoted });
+    if written == "?" {
+        return Ok(BindLabel::Anonymous);
+    }
+    if written == "$" {
+        return Err(DbError::Syntax(
+            "unsupported empty dollar placeholder".into(),
+        ));
+    }
+    match written.strip_prefix(':') {
+        Some(name) if name.starts_with('"') => named(name.replace("\"\"", "\""), true),
+        Some(name) if name.starts_with(|c: char| c.is_ascii_digit()) => match name.parse() {
+            Ok(number) => Ok(BindLabel::Numbered(number)),
+            Err(_) => Err(DbError::Syntax(format!(
+                "bind `{written}` exceeds the maximum of {MAX_BIND_SLOTS} slots"
+            ))),
+        },
+        Some(name) => named(name.to_uppercase(), false),
+        None => named(written.to_string(), false),
+    }
+}
+
+/// Refuse client text that spells a name the engine gives to what it adds to a
+/// tree itself: accepted, it would be read as the engine's own.
+pub fn reject_reserved_names(parser: &Parser<'_>) -> Result<(), DbError> {
+    let sql = parser.sql();
     if !sql
         .as_bytes()
         .windows(4)
@@ -366,24 +127,52 @@ pub fn reject_reserved_markers(sql: &str, grammar: &dyn SqlpDialect) -> Result<(
     {
         return Ok(());
     }
-    for token in tokenize(sql, grammar)? {
-        let reserved = match &token.token {
-            Token::Word(word) => {
-                let name = word.value.to_ascii_uppercase();
-                ["TRIXDB$", "TRIX$", "__TRIXDB_"]
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-                    || name == "__NEW_ROW"
-            }
-            Token::SingleQuotedString(text) => text.starts_with(trixdb_ir::json_spec::MARK),
-            _ => false,
-        };
-        if reserved {
-            return Err(DbError::Syntax(format!(
-                "`{}` is a reserved name",
-                token.token
-            )));
+    for token in parser.tokens() {
+        let text = parser.text(*token);
+        let quoted = token.kind == Tk::QuotedName;
+        if !quoted && token.kind != Tk::Word {
+            continue;
+        }
+        let name = text
+            .trim_matches(|c| quoted && matches!(c, '"' | '`'))
+            .to_ascii_uppercase();
+        if ["TRIXDB$", "TRIX$", "__TRIXDB_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || name == "__NEW_ROW"
+        {
+            return Err(DbError::Syntax(format!("`{text}` is a reserved name")));
         }
     }
     Ok(())
+}
+
+/// Where in a stored definition's SQL a bind failure points: the first token
+/// spelling the missing table or column, else the whole text.
+pub fn source_span(sql: &str, dialect: Dialect, error: &DbError) -> trixdb_core::Span {
+    let whole = trixdb_core::Span {
+        start: 0,
+        end: u32::try_from(sql.len()).unwrap_or(u32::MAX),
+    };
+    let missing = match error {
+        DbError::ColumnNotFound(name) | DbError::TableNotFound(name) => {
+            name.rsplit('.').next().unwrap_or(name)
+        }
+        _ => return whole,
+    };
+    let Ok(tokens) = trixdb_syntax::lexer::lex(sql, dialect) else {
+        return whole;
+    };
+    tokens
+        .iter()
+        .find(|token| match token.kind {
+            Tk::Word => token.is_word(sql, missing),
+            Tk::QuotedName => trixdb_syntax::lexer::decode(sql, **token, dialect)
+                .is_ok_and(|name| name.eq_ignore_ascii_case(missing)),
+            _ => false,
+        })
+        .map_or(whole, |token| trixdb_core::Span {
+            start: token.start,
+            end: token.end,
+        })
 }

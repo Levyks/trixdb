@@ -4,12 +4,12 @@
 //! their exact spelling and are matched case-sensitively. Declared spelling
 //! is preserved separately by the catalog as identity metadata.
 
-use sqlparser::ast::Ident;
+use trixdb_syntax::ast::Ident;
 
 /// Normalize one parsed Oracle identifier to its canonical lookup key.
 pub fn normalize_ident(ident: &Ident) -> String {
     match ident.quote_style {
-        Some('"') => ident.value.clone(),
+        Some('"') => ident.value.to_string(),
         _ => ident.value.to_uppercase(),
     }
 }

@@ -142,11 +142,14 @@ impl Parser<'_> {
                 | Kw::Create
         ) || self.kind() == Tk::LParen;
         if statement || analyze || format.is_some() {
+            let start = self.at;
+            let statement = self.parse_statement()?;
             return Ok(Statement::Explain(Box::new(Explain {
                 analyze,
                 verbose,
                 format,
-                statement: self.parse_statement()?,
+                statement,
+                span: self.span_from(start),
             })));
         }
         let _ = self.eat_kw(Kw::Table);

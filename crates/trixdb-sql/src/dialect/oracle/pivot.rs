@@ -2,74 +2,63 @@
 //! conditional aggregates, UNPIVOT to a `UNION ALL` of one branch per column.
 
 use std::ops::ControlFlow;
-use crate::frontend::walk;
 
-use sqlparser::ast::{
-    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
-    NullInclusion, PivotValueSource, Query, SelectItem, SetExpr, SetOperator, SetQuantifier,
-    Statement, TableFactor, TableWithJoins, Value,
+use trixdb_syntax::ast::{
+    BinaryOperator, CaseWhen, Expr, FunctionArg, FunctionArguments, GroupByExpr, Ident, Query,
+    Select, SelectItem, SetExpr, SetOperator, TableFactor, TableWithJoins, Value,
 };
-use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
+use trixdb_syntax::visit;
 use trixdb_core::DbError;
 
 use crate::frontend::lower::RelationShapes;
 
 use crate::dialect::oracle::naming::normalize_ident;
 
-/// A query whose clauses are then replaced node by node.
-fn skeleton(sql: &str) -> Result<Query, DbError> {
-    match Parser::parse_sql(&GenericDialect {}, sql) {
-        Ok(mut statements) => match statements.pop() {
-            Some(Statement::Query(query)) => Ok(*query),
-            _ => Err(DbError::Internal("pivot skeleton is not a query".into())),
-        },
-        Err(error) => Err(DbError::Internal(format!("pivot skeleton: {error}"))),
-    }
-}
-
 /// The exact name of a resolved column.
 fn quoted(name: &str) -> Ident {
     Ident::with_quote('"', name)
+}
+
+/// The column itself as a select item.
+fn plain(name: &str) -> SelectItem {
+    SelectItem::UnnamedExpr {
+        expr: Expr::Identifier(quoted(name)),
+        text: name.into(),
+    }
+}
+
+fn from(table: &TableFactor) -> Vec<TableWithJoins> {
+    vec![TableWithJoins {
+        relation: table.clone(),
+        joins: Vec::new(),
+    }]
 }
 
 fn source_columns(
     table: &TableFactor,
     shapes: &dyn RelationShapes,
 ) -> Result<Vec<String>, DbError> {
-    let mut query = skeleton("SELECT * FROM t")?;
-    set_from(&mut query, table);
-    shapes.output_columns(&query)
-}
-
-fn set_from(query: &mut Query, table: &TableFactor) {
-    if let SetExpr::Select(select) = query.body.as_mut() {
-        select.from = vec![TableWithJoins {
-            relation: table.clone(),
-            joins: Vec::new(),
-        }];
-    }
+    shapes.output_columns(&Query::from(SetExpr::Select(Box::new(Select {
+        projection: vec![SelectItem::Wildcard],
+        from: from(table),
+        ..Select::default()
+    }))))
 }
 
 /// `CASE WHEN column = value THEN argument END`.
-fn only_when(column: &Expr, value: &Expr, argument: Expr) -> Result<Expr, DbError> {
-    let mut query = skeleton("SELECT CASE WHEN a THEN b END")?;
-    if let SetExpr::Select(select) = query.body.as_mut()
-        && let Some(SelectItem::UnnamedExpr(expr)) = select.projection.first_mut()
-    {
-        if let Expr::Case { conditions, .. } = expr
-            && let Some(when) = conditions.first_mut()
-        {
-            when.condition = Expr::BinaryOp {
+fn only_when(column: &Expr, value: &Expr, argument: Expr) -> Expr {
+    Expr::Case {
+        operand: None,
+        conditions: vec![CaseWhen {
+            condition: Expr::BinaryOp {
                 left: Box::new(column.clone()),
                 op: BinaryOperator::Eq,
                 right: Box::new(value.clone()),
-            };
-            when.result = argument;
-        }
-        return Ok(expr.clone());
+            },
+            result: argument,
+        }],
+        else_result: None,
     }
-    Err(DbError::Internal("pivot CASE skeleton".into()))
 }
 
 /// The aggregate restricted to the rows of one pivot value.
@@ -77,13 +66,13 @@ fn restricted(aggregate: &Expr, column: &Expr, value: &Expr) -> Result<Expr, DbE
     let mut aggregate = aggregate.clone();
     if let Expr::Function(function) = &mut aggregate
         && let FunctionArguments::List(list) = &mut function.args
-        && let Some(FunctionArg::Unnamed(argument)) = list.args.first_mut()
+        && let Some(argument) = list.args.first_mut()
     {
         let inner = match argument {
-            FunctionArgExpr::Expr(expr) => expr.clone(),
-            _ => Expr::value(Value::Number("1".parse().expect("number"), false)),
+            FunctionArg::Unnamed(expr) => expr.clone(),
+            _ => Expr::Value(Value::Number("1".into())),
         };
-        *argument = FunctionArgExpr::Expr(only_when(column, value, inner)?);
+        *argument = FunctionArg::Unnamed(only_when(column, value, inner));
         return Ok(aggregate);
     }
     Err(DbError::Rule(trixdb_core::Rule::PivotAggregate))
@@ -95,28 +84,16 @@ pub fn lower(
     shapes: &dyn RelationShapes,
 ) -> Result<Option<TableFactor>, DbError> {
     let (query, alias) = match factor {
-        TableFactor::Pivot {
-            table,
-            aggregate_functions,
-            value_column,
-            value_source,
-            default_on_null,
-            alias,
-        } => {
-            let PivotValueSource::List(values) = value_source else {
+        TableFactor::Pivot(pivot) => {
+            let [column] = pivot.value_column.as_slice() else {
                 return Err(DbError::Unsupported(
-                    "PIVOT needs a list of values; ANY and subqueries are not supported".into(),
-                ));
-            };
-            let ([column], None) = (value_column.as_slice(), default_on_null) else {
-                return Err(DbError::Unsupported(
-                    "PIVOT supports one FOR column and no DEFAULT ON NULL".into(),
+                    "PIVOT supports one FOR column".into(),
                 ));
             };
             // Every source column that the clause does not consume groups.
             let mut consumed = Vec::new();
             let mut note = |expr: &Expr| {
-                let _ = walk::visit_expressions(expr, |expr| {
+                let _ = visit::visit_expressions(expr, |expr| {
                     match expr {
                         Expr::Identifier(ident) => consumed.push(normalize_ident(ident)),
                         Expr::CompoundIdentifier(parts) => {
@@ -128,23 +105,23 @@ pub fn lower(
                 });
             };
             note(column);
-            for aggregate in aggregate_functions {
+            for aggregate in &pivot.aggregate_functions {
                 note(&aggregate.expr);
             }
             let mut projection = Vec::new();
             let mut group = Vec::new();
-            for name in source_columns(table, shapes)? {
+            for name in source_columns(&pivot.table, shapes)? {
                 if !consumed.contains(&name) {
                     group.push(Expr::Identifier(quoted(&name)));
-                    projection.push(SelectItem::UnnamedExpr(Expr::Identifier(quoted(&name))));
+                    projection.push(plain(&name));
                 }
             }
-            for value in values {
+            for value in &pivot.values {
                 let label = match &value.alias {
                     Some(alias) => normalize_ident(alias),
                     None => value.expr.to_string(),
                 };
-                for aggregate in aggregate_functions {
+                for aggregate in &pivot.aggregate_functions {
                     let name = match &aggregate.alias {
                         Some(alias) => format!("{label}_{}", normalize_ident(alias)),
                         None => label.clone(),
@@ -155,23 +132,17 @@ pub fn lower(
                     });
                 }
             }
-            let mut query = skeleton("SELECT a FROM t GROUP BY a")?;
-            set_from(&mut query, table);
-            if let SetExpr::Select(select) = query.body.as_mut() {
-                select.projection = projection;
-                select.group_by = GroupByExpr::Expressions(group, Vec::new());
-            }
-            (query, alias)
+            let query = SetExpr::Select(Box::new(Select {
+                projection,
+                from: from(&pivot.table),
+                group_by: GroupByExpr::Expressions(group, Vec::new()),
+                ..Select::default()
+            }));
+            (query, &pivot.alias)
         }
-        TableFactor::Unpivot {
-            table,
-            value,
-            name,
-            columns,
-            null_inclusion,
-            alias,
-        } => {
-            let listed: Vec<String> = columns
+        TableFactor::Unpivot(unpivot) => {
+            let listed: Vec<String> = unpivot
+                .columns
                 .iter()
                 .map(|column| match &column.expr {
                     Expr::Identifier(ident) => Ok(normalize_ident(ident)),
@@ -180,64 +151,54 @@ pub fn lower(
                     ))),
                 })
                 .collect::<Result<_, _>>()?;
-            let Expr::Identifier(value) = value else {
+            let Expr::Identifier(value) = &unpivot.value else {
                 return Err(DbError::Unsupported(
                     "UNPIVOT supports one value column".into(),
                 ));
             };
-            let kept: Vec<String> = source_columns(table, shapes)?
+            let kept: Vec<String> = source_columns(&unpivot.table, shapes)?
                 .into_iter()
                 .filter(|column| !listed.contains(column))
                 .collect();
-            let include_nulls = matches!(null_inclusion, Some(NullInclusion::IncludeNulls));
-            let mut union: Option<Box<SetExpr>> = None;
-            let mut shape = None;
-            for (column, source) in columns.iter().zip(&listed) {
-                let label = column
-                    .alias
-                    .as_ref()
-                    .map_or_else(|| source.clone(), |alias| alias.value.clone());
-                let mut branch = skeleton("SELECT a FROM t WHERE a IS NOT NULL")?;
-                set_from(&mut branch, table);
-                if let SetExpr::Select(select) = branch.body.as_mut() {
-                    select.projection = kept
-                        .iter()
-                        .map(|k| SelectItem::UnnamedExpr(Expr::Identifier(quoted(k))))
-                        .collect();
-                    select.projection.push(SelectItem::ExprWithAlias {
-                        expr: Expr::value(Value::SingleQuotedString(label)),
-                        alias: quoted(&normalize_ident(name)),
-                    });
-                    select.projection.push(SelectItem::ExprWithAlias {
-                        expr: Expr::Identifier(quoted(source)),
-                        alias: quoted(&normalize_ident(value)),
-                    });
-                    select.selection = (!include_nulls)
-                        .then(|| Expr::IsNotNull(Box::new(Expr::Identifier(quoted(source)))));
-                }
-                union = Some(match union {
-                    None => branch.body.clone(),
-                    Some(left) => Box::new(SetExpr::SetOperation {
-                        op: SetOperator::Union,
-                        set_quantifier: SetQuantifier::All,
-                        left,
-                        right: branch.body.clone(),
-                    }),
+            let include_nulls = unpivot.include_nulls == Some(true);
+            let branches = unpivot.columns.iter().zip(&listed).map(|(column, source)| {
+                let label = match &column.alias {
+                    Some(alias) => alias.value.clone(),
+                    None => source.into(),
+                };
+                let mut projection: Vec<_> = kept.iter().map(|name| plain(name)).collect();
+                projection.push(SelectItem::ExprWithAlias {
+                    expr: Expr::Value(Value::String(label)),
+                    alias: quoted(&normalize_ident(&unpivot.name)),
                 });
-                shape.get_or_insert(branch);
-            }
-            let (Some(mut query), Some(body)) = (shape, union) else {
+                projection.push(SelectItem::ExprWithAlias {
+                    expr: Expr::Identifier(quoted(source)),
+                    alias: quoted(&normalize_ident(value)),
+                });
+                SetExpr::Select(Box::new(Select {
+                    projection,
+                    from: from(&unpivot.table),
+                    selection: (!include_nulls)
+                        .then(|| Expr::IsNotNull(Box::new(Expr::Identifier(quoted(source))))),
+                    ..Select::default()
+                }))
+            });
+            let union = branches.reduce(|left, right| SetExpr::SetOperation {
+                op: SetOperator::Union,
+                all: true,
+                left: Box::new(left),
+                right: Box::new(right),
+            });
+            let Some(union) = union else {
                 return Err(DbError::Unsupported("UNPIVOT needs a column list".into()));
             };
-            query.body = body;
-            (query, alias)
+            (union, &unpivot.alias)
         }
         _ => return Ok(None),
     };
     Ok(Some(TableFactor::Derived {
         lateral: false,
-        subquery: Box::new(query),
+        subquery: Box::new(query.into()),
         alias: alias.clone(),
-        sample: None,
     }))
 }

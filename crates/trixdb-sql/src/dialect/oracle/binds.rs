@@ -5,20 +5,14 @@
 use std::collections::HashMap;
 
 use trixdb_core::DbError;
-use crate::frontend::bind::{BindRules, MAX_BIND_SLOTS, RawLabel, SlotAllocator};
+use crate::frontend::bind::{BindLabel, MAX_BIND_SLOTS, SlotAllocator};
 
-/// The placeholders Oracle statements spell.
-pub const RULES: BindRules = BindRules {
-    colon: true,
-    dollar: true,
-    number,
-};
-
-fn number(labels: &[RawLabel]) -> Result<Vec<u32>, DbError> {
+/// The slot of every placeholder of an Oracle statement.
+pub fn number(labels: &[BindLabel]) -> Result<Vec<u32>, DbError> {
     let mut slots = SlotAllocator::default();
     // Explicit positions are reserved before anything takes a free slot.
     for label in labels {
-        if let RawLabel::Numbered(number) = label {
+        if let BindLabel::Numbered(number) = label {
             if *number == 0 {
                 return Err(DbError::Syntax(
                     "bind `:0` is invalid: Oracle bind positions are one-based".into(),
@@ -36,36 +30,41 @@ fn number(labels: &[RawLabel]) -> Result<Vec<u32>, DbError> {
     labels
         .iter()
         .map(|label| match label {
-            RawLabel::Numbered(number) => Ok(number - 1),
-            RawLabel::Named { key, quoted } => match named.get(&(key.as_str(), *quoted)) {
+            BindLabel::Numbered(number) => Ok(number - 1),
+            BindLabel::Named { spelling, quoted } => match named.get(&(spelling.as_str(), *quoted)) {
                 Some(slot) => Ok(*slot),
                 None => {
                     let slot = slots.take_free()?;
-                    named.insert((key, *quoted), slot);
+                    named.insert((spelling, *quoted), slot);
                     Ok(slot)
                 }
             },
-            RawLabel::Anonymous => slots.take_free(),
+            BindLabel::Anonymous => slots.take_free(),
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::RULES;
-    use sqlparser::dialect::OracleDialect;
-    use crate::frontend::bind::{
-        BindLayout, MAX_BIND_SLOTS, ScannedStatement, scan_statement,
-    };
+    use crate::frontend::bind::{BindLayout, MAX_BIND_SLOTS, layout};
+    use trixdb_syntax::ast::Span;
+    use trixdb_syntax::{Dialect, Tk, lexer};
 
-    fn scan(sql: &str) -> Result<ScannedStatement, trixdb_core::DbError> {
-        scan_statement(sql, &OracleDialect {}, &RULES)
+    fn scan(sql: &str) -> Result<BindLayout, trixdb_core::DbError> {
+        let places: Vec<Span> = lexer::lex(sql, Dialect::Oracle)?
+            .iter()
+            .filter(|token| token.kind == Tk::Bind)
+            .map(|token| Span {
+                start: token.start,
+                end: token.end,
+            })
+            .collect();
+        layout(sql, &places, super::number)
     }
 
     fn slots_for(sql: &str) -> Vec<(u32, String)> {
-        let scanned = scan(sql).unwrap();
-        scanned
-            .layout
+        scan(sql)
+            .unwrap()
             .occurrences
             .iter()
             .map(|occ| (occ.slot, sql[occ.byte_start..occ.byte_end].to_string()))
@@ -107,20 +106,20 @@ mod tests {
     fn numbered_positions_are_reserved_before_anonymous() {
         // `:2` reserves slot 1 even though it appears textually after `?`.
         let scanned = scan("SELECT ? , :2 FROM dual").unwrap();
-        let slots: Vec<u32> = scanned.layout.occurrences.iter().map(|o| o.slot).collect();
+        let slots: Vec<u32> = scanned.occurrences.iter().map(|o| o.slot).collect();
         assert_eq!(slots, vec![0, 1]);
         // And in reversed order the same holds.
         let scanned = scan("SELECT :2 , ? FROM dual").unwrap();
-        let slots: Vec<u32> = scanned.layout.occurrences.iter().map(|o| o.slot).collect();
+        let slots: Vec<u32> = scanned.occurrences.iter().map(|o| o.slot).collect();
         assert_eq!(slots, vec![1, 0]);
-        assert_eq!(scanned.layout.arity, 2);
+        assert_eq!(scanned.arity, 2);
     }
 
     #[test]
     fn sparse_numbering_extends_arity_through_largest_slot() {
         let scanned = scan("SELECT :5 FROM dual").unwrap();
-        assert_eq!(scanned.layout.arity, 5);
-        assert_eq!(scanned.layout.occurrences[0].slot, 4);
+        assert_eq!(scanned.arity, 5);
+        assert_eq!(scanned.occurrences[0].slot, 4);
     }
 
     #[test]
@@ -133,7 +132,7 @@ mod tests {
     #[test]
     fn question_marks_in_strings_and_comments_are_not_binds() {
         let scanned = scan("SELECT '?' AS s, ? FROM items /* ? */ WHERE id = ?").unwrap();
-        assert_eq!(scanned.layout.arity, 2);
+        assert_eq!(scanned.arity, 2);
     }
 
     fn sql_for_test() -> &'static str {
@@ -144,8 +143,8 @@ mod tests {
     fn question_marks_in_strings_byte_ranges_are_exact() {
         let sql = sql_for_test();
         let scanned = scan(sql).unwrap();
-        assert_eq!(scanned.layout.occurrences.len(), 2);
-        for occ in &scanned.layout.occurrences {
+        assert_eq!(scanned.occurrences.len(), 2);
+        for occ in &scanned.occurrences {
             assert_eq!(&sql[occ.byte_start..occ.byte_end], "?");
         }
     }
@@ -154,8 +153,8 @@ mod tests {
     fn non_ascii_before_bind_maps_correct_byte_range() {
         let sql = "SELECT 'héllo' , :x FROM dual";
         let scanned = scan(sql).unwrap();
-        assert_eq!(scanned.layout.occurrences.len(), 1);
-        let occ = &scanned.layout.occurrences[0];
+        assert_eq!(scanned.occurrences.len(), 1);
+        let occ = &scanned.occurrences[0];
         assert_eq!(&sql[occ.byte_start..occ.byte_end], ":x");
     }
 
@@ -163,8 +162,8 @@ mod tests {
     fn crlf_lines_map_correct_byte_range() {
         let sql = "SELECT 1\r\nFROM dual\r\nWHERE x = :v";
         let scanned = scan(sql).unwrap();
-        assert_eq!(scanned.layout.occurrences.len(), 1);
-        let occ = &scanned.layout.occurrences[0];
+        assert_eq!(scanned.occurrences.len(), 1);
+        let occ = &scanned.occurrences[0];
         assert_eq!(&sql[occ.byte_start..occ.byte_end], ":v");
     }
 
@@ -173,26 +172,6 @@ mod tests {
         // `:1.5` must not become slot 0 plus debris; the colon stays and the
         // parser will reject it, which is correct for unsupported syntax.
         let scanned = scan("SELECT :1.5 FROM dual").unwrap();
-        assert!(scanned.layout.occurrences.is_empty());
-    }
-
-    #[test]
-    fn user_input_cannot_inject_internal_ids() {
-        // The internal spelling starts with a control character. No `?` or
-        // `$` placeholder can carry it, and colon syntax is never tokenized
-        // as a placeholder at all, so nothing the user types collides.
-        for sql in [
-            "SELECT ? FROM dual",
-            "SELECT $1 FROM dual",
-            "SELECT :x FROM dual",
-        ] {
-            let scanned = scan(sql).unwrap();
-            for token in &scanned.tokens {
-                if let sqlparser::tokenizer::Token::Placeholder(text) = &token.token {
-                    let id = BindLayout::decode_internal(text).expect("rewritten placeholder");
-                    assert!(scanned.layout.occurrence(id).is_some());
-                }
-            }
-        }
+        assert!(scanned.occurrences.is_empty());
     }
 }

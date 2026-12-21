@@ -1,6 +1,6 @@
 //! The options of `CREATE TABLE` and `ALTER TABLE`.
 
-use sqlparser::ast::{CommentDef, CreateTableOptions, Expr, SqlOption, Value};
+use trixdb_syntax::ast::TableOption;
 use trixdb_compiler_port::schema::TableOptions;
 use trixdb_core::DbError;
 
@@ -60,29 +60,10 @@ pub fn charset_of_collation(collation: &str) -> Result<&'static str, DbError> {
         .ok_or_else(|| raise::unknown_collation(collation))
 }
 
-pub fn of_statement(options: &CreateTableOptions) -> Result<TableOptions, DbError> {
-    match options {
-        CreateTableOptions::None => Ok(TableOptions::default()),
-        CreateTableOptions::Plain(list) | CreateTableOptions::With(list) => read(list),
-        other => Err(DbError::Unsupported(format!("table options `{other}`"))),
-    }
-}
-
-pub fn read(list: &[SqlOption]) -> Result<TableOptions, DbError> {
+pub fn read(list: &[TableOption]) -> Result<TableOptions, DbError> {
     let mut options = TableOptions::default();
     for option in list {
-        match option {
-            SqlOption::Comment(CommentDef::WithEq(text) | CommentDef::WithoutEq(text)) => {
-                options.comment = Some(text.clone());
-            }
-            SqlOption::NamedParenthesizedList(list) if list.key.value == "ENGINE" => {
-                engine(list.name.as_ref().map_or("", |name| name.value.as_str()))?;
-            }
-            SqlOption::KeyValue { key, value } => {
-                keyed(&mut options, &key.value.to_ascii_uppercase(), value)?;
-            }
-            other => return Err(refused(&other.to_string())),
-        }
+        keyed(&mut options, &option.name, &option.value)?;
     }
     Ok(options)
 }
@@ -101,22 +82,14 @@ fn engine(name: &str) -> Result<(), DbError> {
     }
 }
 
-fn keyed(options: &mut TableOptions, key: &str, value: &Expr) -> Result<(), DbError> {
-    let text = match value {
-        Expr::Value(value) => match &value.value {
-            Value::Number(digits, _) => digits.clone(),
-            Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => text.clone(),
-            other => other.to_string(),
-        },
-        Expr::Identifier(name) => name.value.clone(),
-        other => other.to_string(),
-    };
+fn keyed(options: &mut TableOptions, key: &str, text: &str) -> Result<(), DbError> {
     let syntax = || DbError::Syntax(format!("table option `{key} = {text}`"));
     match key {
-        "ENGINE" => engine(&text)?,
+        "COMMENT" => options.comment = Some(text.to_string()),
+        "ENGINE" => engine(text)?,
         "AUTO_INCREMENT" => options.next_key = Some(text.parse().map_err(|_| syntax())?),
-        "DEFAULT CHARSET" | "CHARSET" | "DEFAULT CHARACTER SET" | "CHARACTER SET" => {
-            let (name, collation, ..) = charset(&text)?;
+        "CHARSET" => {
+            let (name, collation, ..) = charset(text)?;
             options.recorded.insert("CHARSET".into(), (*name).into());
             let collation = match options.recorded.get("COLLATE") {
                 Some(chosen) if charset_of_collation(chosen)? == *name => chosen.clone(),
@@ -125,8 +98,8 @@ fn keyed(options: &mut TableOptions, key: &str, value: &Expr) -> Result<(), DbEr
             };
             options.recorded.insert("COLLATE".into(), collation);
         }
-        "DEFAULT COLLATE" | "COLLATE" => {
-            let name = charset_of_collation(&text)?;
+        "COLLATE" => {
+            let name = charset_of_collation(text)?;
             options.recorded.insert("CHARSET".into(), name.into());
             options
                 .recorded

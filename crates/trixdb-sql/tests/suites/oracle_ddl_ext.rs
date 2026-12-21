@@ -6,9 +6,9 @@
 
 #[allow(unused_imports)]
 use trixdb_core::{DataType, DbError, TextKind, TextType, Value};
-use trixdb_sql::dialect::oracle::ddl::{
-    OracleDdlCommand, parse_oracle_ddl_statement, preprocess_oracle_ddl,
-};
+use trixdb_sql::dialect::oracle::ddl::{self, OracleDdlCommand};
+use trixdb_syntax::ast::Statement;
+use trixdb_syntax::{Dialect as Syntax, Parser};
 use trixdb_sql::Outcome;
 use trixdb_sql::catalog::{IdentityGeneration, TempTableScope};
 use trixdb_sql::{Engine, SessionConfig};
@@ -196,29 +196,30 @@ fn virtual_column_and_oracle_types_and_ora_12899() {
     );
 }
 
-#[test]
-fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
-    let pre = preprocess_oracle_ddl(
-        "CREATE TABLE don_demo (id NUMBER, v VARCHAR2(10) DEFAULT ON NULL 'dflt' NOT NULL) TABLESPACE users PCTFREE 10 STORAGE (INITIAL 64K) LOGGING PARALLEL 4 SEGMENT CREATION IMMEDIATE",
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(pre.hints.default_on_null_columns, vec!["V"]);
-    assert!(
-        sqlparser::parser::Parser::parse_sql(trixdb_sql::dialect::oracle::grammar_dialect(), &pre.sql)
-            .is_ok()
-    );
+/// The command `sql` is, when the shared tree has no node for it.
+fn command(sql: &str) -> Option<OracleDdlCommand> {
+    ddl::parse(&mut Parser::new(sql, Syntax::Oracle).unwrap()).unwrap()
+}
 
+fn is_alter_table(sql: &str) -> bool {
+    let mut parser = Parser::new(sql, Syntax::Oracle).unwrap();
+    let statement = parser.parse_statement().unwrap();
+    parser.finish_statement().unwrap();
+    matches!(statement, Statement::AlterTable(_))
+}
+
+#[test]
+fn oracle_ddl_is_read_as_the_command_it_is() {
     assert!(matches!(
-        parse_oracle_ddl_statement("COMMENT ON TABLE people IS 'staff'").unwrap(),
+        command("COMMENT ON TABLE people IS 'staff'"),
         Some(OracleDdlCommand::CommentOnTable { .. })
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("COMMENT ON COLUMN people.name IS 'full name'").unwrap(),
+        command("COMMENT ON COLUMN people.name IS 'full name'"),
         Some(OracleDdlCommand::CommentOnColumn { .. })
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("CREATE OR REPLACE SYNONYM t_syn FOR teams").unwrap(),
+        command("CREATE OR REPLACE SYNONYM t_syn FOR teams"),
         Some(OracleDdlCommand::CreateSynonym {
             or_replace: true,
             public: false,
@@ -226,31 +227,21 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
         })
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("DROP SYNONYM t_syn").unwrap(),
+        command("DROP SYNONYM t_syn"),
         Some(OracleDdlCommand::DropSynonym { .. })
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("ALTER SEQUENCE s1 INCREMENT BY 2 MAXVALUE 50 NOCYCLE").unwrap(),
+        command("ALTER SEQUENCE s1 INCREMENT BY 2 MAXVALUE 50 NOCYCLE"),
         Some(OracleDdlCommand::AlterSequence { .. })
     ));
-    assert!(matches!(
-        parse_oracle_ddl_statement("ALTER TABLE alt_demo ADD (label VARCHAR2(20) DEFAULT 'x')")
-            .unwrap(),
-        Some(OracleDdlCommand::AlterTable(_))
-    ));
-    assert!(matches!(
-        parse_oracle_ddl_statement("ALTER TABLE mod_demo MODIFY (label DEFAULT 'revised')")
-            .unwrap(),
-        Some(OracleDdlCommand::AlterTable(_))
-    ));
-    assert!(matches!(
-        parse_oracle_ddl_statement("ALTER TABLE drop_cols DROP (a, b)").unwrap(),
-        Some(OracleDdlCommand::AlterTable(_))
-    ));
-    assert!(matches!(
-        parse_oracle_ddl_statement("ALTER TABLE unused_cols SET UNUSED (obsolete)").unwrap(),
-        Some(OracleDdlCommand::AlterTable(_))
-    ));
+    for sql in [
+        "ALTER TABLE alt_demo ADD (label VARCHAR2(20) DEFAULT 'x')",
+        "ALTER TABLE mod_demo MODIFY (label DEFAULT 'revised')",
+        "ALTER TABLE drop_cols DROP (a, b)",
+        "ALTER TABLE unused_cols SET UNUSED (obsolete)",
+    ] {
+        assert!(is_alter_table(sql), "{sql}");
+    }
 
     // Persistence roundtrip check for comment & synonym via reload.
     let engine = Engine::in_memory().unwrap();

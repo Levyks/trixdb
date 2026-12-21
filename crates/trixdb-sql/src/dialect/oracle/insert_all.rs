@@ -1,13 +1,9 @@
 //! The multitable `INSERT ALL` / `INSERT FIRST` grammar (G14.B).
 
-use sqlparser::ast::{Expr, ObjectName, Query};
-use sqlparser::dialect::OracleDialect;
-use sqlparser::keywords::Keyword;
-use sqlparser::parser::Parser;
-use sqlparser::tokenizer::Token;
 use trixdb_core::DbError;
-use crate::frontend::bind::{BindLayout, scan_statement};
-use crate::frontend::walk;
+use trixdb_syntax::ast::{Expr, ObjectName, Query};
+use trixdb_syntax::visit;
+use trixdb_syntax::{Kw, Parser, Tk};
 
 #[derive(Debug, Clone)]
 pub struct MultiTableIntoAst {
@@ -36,37 +32,16 @@ pub enum MultiTableInsertAst {
     },
 }
 
-fn parse_multi_table_into_clause(parser: &mut Parser<'_>) -> Result<MultiTableIntoAst, DbError> {
-    parser
-        .expect_keyword(Keyword::INTO)
-        .map_err(|e| DbError::Syntax(e.to_string()))?;
-    let table = parser
-        .parse_object_name(false)
-        .map_err(|e| DbError::Syntax(e.to_string()))?;
-    let mut columns = Vec::new();
-    if parser.consume_token(&Token::LParen) {
-        let idents = parser
-            .parse_comma_separated(|p| p.parse_identifier())
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        parser
-            .expect_token(&Token::RParen)
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        columns = idents
-            .into_iter()
-            .map(|ident| ObjectName::from(vec![ident]))
-            .collect();
-    }
-    let values = if parser.parse_keyword(Keyword::VALUES) {
-        parser
-            .expect_token(&Token::LParen)
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        let exprs = parser
-            .parse_comma_separated(Parser::parse_expr)
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        parser
-            .expect_token(&Token::RParen)
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        Some(exprs)
+fn into_clause(parser: &mut Parser<'_>) -> Result<MultiTableIntoAst, DbError> {
+    parser.expect_kw(Kw::Into)?;
+    let table = parser.parse_object_name()?;
+    let columns = if parser.kind() == Tk::LParen {
+        parser.parenthesized(|parser| parser.parse_ident().map(ObjectName::from))?
+    } else {
+        Vec::new()
+    };
+    let values = if parser.eat_kw(Kw::Values) {
+        Some(parser.parenthesized(Parser::parse_expr)?)
     } else {
         None
     };
@@ -77,117 +52,73 @@ fn parse_multi_table_into_clause(parser: &mut Parser<'_>) -> Result<MultiTableIn
     })
 }
 
-/// The tree and bind layout of `sql` when it is a multitable insert.
-pub fn parse(sql: &str) -> Result<Option<(MultiTableInsertAst, BindLayout)>, DbError> {
-    let scanned = scan_statement(sql, &OracleDialect {}, &crate::dialect::oracle::binds::RULES)?;
-    let mut non_ws = scanned
-        .tokens
-        .iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_)));
-    let Some(first) = non_ws.next() else {
-        return Ok(None);
-    };
-    let Some(second) = non_ws.next() else {
-        return Ok(None);
-    };
-    let is_insert = matches!(&first.token, Token::Word(w) if w.keyword == Keyword::INSERT);
-    let is_all_or_first = matches!(
-        &second.token,
-        Token::Word(w) if w.keyword == Keyword::ALL || w.keyword == Keyword::FIRST
-    );
-    if !is_insert || !is_all_or_first {
+/// The `INTO` clauses at the cursor. `missing` is the error of having none.
+fn into_clauses(
+    parser: &mut Parser<'_>,
+    missing: &str,
+) -> Result<Vec<MultiTableIntoAst>, DbError> {
+    let mut clauses = Vec::new();
+    while parser.is_kw(Kw::Into) {
+        clauses.push(into_clause(parser)?);
+    }
+    if clauses.is_empty() {
+        return Err(DbError::Syntax(missing.into()));
+    }
+    Ok(clauses)
+}
+
+/// Read the statement when it is a multitable insert; the cursor stays where
+/// it was for any other.
+pub fn parse(parser: &mut Parser<'_>) -> Result<Option<MultiTableInsertAst>, DbError> {
+    let is_first = parser.eat_kws(&[Kw::Insert, Kw::First]);
+    if !is_first && !parser.eat_kws(&[Kw::Insert, Kw::All]) {
         return Ok(None);
     }
-
-    crate::frontend::shape::refuse_long_chains(&scanned.tokens)?;
-    let mut parser = Parser::new(&OracleDialect {}).with_tokens_with_locations(scanned.tokens);
-    parser
-        .expect_keyword(Keyword::INSERT)
-        .map_err(|e| DbError::Syntax(e.to_string()))?;
-    let is_first = if parser.parse_keyword(Keyword::FIRST) {
-        true
-    } else {
-        parser
-            .expect_keyword(Keyword::ALL)
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        false
-    };
-
-    let ast = if parser.peek_keyword(Keyword::WHEN) {
+    let insert = if parser.is_kw(Kw::When) {
         let mut when_clauses = Vec::new();
-        while parser.parse_keyword(Keyword::WHEN) {
-            let condition = parser
-                .parse_expr()
-                .map_err(|e| DbError::Syntax(e.to_string()))?;
-            parser
-                .expect_keyword(Keyword::THEN)
-                .map_err(|e| DbError::Syntax(e.to_string()))?;
-            let mut into_clauses = Vec::new();
-            while parser.peek_keyword(Keyword::INTO) {
-                into_clauses.push(parse_multi_table_into_clause(&mut parser)?);
-            }
-            if into_clauses.is_empty() {
-                return Err(DbError::Syntax(
-                    "INSERT ALL/FIRST WHEN clause requires at least one INTO clause".into(),
-                ));
-            }
+        while parser.eat_kw(Kw::When) {
+            let condition = parser.parse_expr()?;
+            parser.expect_kw(Kw::Then)?;
             when_clauses.push(MultiTableWhenAst {
                 condition,
-                into_clauses,
+                into_clauses: into_clauses(
+                    parser,
+                    "INSERT ALL/FIRST WHEN clause requires at least one INTO clause",
+                )?,
             });
         }
-        let mut else_clauses = Vec::new();
-        if parser.parse_keyword(Keyword::ELSE) {
-            while parser.peek_keyword(Keyword::INTO) {
-                else_clauses.push(parse_multi_table_into_clause(&mut parser)?);
-            }
-            if else_clauses.is_empty() {
-                return Err(DbError::Syntax(
-                    "INSERT ALL/FIRST ELSE clause requires at least one INTO clause".into(),
-                ));
-            }
-        }
-        let source = parser
-            .parse_query()
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
+        let else_clauses = if parser.eat_kw(Kw::Else) {
+            into_clauses(
+                parser,
+                "INSERT ALL/FIRST ELSE clause requires at least one INTO clause",
+            )?
+        } else {
+            Vec::new()
+        };
         MultiTableInsertAst::Conditional {
             is_first,
             when_clauses,
             else_clauses,
-            source,
+            source: Box::new(parser.parse_query()?),
         }
+    } else if is_first {
+        return Err(DbError::Syntax(
+            "INSERT FIRST requires at least one WHEN clause".into(),
+        ));
     } else {
-        if is_first {
-            return Err(DbError::Syntax(
-                "INSERT FIRST requires at least one WHEN clause".into(),
-            ));
-        }
-        let mut into_clauses = Vec::new();
-        while parser.peek_keyword(Keyword::INTO) {
-            into_clauses.push(parse_multi_table_into_clause(&mut parser)?);
-        }
-        if into_clauses.is_empty() {
-            return Err(DbError::Syntax(
-                "INSERT ALL requires at least one INTO clause".into(),
-            ));
-        }
-        let source = parser
-            .parse_query()
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
         MultiTableInsertAst::Unconditional {
-            into_clauses,
-            source,
+            into_clauses: into_clauses(parser, "INSERT ALL requires at least one INTO clause")?,
+            source: Box::new(parser.parse_query()?),
         }
     };
-
-    let _ = parser.consume_token(&Token::SemiColon);
-    if parser.peek_token().token != Token::EOF {
+    let _ = parser.eat(Tk::Semicolon);
+    if !parser.at_end() {
         return Err(DbError::Syntax(format!(
             "unexpected trailing token in multi-table INSERT: {}",
-            parser.peek_token()
+            parser.text(parser.peek())
         )));
     }
-    Ok(Some((ast, scanned.layout)))
+    Ok(Some(insert))
 }
 
 /// The tables a multitable insert writes and the relations it reads.
@@ -204,7 +135,7 @@ pub fn objects(ast: &MultiTableInsertAst) -> (Vec<ObjectName>, Vec<ObjectName>) 
             source,
         } => {
             targets.extend(into_clauses.iter().map(|into| into.table.clone()));
-            let _ = walk::visit_relations(source, &mut read);
+            let _ = visit::visit_relations(source.as_ref(), &mut read);
         }
         MultiTableInsertAst::Conditional {
             when_clauses,
@@ -215,9 +146,9 @@ pub fn objects(ast: &MultiTableInsertAst) -> (Vec<ObjectName>, Vec<ObjectName>) 
             targets.extend(else_clauses.iter().map(|into| into.table.clone()));
             for when in when_clauses {
                 targets.extend(when.into_clauses.iter().map(|into| into.table.clone()));
-                let _ = walk::visit_relations(&when.condition, &mut read);
+                let _ = visit::visit_relations(&when.condition, &mut read);
             }
-            let _ = walk::visit_relations(source, &mut read);
+            let _ = visit::visit_relations(source.as_ref(), &mut read);
         }
     }
     (targets, sources)

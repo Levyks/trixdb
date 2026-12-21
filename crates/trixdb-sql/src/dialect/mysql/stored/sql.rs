@@ -6,13 +6,11 @@
 //! headings and diagnostics still come from what the author wrote.
 
 use std::ops::ControlFlow;
-use crate::frontend::walk;
+use trixdb_syntax::visit::{VisitMut as _, VisitorMut};
 
-use sqlparser::ast::{
+use trixdb_syntax::ast::{
     Expr as Ast, Function, FunctionArguments, Statement as AstStatement, Value as AstValue,
-    VisitorMut,
 };
-use sqlparser::tokenizer::Token;
 use trixdb_compiler_port::bind::{BindLabel, BindLayout, Occurrence};
 use trixdb_core::{DataType, DbError, SqlModes};
 
@@ -56,17 +54,16 @@ impl Substitute<'_> {
         });
         self.layout.arity = self.reads.len();
         self.layout.declared.push(data_type);
-        Ast::value(AstValue::Placeholder(BindLayout::internal_spelling(id)))
+        Ast::Value(AstValue::Bind(id))
     }
 }
 
 fn is_values_call(function: &Function) -> bool {
-    function.name.to_string().eq_ignore_ascii_case("VALUES")
+    function.name.is_word("VALUES")
         && matches!(function.args, FunctionArguments::List(_))
 }
 
 impl VisitorMut for Substitute<'_> {
-    type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut Ast) -> ControlFlow<()> {
         if let Ast::Function(function) = expr
@@ -101,11 +98,8 @@ impl VisitorMut for Substitute<'_> {
                     }
                 }
             }
-            Ast::Value(value) => {
-                if let AstValue::Placeholder(text) = &value.value
-                    && let Some(id) = BindLayout::decode_internal(text)
-                    && let Some(bind) = self.client.get(id as usize).copied()
-                {
+            Ast::Value(AstValue::Bind(id)) => {
+                if let Some(bind) = self.client.get(*id as usize).copied() {
                     *expr = self.slot(Read::Bind(bind), None);
                 }
             }
@@ -133,7 +127,7 @@ fn substitute(
         failed: None,
         values_call: 0,
     };
-    let _ = walk::visit_mut(&mut parsed.statement, &mut pass);
+    let _ = parsed.statement.visit_mut(&mut pass);
     if let Some(error) = pass.failed {
         return Err(error);
     }
@@ -167,7 +161,7 @@ pub fn expression(
 
 /// The expression a one-item `SELECT` projects.
 pub fn single_item(statement: &mut AstStatement) -> Option<&mut Ast> {
-    use sqlparser::ast::{SelectItem, SetExpr};
+    use trixdb_syntax::ast::{SelectItem, SetExpr};
     let AstStatement::Query(query) = statement else {
         return None;
     };
@@ -175,7 +169,7 @@ pub fn single_item(statement: &mut AstStatement) -> Option<&mut Ast> {
         return None;
     };
     match select.projection.as_mut_slice() {
-        [SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }] => Some(expr),
+        [SelectItem::UnnamedExpr { expr, .. } | SelectItem::ExprWithAlias { expr, .. }] => Some(expr),
         _ => None,
     }
 }
@@ -191,9 +185,4 @@ pub fn without(text: &str, from: usize, to: usize) -> String {
     );
     kept.push_str(&text[to..]);
     kept
-}
-
-/// Whether a token is a placeholder the client may write.
-pub fn is_placeholder(token: &Token) -> bool {
-    matches!(token, Token::Placeholder(_))
 }

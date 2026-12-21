@@ -5,15 +5,14 @@
 //! takes, is the engine's.
 
 use std::ops::ControlFlow;
-use crate::frontend::walk;
+use trixdb_syntax::visit;
 
-use sqlparser::ast::{
-    self, AlterColumnOperation, AlterTable as AstAlterTable, AlterTableOperation,
-    CreateIndex as AstCreateIndex, CreateTable as AstCreateTable, CreateTableLikeDefaults,
-    CreateTableLikeKind, CreateTableOptions, CreateView as AstCreateView,
-    CreateViewAlgorithm as AstViewAlgorithm, CreateViewSecurity as AstViewSecurity, DropBehavior,
-    Expr, ForeignKeyConstraint, GranteeName, Ident, IndexOption, ObjectName, ObjectType, OnCommit,
-    ReferentialAction, RenameTableNameKind, SequenceOptions, Statement,
+use trixdb_syntax::ast::{
+    self, AlterColumn, AlterTable as AstAlterTable, AlterTableOperation, CheckOption,
+    CreateIndex as AstCreateIndex, CreateIndexKind, CreateTable as AstCreateTable,
+    CreateView as AstCreateView, Expr, Ident, ObjectName, ObjectType, OnCommit, References,
+    ReferentialAction, SequenceOption, Statement, Stored, Temporary,
+    ViewAlgorithm as AstViewAlgorithm,
 };
 use trixdb_catalog::{
     ColumnDef, DeleteRule, FUNCTION_INDEX_PREFIX, IdentityGeneration, IndexKind, Label,
@@ -30,14 +29,11 @@ use trixdb_compiler_port::{
     SchemaCommand, SessionLockTables, SessionTableLock, TriggerTiming, TruncateTable,
 };
 use trixdb_core::{ConstraintState, DbError, Row, Rule, Value};
-use crate::dialect::oracle::ddl::{
-    AlterSequenceOption, OracleAlterTable, OracleAlterTableOp, OracleConstraintKind,
-    OracleCreateHints, OracleDdlCommand,
-};
+use crate::dialect::oracle::ddl::{AlterSequenceOption, OracleDdlCommand};
 use crate::dialect::oracle::raise;
 use crate::frontend::ddl::{
     ColumnChange as ChangeSpec, ColumnEdit as EditSpec, ColumnSpec, ConstraintSpec,
-    INVISIBLE_INDEX, IdentityKind, IndexSpec, KeySpec, index_attributes,
+    IdentityKind, IndexSpec, KeySpec, index_attributes, prefixed_column,
 };
 use crate::frontend::expr_bind::Binder;
 use trixdb_ir::Scope;
@@ -53,8 +49,6 @@ struct Lowering<'a> {
     frontend: &'static dyn FrontendOps,
     /// The statement as written, for the text of stored expressions.
     source: &'a str,
-    /// MySQL `CREATE VIEW ... WITH [CASCADED | LOCAL] CHECK OPTION`.
-    view_check_option: Option<ViewCheckOption>,
 }
 
 /// The command of a schema, statistics or lock statement; `None` for any other
@@ -68,7 +62,6 @@ pub(crate) fn lower(
         config: input.config,
         frontend: input.config.frontend(),
         source: &parsed.original_sql,
-        view_check_option: parsed.view_check_option,
     };
     if let Some(command) = parsed.command.as_deref() {
         return crate::mysql_ddl::lower(command, input).map(Some);
@@ -82,7 +75,7 @@ pub(crate) fn lower(
     }
     if input.config.dialect() == trixdb_core::Dialect::MySql {
         match &parsed.statement {
-            Statement::LockTables { tables } => {
+            Statement::LockTables(tables) => {
                 let mut locks = Vec::with_capacity(tables.len());
                 for lock in tables {
                     if lock.alias.is_some() {
@@ -90,14 +83,11 @@ pub(crate) fn lower(
                             "LOCK TABLES with a table alias is not supported".into(),
                         ));
                     }
-                    let name = ObjectName::from(vec![lock.table.clone()]);
-                    let ObjectTarget { schema, name } = lowering.resolved(&name)?;
-                    let write =
-                        matches!(lock.lock_type, sqlparser::ast::LockTableType::Write { .. });
+                    let ObjectTarget { schema, name } = lowering.resolved(&lock.table)?;
                     locks.push(SessionTableLock {
                         schema,
                         name,
-                        write,
+                        write: lock.write,
                     });
                 }
                 return Ok(Some(Command::SessionLockTables(SessionLockTables {
@@ -110,11 +100,7 @@ pub(crate) fn lower(
     }
     Ok(Some(Command::Schema(match &parsed.statement {
         Statement::CreateTable(create) => {
-            let mut table = lowering.create_table(
-                create,
-                parsed.partition_clause.as_ref(),
-                &parsed.create_hints,
-            )?;
+            let mut table = lowering.create_table(create, parsed.partition_clause.as_ref())?;
             if input.config.dialect() == trixdb_core::Dialect::MySql
                 && matches!(
                     &table.partitioning,
@@ -129,7 +115,7 @@ pub(crate) fn lower(
             if parsed.partition_clause.is_some()
                 && input.config.dialect() == trixdb_core::Dialect::Oracle
             {
-                let movement = if parsed.create_hints.row_movement == Some(true) {
+                let movement = if create.row_movement == Some(true) {
                     "ENABLED"
                 } else {
                     "DISABLED"
@@ -148,38 +134,21 @@ pub(crate) fn lower(
         Statement::CreateIndex(create) => {
             SchemaCommand::CreateIndex(Box::new(lowering.create_index(create)?))
         }
-        Statement::CreateSequence {
-            temporary,
-            if_not_exists,
-            name,
-            data_type,
-            sequence_options,
-            owned_by,
-        } => {
-            let target = lowering.target(name)?;
+        Statement::CreateSequence(create) => {
+            let target = lowering.target(&create.name)?;
             SchemaCommand::CreateSequence(CreateSequence {
-                if_not_exists: *if_not_exists,
-                temporary: *temporary,
-                has_data_type: data_type.is_some(),
-                has_owned_by: owned_by.is_some(),
-                ..lowering.sequence(target, sequence_options)?
+                if_not_exists: create.if_not_exists,
+                ..lowering.sequence(target, &create.options)?
             })
         }
         Statement::AlterTable(alter) => lowering.alter_table(alter)?,
-        Statement::Drop {
-            object_type,
-            if_exists,
-            names,
-            cascade,
-            temporary,
-            ..
-        } => {
-            let targets = lowering.targets(names)?;
+        Statement::Drop(drop) => {
+            let targets = lowering.targets(&drop.names)?;
             let mysql = lowering.config.dialect() == trixdb_core::Dialect::MySql;
-            let table = matches!(object_type, ObjectType::Table);
+            let table = drop.object_type == ObjectType::Table;
             let session_temporary = mysql
                 && table
-                && (*temporary
+                && (drop.temporary
                     || (!targets.is_empty()
                         && targets.iter().all(|target| {
                             lowering
@@ -191,7 +160,7 @@ pub(crate) fn lower(
                                 })
                         })));
             SchemaCommand::DropObjects(DropObjects {
-                kind: match object_type {
+                kind: match drop.object_type {
                     ObjectType::Table => DropKind::Table,
                     ObjectType::MaterializedView => DropKind::MaterializedView,
                     ObjectType::View => DropKind::View,
@@ -199,13 +168,14 @@ pub(crate) fn lower(
                     ObjectType::Sequence => DropKind::Sequence,
                     other => {
                         return Err(DbError::Unsupported(format!(
-                            "DROP {other} is not supported"
+                            "DROP {} is not supported",
+                            other.text()
                         )));
                     }
                 },
                 targets,
-                if_exists: *if_exists,
-                cascade: *cascade,
+                if_exists: drop.if_exists,
+                cascade: drop.cascade,
                 session_temporary,
             })
         }
@@ -225,26 +195,18 @@ pub(crate) fn lower(
                 })
                 .collect::<Result<_, DbError>>()?,
         ),
-        Statement::Truncate(truncate) => {
-            let [table] = truncate.table_names.as_slice() else {
-                return Err(one_plain_table());
-            };
-            if table.only || table.has_asterisk {
-                return Err(one_plain_table());
-            }
-            let target = lowering.target(&table.name)?;
+        Statement::Truncate { name, partitions } => {
+            let target = lowering.target(name)?;
             SchemaCommand::Truncate(TruncateTable {
                 schema: target.schema,
                 name: target.name,
-                partitions: truncate
-                    .partitions
+                partitions: partitions
                     .as_deref()
-                    .map(|partitions| lowering.partition_names(partitions))
-                    .transpose()?,
+                    .map(|partitions| lowering.partition_names(partitions)),
             })
         }
-        Statement::Analyze(analyze) => {
-            let Some(name) = &analyze.table_name else {
+        Statement::Analyze(table) => {
+            let Some(name) = table else {
                 return Err(DbError::Unsupported(
                     "ANALYZE without a table target is not supported".into(),
                 ));
@@ -254,14 +216,6 @@ pub(crate) fn lower(
         }
         _ => return Ok(None),
     })))
-}
-
-fn one_plain_table() -> DbError {
-    DbError::Unsupported("TRUNCATE supports exactly one plain table name".into())
-}
-
-fn cascades(behavior: Option<&DropBehavior>) -> bool {
-    matches!(behavior, Some(DropBehavior::Cascade))
 }
 
 /// What an expression stored by a definition may not do.
@@ -297,13 +251,7 @@ impl Lowering<'_> {
             .map(|(key, desc)| {
                 let key = match key {
                     KeySpec::Column { name, prefix } => IndexKey::Column { name, prefix },
-                    KeySpec::Expression(expr) => {
-                        self.check_pure(&expr, Purity::Deterministic)?;
-                        IndexKey::Expression {
-                            sql: self.text(None, &expr),
-                            canonical: canonical(&expr),
-                        }
-                    }
+                    KeySpec::Expression(stored) => self.expression_key(&stored)?,
                 };
                 Ok((key, desc))
             })
@@ -338,28 +286,32 @@ impl Lowering<'_> {
         Ok(NewObject {
             schema: target.schema,
             name: target.name,
-            spelling: raw_object_spelling(name).unwrap_or_default(),
+            spelling: raw_object_spelling(name),
         })
     }
 
-    fn text(&self, name: Option<&str>, expr: &Expr) -> String {
-        self.frontend.expression_text(self.source, name, expr)
+    /// What a definition keeps of an expression: its text as written.
+    fn text(&self, stored: &Stored) -> String {
+        stored.span.text(self.source).trim().to_string()
     }
 
-    fn partition_names(&self, exprs: &[Expr]) -> Result<Vec<String>, DbError> {
-        let mut names = Vec::with_capacity(exprs.len());
-        for expr in exprs {
-            let Expr::Identifier(ident) = expr else {
-                return Err(DbError::Unsupported(format!(
-                    "partition name must be an identifier, got `{expr}`"
-                )));
-            };
+    fn expression_key(&self, stored: &Stored) -> Result<IndexKey, DbError> {
+        self.check_pure(&stored.expr, Purity::Deterministic)?;
+        Ok(IndexKey::Expression {
+            sql: self.text(stored),
+            canonical: canonical(&stored.expr),
+        })
+    }
+
+    fn partition_names(&self, idents: &[Ident]) -> Vec<String> {
+        let mut names = Vec::with_capacity(idents.len());
+        for ident in idents {
             let name = self.name(ident);
             if !names.contains(&name) {
                 names.push(name);
             }
         }
-        Ok(names)
+        names
     }
 
     /// Refuse what a stored expression must not read: another query, the
@@ -372,7 +324,7 @@ impl Lowering<'_> {
             })
         };
         let mut failure = None;
-        let _ = walk::visit_expressions(expr, |node| {
+        let _ = visit::visit_expressions(expr, |node| {
             match node {
                 Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
                     failure = Some(DbError::Rule(Rule::CheckSubquery));
@@ -402,7 +354,7 @@ impl Lowering<'_> {
     fn sequence(
         &self,
         target: ObjectTarget,
-        options: &[SequenceOptions],
+        options: &[SequenceOption],
     ) -> Result<CreateSequence, DbError> {
         let mut create = CreateSequence {
             schema: target.schema,
@@ -424,14 +376,14 @@ impl Lowering<'_> {
         };
         for option in options {
             match option {
-                SequenceOptions::IncrementBy(expr, _) => {
+                SequenceOption::IncrementBy(expr) => {
                     create.increment = self.sequence_number(expr)?;
                 }
-                SequenceOptions::StartWith(expr, _) => create.start = self.sequence_number(expr)?,
-                SequenceOptions::MinValue(expr) => create.min_value = bound(expr)?,
-                SequenceOptions::MaxValue(expr) => create.max_value = bound(expr)?,
-                SequenceOptions::Cycle(no_cycle) => create.cycle = !*no_cycle,
-                SequenceOptions::Cache(_) => {}
+                SequenceOption::StartWith(expr) => create.start = self.sequence_number(expr)?,
+                SequenceOption::MinValue(expr) => create.min_value = bound(expr)?,
+                SequenceOption::MaxValue(expr) => create.max_value = bound(expr)?,
+                SequenceOption::Cycle(cycle) => create.cycle = *cycle,
+                SequenceOption::Cache(_) | SequenceOption::Order(_) => {}
             }
         }
         Ok(create)
@@ -452,7 +404,6 @@ impl Lowering<'_> {
     fn column(
         &self,
         ast: &ast::ColumnDef,
-        hints: Option<&OracleCreateHints>,
     ) -> Result<(TableColumn, Vec<ConstraintSpec>), DbError> {
         let ColumnSpec {
             name,
@@ -465,10 +416,9 @@ impl Lowering<'_> {
             identity,
             constraints,
             options,
-        } = self.frontend.lower_column(ast, hints)?;
-        let written = Some(ast.name.value.as_str());
-        if let Some(expr) = &generated {
-            self.check_pure(expr, Purity::Deterministic)?;
+        } = self.frontend.lower_column(ast)?;
+        if let Some(generated) = &generated {
+            self.check_pure(&generated.expr, Purity::Deterministic)?;
         }
         let identity = identity
             .map(|identity| {
@@ -497,9 +447,9 @@ impl Lowering<'_> {
                 data_type,
                 declared_type,
                 nullable,
-                default: default.as_ref().map(|expr| self.text(written, expr)),
+                default: default.as_ref().map(|default| self.text(default)),
                 default_on_null,
-                generated: generated.as_ref().map(|expr| self.text(written, expr)),
+                generated: generated.as_ref().map(|expr| self.text(expr)),
                 identity,
                 options,
             },
@@ -535,14 +485,8 @@ impl Lowering<'_> {
                 state,
             } => {
                 self.check_pure(&check.expr, Purity::Check)?;
-                // The text is looked for under the constraint's name, or the
-                // column that declares it.
-                let written = name
-                    .as_ref()
-                    .map(|label| label.key.as_str())
-                    .or(column.as_deref());
                 TableConstraint::Check {
-                    sql: self.text(written, &check.expr),
+                    sql: self.text(&check),
                     name,
                     column,
                     state,
@@ -550,21 +494,23 @@ impl Lowering<'_> {
             }
             ConstraintSpec::ForeignKey {
                 name,
+                index_name,
                 columns,
                 key,
                 state,
-            } => self.foreign_key(name, columns, &key, state)?,
+            } => self.foreign_key(name, index_name.as_ref(), columns, &key, state)?,
         })
     }
 
     fn foreign_key(
         &self,
         name: Option<Label>,
+        index_name: Option<&Ident>,
         columns: Vec<String>,
-        key: &ForeignKeyConstraint,
+        key: &References,
         state: ConstraintState,
     ) -> Result<TableConstraint, DbError> {
-        if key.match_kind.is_some() {
+        if key.matching {
             return Err(DbError::Unsupported(
                 "MATCH and deferrable foreign keys are not supported".into(),
             ));
@@ -578,14 +524,10 @@ impl Lowering<'_> {
         };
         Ok(TableConstraint::ForeignKey {
             name,
-            index: key.index_name.as_ref().map(|ident| self.label(ident)),
+            index: index_name.map(|ident| self.label(ident)),
             columns,
-            parent: self.target(&key.foreign_table)?,
-            parent_columns: key
-                .referred_columns
-                .iter()
-                .map(|ident| self.name(ident))
-                .collect(),
+            parent: self.target(&key.table)?,
+            parent_columns: key.columns.iter().map(|ident| self.name(ident)).collect(),
             on_delete: rule(key.on_delete)?,
             on_update: rule(key.on_update)?,
             state,
@@ -596,45 +538,29 @@ impl Lowering<'_> {
         &self,
         create: &AstCreateTable,
         partitioning: Option<&Partitioning>,
-        hints: &OracleCreateHints,
     ) -> Result<CreateTable, DbError> {
-        if create.or_replace
-            || create.external
-            || create.dynamic
-            || create.transient
-            || create.volatile
-            || create.iceberg
-            || create.snapshot
-            || create.clone.is_some()
-            || create.partition_of.is_some()
-            || create.partition_by.is_some()
-            || (create.query.is_some() && create.like.is_some())
-        {
+        if create.query.is_some() && create.like.is_some() {
             return Err(DbError::Unsupported("unsupported CREATE TABLE form".into()));
         }
         let mut columns = Vec::with_capacity(create.columns.len());
         let mut specs = Vec::new();
         for column in &create.columns {
-            let (column, constraints) = self.column(column, Some(hints))?;
+            let (column, constraints) = self.column(column)?;
             columns.push(column);
             specs.extend(constraints);
         }
         for constraint in &create.constraints {
             specs.push(self.frontend.lower_constraint(constraint)?);
         }
-        apply_constraint_states(&mut specs, hints);
-        let session_temporary =
-            create.temporary && self.config.dialect() == trixdb_core::Dialect::MySql;
-        let temporary = if session_temporary {
-            if create.on_commit.is_some() {
-                return Err(DbError::Unsupported(
-                    "ON COMMIT is not MySQL temporary-table syntax".into(),
-                ));
+        let session_temporary = create.temporary == Some(Temporary::Session);
+        let temporary = create.temporary.map(|temporary| match temporary {
+            Temporary::Session | Temporary::Global(OnCommit::PreserveRows) => {
+                TempTableScope::PreserveRows
             }
-            Some(TempTableScope::PreserveRows)
-        } else {
-            temporary_scope(create)?
-        };
+            Temporary::Global(OnCommit::DeleteRows | OnCommit::Unspecified) => {
+                TempTableScope::DeleteRows
+            }
+        });
         Ok(CreateTable {
             name: self.new_object(&create.name)?,
             if_not_exists: create.if_not_exists,
@@ -647,7 +573,7 @@ impl Lowering<'_> {
                 .collect::<Result<_, _>>()?,
             partitioning: partitioning.cloned(),
             source: self.table_source(create)?,
-            options: self.frontend.table_options(&create.table_options)?,
+            options: self.frontend.table_options(&create.options)?,
         })
     }
 
@@ -655,17 +581,10 @@ impl Lowering<'_> {
         if let Some(query) = &create.query {
             return Ok(self.query_source(query, None));
         }
-        let Some(CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like)) =
-            &create.like
-        else {
-            return Ok(TableSource::Columns);
-        };
-        if matches!(like.defaults, Some(CreateTableLikeDefaults::Excluding)) {
-            return Err(DbError::Unsupported(
-                "CREATE TABLE LIKE EXCLUDING DEFAULTS is not supported".into(),
-            ));
+        match &create.like {
+            Some(like) => self.resolved(like).map(TableSource::Like),
+            None => Ok(TableSource::Columns),
         }
-        self.resolved(&like.name).map(TableSource::Like)
     }
 
     fn query_source(&self, query: &ast::Query, materialized: Option<String>) -> TableSource {
@@ -686,18 +605,12 @@ impl Lowering<'_> {
     /// rows, with the query kept so `DBMS_MVIEW.REFRESH` can rebuild them. It
     /// is the `ON DEMAND` kind, never refreshed on its own.
     fn create_materialized_view(&self, create: &AstCreateView) -> Result<CreateTable, DbError> {
-        if create.or_replace
-            || create.if_not_exists
-            || create.secure
-            || create.temporary
-            || !create.columns.is_empty()
-            || create.to.is_some()
-        {
+        if create.or_replace || create.if_not_exists || !create.columns.is_empty() {
             return Err(DbError::Unsupported(
                 "unsupported CREATE MATERIALIZED VIEW form".into(),
             ));
         }
-        let text = self.frontend.view_query_text(self.source, &create.query);
+        let text = create.query_span.text(self.source).to_string();
         Ok(CreateTable {
             name: self.new_object(&create.name)?,
             if_not_exists: false,
@@ -714,20 +627,8 @@ impl Lowering<'_> {
     /// The defining query is bound now, so a view that cannot run is refused;
     /// every use binds the stored query again on its own cut.
     fn create_view(&self, create: &AstCreateView) -> Result<SchemaCommand, DbError> {
-        if create.or_alter
-            || create.secure
-            || create.temporary
-            || create.copy_grants
-            || create.to.is_some()
-            || create.options != CreateTableOptions::None
-            || !create.cluster_by.is_empty()
-            || create.comment.is_some()
-            || create.with_no_schema_binding
-        {
-            return Err(DbError::Unsupported("unsupported CREATE VIEW form".into()));
-        }
         let mysql = self.config.dialect() == trixdb_core::Dialect::MySql;
-        if !mysql && (create.params.is_some() || self.view_check_option.is_some()) {
+        if !mysql && (create.params.is_some() || create.check_option.is_some()) {
             return Err(DbError::Unsupported("unsupported CREATE VIEW form".into()));
         }
         let mut algorithm = ViewAlgorithm::Undefined;
@@ -737,7 +638,11 @@ impl Lowering<'_> {
         let mut definer_host = String::new();
         let mut definer_id = 0;
         if mysql {
-            check_option = self.view_check_option.unwrap_or(ViewCheckOption::None);
+            check_option = match create.check_option {
+                None => ViewCheckOption::None,
+                Some(CheckOption::Cascaded) => ViewCheckOption::Cascaded,
+                Some(CheckOption::Local) => ViewCheckOption::Local,
+            };
             let current_user = || {
                 if self.config.user().is_empty() {
                     self.config.schema().to_string()
@@ -756,41 +661,19 @@ impl Lowering<'_> {
                             AstViewAlgorithm::TempTable => ViewAlgorithm::TempTable,
                         };
                     }
-                    if let Some(security) = &params.security {
-                        rights = match security {
-                            AstViewSecurity::Definer => RightsPolicy::Definer,
-                            AstViewSecurity::Invoker => RightsPolicy::CurrentUser,
-                        };
+                    if params.invoker == Some(true) {
+                        rights = RightsPolicy::CurrentUser;
                     }
                     match &params.definer {
-                        None => (current_user(), "%".to_string()),
-                        Some(GranteeName::UserHost { user, host }) => {
+                        Some(account) if !account.user.is_word("CURRENT_USER") => {
                             explicit_definer = true;
-                            (user.value.clone(), host.value.clone())
+                            let host = account.host.as_ref();
+                            (
+                                account.user.value.to_string(),
+                                host.map_or("%", |host| &host.value).to_string(),
+                            )
                         }
-                        Some(GranteeName::ObjectName(name)) => {
-                            let parts = self.frontend.object_name_parts(name)?;
-                            match parts.as_slice() {
-                                [only] if only.eq_ignore_ascii_case("CURRENT_USER") => {
-                                    (current_user(), "%".to_string())
-                                }
-                                [only] => {
-                                    explicit_definer = true;
-                                    let spelling = name
-                                        .0
-                                        .last()
-                                        .and_then(|part| part.as_ident())
-                                        .map(|ident| ident.value.clone())
-                                        .unwrap_or_else(|| only.clone());
-                                    (spelling, "%".to_string())
-                                }
-                                _ => {
-                                    return Err(DbError::Unsupported(
-                                        "unsupported CREATE VIEW definer account".into(),
-                                    ));
-                                }
-                            }
-                        }
+                        _ => (current_user(), "%".to_string()),
                     }
                 }
             };
@@ -839,18 +722,11 @@ impl Lowering<'_> {
             // a definition that reads itself, also through other views.
             &[(name.schema.clone(), name.name.clone())],
         )?;
-        let explicit = create
+        let explicit: Vec<String> = create
             .columns
             .iter()
-            .map(|column| {
-                if column.data_type.is_some() || column.options.is_some() {
-                    return Err(DbError::Unsupported(
-                        "view column types/options are not supported".into(),
-                    ));
-                }
-                Ok(self.name(&column.name))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|column| self.name(column))
+            .collect();
         if !explicit.is_empty() && explicit.len() != inferred.len() {
             return Err(DbError::TypeMismatch(format!(
                 "view column list has {} names but query produces {} columns",
@@ -887,7 +763,7 @@ impl Lowering<'_> {
             or_replace: create.or_replace,
             if_not_exists: create.if_not_exists,
             columns,
-            query_sql: self.frontend.view_query_text(self.source, &create.query),
+            query_sql: create.query_span.text(self.source).to_string(),
             algorithm,
             rights,
             check_option,
@@ -898,15 +774,12 @@ impl Lowering<'_> {
     }
 
     fn create_index(&self, create: &AstCreateIndex) -> Result<CreateIndex, DbError> {
-        if create.concurrently
-            || !create.include.is_empty()
-            || !create.with.is_empty()
-            || create.predicate.is_some()
-            || create.index_options.iter().any(
-                |option| !matches!(option, IndexOption::Comment(text) if text == INVISIBLE_INDEX),
-            )
-            || !create.alter_options.is_empty()
-        {
+        if create.options.hash || create.options.comment.is_some() {
+            return Err(DbError::Unsupported(
+                "unsupported CREATE INDEX options".into(),
+            ));
+        }
+        if matches!(create.kind, CreateIndexKind::Fulltext | CreateIndexKind::Spatial) {
             return Err(DbError::Unsupported(
                 "unsupported CREATE INDEX options".into(),
             ));
@@ -922,50 +795,26 @@ impl Lowering<'_> {
             .columns
             .iter()
             .map(|key| {
-                let descending = key.column.options.asc == Some(false);
-                let key = match &key.column.expr {
-                    Expr::Identifier(ident) => IndexKey::Column {
+                let descending = key.options.asc == Some(false);
+                let prefixed = match &key.key.expr {
+                    Expr::Function(call) => prefixed_column(call),
+                    _ => None,
+                };
+                let key = match (&key.key.expr, prefixed) {
+                    (_, Some((name, length))) => IndexKey::Column {
+                        name: self.name(name),
+                        prefix: Some(length),
+                    },
+                    (Expr::Identifier(ident), _) => IndexKey::Column {
                         name: self.name(ident),
                         prefix: None,
                     },
-                    Expr::CompoundIdentifier(parts) if parts.len() == 1 => IndexKey::Column {
-                        name: self.name(&parts[0]),
-                        prefix: None,
-                    },
-                    Expr::CompoundIdentifier(_) => {
+                    (expr @ Expr::CompoundIdentifier(_), _) => {
                         return Err(DbError::Unsupported(format!(
-                            "index expression `{}` is not supported",
-                            key.column.expr
+                            "index expression `{expr}` is not supported"
                         )));
                     }
-                    Expr::Function(call) => match prefix_length(call) {
-                        Some(prefix) => {
-                            let name = call
-                                .name
-                                .0
-                                .last()
-                                .and_then(|part| part.as_ident())
-                                .ok_or_else(|| DbError::Syntax(format!("index key `{call}`")))?;
-                            IndexKey::Column {
-                                name: self.name(name),
-                                prefix: Some(prefix),
-                            }
-                        }
-                        None => {
-                            self.check_pure(&key.column.expr, Purity::Deterministic)?;
-                            IndexKey::Expression {
-                                sql: self.text(None, &key.column.expr),
-                                canonical: canonical(&key.column.expr),
-                            }
-                        }
-                    },
-                    expr => {
-                        self.check_pure(expr, Purity::Deterministic)?;
-                        IndexKey::Expression {
-                            sql: self.text(None, expr),
-                            canonical: canonical(expr),
-                        }
-                    }
+                    _ => self.expression_key(&key.key)?,
                 };
                 Ok((key, descending))
             })
@@ -974,20 +823,17 @@ impl Lowering<'_> {
             Some(table) => self.indexed_expressions(&table),
             None => Vec::new(),
         };
-        let Some(ident) = name.0.last().and_then(|part| part.as_ident()) else {
-            return Err(DbError::Syntax("CREATE INDEX requires a name".into()));
-        };
         Ok(CreateIndex {
             table,
             if_not_exists: create.if_not_exists,
             index: NewIndex {
-                name: Some(self.label(ident)),
+                name: Some(self.label(name.last())),
                 kind: IndexKind::Secondary,
-                unique: create.unique,
+                unique: create.kind == CreateIndexKind::Unique,
                 declared_constraint: false,
                 keys,
                 existing_expressions,
-                attributes: index_attributes(&create.index_options),
+                attributes: index_attributes(&create.options),
             },
         })
     }
@@ -1009,13 +855,10 @@ impl Lowering<'_> {
 
     fn alter_table(&self, alter: &AstAlterTable) -> Result<SchemaCommand, DbError> {
         let table = self.target(&alter.name)?;
-        if let Some(AlterTableOperation::DropPartitions {
-            partitions,
-            if_exists,
-        }) = alter
+        if let Some(AlterTableOperation::DropPartitions(partitions)) = alter
             .operations
             .iter()
-            .find(|operation| matches!(operation, AlterTableOperation::DropPartitions { .. }))
+            .find(|operation| matches!(operation, AlterTableOperation::DropPartitions(_)))
         {
             if alter.operations.len() != 1 {
                 return Err(DbError::Unsupported(
@@ -1024,8 +867,8 @@ impl Lowering<'_> {
             }
             return Ok(SchemaCommand::DropPartitions {
                 table,
-                partitions: self.partition_names(partitions)?,
-                if_exists: *if_exists,
+                partitions: self.partition_names(partitions),
+                if_exists: false,
             });
         }
         self.altered(
@@ -1051,13 +894,11 @@ impl Lowering<'_> {
 
     fn add_column(
         &self,
-        ast: &ast::ColumnDef,
-        default_on_null: bool,
+        column: &ast::ColumnDef,
         if_not_exists: bool,
-        position: Option<&ast::MySQLColumnPosition>,
+        position: Option<&ast::ColumnPosition>,
     ) -> Result<AlterOperation, DbError> {
-        let (mut column, constraints) = self.column(ast, None)?;
-        column.default_on_null |= default_on_null;
+        let (column, constraints) = self.column(column)?;
         Ok(AlterOperation::AddColumn {
             column,
             constraints: constraints
@@ -1070,37 +911,30 @@ impl Lowering<'_> {
         })
     }
 
-    fn position(&self, position: &ast::MySQLColumnPosition) -> ColumnPosition {
+    fn position(&self, position: &ast::ColumnPosition) -> ColumnPosition {
         match position {
-            ast::MySQLColumnPosition::First => ColumnPosition::First,
-            ast::MySQLColumnPosition::After(name) => ColumnPosition::After(self.name(name)),
+            ast::ColumnPosition::First => ColumnPosition::First,
+            ast::ColumnPosition::After(name) => ColumnPosition::After(self.name(name)),
         }
     }
 
     /// `MODIFY` and `CHANGE` of MySQL declare the whole column again.
     fn redefine(
         &self,
-        column: &Ident,
-        rename: Option<&Ident>,
-        data_type: &ast::DataType,
-        options: &[ast::ColumnOption],
-        position: Option<&ast::MySQLColumnPosition>,
+        old_name: &Ident,
+        column: &ast::ColumnDef,
+        rename: bool,
+        position: Option<&ast::ColumnPosition>,
     ) -> Result<AlterOperation, DbError> {
-        let auto_increment = options.iter().any(|option| {
-            matches!(option, ast::ColumnOption::DialectSpecific(tokens)
-                if tokens.iter().any(|token| token.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")))
-        });
-        let options: Vec<_> = options.iter().collect();
-        let change = self
-            .frontend
-            .lower_change(column, Some(data_type), &options, false)?;
-        let AlterOperation::ModifyColumn(change) = self.modify(change) else {
-            return Err(DbError::Internal("a change is a change".into()));
-        };
+        let change = self.frontend.lower_change(column)?;
+        let auto_increment = change.auto_increment;
         Ok(AlterOperation::RedefineColumn(Box::new(
             ColumnRedefinition {
-                change,
-                rename: rename.map(|name| (self.name(name), raw_spelling(name))),
+                change: ColumnChange {
+                    name: self.name(old_name),
+                    ..self.modify(change)
+                },
+                rename: rename.then(|| (self.name(&column.name), raw_spelling(&column.name))),
                 position: position.map(|position| self.position(position)),
                 auto_increment,
             },
@@ -1108,236 +942,153 @@ impl Lowering<'_> {
     }
 
     fn alter_operation(&self, operation: &AlterTableOperation) -> Result<AlterOperation, DbError> {
+        let names = |idents: &[Ident]| idents.iter().map(|name| self.name(name)).collect();
         Ok(match operation {
             AlterTableOperation::AddColumn {
+                column,
                 if_not_exists,
-                column_def,
-                column_position,
-                ..
-            } => self.add_column(column_def, false, *if_not_exists, column_position.as_ref())?,
-            AlterTableOperation::ModifyColumn {
-                col_name,
-                data_type,
-                options,
-                column_position,
-            } if self.config.semantics().session_commands => {
-                self.redefine(col_name, None, data_type, options, column_position.as_ref())?
+                position,
+            } => self.add_column(column, *if_not_exists, position.as_ref())?,
+            AlterTableOperation::ModifyColumn { column, position }
+                if self.config.semantics().session_commands =>
+            {
+                self.redefine(&column.name, column, false, position.as_ref())?
+            }
+            AlterTableOperation::ModifyColumn { column, .. } => {
+                AlterOperation::ModifyColumn(self.modify(self.frontend.lower_change(column)?))
             }
             AlterTableOperation::ChangeColumn {
                 old_name,
-                new_name,
-                data_type,
-                options,
-                column_position,
-            } => self.redefine(
-                old_name,
-                Some(new_name),
-                data_type,
-                options,
-                column_position.as_ref(),
-            )?,
-            AlterTableOperation::AutoIncrement { value, .. } => {
-                let next = match &value.value {
-                    ast::Value::Number(digits, _) => digits.parse().ok(),
-                    _ => None,
-                };
-                AlterOperation::RestartKeys(next.ok_or_else(|| {
-                    DbError::Syntax(format!("AUTO_INCREMENT takes a number, not {value}"))
+                column,
+                position,
+            } => self.redefine(old_name, column, true, position.as_ref())?,
+            AlterTableOperation::Option(option) if option.name == "AUTO_INCREMENT" => {
+                AlterOperation::RestartKeys(option.value.parse().map_err(|_| {
+                    DbError::Syntax(format!(
+                        "AUTO_INCREMENT takes a number, not {}",
+                        option.value
+                    ))
                 })?)
             }
-            AlterTableOperation::DropIndex { name } => AlterOperation::DropIndex(self.name(name)),
-            AlterTableOperation::AddConstraint {
-                constraint,
-                not_valid,
-            } => {
-                if *not_valid {
-                    return Err(DbError::Unsupported(
-                        "NOT VALID constraints are not supported".into(),
-                    ));
-                }
-                AlterOperation::AddConstraint(
-                    self.constraint(self.frontend.lower_constraint(constraint)?)?,
-                )
+            AlterTableOperation::Option(option) => {
+                return Err(DbError::Unsupported(format!(
+                    "unsupported ALTER TABLE operation `{} = {}`",
+                    option.name, option.value
+                )));
             }
-            AlterTableOperation::DropColumn {
-                column_names,
+            AlterTableOperation::DropIndex(name) => AlterOperation::DropIndex(self.name(name)),
+            AlterTableOperation::AddConstraint(constraint) => AlterOperation::AddConstraint(
+                self.constraint(self.frontend.lower_constraint(constraint)?)?,
+            ),
+            AlterTableOperation::DropColumns {
+                names: columns,
+                cascade,
+                unused: true,
+                ..
+            } => AlterOperation::SetUnused {
+                names: names(columns),
+                cascade: *cascade,
+            },
+            AlterTableOperation::DropColumns {
+                names: columns,
                 if_exists,
-                drop_behavior,
+                cascade,
                 ..
             } => AlterOperation::DropColumns {
-                names: column_names.iter().map(|name| self.name(name)).collect(),
+                names: names(columns),
                 if_exists: *if_exists,
-                cascade: cascades(drop_behavior.as_ref()),
+                cascade: *cascade,
             },
             AlterTableOperation::DropConstraint {
-                if_exists,
                 name,
-                drop_behavior,
+                if_exists,
+                cascade,
             } => AlterOperation::DropConstraint {
                 name: self.name(name),
                 if_exists: *if_exists,
-                cascade: cascades(drop_behavior.as_ref()),
+                cascade: *cascade,
             },
-            AlterTableOperation::DropForeignKey {
-                name,
-                drop_behavior,
-            } => AlterOperation::DropConstraint {
+            AlterTableOperation::DropForeignKey(name) => AlterOperation::DropConstraint {
                 name: self.name(name),
                 if_exists: false,
-                cascade: cascades(drop_behavior.as_ref()),
+                cascade: false,
             },
-            AlterTableOperation::DropPrimaryKey { drop_behavior } => {
-                AlterOperation::DropPrimaryKey {
-                    cascade: cascades(drop_behavior.as_ref()),
+            AlterTableOperation::DropPrimaryKey { cascade } => {
+                AlterOperation::DropPrimaryKey { cascade: *cascade }
+            }
+            AlterTableOperation::AlterColumn { name, change } => {
+                AlterOperation::ModifyColumn(self.alter_column(name, change)?)
+            }
+            AlterTableOperation::RenameColumn { from, to } => AlterOperation::RenameColumn {
+                from: self.name(from),
+                to: self.name(to),
+                spelling: raw_spelling(to),
+            },
+            AlterTableOperation::RenameTable(name) => {
+                AlterOperation::RenameTable(self.new_object(name)?)
+            }
+            AlterTableOperation::SetConstraintState { name, state } => {
+                AlterOperation::SetConstraintState {
+                    name: self.name(name),
+                    state: *state,
                 }
             }
-            AlterTableOperation::ModifyColumn {
-                col_name,
-                data_type,
-                options,
-                ..
-            } => {
-                let options: Vec<_> = options.iter().collect();
-                self.modify(self.frontend.lower_change(
-                    col_name,
-                    Some(data_type),
-                    &options,
-                    false,
-                )?)
-            }
-            AlterTableOperation::AlterColumn { column_name, op } => {
-                self.alter_column(column_name, op)?
-            }
-            AlterTableOperation::RenameColumn {
-                old_column_name,
-                new_column_name,
-            } => AlterOperation::RenameColumn {
-                from: self.name(old_column_name),
-                to: self.name(new_column_name),
-                spelling: raw_spelling(new_column_name),
-            },
-            AlterTableOperation::RenameTable {
-                table_name: RenameTableNameKind::To(name) | RenameTableNameKind::As(name),
-            } => AlterOperation::RenameTable(self.new_object(name)?),
-            AlterTableOperation::ValidateConstraint { name } => {
+            AlterTableOperation::ValidateConstraint(name) => {
                 AlterOperation::ValidateConstraint(self.name(name))
             }
-            other => {
-                return Err(DbError::Unsupported(format!(
-                    "unsupported ALTER TABLE operation `{other}`"
-                )));
+            AlterTableOperation::DropPartitions(_) => {
+                return Err(DbError::Internal(
+                    "partitions are dropped by their own command".into(),
+                ));
             }
         })
     }
 
-    fn modify(&self, change: ChangeSpec) -> AlterOperation {
-        let written = Some(change.written.value.clone());
+    fn modify(&self, change: ChangeSpec) -> ColumnChange {
         let edits = change
             .edits
             .iter()
             .map(|edit| match edit {
                 EditSpec::NotNull => ColumnEdit::NotNull,
                 EditSpec::Null => ColumnEdit::Null,
-                EditSpec::Default(expr) => ColumnEdit::Default(self.text(written.as_deref(), expr)),
+                EditSpec::Default(value) => ColumnEdit::Default(self.text(value)),
             })
             .collect();
-        AlterOperation::ModifyColumn(ColumnChange {
+        ColumnChange {
             edits,
             name: change.name,
             data_type: change.data_type,
             declared_type: change.declared_type,
             default_on_null: change.default_on_null,
             options: Some(change.options),
-        })
-    }
-
-    fn alter_column(
-        &self,
-        column: &Ident,
-        operation: &AlterColumnOperation,
-    ) -> Result<AlterOperation, DbError> {
-        let edit = |edit| {
-            AlterOperation::ModifyColumn(ColumnChange {
-                name: self.name(column),
-                data_type: None,
-                declared_type: None,
-                edits: vec![edit],
-                default_on_null: false,
-                options: None,
-            })
-        };
-        Ok(match operation {
-            AlterColumnOperation::SetNotNull => edit(ColumnEdit::NotNull),
-            AlterColumnOperation::DropNotNull => edit(ColumnEdit::Null),
-            AlterColumnOperation::DropDefault => edit(ColumnEdit::DropDefault),
-            AlterColumnOperation::SetDefault { value } => {
-                crate::frontend::ddl::reject_parameters(value, "stored column defaults")?;
-                edit(ColumnEdit::Default(self.text(Some(&column.value), value)))
-            }
-            AlterColumnOperation::SetDataType { data_type, .. } => self.modify(
-                self.frontend
-                    .lower_change(column, Some(data_type), &[], false)?,
-            ),
-            other => {
-                return Err(DbError::Unsupported(format!(
-                    "unsupported ALTER COLUMN operation `{other}`"
-                )));
-            }
-        })
-    }
-
-    fn alter_table_oracle(&self, alter: &OracleAlterTable) -> Result<SchemaCommand, DbError> {
-        let mut operations = Vec::with_capacity(alter.operations.len());
-        for operation in &alter.operations {
-            let names = |columns: &[Ident]| {
-                columns
-                    .iter()
-                    .map(|name| self.name(name))
-                    .collect::<Vec<_>>()
-            };
-            operations.push(match operation {
-                OracleAlterTableOp::AddColumn {
-                    column,
-                    default_on_null,
-                } => self.add_column(column, *default_on_null, false, None)?,
-                OracleAlterTableOp::AddConstraint(constraint) => AlterOperation::AddConstraint(
-                    self.constraint(self.frontend.lower_constraint(constraint)?)?,
-                ),
-                OracleAlterTableOp::SetConstraintState { name, state } => {
-                    AlterOperation::SetConstraintState {
-                        name: self.name(name),
-                        state: *state,
-                    }
-                }
-                OracleAlterTableOp::ModifyColumns(changes) => {
-                    for change in changes {
-                        let options: Vec<_> =
-                            change.options.iter().map(|option| &option.option).collect();
-                        operations.push(self.modify(self.frontend.lower_change(
-                            &change.name,
-                            change.data_type.as_ref(),
-                            &options,
-                            change.default_on_null,
-                        )?));
-                    }
-                    continue;
-                }
-                OracleAlterTableOp::DropColumns { columns, cascade } => {
-                    AlterOperation::DropColumns {
-                        names: names(columns),
-                        if_exists: false,
-                        cascade: *cascade,
-                    }
-                }
-                OracleAlterTableOp::SetUnusedColumns { columns, cascade } => {
-                    AlterOperation::SetUnused {
-                        names: names(columns),
-                        cascade: *cascade,
-                    }
-                }
-            });
         }
-        self.altered(self.target(&alter.table_name)?, operations)
+    }
+
+    fn alter_column(&self, column: &Ident, change: &AlterColumn) -> Result<ColumnChange, DbError> {
+        let edit = match change {
+            AlterColumn::SetNotNull => ColumnEdit::NotNull,
+            AlterColumn::DropNotNull => ColumnEdit::Null,
+            AlterColumn::DropDefault => ColumnEdit::DropDefault,
+            AlterColumn::SetDefault(value) => {
+                crate::frontend::ddl::reject_parameters(&value.expr, "stored column defaults")?;
+                ColumnEdit::Default(self.text(value))
+            }
+            AlterColumn::SetDataType(data_type) => {
+                return Ok(self.modify(self.frontend.lower_change(&ast::ColumnDef {
+                    name: column.clone(),
+                    data_type: Some(data_type.clone()),
+                    options: Vec::new(),
+                })?));
+            }
+        };
+        Ok(ColumnChange {
+            name: self.name(column),
+            data_type: None,
+            declared_type: None,
+            edits: vec![edit],
+            default_on_null: false,
+            options: None,
+        })
     }
 
     /// A synonym's own name. A public one lives in the `PUBLIC` schema.
@@ -1434,7 +1185,6 @@ impl Lowering<'_> {
                         .collect(),
                 }
             }
-            OracleDdlCommand::AlterTable(alter) => self.alter_table_oracle(alter)?,
             OracleDdlCommand::LockTable {
                 tables,
                 exclusive,
@@ -1559,92 +1309,4 @@ fn canonical(expr: &Expr) -> String {
         .filter(|c| !c.is_whitespace())
         .flat_map(char::to_uppercase)
         .collect()
-}
-
-fn prefix_length(call: &ast::Function) -> Option<u32> {
-    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments, Value as AstValue};
-    let FunctionArguments::List(list) = &call.args else {
-        return None;
-    };
-    match list.args.as_slice() {
-        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value)))] => match &value.value {
-            AstValue::Number(digits, _) => digits.parse().ok(),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn temporary_scope(create: &AstCreateTable) -> Result<Option<TempTableScope>, DbError> {
-    if !create.temporary {
-        if create.on_commit.is_some() {
-            return Err(DbError::Unsupported(
-                "ON COMMIT is only supported on temporary tables".into(),
-            ));
-        }
-        return Ok(None);
-    }
-    match create.on_commit {
-        Some(OnCommit::PreserveRows) => Ok(Some(TempTableScope::PreserveRows)),
-        Some(OnCommit::DeleteRows) | None => Ok(Some(TempTableScope::DeleteRows)),
-        Some(OnCommit::Drop) => Err(DbError::Unsupported(
-            "ON COMMIT DROP is not supported for temporary tables".into(),
-        )),
-    }
-}
-
-/// Give each constraint the state its text declared. The grammar pass removed
-/// the state words and left one hint per constraint that had any.
-fn apply_constraint_states(specs: &mut [ConstraintSpec], hints: &OracleCreateHints) {
-    let mut hints: Vec<_> = hints.constraint_states.iter().collect();
-    for spec in specs {
-        let (kind, name, column, state) = match spec {
-            ConstraintSpec::PrimaryKey {
-                name,
-                columns,
-                state,
-            } => (OracleConstraintKind::PrimaryKey, name, only(columns), state),
-            ConstraintSpec::Unique {
-                name,
-                columns,
-                state,
-            } => (OracleConstraintKind::Unique, name, only(columns), state),
-            ConstraintSpec::Check {
-                name,
-                column,
-                state,
-                ..
-            } => (OracleConstraintKind::Check, name, column.as_deref(), state),
-            ConstraintSpec::ForeignKey {
-                name,
-                columns,
-                state,
-                ..
-            } => (OracleConstraintKind::ForeignKey, name, only(columns), state),
-            ConstraintSpec::Index(_) => continue,
-        };
-        let name = name.as_ref().map(|name| name.key.as_str());
-        let matching = hints.iter().position(|hint| {
-            hint.kind == kind
-                && match (name, hint.name.as_deref()) {
-                    (Some(name), Some(hinted)) => hinted.eq_ignore_ascii_case(name),
-                    (None, None) => match (&hint.column, column) {
-                        (Some(hinted), Some(column)) => hinted.eq_ignore_ascii_case(column),
-                        (Some(_), None) => false,
-                        (None, _) => true,
-                    },
-                    _ => false,
-                }
-        });
-        if let Some(at) = matching {
-            *state = hints.remove(at).state;
-        }
-    }
-}
-
-fn only(columns: &[String]) -> Option<&str> {
-    match columns {
-        [column] => Some(column),
-        _ => None,
-    }
 }

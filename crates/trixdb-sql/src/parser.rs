@@ -1,9 +1,10 @@
-//! SQL statement splitting, sqlparser integration, and Oracle clause extensions.
+//! The frontend dispatch: one parsed statement and what each dialect's frontend
+//! makes of its parts.
 
 use crate::dialect::BindConfigExt as _;
 use std::sync::Arc;
 
-use sqlparser::ast::Statement;
+use trixdb_syntax::ast::Statement;
 use trixdb_core::DbError;
 
 use trixdb_catalog::{CatalogState, DefinitionKey, ViewDef};
@@ -17,7 +18,7 @@ use crate::frontend::classify::{Classification, Effects};
 use std::borrow::Cow;
 
 use crate::dialect::{BindConfig, DialectSemantics, Frontend};
-use sqlparser::ast::{
+use trixdb_syntax::ast::{
     BinaryOperator, DataType as AstDataType, Expr, Ident, ObjectName, Query, TableFactor,
 };
 use crate::frontend::ddl::{ColumnChange, ColumnSpec, ConstraintSpec};
@@ -34,24 +35,17 @@ pub struct ParsedStatement {
     /// Immutable original source text as sent (after leading comments), never
     /// rewritten or reconstructed from a formatted AST (G14.C).
     pub original_sql: Arc<str>,
-    /// Lexical bind-slot assignment fixed at parse time. Every placeholder
-    /// occurrence in `statement` is an internal occurrence token resolvable
-    /// through this layout; slots can never depend on visitation order.
+    /// Lexical bind-slot assignment fixed at parse time. The tree names every
+    /// placeholder by its occurrence in this layout; slots can never depend on
+    /// visitation order.
     pub bind_layout: BindLayout,
-    /// Set for the account and session statements sqlparser cannot read;
-    /// `statement` is then a placeholder that nothing executes.
+    /// Set for the account and session statements of Oracle; `statement` is
+    /// then `Statement::Extension`.
     pub account: Option<Box<crate::dialect::oracle::account::AccountStatement>>,
-    /// Seconds specified in Oracle `FOR UPDATE ... WAIT <n>`.
-    pub for_update_wait: Option<u64>,
-    /// Set for Oracle statements sqlparser cannot represent; `statement` is
-    /// then a placeholder that nothing executes.
+    /// Set for Oracle statements the shared tree has no node for.
     pub extension: Option<Box<StatementExtension>>,
-    /// Set for MySQL statements sqlparser cannot represent.
+    /// Set for MySQL statements the shared tree has no node for.
     pub command: Option<Box<crate::dialect::mysql::command::MysqlCommand>>,
-    /// MySQL `CREATE VIEW ... WITH [CASCADED | LOCAL] CHECK OPTION` suffix.
-    pub view_check_option: Option<trixdb_catalog::ViewCheckOption>,
-    /// Oracle `CREATE TABLE` clauses the sqlparser AST has no place for.
-    pub create_hints: crate::dialect::oracle::ddl::OracleCreateHints,
     /// What the statement is, classified once by its frontend.
     pub(crate) class: Classification,
 }
@@ -82,11 +76,8 @@ impl ParsedStatement {
             original_sql: source,
             bind_layout: parsed.bind_layout,
             account: None,
-            for_update_wait: None,
             extension: None,
             command: parsed.command,
-            view_check_option: parsed.view_check_option,
-            create_hints: Default::default(),
             class: parsed.class,
         }
     }
@@ -150,11 +141,8 @@ pub fn parse_statement(
                     original_sql,
                     bind_layout: parsed.bind_layout,
                     account: parsed.account,
-                    for_update_wait: parsed.for_update_wait,
                     extension: parsed.extension,
                     command: None,
-                    view_check_option: None,
-                    create_hints: parsed.create_hints,
                     class: parsed.class,
                 }
             }
@@ -167,11 +155,10 @@ pub fn parse_statement(
 }
 
 impl Frontend {
-    /// The `sqlparser` grammar and tokenizer of this frontend.
-    pub fn grammar(&self) -> &'static dyn sqlparser::dialect::Dialect {
+    fn syntax(&self) -> trixdb_syntax::Dialect {
         match self {
-            Self::Oracle(_) => crate::dialect::oracle::grammar_dialect(),
-            Self::MySql(_, modes) => crate::dialect::mysql::grammar_dialect(*modes),
+            Self::Oracle(_) => trixdb_syntax::Dialect::Oracle,
+            Self::MySql(_, modes) => trixdb_syntax::Dialect::MySql(*modes),
         }
     }
 
@@ -210,16 +197,7 @@ impl Frontend {
         &self,
         name: &ObjectName,
     ) -> Result<Vec<String>, trixdb_core::DbError> {
-        let mut out = Vec::new();
-        for part in &name.0 {
-            let Some(ident) = part.as_ident() else {
-                return Err(trixdb_core::DbError::Unsupported(
-                    "dynamic object name parts are not supported".into(),
-                ));
-            };
-            out.push(self.normalize_ident(ident));
-        }
-        Ok(out)
+        Ok(name.0.iter().map(|part| self.normalize_ident(part)).collect())
     }
 
     /// Split an object name into `(schema, object)` with a session default.
@@ -299,7 +277,7 @@ impl Frontend {
         scope: &Scope,
     ) -> Result<Option<BoundExpr>, trixdb_core::DbError> {
         if let Expr::Function(function) = expr
-            && let Some(ident) = function.name.0.last().and_then(|part| part.as_ident())
+            && let Some(ident) = function.name.0.last()
         {
             let name = ident.value.to_uppercase();
             if matches!(self, Self::MySql(..))
@@ -322,7 +300,7 @@ impl Frontend {
     pub fn lower_ordered_aggregate(
         &self,
         host: &mut dyn LowerHost,
-        function: &sqlparser::ast::Function,
+        function: &trixdb_syntax::ast::Function,
         name: &str,
         scope: &Scope,
     ) -> Result<AggregateSpec, trixdb_core::DbError> {
@@ -406,11 +384,10 @@ impl Frontend {
     /// What a column definition declares under this frontend.
     pub fn lower_column(
         &self,
-        column: &sqlparser::ast::ColumnDef,
-        hints: Option<&crate::dialect::oracle::ddl::OracleCreateHints>,
+        column: &trixdb_syntax::ast::ColumnDef,
     ) -> Result<ColumnSpec, trixdb_core::DbError> {
         let spec = match self {
-            Self::Oracle(_) => crate::dialect::oracle::table::column(column, hints),
+            Self::Oracle(_) => crate::dialect::oracle::table::column(column),
             Self::MySql(..) => crate::dialect::mysql::table::column(column),
         }?;
         self.check_declared_type(spec.data_type.as_ref())?;
@@ -420,11 +397,11 @@ impl Frontend {
     /// What a table's option list declares under this frontend.
     pub fn table_options(
         &self,
-        options: &sqlparser::ast::CreateTableOptions,
+        options: &[trixdb_syntax::ast::TableOption],
     ) -> Result<trixdb_compiler_port::schema::TableOptions, trixdb_core::DbError> {
         match self {
             Self::Oracle(_) => {
-                if matches!(options, sqlparser::ast::CreateTableOptions::None) {
+                if options.is_empty() {
                     Ok(Default::default())
                 } else {
                     Err(trixdb_core::DbError::Unsupported(
@@ -432,14 +409,14 @@ impl Frontend {
                     ))
                 }
             }
-            Self::MySql(..) => crate::dialect::mysql::table_options::of_statement(options),
+            Self::MySql(..) => crate::dialect::mysql::table_options::read(options),
         }
     }
 
     /// What a table constraint declares under this frontend.
     pub fn lower_constraint(
         &self,
-        constraint: &sqlparser::ast::TableConstraint,
+        constraint: &trixdb_syntax::ast::TableConstraint,
     ) -> Result<ConstraintSpec, trixdb_core::DbError> {
         match self {
             Self::Oracle(_) => crate::dialect::oracle::table::constraint(constraint),
@@ -450,24 +427,11 @@ impl Frontend {
     /// What a change to an existing column declares under this frontend.
     pub fn lower_change(
         &self,
-        column: &Ident,
-        data_type: Option<&sqlparser::ast::DataType>,
-        options: &[&sqlparser::ast::ColumnOption],
-        default_on_null: bool,
+        column: &trixdb_syntax::ast::ColumnDef,
     ) -> Result<ColumnChange, trixdb_core::DbError> {
         let change = match self {
-            Self::Oracle(_) => crate::dialect::oracle::table::change(
-                column,
-                data_type,
-                options.iter().copied(),
-                default_on_null,
-            ),
-            Self::MySql(..) => crate::dialect::mysql::table::change(
-                column,
-                data_type,
-                options.iter().copied(),
-                default_on_null,
-            ),
+            Self::Oracle(_) => crate::dialect::oracle::table::change(column),
+            Self::MySql(..) => crate::dialect::mysql::table::change(column),
         }?;
         self.check_declared_type(change.data_type.as_ref())?;
         Ok(change)
@@ -500,13 +464,9 @@ impl Frontend {
 
     /// The heading this frontend gives an unaliased expression written as
     /// `text`.
-    pub fn expression_heading(
-        &self,
-        text: &str,
-        layout: &crate::frontend::bind::BindLayout,
-    ) -> String {
+    pub fn expression_heading(&self, text: &str) -> String {
         match self {
-            Self::Oracle(_) => crate::dialect::oracle::headings::heading(text, layout),
+            Self::Oracle(_) => crate::dialect::oracle::headings::heading(text),
             Self::MySql(..) => crate::dialect::mysql::naming::fold_unquoted(text),
         }
     }
@@ -534,7 +494,7 @@ impl Frontend {
     /// The canonical type a declared column or cast type means.
     pub fn data_type(
         &self,
-        ast: &sqlparser::ast::DataType,
+        ast: &trixdb_syntax::ast::DataType,
     ) -> Result<trixdb_core::DataType, trixdb_core::DbError> {
         let data_type = match self {
             Self::Oracle(_) => crate::dialect::oracle::types::convert_data_type(ast),
@@ -580,8 +540,9 @@ impl Frontend {
 
     /// Byte span of the first token naming the missing object in a stored SQL.
     pub fn source_span(&self, sql: &str, error: &trixdb_core::DbError) -> trixdb_core::Span {
-        crate::frontend::origin::source_span(sql, self.grammar(), error)
+        crate::frontend::bind::source_span(sql, self.syntax(), error)
     }
+
     /// Parse and cache one stored scalar expression in the catalog cache.
     pub fn cached_expression(
         &self,
@@ -593,31 +554,9 @@ impl Frontend {
             .definitions()
             .get_or_try_init(key, || self.parse_scalar_expression(sql))
     }
-
-    /// The written text of a stored expression, valid for this frontend.
-    pub fn expression_text(&self, source: &str, name: Option<&str>, expr: &Expr) -> String {
-        crate::frontend::stored_text::expression(
-            source,
-            name,
-            expr,
-            self.grammar(),
-            &|text| self.parse_scalar_expression(text),
-        )
-    }
-
-    /// The written text of a stored view query, valid for this frontend.
-    pub fn view_query_text(&self, source: &str, query: &Query) -> String {
-        crate::frontend::stored_text::view_query(source, query, self.grammar(), &|text| {
-            self.parse_select_query(text)
-        })
-    }
 }
 
 impl FrontendOps for crate::dialect::Frontend {
-    fn grammar(&self) -> &'static dyn sqlparser::dialect::Dialect {
-        crate::dialect::Frontend::grammar(self)
-    }
-
     fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics {
         crate::dialect::Frontend::semantics(self)
     }
@@ -626,7 +565,7 @@ impl FrontendOps for crate::dialect::Frontend {
         crate::dialect::Frontend::diagnose(self, fault)
     }
 
-    fn normalize_ident(&self, ident: &sqlparser::ast::Ident) -> String {
+    fn normalize_ident(&self, ident: &trixdb_syntax::ast::Ident) -> String {
         crate::dialect::Frontend::normalize_ident(self, ident)
     }
 
@@ -634,7 +573,7 @@ impl FrontendOps for crate::dialect::Frontend {
         crate::dialect::Frontend::fold_unquoted(self, name)
     }
 
-    fn object_name_parts(&self, name: &sqlparser::ast::ObjectName) -> Result<Vec<String>, DbError> {
+    fn object_name_parts(&self, name: &trixdb_syntax::ast::ObjectName) -> Result<Vec<String>, DbError> {
         crate::dialect::Frontend::object_name_parts(self, name)
     }
 
@@ -642,7 +581,7 @@ impl FrontendOps for crate::dialect::Frontend {
         crate::dialect::Frontend::resolve_schema_name(self, parts, default_schema)
     }
 
-    fn parse_select_query(&self, sql: &str) -> Result<sqlparser::ast::Query, DbError> {
+    fn parse_select_query(&self, sql: &str) -> Result<trixdb_syntax::ast::Query, DbError> {
         crate::dialect::Frontend::parse_select_query(self, sql)
     }
 
@@ -679,7 +618,7 @@ impl FrontendOps for crate::dialect::Frontend {
     fn lower_ordered_aggregate(
         &self,
         host: &mut dyn LowerHost,
-        function: &sqlparser::ast::Function,
+        function: &trixdb_syntax::ast::Function,
         name: &str,
         scope: &Scope,
     ) -> Result<AggregateSpec, DbError> {
@@ -704,48 +643,44 @@ impl FrontendOps for crate::dialect::Frontend {
 
     fn lower_query<'a>(
         &self,
-        query: &'a sqlparser::ast::Query,
+        query: &'a trixdb_syntax::ast::Query,
         shapes: &dyn RelationShapes,
-    ) -> Result<Cow<'a, sqlparser::ast::Query>, DbError> {
+    ) -> Result<Cow<'a, trixdb_syntax::ast::Query>, DbError> {
         crate::dialect::Frontend::lower_query(self, query, shapes)
     }
 
     fn lower_table_factor(
         &self,
-        factor: &sqlparser::ast::TableFactor,
+        factor: &trixdb_syntax::ast::TableFactor,
         shapes: &dyn RelationShapes,
-    ) -> Result<Option<sqlparser::ast::TableFactor>, DbError> {
+    ) -> Result<Option<trixdb_syntax::ast::TableFactor>, DbError> {
         crate::dialect::Frontend::lower_table_factor(self, factor, shapes)
     }
 
     fn lower_column(
         &self,
-        column: &sqlparser::ast::ColumnDef,
-        hints: Option<&crate::frontend::ddl::OracleCreateHints>,
+        column: &trixdb_syntax::ast::ColumnDef,
     ) -> Result<ColumnSpec, DbError> {
-        crate::dialect::Frontend::lower_column(self, column, hints)
+        crate::dialect::Frontend::lower_column(self, column)
     }
 
     fn lower_constraint(
         &self,
-        constraint: &sqlparser::ast::TableConstraint,
+        constraint: &trixdb_syntax::ast::TableConstraint,
     ) -> Result<ConstraintSpec, DbError> {
         crate::dialect::Frontend::lower_constraint(self, constraint)
     }
 
     fn lower_change(
         &self,
-        column: &Ident,
-        data_type: Option<&AstDataType>,
-        options: &[&sqlparser::ast::ColumnOption],
-        default_on_null: bool,
+        column: &trixdb_syntax::ast::ColumnDef,
     ) -> Result<ColumnChange, DbError> {
-        crate::dialect::Frontend::lower_change(self, column, data_type, options, default_on_null)
+        crate::dialect::Frontend::lower_change(self, column)
     }
 
     fn table_options(
         &self,
-        options: &sqlparser::ast::CreateTableOptions,
+        options: &[trixdb_syntax::ast::TableOption],
     ) -> Result<trixdb_compiler_port::schema::TableOptions, DbError> {
         crate::dialect::Frontend::table_options(self, options)
     }
@@ -764,12 +699,8 @@ impl FrontendOps for crate::dialect::Frontend {
         crate::dialect::Frontend::is_ordered_aggregate(self, name)
     }
 
-    fn expression_heading(
-        &self,
-        text: &str,
-        layout: &crate::frontend::bind::BindLayout,
-    ) -> String {
-        crate::dialect::Frontend::expression_heading(self, text, layout)
+    fn expression_heading(&self, text: &str) -> String {
+        crate::dialect::Frontend::expression_heading(self, text)
     }
 
     fn is_nondeterministic_call(&self, name: &str) -> bool {
@@ -811,15 +742,8 @@ impl FrontendOps for crate::dialect::Frontend {
     ) -> Result<Arc<Expr>, DbError> {
         crate::dialect::Frontend::cached_expression(self, catalog, key, sql)
     }
-
-    fn expression_text(&self, source: &str, name: Option<&str>, expr: &Expr) -> String {
-        crate::dialect::Frontend::expression_text(self, source, name, expr)
-    }
-
-    fn view_query_text(&self, source: &str, query: &sqlparser::ast::Query) -> String {
-        crate::dialect::Frontend::view_query_text(self, source, query)
-    }
 }
+
 /// Normalize a possibly qualified object name under a session's frontend.
 pub fn object_name_parts(
     name: &ObjectName,
@@ -838,7 +762,7 @@ pub fn object_last_name(
     name: &ObjectName,
     dialect: Dialect,
 ) -> Result<String, trixdb_core::DbError> {
-    let Some(ident) = name.0.last().and_then(|part| part.as_ident()) else {
+    let Some(ident) = name.0.last() else {
         return Err(trixdb_core::DbError::Unsupported(
             "function-generated object names are not supported".into(),
         ));
@@ -848,15 +772,12 @@ pub fn object_last_name(
 
 /// The declared spelling of one identifier exactly as written, quotes stripped.
 pub fn raw_spelling(ident: &Ident) -> String {
-    ident.value.clone()
+    ident.value.to_string()
 }
 
 /// The declared spelling of the final component of an object name.
-pub fn raw_object_spelling(name: &ObjectName) -> Option<String> {
-    name.0
-        .last()
-        .and_then(|part| part.as_ident())
-        .map(|ident| ident.value.clone())
+pub fn raw_object_spelling(name: &ObjectName) -> String {
+    raw_spelling(name.last())
 }
 
 #[cfg(test)]
@@ -869,12 +790,11 @@ mod tests {
     }
 
     #[test]
-    fn client_text_cannot_spell_a_grammar_marker() {
+    fn client_text_cannot_spell_a_reserved_name() {
         for sql in [
             "SELECT 1 AS \"TRIXDB$ROUTINE\" FROM dual",
             "SELECT x FROM t ORDER BY \"TRIXDB$SIBLINGS\", x",
             "SELECT CAST(x AS TRIX$IDS) FROM t",
-            "SELECT JSON_VALUE(d, '$.a', 'TRIX$JSON:x') FROM t",
         ] {
             let error = parse_statement(sql, Dialect::Oracle).unwrap_err();
             assert!(error.to_string().contains("reserved"), "{sql}: {error}");
@@ -964,7 +884,7 @@ mod tests {
         assert!(
             id.options
                 .iter()
-                .any(|o| matches!(o.option, sqlparser::ast::ColumnOption::NotNull))
+                .any(|o| matches!(o.option, trixdb_syntax::ast::ColumnOption::NotNull))
         );
     }
 
@@ -981,47 +901,40 @@ mod tests {
         }
     }
 
-    #[test]
-    fn oracle_enforcement_changing_states_parse_and_record_hints() {
-        for (sql, name, kind, state) in [
-            (
-                "CREATE TABLE t (id NUMBER PRIMARY KEY DISABLE VALIDATE)",
-                None,
-                crate::dialect::oracle::ddl::OracleConstraintKind::PrimaryKey,
-                trixdb_core::ConstraintState::DISABLED,
-            ),
-            (
-                "CREATE TABLE t (id NUMBER, CONSTRAINT ck CHECK (id > 0) NOVALIDATE)",
-                Some("CK"),
-                crate::dialect::oracle::ddl::OracleConstraintKind::Check,
-                trixdb_core::ConstraintState::ENABLED_NOT_VALIDATED,
-            ),
-        ] {
-            let parsed =
-                parse_statement(sql, Dialect::Oracle).unwrap_or_else(|e| panic!("{sql}: {e}"));
-            let hint = parsed
-                .create_hints
-                .constraint_states
-                .iter()
-                .find(|h| h.kind == kind && h.name.as_deref() == name)
-                .unwrap_or_else(|| panic!("{sql}: missing hint"));
-            assert_eq!(hint.state, state, "{sql}");
+    fn lowered(columns: &str) -> Result<Vec<ConstraintSpec>, DbError> {
+        let parsed = parse_statement(&format!("CREATE TABLE t ({columns})"), Dialect::Oracle)?;
+        let Statement::CreateTable(create) = &parsed.statement else {
+            panic!("expected CREATE TABLE, got {:?}", parsed.statement);
+        };
+        let frontend = Frontend::for_dialect(Dialect::Oracle);
+        let mut constraints = frontend.lower_column(&create.columns[0])?.constraints;
+        for constraint in &create.constraints {
+            constraints.push(frontend.lower_constraint(constraint)?);
         }
+        Ok(constraints)
     }
 
     #[test]
-    fn unnamed_not_null_disable_parses_as_no_constraint() {
-        parse_statement(
-            "CREATE TABLE t (id NUMBER NOT NULL DISABLE)",
-            Dialect::Oracle,
-        )
-        .unwrap();
+    fn oracle_constraint_states_are_those_written() {
+        use trixdb_core::ConstraintState;
+        let specs = lowered("id NUMBER PRIMARY KEY DISABLE VALIDATE").unwrap();
+        assert!(matches!(
+            specs.as_slice(),
+            [ConstraintSpec::PrimaryKey { state, .. }] if *state == ConstraintState::DISABLED
+        ));
+        let specs = lowered("id NUMBER, CONSTRAINT ck CHECK (id > 0) NOVALIDATE").unwrap();
+        assert!(matches!(
+            specs.as_slice(),
+            [ConstraintSpec::Check { state, .. }]
+                if *state == ConstraintState::ENABLED_NOT_VALIDATED
+        ));
+    }
+
+    #[test]
+    fn unnamed_not_null_disable_is_no_constraint() {
+        lowered("id NUMBER NOT NULL DISABLE").unwrap();
         // A named one still carries a state this engine cannot store.
-        let err = parse_statement(
-            "CREATE TABLE t (id NUMBER CONSTRAINT nn NOT NULL DISABLE)",
-            Dialect::Oracle,
-        )
-        .unwrap_err();
+        let err = lowered("id NUMBER CONSTRAINT nn NOT NULL DISABLE").unwrap_err();
         assert!(err.to_string().contains("DISABLE"), "{err}");
     }
 
@@ -1063,7 +976,7 @@ mod tests {
             Dialect::Oracle,
         )
         .unwrap();
-        assert!(matches!(parsed.statement, Statement::Truncate(_)));
+        assert!(matches!(parsed.statement, Statement::Truncate { .. }));
     }
 
     #[test]
@@ -1245,9 +1158,6 @@ mod tests {
             };
             no_panic_text("skip_leading_comments", &sql, || {
                 let _ = trixdb_core::sqltext::skip_leading_comments(&sql);
-            });
-            no_panic_text("select_item_sources", &sql, || {
-                let _ = trixdb_core::sqltext::select_item_sources(&sql);
             });
             no_panic_text("split_statements", &sql, || {
                 let _ = crate::dialect::oracle::script::split_statements(&sql);

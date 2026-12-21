@@ -8,25 +8,21 @@
 //! that 11g has no function for is refused when it is bound, because a schema
 //! may hold a function of that name. Every number was observed on 11.2.0.2.
 
-use sqlparser::dialect::OracleDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
 use trixdb_core::{DbError, Release};
+use trixdb_syntax::{Parser, Tk, Token};
 
 use crate::dialect::oracle::raise::refused;
 
-/// Refuse `sql` where `release` does not have a clause it uses.
-pub(crate) fn check(sql: &str, release: Release) -> Result<(), DbError> {
+/// Refuse the statement of `parser` where `release` does not have a clause it
+/// uses.
+pub(crate) fn check(parser: &Parser<'_>, release: Release) -> Result<(), DbError> {
+    let sql = parser.sql();
+    let tokens = parser.tokens();
     // Neither release has the word, and each misses another one.
-    let mut start = sql.split_ascii_whitespace();
-    let recursive = start
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("WITH"))
-        && start
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("RECURSIVE"))
-        && !start
-            .next()
-            .is_none_or(|word| word.eq_ignore_ascii_case("AS") || word.starts_with('('));
+    let recursive = tokens[0].is_word(sql, "WITH")
+        && tokens[1].is_word(sql, "RECURSIVE")
+        && matches!(tokens[2].kind, Tk::Word | Tk::QuotedName)
+        && !tokens[2].is_word(sql, "AS");
     if recursive {
         return Err(match release {
             Release::Current => refused(2000, "missing AS keyword"),
@@ -36,18 +32,15 @@ pub(crate) fn check(sql: &str, release: Release) -> Result<(), DbError> {
     if release == Release::Current || crate::dialect::oracle::script::is_program_unit_ddl(sql) {
         return Ok(());
     }
-    // Text that does not tokenize has the parser's error.
-    let Ok(tokens) = Tokenizer::new(&OracleDialect {}, sql).tokenize() else {
-        return Ok(());
-    };
     let tokens: Vec<Token> = tokens
-        .into_iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_) | Token::SemiColon | Token::EOF))
+        .iter()
+        .filter(|token| !matches!(token.kind, Tk::Semicolon | Tk::End))
+        .copied()
         .collect();
     let words = tokens
         .iter()
-        .map(|token| match token {
-            Token::Word(word) if word.quote_style.is_none() => word.value.to_ascii_uppercase(),
+        .map(|token| match token.kind {
+            Tk::Word => token.text(sql).to_ascii_uppercase(),
             _ => String::new(),
         })
         .collect();
@@ -140,8 +133,12 @@ impl Scan {
         at.checked_sub(back).map_or("", |at| self.word(at))
     }
 
-    fn previous(&self, at: usize) -> Option<&Token> {
-        at.checked_sub(1).and_then(|at| self.tokens.get(at))
+    fn previous(&self, at: usize) -> Option<Tk> {
+        at.checked_sub(1).and_then(|at| self.kind(at))
+    }
+
+    fn kind(&self, at: usize) -> Option<Tk> {
+        self.tokens.get(at).map(|token| token.kind)
     }
 
     fn next_is(&self, at: usize, words: &[&str]) -> bool {
@@ -160,7 +157,7 @@ impl Scan {
     /// Whether a condition is expected at `at`.
     fn is_condition(&self, at: usize) -> bool {
         let mut at = at;
-        while let Some(Token::LParen) = self.previous(at) {
+        while let Some(Tk::LParen) = self.previous(at) {
             at -= 1;
         }
         matches!(
@@ -175,19 +172,23 @@ impl Scan {
             matches!(self.word(0), "CREATE" | "ALTER") && (1..4).any(|at| self.word(at) == "TABLE");
         let mut defines_columns = table;
         for at in 0..self.tokens.len() {
-            if let Token::Word(word) = &self.tokens[at]
-                && word.value.len() > 30
-            {
+            let token = self.tokens[at];
+            let quotes = match token.kind {
+                Tk::Word => 0,
+                Tk::QuotedName => 2,
+                _ => u32::MAX,
+            };
+            if (token.end - token.start).saturating_sub(quotes) > 30 {
                 return Err(refused(972, "identifier is too long"));
             }
             defines_columns &= self.word(at) != "SELECT";
             if defines_columns {
                 self.column(at)?;
             }
-            match &self.tokens[at] {
-                Token::LParen => {
+            match self.tokens[at].kind {
+                Tk::LParen => {
                     let groups_value = (self.before(at, 1) == "SELECT"
-                        || !matches!(self.previous(at), Some(Token::Word(_))))
+                        || !matches!(self.previous(at), Some(Tk::Word | Tk::QuotedName)))
                         && self
                             .open
                             .last()
@@ -199,26 +200,26 @@ impl Scan {
                         ..Scope::default()
                     });
                 }
-                Token::RParen => self.close(at)?,
-                Token::Comma
+                Tk::RParen => self.close(at)?,
+                Tk::Comma
                     if self.open.len() == 1
                         && self.word(0) == "INSERT"
-                        && matches!(self.previous(at), Some(Token::RParen))
+                        && matches!(self.previous(at), Some(Tk::RParen))
                         && self.words[..at].iter().any(|word| word == "VALUES") =>
                 {
                     return Err(self.ended());
                 }
-                Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
+                Tk::Eq | Tk::Ne | Tk::Lt | Tk::Gt | Tk::LtEq | Tk::GtEq => {
                     self.comparison()?;
                 }
-                Token::Mul
+                Tk::Star
                     if self.open.last().is_some_and(|scope| {
                         scope.function == "JSON_OBJECT" || scope.function == "APPROX_COUNT"
-                    }) && matches!(self.previous(at), Some(Token::LParen)) =>
+                    }) && matches!(self.previous(at), Some(Tk::LParen)) =>
                 {
                     return Err(missing_expression());
                 }
-                Token::Word(_) if !self.words[at].is_empty() => self.keyword(at)?,
+                Tk::Word | Tk::QuotedName if !self.words[at].is_empty() => self.keyword(at)?,
                 _ => {}
             }
         }
@@ -256,10 +257,10 @@ impl Scan {
                 // The name of the function stands before its parenthesis.
                 let mut depth = 0;
                 let name = (0..at).rev().find(|&at| {
-                    match self.tokens[at] {
-                        Token::RParen => depth += 1,
-                        Token::LParen if depth == 0 => return true,
-                        Token::LParen => depth -= 1,
+                    match self.tokens[at].kind {
+                        Tk::RParen => depth += 1,
+                        Tk::LParen if depth == 0 => return true,
+                        Tk::LParen => depth -= 1,
                         _ => {}
                     }
                     false
@@ -342,14 +343,14 @@ impl Scan {
                 }
             }
             "ANNOTATIONS" | "COLLATE" if inside => Err(missing_parenthesis()),
-            "NEXTVAL" | "CURRVAL" if matches!(self.previous(at), Some(Token::Period)) => {
+            "NEXTVAL" | "CURRVAL" if matches!(self.previous(at), Some(Tk::Period)) => {
                 Err(refused(984, "column not allowed here"))
             }
             "BOOLEAN" | "BOOL" | "JSON" | "VECTOR" if inside => {
-                let named = matches!(self.previous(at), Some(Token::Word(_)))
+                let named = matches!(self.previous(at), Some(Tk::Word | Tk::QuotedName))
                     && (matches!(
-                        at.checked_sub(2).and_then(|at| self.tokens.get(at)),
-                        Some(Token::LParen | Token::Comma)
+                        at.checked_sub(2).and_then(|at| self.kind(at)),
+                        Some(Tk::LParen | Tk::Comma)
                     ) || matches!(self.before(at, 2), "ADD" | "MODIFY"));
                 match named {
                     true => Err(refused(902, "invalid datatype")),
@@ -362,14 +363,14 @@ impl Scan {
 
     fn keyword(&mut self, at: usize) -> Result<(), DbError> {
         let word = self.words[at].clone();
-        if matches!(self.previous(at), Some(Token::Period)) {
+        if matches!(self.previous(at), Some(Tk::Period)) {
             return Ok(());
         }
         let function = self
             .open
             .last()
             .map_or(String::new(), |scope| scope.function.clone());
-        let argument = matches!(self.previous(at), Some(Token::LParen | Token::Comma));
+        let argument = matches!(self.previous(at), Some(Tk::LParen | Tk::Comma));
         if function.starts_with("JSON_") {
             self.json_clause(at, &function, argument)?;
         }
@@ -393,7 +394,7 @@ impl Scan {
                 {
                     return Ok(());
                 }
-                let values = matches!(self.tokens.get(at + 1), Some(Token::LParen))
+                let values = matches!(self.kind(at + 1), Some(Tk::LParen))
                     && self.word(at + 2) == "VALUES";
                 let outer = self.open.len() == 1;
                 let selects = self.words[..at].iter().any(|word| word == "SELECT");
@@ -421,7 +422,7 @@ impl Scan {
             "INTERSECT" | "MINUS" if next == "ALL" => Err(refused(928, "missing SELECT keyword")),
             "EXCEPT"
                 if matches!(next, "SELECT" | "ALL")
-                    || matches!(self.tokens.get(at + 1), Some(Token::LParen)) =>
+                    || matches!(self.kind(at + 1), Some(Tk::LParen)) =>
             {
                 if let Some(scope) = self.open.last_mut() {
                     scope.selecting = false;
@@ -446,14 +447,14 @@ impl Scan {
                 Err(self.ended())
             }
             "LIMIT"
-                if matches!(self.tokens.get(at + 1), Some(Token::Number(..)))
+                if matches!(self.kind(at + 1), Some(Tk::Number))
                     && !argument
                     && self.before(at, 1) != "SELECT" =>
             {
                 Err(self.ended())
             }
             "OFFSET" if self.limits_rows(at + 1) => Err(self.ended()),
-            "LATERAL" if matches!(self.tokens.get(at + 1), Some(Token::LParen)) => {
+            "LATERAL" if matches!(self.kind(at + 1), Some(Tk::LParen)) => {
                 let joined = self.before(at, 1) == "JOIN" && self.before(at, 2) != "CROSS";
                 Err(if joined {
                     missing_keyword()
@@ -464,22 +465,22 @@ impl Scan {
             "CROSS" if next == "APPLY" => Err(missing_keyword()),
             "OUTER" if next == "APPLY" => Err(self.ended()),
             "MATCH_RECOGNIZE" | "QUALIFY" if !argument => Err(self.ended()),
-            "OVER" if !matches!(self.tokens.get(at + 1), Some(Token::LParen)) => {
+            "OVER" if !matches!(self.kind(at + 1), Some(Tk::LParen)) => {
                 match self.previous(at) {
-                    Some(Token::RParen) => Err(missing_from()),
+                    Some(Tk::RParen) => Err(missing_from()),
                     _ => Ok(()),
                 }
             }
             "FILTER"
-                if matches!(self.previous(at), Some(Token::RParen))
-                    && matches!(self.tokens.get(at + 1), Some(Token::LParen)) =>
+                if matches!(self.previous(at), Some(Tk::RParen))
+                    && matches!(self.kind(at + 1), Some(Tk::LParen)) =>
             {
                 Err(missing_from())
             }
             "GROUPS"
                 if function == "OVER"
                     && (matches!(next, "BETWEEN" | "UNBOUNDED" | "CURRENT")
-                        || matches!(self.tokens.get(at + 1), Some(Token::Number(..)))) =>
+                        || matches!(self.kind(at + 1), Some(Tk::Number))) =>
             {
                 Err(missing_parenthesis())
             }
@@ -535,11 +536,11 @@ impl Scan {
     fn limits_rows(&self, at: usize) -> bool {
         let mut depth = 0usize;
         for at in at..self.tokens.len() {
-            match &self.tokens[at] {
-                Token::LParen => depth += 1,
-                Token::RParen if depth == 0 => return false,
-                Token::RParen => depth -= 1,
-                Token::Comma if depth == 0 => return false,
+            match self.tokens[at].kind {
+                Tk::LParen => depth += 1,
+                Tk::RParen if depth == 0 => return false,
+                Tk::RParen => depth -= 1,
+                Tk::Comma if depth == 0 => return false,
                 _ => match self.word(at) {
                     "ROW" | "ROWS" if depth == 0 => return true,
                     "FROM" | "SELECT" | "WHERE" if depth == 0 => return false,
@@ -553,8 +554,8 @@ impl Scan {
     /// Whether an operator follows, which makes the word a compared name.
     fn compared(&self, at: usize) -> bool {
         matches!(
-            self.tokens.get(at),
-            Some(Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq)
+            self.kind(at),
+            Some(Tk::Eq | Tk::Ne | Tk::Lt | Tk::Gt | Tk::LtEq | Tk::GtEq)
         ) || matches!(self.word(at), "IS" | "IN" | "LIKE" | "BETWEEN" | "NOT")
     }
 
@@ -562,8 +563,8 @@ impl Scan {
     /// arguments.
     fn json_clause(&self, at: usize, function: &str, argument: bool) -> Result<(), DbError> {
         let followed = !matches!(
-            self.tokens.get(at + 1),
-            None | Some(Token::Comma | Token::RParen | Token::Period)
+            self.kind(at + 1),
+            None | Some(Tk::Comma | Tk::RParen | Tk::Period)
         );
         match self.word(at) {
             "SET" | "REMOVE" | "INSERT" | "REPLACE" | "APPEND" | "RENAME" | "KEEP"

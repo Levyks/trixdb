@@ -1,7 +1,7 @@
 //! Decorrelation of `EXISTS` / `IN` predicates into hash semi-joins.
 
 use crate::dialect::BindConfigExt as _;
-use sqlparser::ast::{BinaryOperator, Expr, GroupByExpr, SelectItem, SetExpr, TableFactor};
+use trixdb_syntax::ast::{BinaryOperator, Expr, GroupByExpr, SelectItem, SetExpr, TableFactor};
 use trixdb_core::DataType;
 use crate::frontend::CatalogScope;
 use crate::frontend::expr_utils::{
@@ -88,9 +88,8 @@ fn derive(
     };
     if select.from.len() != 1
         || !select.from[0].joins.is_empty()
-        || select.distinct.is_some()
+        || select.distinct
         || select.having.is_some()
-        || select.top.is_some()
         || select.qualify.is_some()
         || !select.connect_by.is_empty()
         || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty())
@@ -182,7 +181,7 @@ fn derive(
             return None;
         }
         first_correlated.get_or_insert(inner_index);
-        columns.push(SelectItem::UnnamedExpr((**inner_expr).clone()));
+        columns.push(column_item((**inner_expr).clone()));
         probes.push(BoundExpr::column(
             outer_index,
             outer_type,
@@ -199,7 +198,7 @@ fn derive(
             if negated && !probes.is_empty() {
                 return None;
             }
-            let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) =
+            let (SelectItem::UnnamedExpr { expr, .. } | SelectItem::ExprWithAlias { expr, .. }) =
                 &select.projection[0]
             else {
                 return None;
@@ -208,7 +207,7 @@ fn derive(
             if !lookup_types_exactly_compatible(&needle.data_type(), &data_type) {
                 return None;
             }
-            columns.push(SelectItem::UnnamedExpr(expr.clone()));
+            columns.push(column_item(expr.clone()));
             probes.push(needle.to_expr());
             let domain = table.columns.get(index)?.domain.clone();
             types.push((data_type, domain));
@@ -219,8 +218,10 @@ fn derive(
             if probes.is_empty()
                 || !matches!(
                     &select.projection[0],
-                    SelectItem::UnnamedExpr(Expr::Value(value))
-                        if value.value == sqlparser::ast::Value::Number("1".into(), false)
+                    SelectItem::UnnamedExpr {
+                        expr: Expr::Value(trixdb_syntax::ast::Value::Number(one)),
+                        ..
+                    } if one == "1"
                 )
             {
                 return None;
@@ -253,4 +254,12 @@ fn derive(
         needle: needle.is_some(),
         indexed,
     })
+}
+
+/// A column of the rewritten subquery, which nothing reads by name.
+fn column_item(expr: Expr) -> SelectItem {
+    SelectItem::UnnamedExpr {
+        expr,
+        text: Default::default(),
+    }
 }

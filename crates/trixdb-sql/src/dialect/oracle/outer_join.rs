@@ -4,11 +4,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
-use crate::frontend::walk;
+use trixdb_syntax::visit::{self, Visit as _, VisitMut as _, Visitor, VisitorMut};
 
-use sqlparser::ast::{
+use trixdb_syntax::ast::{
     BinaryOperator, Expr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, Query, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, TableFactor, TableWithJoins, Visitor, VisitorMut,
+    SelectItem, TableFactor, TableWithJoins,
 };
 use trixdb_core::DbError;
 use crate::frontend::lower::RelationShapes;
@@ -35,7 +35,7 @@ pub fn lower_query<'a>(
         shapes,
         error: None,
     };
-    let _ = walk::visit_mut(&mut owned, &mut lowering);
+    let _ = owned.visit_mut(&mut lowering);
     match lowering.error {
         Some(error) => Err(error),
         None => Ok(Cow::Owned(owned)),
@@ -45,7 +45,6 @@ pub fn lower_query<'a>(
 fn has_operator(query: &Query) -> bool {
     struct Probe;
     impl Visitor for Probe {
-        type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             if matches!(expr, Expr::OuterJoin(_)) {
                 return ControlFlow::Break(());
@@ -53,7 +52,7 @@ fn has_operator(query: &Query) -> bool {
             ControlFlow::Continue(())
         }
     }
-    walk::visit(query, &mut Probe).is_break()
+    query.visit(&mut Probe).is_break()
 }
 
 struct Lowering<'a> {
@@ -62,8 +61,6 @@ struct Lowering<'a> {
 }
 
 impl VisitorMut for Lowering<'_> {
-    type Break = ();
-
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
         match lower_outer_joins(select, self.shapes) {
             Ok(()) => ControlFlow::Continue(()),
@@ -85,7 +82,7 @@ fn factor_columns(shapes: &dyn RelationShapes, factor: &TableFactor) -> Option<V
 }
 
 fn has_marker(expr: &Expr) -> bool {
-    walk::visit_expressions(expr, |e| {
+    visit::visit_expressions(expr, |e| {
         if matches!(e, Expr::OuterJoin(_)) {
             ControlFlow::Break(())
         } else {
@@ -169,7 +166,7 @@ fn references(expr: &Expr, factors: &[Factor]) -> Result<Refs, DbError> {
     // occurrences so only unmarked ones end up in `plain`.
     let mut under_marker: Vec<usize> = Vec::new();
     let mut all: Vec<usize> = Vec::new();
-    let _ = walk::visit_expressions(expr, |e| {
+    let _ = visit::visit_expressions(expr, |e| {
         match e {
             Expr::OuterJoin(inner) => match owner(inner) {
                 Ok(Some(i)) => {
@@ -205,7 +202,7 @@ fn references(expr: &Expr, factors: &[Factor]) -> Result<Refs, DbError> {
 }
 
 fn strip_markers(expr: &mut Expr) {
-    let _ = walk::visit_expressions_mut(expr, |e| {
+    let _ = visit::visit_expressions_mut(expr, |e| {
         if let Expr::OuterJoin(inner) = e {
             *e = (**inner).clone();
         }
@@ -230,7 +227,7 @@ fn or_operands_all_marked(expr: &Expr) -> bool {
 /// OR and `IN (subquery)` may not be applied to an outer-joined column.
 fn reject_marked_shape(expr: &Expr) -> Result<(), DbError> {
     let mut error = None;
-    let _ = walk::visit_expressions(expr, |e| {
+    let _ = visit::visit_expressions(expr, |e| {
         match e {
             // Oracle 23ai allows OR when every predicate in it carries a
             // (+); one without is ORA-25556 (earlier releases: ORA-01719).
@@ -272,11 +269,7 @@ fn lower_outer_joins(select: &mut Select, shapes: &dyn RelationShapes) -> Result
             let name = match &item.relation {
                 TableFactor::Table {
                     name, alias: None, ..
-                } => name
-                    .0
-                    .last()
-                    .and_then(|p| p.as_ident())
-                    .map(normalize_ident),
+                } => Some(normalize_ident(name.last())),
                 TableFactor::Table {
                     alias: Some(alias), ..
                 }
@@ -375,7 +368,6 @@ fn lower_outer_joins(select: &mut Select, shapes: &dyn RelationShapes) -> Result
         };
         joins.push(Join {
             relation: take(i),
-            global: false,
             join_operator: operator,
         });
     }
@@ -389,16 +381,15 @@ fn lower_outer_joins(select: &mut Select, shapes: &dyn RelationShapes) -> Result
     if order.windows(2).any(|w| w[0] > w[1]) {
         let projection = std::mem::take(&mut select.projection);
         for item in projection {
-            let SelectItem::Wildcard(options) = item else {
+            if item != SelectItem::Wildcard {
                 select.projection.push(item);
                 continue;
-            };
+            }
             for factor in &factors {
-                let ident = Ident::with_quote('"', factor.name.clone());
-                select.projection.push(SelectItem::QualifiedWildcard(
-                    SelectItemQualifiedWildcardKind::ObjectName(ObjectName::from(vec![ident])),
-                    options.clone(),
-                ));
+                let ident = Ident::with_quote('"', factor.name.as_str());
+                select
+                    .projection
+                    .push(SelectItem::QualifiedWildcard(ObjectName::from(ident)));
             }
         }
     }

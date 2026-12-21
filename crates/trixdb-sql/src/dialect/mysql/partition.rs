@@ -1,141 +1,51 @@
-//! MySQL fixed table partitioning, which sqlparser does not read.
-//!
-//! The clause follows the table options in `CREATE TABLE`. It is parsed from
-//! the original token stream here and then hidden as whitespace before the
-//! shared parser reads the base statement, so token locations and the lexical
-//! bind layout still belong to the client's text.
+//! MySQL fixed table partitioning: the clause that follows the table options
+//! of `CREATE TABLE`.
 
 use std::collections::HashSet;
 
-use sqlparser::tokenizer::{Token, TokenWithSpan, Whitespace, Word};
 use trixdb_compiler_port::schema::{
     FixedPartitionDefinitions, HashPartitioning, ListPartition, PartitionKeyInput,
     PartitionRangeBound, Partitioning, RangePartition,
 };
 use trixdb_core::{DbError, IntervalUnit, PartitionKeyFunction, PartitionMethod, Value};
 use trixdb_ir::mysql::temporal::{self, Kind};
+use trixdb_syntax::ast::Ident;
+use trixdb_syntax::{Kw, Parser, Tk};
 
-fn significant(tokens: &[TokenWithSpan]) -> Vec<usize> {
-    (0..tokens.len())
-        .filter(|at| !matches!(tokens[*at].token, Token::Whitespace(_) | Token::EOF))
-        .collect()
-}
-
-fn unquoted_word(token: &Token) -> Option<&str> {
-    match token {
-        Token::Word(Word {
-            value,
-            quote_style: None,
-            ..
-        }) => Some(value.as_str()),
-        _ => None,
-    }
-}
-
-fn word_is(token: &Token, wanted: &str) -> bool {
-    unquoted_word(token).is_some_and(|word| word.eq_ignore_ascii_case(wanted))
-}
-
-/// Remove and parse a top-level MySQL `PARTITION BY` clause from a
-/// `CREATE TABLE` token stream. Only a successful parse is hidden from
-/// sqlparser; malformed input is reported before anything is discarded.
-pub fn extract_partition_clause(
-    tokens: &mut [TokenWithSpan],
-) -> Result<Option<Partitioning>, DbError> {
-    let significant = significant(tokens);
-    if !is_create_table(tokens, &significant) {
+/// The `PARTITION BY` clause at the cursor, if one stands there.
+pub fn parse(parser: &mut Parser<'_>) -> Result<Option<Partitioning>, DbError> {
+    if !parser.are_kw(&[Kw::Partition, Kw::By]) {
         return Ok(None);
     }
-    let Some(start) = find_partition_by(tokens, &significant) else {
-        return Ok(None);
-    };
-    let (partitioning, end) = parse_clause(tokens, &significant, start)?;
-    let first = significant[start];
-    let last = significant[end - 1];
-    if tokens[first..=last]
+    let first = parser.position();
+    let partitioning = clause(&mut Cursor { parser })?;
+    if parser.tokens()[first..parser.position()]
         .iter()
-        .any(|token| matches!(token.token, Token::Placeholder(_)))
+        .any(|token| token.kind == Tk::Bind)
     {
         return Err(DbError::Unsupported(
             "bind parameters are not supported in a partition clause".into(),
         ));
     }
-    for token in &mut tokens[first..=last] {
-        token.token = Token::Whitespace(Whitespace::Space);
-    }
     Ok(Some(partitioning))
 }
 
-fn is_create_table(tokens: &[TokenWithSpan], significant: &[usize]) -> bool {
-    let word_at = |position: usize| {
-        significant
-            .get(position)
-            .and_then(|at| unquoted_word(&tokens[*at].token))
-            .map(str::to_ascii_uppercase)
-    };
-    word_at(0).as_deref() == Some("CREATE")
-        && (word_at(1).as_deref() == Some("TABLE")
-            || word_at(1).as_deref() == Some("TEMPORARY") && word_at(2).as_deref() == Some("TABLE"))
+/// The shared cursor with the diagnostics of this clause.
+struct Cursor<'p, 'a> {
+    parser: &'p mut Parser<'a>,
 }
 
-fn find_partition_by(tokens: &[TokenWithSpan], significant: &[usize]) -> Option<usize> {
-    let mut depth = 0usize;
-    for (position, at) in significant.iter().enumerate() {
-        match &tokens[*at].token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth = depth.saturating_sub(1),
-            token if depth == 0 && word_is(token, "PARTITION") => {
-                let next = significant
-                    .get(position + 1)
-                    .map(|next| &tokens[*next].token);
-                if next.is_some_and(|next| word_is(next, "BY")) {
-                    return Some(position);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-struct Cursor<'a> {
-    tokens: &'a [TokenWithSpan],
-    significant: &'a [usize],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(tokens: &'a [TokenWithSpan], significant: &'a [usize], pos: usize) -> Self {
-        Self {
-            tokens,
-            significant,
-            pos,
-        }
-    }
-
-    fn peek(&self) -> Option<&'a Token> {
-        self.significant
-            .get(self.pos)
-            .map(|at| &self.tokens[*at].token)
-    }
-
-    fn next(&mut self) -> Option<&'a Token> {
-        let token = self.peek()?;
-        self.pos += 1;
-        Some(token)
+impl Cursor<'_, '_> {
+    fn at(&self, kind: Tk) -> bool {
+        self.parser.kind() == kind
     }
 
     fn peek_word(&self, wanted: &str) -> bool {
-        self.peek().is_some_and(|token| word_is(token, wanted))
+        self.parser.is_word(wanted)
     }
 
     fn eat_word(&mut self, wanted: &str) -> bool {
-        if self.peek_word(wanted) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
+        self.parser.eat_word(wanted)
     }
 
     fn expect_word(&mut self, wanted: &str) -> Result<(), DbError> {
@@ -149,12 +59,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn eat_lparen(&mut self) -> bool {
-        if matches!(self.peek(), Some(Token::LParen)) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
+        self.parser.eat(Tk::LParen)
     }
 
     fn expect_lparen(&mut self, what: &str) -> Result<(), DbError> {
@@ -166,12 +71,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn eat_rparen(&mut self) -> bool {
-        if matches!(self.peek(), Some(Token::RParen)) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
+        self.parser.eat(Tk::RParen)
     }
 
     fn expect_rparen(&mut self, what: &str) -> Result<(), DbError> {
@@ -183,25 +83,20 @@ impl<'a> Cursor<'a> {
     }
 
     fn eat_comma(&mut self) -> bool {
-        if matches!(self.peek(), Some(Token::Comma)) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
+        self.parser.eat(Tk::Comma)
     }
 
-    fn at_end(&self) -> bool {
-        self.pos >= self.significant.len()
+    /// The digits at the cursor.
+    fn number(&mut self) -> Option<&str> {
+        let token = self.parser.peek();
+        (token.kind == Tk::Number).then(|| {
+            self.parser.advance();
+            self.parser.text(token)
+        })
     }
 }
 
-fn parse_clause(
-    tokens: &[TokenWithSpan],
-    significant: &[usize],
-    start: usize,
-) -> Result<(Partitioning, usize), DbError> {
-    let mut cursor = Cursor::new(tokens, significant, start);
+fn clause(cursor: &mut Cursor<'_, '_>) -> Result<Partitioning, DbError> {
     cursor.expect_word("PARTITION")?;
     cursor.expect_word("BY")?;
 
@@ -213,7 +108,7 @@ fn parse_clause(
             } else {
                 PartitionMethod::Hash
             },
-            vec![parse_key_expression(&mut cursor)?],
+            vec![parse_key_expression(cursor)?],
         )
     } else if cursor.eat_word("KEY") {
         if cursor.peek_word("ALGORITHM") {
@@ -221,8 +116,8 @@ fn parse_clause(
                 "KEY partitioning ALGORITHM is not supported".into(),
             ));
         }
-        let key = if matches!(cursor.peek(), Some(Token::LParen)) {
-            parse_column_list(&mut cursor, true)?
+        let key = if cursor.at(Tk::LParen) {
+            parse_column_list(cursor, true)?
         } else {
             Vec::new()
         };
@@ -242,24 +137,24 @@ fn parse_clause(
         if cursor.eat_word("COLUMNS") {
             (
                 PartitionMethod::RangeColumns,
-                parse_column_list(&mut cursor, false)?,
+                parse_column_list(cursor, false)?,
             )
         } else {
             (
                 PartitionMethod::Range,
-                vec![parse_key_expression(&mut cursor)?],
+                vec![parse_key_expression(cursor)?],
             )
         }
     } else if cursor.eat_word("LIST") {
         if cursor.eat_word("COLUMNS") {
             (
                 PartitionMethod::ListColumns,
-                parse_column_list(&mut cursor, false)?,
+                parse_column_list(cursor, false)?,
             )
         } else {
             (
                 PartitionMethod::List,
-                vec![parse_key_expression(&mut cursor)?],
+                vec![parse_key_expression(cursor)?],
             )
         }
     } else {
@@ -276,27 +171,24 @@ fn parse_clause(
                 "INTERVAL requires RANGE COLUMNS with one temporal column".into(),
             ));
         }
-        let (interval_count, interval_unit) = parse_time_span(&mut cursor)?;
+        let (interval_count, interval_unit) = parse_time_span(cursor)?;
         let retention = if cursor.eat_word("RETENTION") {
-            let (count, unit) = parse_time_span(&mut cursor)?;
+            let (count, unit) = parse_time_span(cursor)?;
             Some((unit, count))
         } else {
             None
         };
-        return Ok((
-            Partitioning::Interval {
-                column: key[0].column.clone(),
-                interval_count,
-                interval_unit,
-                retention,
-                initial: Vec::new(),
-            },
-            cursor.pos,
-        ));
+        return Ok(Partitioning::Interval {
+            column: key[0].column.clone(),
+            interval_count,
+            interval_unit,
+            retention,
+            initial: Vec::new(),
+        });
     }
 
     let partition_count = if cursor.eat_word("PARTITIONS") {
-        Some(parse_partition_count(&mut cursor)?)
+        Some(parse_partition_count(cursor)?)
     } else {
         None
     };
@@ -305,12 +197,11 @@ fn parse_clause(
             "MySQL subpartitioning is not supported".into(),
         ));
     }
-    let definitions = if matches!(cursor.peek(), Some(Token::LParen)) {
-        Some(parse_partition_definitions(&mut cursor, method)?)
+    let definitions = if cursor.at(Tk::LParen) {
+        Some(parse_partition_definitions(cursor, method)?)
     } else {
         None
     };
-    let end = cursor.pos;
 
     let partitions = match method {
         PartitionMethod::Range | PartitionMethod::RangeColumns => {
@@ -388,35 +279,28 @@ fn parse_clause(
         }
     };
 
-    Ok((
-        Partitioning::Fixed {
-            method,
-            key,
-            partitions,
-        },
-        end,
-    ))
+    Ok(Partitioning::Fixed {
+        method,
+        key,
+        partitions,
+    })
 }
 
-fn normalized_column(word: &Word) -> String {
-    if word.quote_style == Some('"') {
-        word.value.clone()
-    } else {
-        word.value.to_uppercase()
-    }
+fn normalized_column(name: &Ident) -> String {
+    name.value.to_uppercase()
 }
 
-fn identifier(cursor: &mut Cursor<'_>, what: &str) -> Result<Word, DbError> {
-    match cursor.next() {
-        Some(Token::Word(word)) => Ok(word.clone()),
-        _ => Err(DbError::Syntax(format!(
+fn identifier(cursor: &mut Cursor<'_, '_>, what: &str) -> Result<Ident, DbError> {
+    if !matches!(cursor.parser.kind(), Tk::Word | Tk::QuotedName) {
+        return Err(DbError::Syntax(format!(
             "{what} must be an identifier in partition clause"
-        ))),
+        )));
     }
+    cursor.parser.parse_ident()
 }
 
 fn parse_column_list(
-    cursor: &mut Cursor<'_>,
+    cursor: &mut Cursor<'_, '_>,
     empty_ok: bool,
 ) -> Result<Vec<PartitionKeyInput>, DbError> {
     cursor.expect_lparen("the partitioning column list")?;
@@ -444,11 +328,11 @@ fn parse_column_list(
     Ok(columns)
 }
 
-fn parse_key_expression(cursor: &mut Cursor<'_>) -> Result<PartitionKeyInput, DbError> {
+fn parse_key_expression(cursor: &mut Cursor<'_, '_>) -> Result<PartitionKeyInput, DbError> {
     cursor.expect_lparen("the partitioning expression")?;
     let word = identifier(cursor, "partition key column")?;
     let column = normalized_column(&word);
-    let input = if matches!(cursor.peek(), Some(Token::LParen)) {
+    let input = if cursor.at(Tk::LParen) {
         let function = match word.value.to_ascii_uppercase().as_str() {
             "YEAR" => PartitionKeyFunction::Year,
             "MONTH" => PartitionKeyFunction::Month,
@@ -468,7 +352,7 @@ fn parse_key_expression(cursor: &mut Cursor<'_>) -> Result<PartitionKeyInput, Db
             function: Some(function),
         }
     } else {
-        if matches!(cursor.peek(), Some(Token::Period)) {
+        if cursor.at(Tk::Period) {
             return Err(DbError::Unsupported(
                 "qualified partition key columns are not supported".into(),
             ));
@@ -487,12 +371,12 @@ fn parse_key_expression(cursor: &mut Cursor<'_>) -> Result<PartitionKeyInput, Db
     Ok(input)
 }
 
-fn parse_time_span(cursor: &mut Cursor<'_>) -> Result<(u32, IntervalUnit), DbError> {
-    let count = match cursor.next() {
-        Some(Token::Number(text, _)) => text.parse::<u32>().ok().filter(|n| *n > 0),
-        _ => None,
-    }
-    .ok_or_else(|| {
+fn parse_time_span(cursor: &mut Cursor<'_, '_>) -> Result<(u32, IntervalUnit), DbError> {
+    let count = cursor
+        .number()
+        .and_then(|text| text.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
         DbError::Partition("interval and retention counts must be positive integers".into())
     })?;
     let unit = if cursor.eat_word("HOUR") {
@@ -509,9 +393,9 @@ fn parse_time_span(cursor: &mut Cursor<'_>) -> Result<(u32, IntervalUnit), DbErr
     Ok((count, unit))
 }
 
-fn parse_partition_count(cursor: &mut Cursor<'_>) -> Result<u32, DbError> {
-    match cursor.next() {
-        Some(Token::Number(text, _)) => text
+fn parse_partition_count(cursor: &mut Cursor<'_, '_>) -> Result<u32, DbError> {
+    match cursor.number() {
+        Some(text) => text
             .parse::<u32>()
             .ok()
             .filter(|count| *count > 0)
@@ -532,13 +416,13 @@ enum PartitionDefinition {
     HashName(String),
 }
 
-fn partition_name(cursor: &mut Cursor<'_>) -> Result<String, DbError> {
+fn partition_name(cursor: &mut Cursor<'_, '_>) -> Result<String, DbError> {
     let word = identifier(cursor, "partition name")?;
-    Ok(word.value)
+    Ok(word.value.into())
 }
 
 fn parse_partition_definitions(
-    cursor: &mut Cursor<'_>,
+    cursor: &mut Cursor<'_, '_>,
     method: PartitionMethod,
 ) -> Result<Vec<PartitionDefinition>, DbError> {
     cursor.expect_lparen("the partition definitions")?;
@@ -593,21 +477,20 @@ fn parse_partition_definitions(
 /// every partition is in the one InnoDB-shaped store. Accepting that spelling
 /// lets MySQL's own SHOW CREATE form round-trip without pretending to store
 /// independent per-partition engines or comments.
-fn parse_partition_options(cursor: &mut Cursor<'_>) -> Result<(), DbError> {
+fn parse_partition_options(cursor: &mut Cursor<'_, '_>) -> Result<(), DbError> {
     loop {
-        if cursor.at_end() || matches!(cursor.peek(), Some(Token::Comma | Token::RParen)) {
+        if matches!(
+            cursor.parser.kind(),
+            Tk::End | Tk::Semicolon | Tk::Comma | Tk::RParen
+        ) {
             return Ok(());
         }
         let storage = cursor.eat_word("STORAGE");
         if cursor.eat_word("ENGINE") {
-            if matches!(cursor.peek(), Some(Token::Eq)) {
-                cursor.pos += 1;
-            }
-            let value = match cursor.next() {
-                Some(Token::Word(word)) => word.value.clone(),
-                Some(Token::SingleQuotedString(text)) | Some(Token::DoubleQuotedString(text)) => {
-                    text.clone()
-                }
+            let _ = cursor.parser.eat(Tk::Eq);
+            let value = match cursor.parser.kind() {
+                Tk::Word | Tk::QuotedName => cursor.parser.parse_ident()?.value,
+                Tk::String => cursor.parser.parse_string()?,
                 _ => {
                     return Err(DbError::Syntax(
                         "partition ENGINE must name a storage engine".into(),
@@ -626,16 +509,14 @@ fn parse_partition_options(cursor: &mut Cursor<'_>) -> Result<(), DbError> {
                 "expected ENGINE after STORAGE in partition definition".into(),
             ));
         }
-        let shown = cursor
-            .peek()
-            .map_or("end of statement".to_string(), |token| token.to_string());
+        let shown = cursor.parser.text(cursor.parser.peek());
         return Err(DbError::Unsupported(format!(
             "partition attribute `{shown}` is not supported"
         )));
     }
 }
 
-fn parse_range_bounds(cursor: &mut Cursor<'_>) -> Result<Vec<PartitionRangeBound>, DbError> {
+fn parse_range_bounds(cursor: &mut Cursor<'_, '_>) -> Result<Vec<PartitionRangeBound>, DbError> {
     cursor.expect_word("VALUES")?;
     cursor.expect_word("LESS")?;
     cursor.expect_word("THAN")?;
@@ -659,7 +540,7 @@ fn parse_range_bounds(cursor: &mut Cursor<'_>) -> Result<Vec<PartitionRangeBound
     Ok(bounds)
 }
 
-fn parse_list_values(cursor: &mut Cursor<'_>) -> Result<Vec<Vec<Value>>, DbError> {
+fn parse_list_values(cursor: &mut Cursor<'_, '_>) -> Result<Vec<Vec<Value>>, DbError> {
     cursor.expect_word("VALUES")?;
     cursor.expect_word("IN")?;
     cursor.expect_lparen("the list partition values")?;
@@ -688,53 +569,47 @@ fn parse_list_values(cursor: &mut Cursor<'_>) -> Result<Vec<Vec<Value>>, DbError
     Ok(values)
 }
 
-fn parse_literal(cursor: &mut Cursor<'_>) -> Result<Value, DbError> {
-    let negative = if matches!(cursor.peek(), Some(Token::Minus)) {
-        cursor.pos += 1;
-        true
-    } else if matches!(cursor.peek(), Some(Token::Plus)) {
-        cursor.pos += 1;
-        false
-    } else {
-        false
-    };
-    let token = cursor
-        .next()
-        .ok_or_else(|| DbError::Syntax("missing literal in partition definition".into()))?;
-    match token {
-        Token::Number(text, _) => number_literal(text, negative),
-        Token::SingleQuotedString(text) | Token::DoubleQuotedString(text) if !negative => {
-            Ok(Value::Varchar(text.clone()))
+fn parse_literal(cursor: &mut Cursor<'_, '_>) -> Result<Value, DbError> {
+    let negative = cursor.parser.eat(Tk::Minus);
+    let _ = !negative && cursor.parser.eat(Tk::Plus);
+    let token = cursor.parser.peek();
+    let text = cursor.parser.text(token);
+    match token.kind {
+        Tk::End => Err(DbError::Syntax(
+            "missing literal in partition definition".into(),
+        )),
+        Tk::Number => {
+            cursor.parser.advance();
+            number_literal(text, negative)
         }
-        Token::NationalStringLiteral(text) if !negative => Ok(Value::Varchar(text.clone())),
-        Token::Word(word) if !negative => {
-            let upper = word.value.to_ascii_uppercase();
+        Tk::String | Tk::National if !negative => {
+            Ok(Value::Varchar(cursor.parser.parse_string()?.into()))
+        }
+        Tk::Word if !negative => {
+            cursor.parser.advance();
+            let upper = text.to_ascii_uppercase();
             match upper.as_str() {
                 "NULL" => Ok(Value::Null),
                 "TRUE" => Ok(Value::Bool(true)),
                 "FALSE" => Ok(Value::Bool(false)),
                 "DATE" | "DATETIME" | "TIMESTAMP" => {
-                    let text = match cursor.next() {
-                        Some(Token::SingleQuotedString(text))
-                        | Some(Token::DoubleQuotedString(text)) => text.clone(),
-                        _ => {
-                            return Err(DbError::Syntax(format!(
-                                "{upper} partition literal must be followed by a string"
-                            )));
-                        }
-                    };
-                    temporal_literal(&upper, &text)
+                    if !cursor.at(Tk::String) {
+                        return Err(DbError::Syntax(format!(
+                            "{upper} partition literal must be followed by a string"
+                        )));
+                    }
+                    temporal_literal(&upper, &cursor.parser.parse_string()?)
                 }
                 _ => Err(DbError::Unsupported(format!(
                     "partition literal `{upper}` is not supported"
                 ))),
             }
         }
-        Token::Placeholder(_) => Err(DbError::Unsupported(
+        Tk::Bind => Err(DbError::Unsupported(
             "bind parameters are not supported in partition definitions".into(),
         )),
         _ => Err(DbError::Syntax(format!(
-            "expected a literal in partition definition, found {token}"
+            "expected a literal in partition definition, found {text}"
         ))),
     }
 }
@@ -792,30 +667,20 @@ fn temporal_literal(kind: &str, text: &str) -> Result<Value, DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frontend::bind::scan_statement;
     use trixdb_ir::mysql::SqlModes;
 
-    fn extracted(sql: &str) -> (Vec<Token>, Option<Partitioning>) {
-        let grammar = crate::dialect::mysql::lexical::grammar(SqlModes::DEFAULT);
-        let mut scanned = scan_statement(sql, grammar, &crate::dialect::mysql::binds::RULES).unwrap();
-        let partitioning = extract_partition_clause(&mut scanned.tokens).unwrap();
-        (
-            scanned
-                .tokens
-                .into_iter()
-                .map(|token| token.token)
-                .collect(),
-            partitioning,
-        )
+    fn clause_of(sql: &str) -> Result<Option<Partitioning>, DbError> {
+        crate::dialect::mysql::statement::parse(sql, SqlModes::DEFAULT)
+            .map(|parsed| parsed.partition_clause)
     }
 
     #[test]
     fn extracts_range_columns_after_table_options() {
-        let (tokens, partitioning) = extracted(
+        let partitioning = clause_of(
             "CREATE TABLE t (a INT, b INT) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 \
              PARTITION BY RANGE COLUMNS(a, b) (PARTITION p0 VALUES LESS THAN (10, 'x'), \
              PARTITION p1 VALUES LESS THAN (MAXVALUE, MAXVALUE))",
-        );
+        ).unwrap();
         let Some(Partitioning::Fixed {
             method,
             key,
@@ -846,21 +711,20 @@ mod tests {
             partitions[0].upper[1],
             PartitionRangeBound::Value(Value::Varchar(ref text)) if text == "x"
         ));
-        assert!(!tokens.iter().any(|token| word_is(token, "PARTITION")));
     }
 
     #[test]
     fn extracts_temporal_range_key_and_hash_count() {
-        let (_, range) = extracted(
+        let range = clause_of(
             "CREATE TABLE tr (d DATE) PARTITION BY RANGE (TO_DAYS(d)) \
              (PARTITION p0 VALUES LESS THAN (730000))",
-        );
+        ).unwrap();
         let Some(Partitioning::Fixed { key, .. }) = range else {
             panic!("expected fixed partitioning");
         };
         assert_eq!(key[0].function, Some(PartitionKeyFunction::ToDays));
 
-        let (_, hash) = extracted("CREATE TABLE h (id INT) PARTITION BY HASH(id) PARTITIONS 2");
+        let hash = clause_of("CREATE TABLE h (id INT) PARTITION BY HASH(id) PARTITIONS 2").unwrap();
         let Some(Partitioning::Fixed { partitions, .. }) = hash else {
             panic!("expected fixed partitioning");
         };
@@ -873,7 +737,7 @@ mod tests {
 
     #[test]
     fn hash_without_count_defaults_to_one() {
-        let (_, partitioning) = extracted("CREATE TABLE h (id INT) PARTITION BY HASH(id)");
+        let partitioning = clause_of("CREATE TABLE h (id INT) PARTITION BY HASH(id)").unwrap();
         let Some(Partitioning::Fixed { partitions, .. }) = partitioning else {
             panic!("expected fixed partitioning");
         };
@@ -885,10 +749,10 @@ mod tests {
 
     #[test]
     fn list_accepts_null_signed_numbers_strings_and_tuples() {
-        let (_, partitioning) = extracted(
+        let partitioning = clause_of(
             "CREATE TABLE l (a INT, b INT) PARTITION BY LIST COLUMNS(a, b) \
              (PARTITION p0 VALUES IN ((1, -2), (NULL, 3), (4, 'x')))",
-        );
+        ).unwrap();
         let Some(Partitioning::Fixed { partitions, .. }) = partitioning else {
             panic!("expected fixed partitioning");
         };
@@ -906,12 +770,7 @@ mod tests {
             "CREATE TABLE t (id INT) PARTITION BY RANGE(id + 1) (PARTITION p0 VALUES LESS THAN (10))",
             "CREATE TABLE t (id INT) PARTITION BY HASH(id) SUBPARTITION BY HASH(id)",
         ] {
-            let grammar = crate::dialect::mysql::lexical::grammar(SqlModes::DEFAULT);
-            let mut scanned = scan_statement(sql, grammar, &crate::dialect::mysql::binds::RULES).unwrap();
-            assert!(
-                extract_partition_clause(&mut scanned.tokens).is_err(),
-                "{sql}"
-            );
+            assert!(clause_of(sql).is_err(), "{sql}");
         }
     }
 }

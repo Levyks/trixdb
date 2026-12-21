@@ -2,7 +2,7 @@
 //! type and convert the others with the session's formats; this decides the
 //! conversions when an expression is bound, so evaluation never guesses.
 
-use sqlparser::ast::Expr;
+use trixdb_syntax::ast::Expr;
 use trixdb_compiler_port::BindConfig;
 use trixdb_core::{DataType, DbError, Row, TextKind, TextType, Value};
 use crate::frontend::lower::{LowerHost, SessionValue, string_literal};

@@ -62,6 +62,28 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// A parser over some tokens of `sql`, which another cursor has read.
+    pub fn over(sql: &'a str, dialect: Dialect, tokens: &[Token]) -> Self {
+        let end = tokens.last().map_or(0, |token| token.end);
+        let mut tokens = tokens.to_vec();
+        tokens.push(Token {
+            kind: Tk::End,
+            kw: Kw::None,
+            start: end,
+            end,
+        });
+        Self {
+            sql,
+            dialect,
+            tokens,
+            at: 0,
+            binds: Vec::new(),
+            height: 0,
+            nesting: 0,
+            connect_by: false,
+        }
+    }
+
     pub fn sql(&self) -> &'a str {
         self.sql
     }
@@ -254,7 +276,10 @@ impl<'a> Parser<'a> {
     pub fn parse_ident(&mut self) -> Result<Ident> {
         let token = self.peek();
         let name = match token.kind {
-            Tk::Word => Ident::new(self.text(token)),
+            Tk::Word => Ident {
+                start: token.start,
+                ..Ident::new(self.text(token))
+            },
             Tk::QuotedName => self.quoted_name(token)?,
             _ => return Err(self.expected("identifier")),
         };
@@ -263,10 +288,12 @@ impl<'a> Parser<'a> {
     }
 
     fn quoted_name(&self, token: Token) -> Result<Ident> {
-        let quote = self.text(token).as_bytes()[0];
+        // MySQL compares a name the same way whatever quotes it.
+        let quote = if self.dialect.is_mysql() { '`' } else { '"' };
         Ok(Ident {
             value: self.decode(token)?,
-            quote_style: Some(char::from(quote)),
+            quote_style: Some(quote),
+            start: token.start,
         })
     }
 

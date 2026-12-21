@@ -2,9 +2,9 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use crate::frontend::walk;
 
-use sqlparser::ast::{Expr, ObjectName, Query, Visit, Visitor};
+use trixdb_syntax::ast::{Expr, ObjectName, Query};
+use trixdb_syntax::visit::{self, Visit, Visitor};
 use trixdb_catalog::CatalogState;
 use trixdb_core::DbError;
 use trixdb_ir::{ObjectKind, ObjectVersion};
@@ -58,8 +58,6 @@ impl Relations<'_> {
 }
 
 impl Visitor for Relations<'_> {
-    type Break = ();
-
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         if let Some(entry) = self.entry_of(query)
             && let Some(frame) = self.frames.last_mut()
@@ -85,12 +83,12 @@ impl Visitor for Relations<'_> {
 
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
         let local = match relation.0.as_slice() {
-            [part] => part.as_ident().is_some_and(|ident| {
+            [ident] => {
                 let name = self.config.normalize_ident(ident);
                 self.frames
                     .iter()
                     .any(|frame| frame.names[..frame.visible].contains(&name))
-            }),
+            }
             _ => false,
         };
         if !local {
@@ -108,14 +106,14 @@ pub(crate) fn relations<V: Visit>(tree: &V, config: &dyn BindConfig) -> Vec<Obje
         frames: Vec::new(),
         found: Vec::new(),
     };
-    let _ = walk::visit(tree, &mut relations);
+    let _ = tree.visit(&mut relations);
     relations.found
 }
 
 /// The sequences whose pseudocolumns `tree` reads, before synonyms.
 pub(crate) fn sequences<V: Visit>(tree: &V, config: &dyn BindConfig) -> Vec<(String, String)> {
     let mut found = Vec::new();
-    let _ = walk::visit_expressions(tree, |expr| {
+    let _ = visit::visit_expressions(tree, |expr| {
         if let Expr::CompoundIdentifier(parts) = expr
             && let [prefix @ .., last] = parts.as_slice()
             && (last.value.eq_ignore_ascii_case("nextval")

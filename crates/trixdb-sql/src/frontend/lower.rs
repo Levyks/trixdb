@@ -2,8 +2,8 @@
 //! lowering. The binder implements [`LowerHost`]; each frontend turns its own
 //! syntax into closed IR operations through it, by static dispatch.
 
-use sqlparser::ast::{
-    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+use trixdb_syntax::ast::{
+    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArguments,
     ObjectName, Query,
 };
 use trixdb_core::{DbError, Value};
@@ -128,8 +128,8 @@ pub trait LowerHost {
         let mut out = Vec::new();
         for arg in &list.args {
             let expr = match arg {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => expr,
-                FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => continue,
+                FunctionArg::Unnamed(expr) => expr,
+                FunctionArg::Wildcard => continue,
                 _ => {
                     return Err(DbError::Unsupported(
                         "named or wildcard function arguments are not supported here".into(),
@@ -144,13 +144,12 @@ pub trait LowerHost {
 
 /// The qualifier of a two-part call name, and the upper-cased last part.
 /// Builtin names are keywords in every frontend.
-pub fn call_name(function: &Function) -> Option<(Option<&str>, String)> {
-    let name = function.name.0.last()?.as_ident()?.value.to_uppercase();
+pub fn call_name(function: &Function) -> (Option<&str>, String) {
     let qualifier = match function.name.0.as_slice() {
-        [qualifier, _] => qualifier.as_ident().map(|ident| ident.value.as_str()),
+        [qualifier, _] => Some(qualifier.value.as_str()),
         _ => None,
     };
-    Some((qualifier, name))
+    (qualifier, function.name.last().value.to_uppercase())
 }
 
 /// Refuse the clauses of a JSON call a frontend does not lower.
@@ -185,7 +184,7 @@ pub fn string_literal(value: impl Into<String>) -> BoundExpr {
 /// The parts every ordered aggregate is written with.
 pub struct OrderedCall {
     pub args: Vec<BoundExpr>,
-    /// The `WITHIN GROUP (ORDER BY ...)` keys.
+    /// The keys of `WITHIN GROUP (ORDER BY ...)` or of `KEEP`.
     pub keys: Vec<WindowOrderKey>,
     pub distinct: bool,
 }
@@ -199,14 +198,17 @@ pub fn ordered_call<H: LowerHost + ?Sized>(
     scope: &Scope,
     nulls_first: impl Fn(bool) -> bool,
 ) -> Result<OrderedCall, DbError> {
-    if function.filter.is_some() || function.null_treatment.is_some() {
+    if function.null_treatment.is_some() {
         return Err(DbError::Unsupported(format!(
-            "{name} with FILTER or NULL treatment is not supported"
+            "{name} with NULL treatment is not supported"
         )));
     }
     let args = host.arguments(function, scope)?;
-    let keys = function
-        .within_group
+    let order = match &function.keep {
+        Some(keep) => &keep.order_by,
+        None => &function.within_group,
+    };
+    let keys = order
         .iter()
         .map(|key| {
             let desc = key.options.asc == Some(false);

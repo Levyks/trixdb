@@ -10,131 +10,94 @@
 
 use trixdb_core::GeometryShape;
 
-use sqlparser::ast::{CharacterLength, DataType as Ast, ExactNumberInfo, TimezoneInfo};
-fn len(length: Option<CharacterLength>, default: u64) -> u64 {
-    match length {
-        Some(CharacterLength::IntegerLength { length, .. }) => length,
-        _ => default,
-    }
-}
+use trixdb_syntax::ast::{BlobSize, DataType as Ast, Precision, TimeZone};
 
 /// The `COLUMN_TYPE` MySQL 8.4 reports for a column declared as `ast`.
 pub fn declared_type(ast: &Ast) -> Option<String> {
     use Ast::*;
-    let width = |name: &str, w: &Option<u64>| {
-        // 8.4 keeps only TINYINT(1)'s display width.
-        if name == "tinyint" && *w == Some(1) {
-            "tinyint(1)".to_string()
+    let integer = |name: &str, unsigned: bool| {
+        if unsigned {
+            format!("{name} unsigned")
         } else {
             name.to_string()
         }
     };
+    let approximate = |name: &str, info: &Precision| {
+        let name = match (info.precision, info.scale) {
+            (Some(precision), _) if name == "float" && precision > 24 => "double".into(),
+            (Some(precision), Some(scale)) => format!("{name}({precision},{scale})"),
+            _ => name.to_string(),
+        };
+        integer(&name, info.unsigned)
+    };
+    let fraction = |name: &str, digits: Option<u64>| match digits {
+        Some(digits) if digits > 0 => format!("{name}({digits})"),
+        _ => name.to_string(),
+    };
+    let sized = |size: BlobSize, kind: &str| match size {
+        BlobSize::Tiny => format!("tiny{kind}"),
+        BlobSize::Regular => kind.to_string(),
+        BlobSize::Medium => format!("medium{kind}"),
+        BlobSize::Long => format!("long{kind}"),
+    };
     Some(match ast {
-        TinyInt(w) => width("tinyint", w),
-        SmallInt(_) | Int2(_) => "smallint".into(),
-        MediumInt(_) => "mediumint".into(),
-        Int(_) | Int4(_) | Integer(_) => "int".into(),
-        BigInt(_) | Int8(_) => "bigint".into(),
-        TinyIntUnsigned(_) | UTinyInt => "tinyint unsigned".into(),
-        SmallIntUnsigned(_) | Int2Unsigned(_) | USmallInt => "smallint unsigned".into(),
-        MediumIntUnsigned(_) => "mediumint unsigned".into(),
-        IntUnsigned(_) | Int4Unsigned(_) | IntegerUnsigned(_) => "int unsigned".into(),
-        BigIntUnsigned(_) | Int8Unsigned(_) | UBigInt | Unsigned | UnsignedInteger => {
-            "bigint unsigned".into()
-        }
-        Bool | Boolean => "tinyint(1)".into(),
-        Float(ExactNumberInfo::Precision(p) | ExactNumberInfo::PrecisionAndScale(p, _))
-            if *p > 24 =>
-        {
-            "double".into()
-        }
-        Float(ExactNumberInfo::PrecisionAndScale(p, s)) => format!("float({p},{s})"),
-        Double(ExactNumberInfo::PrecisionAndScale(p, s)) => format!("double({p},{s})"),
-        Float(_) | Float4 | Float32 => "float".into(),
-        Real | Float64 | Float8 | Double(_) | DoublePrecision => "double".into(),
-        FloatUnsigned(info) => format!("{} unsigned", declared_type(&Float(*info))?),
-        DoubleUnsigned(info) => format!("{} unsigned", declared_type(&Double(*info))?),
-        RealUnsigned | DoublePrecisionUnsigned => "double unsigned".into(),
-        DecimalUnsigned(info) | DecUnsigned(info) => {
-            format!("{} unsigned", declared_type(&Decimal(*info))?)
-        }
-        Numeric(info) | Decimal(info) | Dec(info) => match info {
-            ExactNumberInfo::None => "decimal(10,0)".into(),
-            ExactNumberInfo::Precision(p) => format!("decimal({p},0)"),
-            ExactNumberInfo::PrecisionAndScale(p, s) => format!("decimal({p},{s})"),
-        },
-        Character(l) | Char(l) => format!("char({})", len(*l, 1)),
-        CharacterVarying(l) | CharVarying(l) | Varchar(l) | Nvarchar(l) => {
-            format!("varchar({})", len(*l, 255))
-        }
-        Text => "text".into(),
-        TinyText => "tinytext".into(),
-        MediumText => "mediumtext".into(),
-        LongText => "longtext".into(),
-        Binary(n) => format!("binary({})", n.unwrap_or(1)),
-        Varbinary(Some(sqlparser::ast::BinaryLength::IntegerLength { length })) => {
-            format!("varbinary({length})")
-        }
-        Varbinary(_) => "varbinary(255)".into(),
-        Blob(_) => "blob".into(),
-        TinyBlob => "tinyblob".into(),
-        MediumBlob => "mediumblob".into(),
-        LongBlob => "longblob".into(),
-        Date => "date".into(),
-        Datetime(p) => match p {
-            Some(p) if *p > 0 => format!("datetime({p})"),
-            _ => "datetime".into(),
-        },
-        Timestamp(p, TimezoneInfo::None) => match p {
-            Some(p) if *p > 0 => format!("timestamp({p})"),
-            _ => "timestamp".into(),
-        },
-        Time(p, _) => match p {
-            Some(p) if *p > 0 => format!("time({p})"),
-            _ => "time".into(),
-        },
-        JSON => "json".into(),
-        Enum(members, _) => format!(
-            "enum({})",
-            members
-                .iter()
-                .map(|m| match m {
-                    sqlparser::ast::EnumMember::Name(n)
-                    | sqlparser::ast::EnumMember::NamedValue(n, _) => quote(n),
-                })
-                .collect::<Vec<_>>()
-                .join(",")
+        // 8.4 keeps only TINYINT(1)'s display width.
+        TinyInt(width) if width.digits == Some(1) && !width.unsigned => "tinyint(1)".into(),
+        TinyInt(width) => integer("tinyint", width.unsigned),
+        SmallInt(width) => integer("smallint", width.unsigned),
+        MediumInt(width) => integer("mediumint", width.unsigned),
+        Int(width) => integer("int", width.unsigned),
+        BigInt(width) => integer("bigint", width.unsigned),
+        Whole { unsigned: true } => "bigint unsigned".into(),
+        Boolean => "tinyint(1)".into(),
+        Float(info) => approximate("float", info),
+        Double(info) => approximate("double", info),
+        Real { unsigned } => integer("double", *unsigned),
+        Decimal(info) => integer(
+            &format!(
+                "decimal({},{})",
+                info.precision.unwrap_or(10),
+                info.scale.unwrap_or(0)
+            ),
+            info.unsigned,
         ),
+        Char(length) | Nchar(length) => format!("char({})", length.length.unwrap_or(1)),
+        Varchar(length) | Nvarchar(length) => {
+            format!("varchar({})", length.length.unwrap_or(255))
+        }
+        Text(size) => sized(*size, "text"),
+        Blob(size) => sized(*size, "blob"),
+        Binary(length) => format!("binary({})", length.unwrap_or(1)),
+        Varbinary(length) => format!("varbinary({})", length.unwrap_or(255)),
+        Date => "date".into(),
+        Datetime(digits) => fraction("datetime", *digits),
+        Timestamp {
+            precision,
+            zone: TimeZone::None,
+        } => fraction("timestamp", *precision),
+        Time(digits) => fraction("time", *digits),
+        Year(_) => "year".into(),
+        Json => "json".into(),
+        Enum(members) => format!("enum({})", list(members.iter().map(|member| member.as_str()))),
         Set(members) => format!(
             "set({})",
-            members
-                .iter()
-                .map(|m| quote(m.trim_end_matches(' ')))
-                .collect::<Vec<_>>()
-                .join(",")
+            list(members.iter().map(|member| member.trim_end_matches(' ')))
         ),
-        Bit(n) => format!("bit({})", n.unwrap_or(1)),
-        Custom(name, modifiers) => {
-            let name = name.to_string().to_ascii_lowercase();
-            match (name.as_str(), modifiers.as_slice()) {
-                ("year", _) => "year".into(),
-                ("tinyint", [w]) if w == "1" => "tinyint(1)".into(),
-                ("tinyint" | "smallint" | "mediumint", _) => name,
-                ("bit", [n]) => format!("bit({n})"),
-                ("bit", []) => "bit(1)".into(),
-                ("nchar", [n]) => format!("char({n})"),
-                ("nchar", []) => "char(1)".into(),
-                (
-                    "tinytext" | "mediumtext" | "longtext" | "tinyblob" | "mediumblob" | "longblob",
-                    _,
-                ) => name,
-                ("geometrycollection", _) => "geomcollection".into(),
+        Bit(bits) => format!("bit({})", bits.unwrap_or(1)),
+        Custom(custom) => {
+            let name = custom.0.to_string().to_ascii_lowercase();
+            match name.as_str() {
+                "geometrycollection" => "geomcollection".into(),
                 _ if GeometryShape::from_name(&name).is_some() => name,
                 _ => return None,
             }
         }
         _ => return None,
     })
+}
+
+fn list<'a>(members: impl Iterator<Item = &'a str>) -> String {
+    members.map(quote).collect::<Vec<_>>().join(",")
 }
 
 fn quote(member: &str) -> String {

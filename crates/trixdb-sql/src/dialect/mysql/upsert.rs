@@ -1,12 +1,10 @@
 //! The conflict clauses of a MySQL `INSERT`.
 
 use std::ops::ControlFlow;
-use crate::frontend::walk;
-
-use sqlparser::ast::{
-    AssignmentTarget, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Insert,
-    OnInsert,
+use trixdb_syntax::ast::{
+    AssignmentTarget, Expr, FunctionArg, FunctionArguments, Ident, Insert,
 };
+use trixdb_syntax::visit;
 use trixdb_core::DbError;
 
 /// The parsed form of a MySQL INSERT conflict clause before column binding.
@@ -27,7 +25,7 @@ pub struct UpsertAssignment {
 /// Extract MySQL conflict syntax from an INSERT AST. `allow` rejects the
 /// clauses before inspection when the session does not accept MySQL upsert.
 pub fn upsert_syntax(insert: &Insert, allow: bool) -> Result<Option<UpsertSyntax>, DbError> {
-    if insert.on.is_none() && !insert.replace_into && !insert.ignore {
+    if insert.on_duplicate.is_none() && !insert.replace_into && !insert.ignore {
         return Ok(None);
     }
     if !allow {
@@ -35,22 +33,17 @@ pub fn upsert_syntax(insert: &Insert, allow: bool) -> Result<Option<UpsertSyntax
             "ON DUPLICATE KEY UPDATE, REPLACE and INSERT IGNORE are MySQL syntax".into(),
         ));
     }
-    let Some(on) = &insert.on else {
+    let Some(assignments) = &insert.on_duplicate else {
         return Ok(Some(if insert.replace_into {
             UpsertSyntax::Replace
         } else {
             UpsertSyntax::Ignore
         }));
     };
-    let OnInsert::DuplicateKeyUpdate(assignments) = on else {
-        return Err(DbError::Unsupported("ON CONFLICT is not supported".into()));
-    };
     let row_alias = insert
         .insert_alias
         .as_ref()
-        .and_then(|alias| alias.row_alias.0.last())
-        .and_then(|part| part.as_ident())
-        .map(crate::dialect::mysql::naming::normalize_ident);
+        .map(|alias| crate::dialect::mysql::naming::normalize_ident(&alias.name));
     let mut parsed = Vec::with_capacity(assignments.len());
     for assignment in assignments {
         let AssignmentTarget::ColumnName(object) = &assignment.target else {
@@ -58,13 +51,8 @@ pub fn upsert_syntax(insert: &Insert, allow: bool) -> Result<Option<UpsertSyntax
                 "tuple assignments are not supported".into(),
             ));
         };
-        let Some(column) = object.0.last().and_then(|part| part.as_ident()) else {
-            return Err(DbError::Unsupported(
-                "dynamic object name parts are not supported".into(),
-            ));
-        };
         parsed.push(UpsertAssignment {
-            column: crate::dialect::mysql::naming::normalize_ident(column),
+            column: crate::dialect::mysql::naming::normalize_ident(object.last()),
             value: assignment.value.clone(),
         });
     }
@@ -77,11 +65,11 @@ pub fn upsert_syntax(insert: &Insert, allow: bool) -> Result<Option<UpsertSyntax
 /// `VALUES(c)` in `ON DUPLICATE KEY UPDATE` reads column `c` of the rejected
 /// row, which the engine exposes under `rejected_row`.
 pub fn rejected_row_values(mut expr: Expr, rejected_row: &str) -> Expr {
-    let _ = walk::visit_expressions_mut(&mut expr, |node| {
+    let _ = visit::visit_expressions_mut(&mut expr, |node| {
         if let Expr::Function(function) = node
             && function.name.to_string().eq_ignore_ascii_case("VALUES")
             && let FunctionArguments::List(list) = &function.args
-            && let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(column)))] =
+            && let [FunctionArg::Unnamed(Expr::Identifier(column))] =
                 list.args.as_slice()
         {
             *node = Expr::CompoundIdentifier(vec![

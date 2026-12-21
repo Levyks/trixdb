@@ -18,5 +18,6 @@ pub mod parser;
 pub mod visit;
 
 pub use keyword::Kw;
-pub use lexer::{Dialect, Tk, Token};
+pub use lexer::{Dialect, Tk, Token, decode, lex};
 pub use parser::{MAX_DEPTH, Parser, too_deep};
+pub use smol_str::SmolStr;

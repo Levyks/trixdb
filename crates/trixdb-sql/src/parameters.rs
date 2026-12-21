@@ -7,9 +7,9 @@
 
 use std::sync::Arc;
 
-use sqlparser::ast::{
-    AssignmentTarget, BinaryOperator, Expr, FromTable, ObjectName, SetExpr, Statement, TableFactor,
-    TableObject, TableWithJoins, Value as SqlValue,
+use trixdb_syntax::ast::{
+    AssignmentTarget, BinaryOperator, Expr, ObjectName, SetExpr, Statement, TableFactor,
+    TableWithJoins, Value as SqlValue,
 };
 
 use trixdb_compiler_port::BindLayout;
@@ -75,15 +75,16 @@ fn infer<'a>(
             _ => return,
         },
         Statement::Insert(insert) => {
-            let TableObject::TableName(name) = &insert.table else {
+            (resolve(&insert.table), None)
+        }
+        Statement::Update(update) => {
+            let [table] = update.tables.as_slice() else {
                 return;
             };
-            (resolve(name), None)
-        }
-        Statement::Update(update) => (single(&update.table), update.selection.as_ref()),
+            (single(table), update.selection.as_ref())
+        },
         Statement::Delete(delete) => {
-            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &delete.from;
-            let table = match from.as_slice() {
+            let table = match delete.from.as_slice() {
                 [one] => single(one),
                 _ => None,
             };
@@ -122,7 +123,7 @@ fn infer<'a>(
                 && let SetExpr::Values(values) = source.body.as_ref()
             {
                 for row in &values.rows {
-                    for (cell, column) in row.content.iter().zip(&columns) {
+                    for (cell, column) in row.iter().zip(&columns) {
                         if let Some(column) = column {
                             target.record(*column, cell);
                         }
@@ -167,10 +168,8 @@ impl Target<'_> {
 
     /// Type the slot of `expr`, when it is a placeholder, from `column`.
     fn record(&mut self, column: usize, expr: &Expr) {
-        if let Expr::Value(value) = expr
-            && let SqlValue::Placeholder(text) = &value.value
-            && let Some(id) = crate::frontend::bind::BindLayout::decode_internal(text)
-            && let Some(occurrence) = self.layout.occurrence(id)
+        if let Expr::Value(SqlValue::Bind(id)) = expr
+            && let Some(occurrence) = self.layout.occurrence(*id)
             && let Some(data_type) = self.parameters.get_mut(occurrence.slot as usize)
             && data_type.is_none()
         {

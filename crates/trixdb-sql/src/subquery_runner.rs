@@ -536,7 +536,7 @@ impl ProceduralHost for ReadOnlyHost<'_> {
                 modes: config.mysql().modes,
             },
         )?;
-        let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
+        let trixdb_syntax::ast::Statement::Query(query) = &parsed.statement else {
             return Err(DbError::DmlInQuery);
         };
         // The SQL of a stored function is checked against the rights of the
@@ -1005,7 +1005,7 @@ impl DmlSubqueryEval for DmlSubqueryEvaluator<'_> {
 /// execution and lives as long as the program that holds it, so the cut and
 /// the binding context stay the ones it was compiled for.
 pub(crate) struct SqlSourceQuery {
-    query: sqlparser::ast::Query,
+    query: trixdb_syntax::ast::Query,
     usage: QueryColumnUsage,
     /// `None` inside when its shape depends on the values of an execution.
     program: std::sync::OnceLock<Option<QueryProgram>>,
@@ -1020,7 +1020,7 @@ impl std::fmt::Debug for SqlSourceQuery {
 }
 
 impl SqlSourceQuery {
-    pub(crate) fn new(query: sqlparser::ast::Query, config: &dyn BindConfig) -> Self {
+    pub(crate) fn new(query: trixdb_syntax::ast::Query, config: &dyn BindConfig) -> Self {
         Self {
             usage: analyze_query_column_usage(&query, config.dialect()),
             query,
@@ -1081,15 +1081,15 @@ impl DmlSourcePlan for SqlSourceQuery {
     }
 }
 
-pub(crate) fn source_query(query: sqlparser::ast::Query, config: &dyn BindConfig) -> SourceQuery {
+pub(crate) fn source_query(query: trixdb_syntax::ast::Query, config: &dyn BindConfig) -> SourceQuery {
     SourceQuery::new(Arc::new(SqlSourceQuery::new(query, config)))
 }
 
 /// The joined physical rows of a multi-table write's table references and
 /// WHERE clause, carrying every source table column including hidden ones.
 struct JoinSourceQuery {
-    from: Vec<sqlparser::ast::TableWithJoins>,
-    selection: Option<sqlparser::ast::Expr>,
+    from: Vec<trixdb_syntax::ast::TableWithJoins>,
+    selection: Option<trixdb_syntax::ast::Expr>,
     usage: crate::frontend_compiler::QueryColumnUsage,
     program: std::sync::OnceLock<Option<QueryProgram>>,
 }
@@ -1157,8 +1157,8 @@ impl DmlSourcePlan for JoinSourceQuery {
 }
 
 pub(crate) fn join_source_query(
-    from: Vec<sqlparser::ast::TableWithJoins>,
-    selection: Option<sqlparser::ast::Expr>,
+    from: Vec<trixdb_syntax::ast::TableWithJoins>,
+    selection: Option<trixdb_syntax::ast::Expr>,
 ) -> SourceQuery {
     SourceQuery::new(Arc::new(JoinSourceQuery {
         from,

@@ -41,12 +41,11 @@ pub use staged::{execute_block_with_host, try_dbms_metadata_get_ddl};
 mod staged {
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-    use sqlparser::ast::{
-        Expr as AstExpr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart,
-        SelectItem, SetExpr, Statement as AstStatement, TableFactor, Value as AstValue,
+    use trixdb_syntax::ast::{
+        Expr as AstExpr, FunctionArg, FunctionArguments, Ident, SelectItem, SetExpr,
+        Statement as AstStatement, TableFactor, Value as AstValue,
     };
-    use sqlparser::dialect::OracleDialect;
-    use sqlparser::parser::Parser as SqlParser;
+    use trixdb_syntax::{Dialect as Syntax, Parser as SqlParser, Tk, Token};
     use trixdb_core::{ColumnMeta, DbError, Decimal, Row, Value};
 
     use super::{
@@ -1014,7 +1013,7 @@ mod staged {
     }
 
     /// Operations of one expression.
-    const MAX_EXPRESSION_SIZE: usize = 2 * crate::frontend::shape::MAX_DEPTH;
+    const MAX_EXPRESSION_SIZE: usize = 2 * trixdb_syntax::MAX_DEPTH;
 
     /// Statements nested in each other, where Oracle allows 255 blocks.
     const MAX_OPEN_STATEMENTS: usize = 64;
@@ -2872,7 +2871,7 @@ mod staged {
         fn grow_expression(&mut self) -> Result<(), DbError> {
             self.expression_size += 1;
             if self.expression_size > MAX_EXPRESSION_SIZE {
-                return Err(crate::frontend::shape::too_deep());
+                return Err(trixdb_syntax::too_deep());
             }
             Ok(())
         }
@@ -6094,14 +6093,11 @@ mod staged {
             &mut self,
             select_sql: &str,
         ) -> Option<(String, LocatorPlan)> {
-            let pre = preprocess_rowid_word(select_sql);
-            let stmts = SqlParser::parse_sql(&OracleDialect {}, &pre).ok()?;
-            if stmts.len() != 1 {
-                return None;
-            }
-            let AstStatement::Query(query) = &stmts[0] else {
+            let mut parser = SqlParser::new(select_sql, Syntax::Oracle).ok()?;
+            let AstStatement::Query(query) = parser.parse_statement().ok()? else {
                 return None;
             };
+            parser.finish_statement().ok()?;
             let SetExpr::Select(select) = query.body.as_ref() else {
                 return None;
             };
@@ -6129,12 +6125,9 @@ mod staged {
             {
                 let item = format!("{qualifier}.\"_ROWID\" AS \"__PLSQL_ROWID\"");
                 // A bare `*` cannot be followed by another item.
-                let starred = matches!(select.projection.first(), Some(SelectItem::Wildcard(_)));
+                let starred = matches!(select.projection.first(), Some(SelectItem::Wildcard));
                 let has_wildcard = select.projection.iter().any(|p| {
-                    matches!(
-                        p,
-                        SelectItem::QualifiedWildcard(_, _) | SelectItem::Wildcard(_)
-                    )
+                    matches!(p, SelectItem::QualifiedWildcard(_) | SelectItem::Wildcard)
                 });
                 let visible_len = if has_wildcard || starred {
                     let (w_schema, _) = self
@@ -6151,10 +6144,7 @@ mod staged {
             }
 
             // 2. Fall back to Primary Key columns from USER_CONS_COLUMNS
-            let raw_tbl = name
-                .0
-                .last()
-                .map(|p| p.to_string().replace('"', "").to_uppercase())?;
+            let raw_tbl = name.last().value.to_uppercase();
             if let Ok((_, pk_rows)) = self.host.query_rows(
                 "SELECT cols.column_name \
                  FROM user_constraints c \
@@ -6170,7 +6160,7 @@ mod staged {
                 if select
                     .projection
                     .iter()
-                    .any(|p| matches!(p, SelectItem::Wildcard(_)))
+                    .any(|p| matches!(p, SelectItem::Wildcard))
                     && let Ok((w_schema, _)) = self
                         .host
                         .query_rows(&format!("SELECT * FROM {table_sql} WHERE 1 = 0"), &[])
@@ -8131,29 +8121,27 @@ mod staged {
         // --------------------------------------------------------------------
 
         fn prepare_sql_with_vars(&mut self, sql: &str) -> Result<(String, Vec<Value>), ExecSignal> {
-            let pre = preprocess_rowid_word(sql);
-            let parsed = SqlParser::parse_sql(&OracleDialect {}, &pre);
-            let Ok(mut stmts) = parsed else {
-                // Fallback token substitution if sqlparser cannot parse dialect form
+            let Ok(mut parser) = SqlParser::new(sql, Syntax::Oracle) else {
                 return self.prepare_sql_token_fallback(sql);
             };
-            if stmts.len() != 1 {
-                return Err(ExecSignal::CompileErr(DbError::Syntax(format!(
-                    "expected one SQL statement in PL/SQL, got {}",
-                    stmts.len()
-                ))));
-            }
-            let stmt = stmts.remove(0);
-            let lines = crate::frontend::bind::LineIndex::new(&pre);
-            let offset = |location| lines.byte_offset(&pre, location);
+            let parsed = parser
+                .parse_statement()
+                .and_then(|statement| parser.finish_statement().map(|()| statement));
+            let Ok(stmt) = parsed else {
+                // The statement may be one another frontend reads.
+                return self.prepare_sql_token_fallback(sql);
+            };
+            let placeholders = parser.take_binds();
+            let tokens = parser.tokens();
+            let written = |ident: &Ident| token_at(tokens, ident.start as usize);
             let mut sql_binds: Vec<Value> = Vec::new();
-            // (start, end) in `pre` of each replaced reference, with its bind.
+            // (start, end) of each replaced reference, with its bind.
             let mut edits: Vec<(usize, usize, usize)> = Vec::new();
             let mut covered: Vec<(usize, usize)> = Vec::new();
             let mut unplaced = false;
             let mut failure: Option<ExecSignal> = None;
 
-            let _ = crate::frontend::walk::visit_expressions(&stmt, |expr| {
+            let _ = trixdb_syntax::visit::visit_expressions(&stmt, |expr| {
                 if failure.is_some() {
                     return std::ops::ControlFlow::<()>::Continue(());
                 }
@@ -8163,9 +8151,8 @@ mod staged {
                         let key = ident.value.to_uppercase();
                         match self.lookup_var(&key).map(|slot| &slot.val) {
                             Some(RuntimeVal::Scalar(v)) => {
-                                let range = offset(ident.span.start).and_then(|start| {
-                                    Some((start, written_name_end(&pre, start)?))
-                                });
+                                let range = written(ident)
+                                    .map(|at| (tokens[at].start as usize, tokens[at].end as usize));
                                 Some((v.clone(), range))
                             }
                             Some(
@@ -8190,16 +8177,19 @@ mod staged {
                         match self.lookup_var(&rec_key).map(|slot| &slot.val) {
                             Some(RuntimeVal::Record(rec)) => {
                                 let col_key = if idents[1].quote_style.is_some() {
-                                    idents[1].value.clone()
+                                    idents[1].value.to_string()
                                 } else {
                                     idents[1].value.to_uppercase()
                                 };
                                 match rec.get(&col_key) {
                                     Ok(v) => {
-                                        let range =
-                                            offset(idents[0].span.start).and_then(|start| {
-                                                let field = offset(idents[1].span.start)?;
-                                                Some((start, written_name_end(&pre, field)?))
+                                        let range = written(&idents[0])
+                                            .zip(written(&idents[1]))
+                                            .map(|(record, field)| {
+                                                (
+                                                    tokens[record].start as usize,
+                                                    tokens[field].end as usize,
+                                                )
                                             });
                                         Some((v.clone(), range))
                                     }
@@ -8219,58 +8209,37 @@ mod staged {
                         }
                     }
                     AstExpr::Function(function) => {
-                        let mut parts = function.name.0.iter().map(|part| match part {
-                            ObjectNamePart::Identifier(ident) => Some(ident.value.to_uppercase()),
-                            _ => None,
-                        });
-                        let base = match (parts.next(), parts.next()) {
-                            (Some(Some(base)), None) => base,
-                            _ => return std::ops::ControlFlow::<()>::Continue(()),
+                        let [name] = function.name.0.as_slice() else {
+                            return std::ops::ControlFlow::<()>::Continue(());
                         };
+                        let base = name.value.to_uppercase();
                         if !self
                             .lookup_var(&base)
                             .is_some_and(|slot| matches!(slot.val, RuntimeVal::Collection(_)))
                         {
                             return std::ops::ControlFlow::<()>::Continue(());
                         }
-                        let Some(first) = function.name.0.first() else {
-                            return std::ops::ControlFlow::<()>::Continue(());
-                        };
-                        let ObjectNamePart::Identifier(ident) = first else {
-                            return std::ops::ControlFlow::<()>::Continue(());
-                        };
-                        let Some(start) = offset(ident.span.start) else {
+                        let Some((open, close)) =
+                            written(name).and_then(|at| call_parens(tokens, at))
+                        else {
                             unplaced = true;
                             return std::ops::ControlFlow::<()>::Continue(());
                         };
-                        let Some(end) = call_paren_end(&pre, start) else {
-                            unplaced = true;
-                            return std::ops::ControlFlow::<()>::Continue(());
-                        };
-                        let arguments = match &function.args {
+                        let start = name.start as usize;
+                        let end = tokens[close].end as usize;
+                        let one = matches!(
+                            &function.args,
                             FunctionArguments::List(list)
-                                if list.args.len() == 1
-                                    && matches!(
-                                        list.args.first(),
-                                        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(_)))
-                                    ) =>
-                            {
-                                list
-                            }
-                            _ => {
-                                failure =
-                                    Some(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
-                                        "collection `{base}` index in SQL requires one argument"
-                                    ))));
-                                return std::ops::ControlFlow::<()>::Continue(());
-                            }
-                        };
-                        let _ = arguments;
-                        let Some(open) = pre[start..end].find('(').map(|at| start + at) else {
-                            unplaced = true;
+                                if matches!(list.args.as_slice(), [FunctionArg::Unnamed(_)])
+                        );
+                        if !one {
+                            failure = Some(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
+                                "collection `{base}` index in SQL requires one argument"
+                            ))));
                             return std::ops::ControlFlow::<()>::Continue(());
-                        };
-                        let inner = &pre[open + 1..end - 1];
+                        }
+                        let inner =
+                            &sql[tokens[open].end as usize..tokens[close].start as usize];
                         let index = match StagedParser::new(inner)
                             .and_then(|mut parser| parser.parse_expr())
                         {
@@ -8303,26 +8272,19 @@ mod staged {
                             }
                         }
                     }
-                    AstExpr::Value(v) => match &v.value {
-                        AstValue::Placeholder(text) => {
-                            let label = text.strip_prefix(':').unwrap_or(text.as_str());
-                            match eval_bind_value(label, self.binds) {
-                                Ok(value) => {
-                                    let range = offset(v.span.start).and_then(|start| {
-                                        let name = pre.get(start..)?.strip_prefix(':')?;
-                                        let name_at = pre.len() - name.len();
-                                        Some((start, written_name_end(&pre, name_at)?))
-                                    });
-                                    Some((value, range))
-                                }
-                                Err(e) => {
-                                    failure = Some(ExecSignal::from(e));
-                                    None
-                                }
+                    AstExpr::Value(AstValue::Bind(id)) => {
+                        let span = placeholders[*id as usize];
+                        let label = span.text(sql).trim_start_matches(':').trim_start();
+                        match eval_bind_value(label, self.binds) {
+                            Ok(value) => {
+                                Some((value, Some((span.start as usize, span.end as usize))))
+                            }
+                            Err(e) => {
+                                failure = Some(ExecSignal::from(e));
+                                None
                             }
                         }
-                        _ => None,
-                    },
+                    }
                     _ => None,
                 };
                 match found {
@@ -8347,8 +8309,6 @@ mod staged {
             if unplaced {
                 return self.prepare_sql_token_fallback(sql);
             }
-            // Positions are in `pre`; the statement that runs is the written one.
-            let origin = crate::frontend::origin::OriginMap::between(&pre, sql);
             edits.sort_unstable();
             // `?` reads values in text order, which need not be the order the
             // references were visited in.
@@ -8362,8 +8322,6 @@ mod staged {
             let mut out = String::with_capacity(sql.len() + edits.len() * 4);
             let mut copied = 0usize;
             for (start, end, bind) in edits {
-                let start = origin.to_original(start);
-                let end = origin.to_original(end - 1) + 1;
                 let Some(before) = sql.get(copied..start) else {
                     return self.prepare_sql_token_fallback(sql);
                 };
@@ -8461,71 +8419,31 @@ mod staged {
     // Pure Helper Functions
     // ------------------------------------------------------------------------
 
-    /// End offset (after the closing parenthesis) of the call whose name
-    /// begins at `start` in `sql`.
-    fn call_paren_end(sql: &str, start: usize) -> Option<usize> {
-        let bytes = sql.as_bytes();
-        let mut i = start;
-        while i < bytes.len() && bytes[i] != b'(' {
-            if is_word_byte(bytes[i]) || bytes[i].is_ascii_whitespace() {
-                i += 1;
-            } else {
-                return None;
-            }
-        }
-        if i >= bytes.len() {
-            return None;
-        }
-        let mut depth = 0i32;
-        let mut single = false;
-        let mut double = false;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if single {
-                if b == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                        continue;
-                    }
-                    single = false;
-                }
-                i += 1;
-                continue;
-            }
-            if double {
-                if b == b'"' {
-                    double = false;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'\'' => single = true,
-                b'"' => double = true,
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i + 1);
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        None
+    /// The token that starts at byte `start`.
+    fn token_at(tokens: &[Token], start: usize) -> Option<usize> {
+        tokens
+            .binary_search_by_key(&start, |token| token.start as usize)
+            .ok()
     }
 
-    /// The end of the name or number written at `start`.
-    fn written_name_end(sql: &str, start: usize) -> Option<usize> {
-        let rest = sql.get(start..)?;
-        let length = if let Some(quoted) = rest.strip_prefix('"') {
-            quoted.find('"')? + 2
-        } else {
-            rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#')))
-                .unwrap_or(rest.len())
-        };
-        (length > 0).then_some(start + length)
+    /// The parentheses of the call whose name is token `name`.
+    fn call_parens(tokens: &[Token], name: usize) -> Option<(usize, usize)> {
+        let open = name + 1;
+        let mut depth = 0usize;
+        for (at, token) in tokens.iter().enumerate().skip(open) {
+            match token.kind {
+                Tk::LParen => depth += 1,
+                Tk::RParen => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some((open, at));
+                    }
+                }
+                _ if depth == 0 => return None,
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The written query with `items` added to its select list, and a bare
@@ -8555,66 +8473,6 @@ mod staged {
         }
         // A new line ends a trailing line comment.
         Some(format!("{head}\n, {} {}", items.join(", "), &sql[from..]))
-    }
-
-    fn preprocess_rowid_word(sql: &str) -> String {
-        let bytes = sql.as_bytes();
-        let mut out = Vec::with_capacity(sql.len() + 4);
-        let mut i = 0usize;
-        let mut single = false;
-        let mut double = false;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if single {
-                out.push(b);
-                if b == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        out.push(b'\'');
-                        i += 1;
-                    } else {
-                        single = false;
-                    }
-                }
-                i += 1;
-                continue;
-            }
-            if double {
-                out.push(b);
-                if b == b'"' {
-                    double = false;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'\'' => {
-                    single = true;
-                    out.push(b);
-                    i += 1;
-                }
-                b'"' => {
-                    double = true;
-                    out.push(b);
-                    i += 1;
-                }
-                b'_' if i + 6 <= bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"_rowid") => {
-                    let before_ok = i == 0 || !is_word_byte(bytes[i - 1]);
-                    let after_ok = i + 6 >= bytes.len() || !is_word_byte(bytes[i + 6]);
-                    if before_ok && after_ok {
-                        out.extend_from_slice(b"\"_ROWID\"");
-                        i += 6;
-                    } else {
-                        out.push(b);
-                        i += 1;
-                    }
-                }
-                _ => {
-                    out.push(b);
-                    i += 1;
-                }
-            }
-        }
-        String::from_utf8(out).unwrap_or_else(|_| sql.to_string())
     }
 
     fn rewrite_positional_placeholders(sql: &str, count: usize) -> String {

@@ -31,10 +31,7 @@ pub fn is_ordered_aggregate(name: &str) -> bool {
     matches!(
         name,
         "LISTAGG" | "MEDIAN" | "PERCENTILE_CONT" | "PERCENTILE_DISC"
-    ) || name
-        .strip_prefix("KEEP_FIRST_")
-        .or_else(|| name.strip_prefix("KEEP_LAST_"))
-        .is_some_and(|inner| matches!(inner, "COUNT" | "SUM" | "MIN" | "MAX" | "AVG"))
+    )
 }
 
 /// Resolve an upper-cased function name.

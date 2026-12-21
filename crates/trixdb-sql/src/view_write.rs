@@ -3,12 +3,11 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use crate::frontend::walk;
+use trixdb_syntax::visit;
 
-use sqlparser::ast::{
-    AssignmentTarget, FromTable, GroupByExpr, Insert, ObjectName, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, Statement as Ast, TableFactor, TableObject,
-    TableWithJoins, Update, WildcardAdditionalOptions,
+use trixdb_syntax::ast::{
+    AssignmentTarget, GroupByExpr, Insert, ObjectName, Query, Select, SelectItem,
+    SetExpr, Statement as Ast, TableFactor, TableWithJoins, Update,
 };
 use trixdb_catalog::{CatalogState, TableDef, ViewCheckOption, ViewDef};
 use trixdb_compiler_port::dml::{ViewRow, ViewRowSource, ViewWrite, insert_arity_error};
@@ -263,7 +262,7 @@ fn resolve_layer(
 /// in an updatable view.
 fn updatable_select(
     query: &Query,
-) -> Option<(&ObjectName, Option<&sqlparser::ast::TableAlias>, &Select)> {
+) -> Option<(&ObjectName, Option<&trixdb_syntax::ast::TableAlias>, &Select)> {
     if query.with.is_some() {
         return None;
     }
@@ -273,20 +272,12 @@ fn updatable_select(
     let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
     };
-    if select.distinct.is_some()
-        || select.top.is_some()
+    if select.distinct
         || select.into.is_some()
-        || select.prewhere.is_some()
         || !select.connect_by.is_empty()
         || select.having.is_some()
         || !select.named_window.is_empty()
         || select.qualify.is_some()
-        || !select.lateral_views.is_empty()
-        || !select.cluster_by.is_empty()
-        || !select.distribute_by.is_empty()
-        || !select.sort_by.is_empty()
-        || select.value_table_mode.is_some()
-        || select.exclude.is_some()
     {
         return None;
     }
@@ -301,7 +292,6 @@ fn updatable_select(
         name,
         alias,
         args,
-        with_hints,
         partitions,
         index_hints,
         ..
@@ -309,7 +299,7 @@ fn updatable_select(
     else {
         return None;
     };
-    if args.is_some() || !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty()
+    if args.is_some() || !partitions.is_empty() || !index_hints.is_empty()
     {
         return None;
     }
@@ -326,7 +316,7 @@ fn resolve_layer_source(
     path: &mut Vec<(String, String)>,
     depth: usize,
     source_name: &ObjectName,
-    alias: Option<&sqlparser::ast::TableAlias>,
+    alias: Option<&trixdb_syntax::ast::TableAlias>,
     select: &Select,
 ) -> Result<ResolvedLayer, DbError> {
     let view_config = caller.view_binding(&view.creation);
@@ -379,29 +369,16 @@ fn resolve_layer_source(
         let scope = source.scope();
         for item in &select.projection {
             match item {
-                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                SelectItem::UnnamedExpr { expr, .. } | SelectItem::ExprWithAlias { expr, .. } => {
                     reject_non_updatable_expr(expr, view, event)?;
                     let bound = binder.bind(expr, scope)?;
                     let bound = source.compose(bound)?;
                     projections.push(bound);
                 }
-                SelectItem::Wildcard(options) => {
-                    reject_wildcard_options(options, view, event)?;
-                    source.expand(&mut projections, None, view, event)?;
-                }
-                SelectItem::QualifiedWildcard(kind, options) => {
-                    reject_wildcard_options(options, view, event)?;
-                    let wanted = match kind {
-                        SelectItemQualifiedWildcardKind::ObjectName(name) => {
-                            let parts = frontend_config.object_name_parts(name)?;
-                            parts.last().cloned()
-                        }
-                        SelectItemQualifiedWildcardKind::Expr(_) => None,
-                    };
+                SelectItem::Wildcard => source.expand(&mut projections, None, view, event)?,
+                SelectItem::QualifiedWildcard(name) => {
+                    let wanted = frontend_config.object_name_parts(name)?.pop();
                     source.expand(&mut projections, wanted.as_deref(), view, event)?;
-                }
-                SelectItem::ExprWithAliases { .. } => {
-                    return Err(non_updatable(view, event));
                 }
             }
         }
@@ -451,42 +428,16 @@ fn resolve_layer_source(
     })
 }
 
-fn reject_wildcard_options(
-    options: &WildcardAdditionalOptions,
-    view: &ViewDef,
-    event: ViewDmlEvent,
-) -> Result<(), DbError> {
-    let WildcardAdditionalOptions {
-        opt_ilike,
-        opt_exclude,
-        opt_except,
-        opt_replace,
-        opt_rename,
-        opt_alias,
-        ..
-    } = options;
-    if opt_ilike.is_some()
-        || opt_exclude.is_some()
-        || opt_except.is_some()
-        || opt_replace.is_some()
-        || opt_rename.is_some()
-        || opt_alias.is_some()
-    {
-        return Err(non_updatable(view, event));
-    }
-    Ok(())
-}
-
 fn reject_non_updatable_expr(
-    expr: &sqlparser::ast::Expr,
+    expr: &trixdb_syntax::ast::Expr,
     view: &ViewDef,
     event: ViewDmlEvent,
 ) -> Result<(), DbError> {
-    let rejected = walk::visit_expressions(expr, |node| match node {
-        sqlparser::ast::Expr::Subquery(_)
-        | sqlparser::ast::Expr::Exists { .. }
-        | sqlparser::ast::Expr::InSubquery { .. } => ControlFlow::Break(()),
-        sqlparser::ast::Expr::Function(function)
+    let rejected = visit::visit_expressions(expr, |node| match node {
+        trixdb_syntax::ast::Expr::Subquery(_)
+        | trixdb_syntax::ast::Expr::Exists { .. }
+        | trixdb_syntax::ast::Expr::InSubquery { .. } => ControlFlow::Break(()),
+        trixdb_syntax::ast::Expr::Function(function)
             if function.over.is_some() || is_aggregate_function(&function.name.to_string()) =>
         {
             ControlFlow::Break(())
@@ -587,18 +538,17 @@ pub(crate) fn lower(
 ) -> Result<Option<ViewWriteLower>, DbError> {
     let (target, event, returning) = match &parsed.statement {
         Ast::Insert(insert) => {
-            let TableObject::TableName(name) = &insert.table else {
-                return Ok(None);
-            };
-            (name, TriggerEvent::Insert, insert.returning.is_some())
+            (&insert.table, TriggerEvent::Insert, insert.returning.is_some())
         }
-        Ast::Update(update) => match table_name(&update.table) {
-            Some(name) => (name, TriggerEvent::Update, update.returning.is_some()),
-            None => return Ok(None),
+        Ast::Update(update) => match update.tables.as_slice() {
+            [table] => match table_name(table) {
+                Some(name) => (name, TriggerEvent::Update, update.returning.is_some()),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
         },
         Ast::Delete(delete) => {
-            let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) =
-                &delete.from;
+            let tables = &delete.from;
             match tables.as_slice() {
                 [table] => match table_name(table) {
                     Some(name) => (name, TriggerEvent::Delete, delete.returning.is_some()),
@@ -634,8 +584,7 @@ pub(crate) fn lower(
         Ast::Insert(insert) => Arc::new(Inserted::new(parsed, insert, view, input.config)?),
         Ast::Update(update) => Arc::new(Matched::update(update, view, input.config)?),
         Ast::Delete(delete) => {
-            let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) =
-                &delete.from;
+            let tables = &delete.from;
             Arc::new(Matched {
                 query: SqlSourceQuery::new(
                     matched_rows(
@@ -671,7 +620,7 @@ fn table_name(table: &TableWithJoins) -> Option<&ObjectName> {
 /// rows a statement names are found the way any query finds them.
 fn matched_rows(
     target: &TableWithJoins,
-    selection: Option<&sqlparser::ast::Expr>,
+    selection: Option<&trixdb_syntax::ast::Expr>,
     assigned: Vec<SelectItem>,
     config: &dyn BindConfig,
 ) -> Result<Query, DbError> {
@@ -716,11 +665,11 @@ impl Matched {
                 ));
             };
             assigned.push(view_column(&view, target, config)?);
-            values.push(SelectItem::UnnamedExpr(assignment.value.clone()));
+            values.push(SelectItem::from(assignment.value.clone()));
         }
         Ok(Self {
             query: SqlSourceQuery::new(
-                matched_rows(&update.table, update.selection.as_ref(), values, config)?,
+                matched_rows(&update.tables[0], update.selection.as_ref(), values, config)?,
                 config,
             ),
             view,

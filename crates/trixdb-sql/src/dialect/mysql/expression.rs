@@ -5,9 +5,10 @@
 //! which the planner can turn into key lookups and hash joins; the others are
 //! calls that convert as MySQL converts.
 
-use sqlparser::ast::{
+use trixdb_syntax::ast::{
     BinaryOperator, CaseWhen, DataType as AstDataType, DateTimeField, Expr, Function,
-    FunctionArguments, Interval, TrimWhereField, UnaryOperator, Value as AstValue,
+    FunctionArguments, Interval, JsonFallback, MatchMode as AstMatchMode, MySqlExpr, TemporalKind,
+    TrimSide, UnaryOperator, Value as AstValue,
 };
 use trixdb_core::{CharsetId, CollationId, DataType, DbError, Value};
 use crate::frontend::lower::{LowerHost, SessionValue, call_name};
@@ -19,8 +20,6 @@ use trixdb_ir::mysql::{
     function, geometry_type, result_type,
 };
 use trixdb_ir::{BinaryOp, CompareOp, Scope, UnaryOp};
-
-use crate::dialect::mysql::lexical::FORM;
 
 type Result<T> = std::result::Result<T, DbError>;
 
@@ -253,7 +252,7 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
 
     fn lower(&mut self, expr: &Expr) -> Result<Option<BoundExpr>> {
         Ok(Some(match expr {
-            Expr::Value(value) => return self.literal(&value.value),
+            Expr::Value(value) => return self.literal(value),
             Expr::Nested(inner) => self.bind(inner)?,
             Expr::UnaryOp { op, expr } => self.unary(*op, expr)?,
             Expr::BinaryOp { left, op, right } => return self.binary(left, op, right).map(Some),
@@ -281,20 +280,17 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 negated,
                 expr,
                 pattern,
-                escape_char,
+                escape,
                 ..
             } => {
-                let escape = match escape_char {
-                    Some(value) => Some(
-                        value
-                            .value
-                            .clone()
-                            .into_string()
-                            .ok_or_else(|| my(1210, "Incorrect arguments to ESCAPE"))?,
-                    ),
+                let escape = match escape.as_deref() {
+                    Some(Expr::Value(AstValue::String(text) | AstValue::National(text))) => {
+                        Some(text.as_str())
+                    }
+                    Some(_) => return Err(my(1210, "Incorrect arguments to ESCAPE")),
                     None => None,
                 };
-                self.like(expr, pattern, escape.as_deref(), *negated)?
+                self.like(expr, pattern, escape, *negated)?
             }
             Expr::RLike {
                 negated,
@@ -304,6 +300,12 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             } => {
                 let args = vec![self.bind(expr)?, self.bind(pattern)?];
                 self.regexp_like(args, *negated)?
+            }
+            Expr::Cast { array: true, .. } => {
+                return Err(my(
+                    3905,
+                    "CAST( .. AS .. ARRAY) is not supported outside of functional index definition",
+                ));
             }
             Expr::Cast {
                 expr, data_type, ..
@@ -319,42 +321,16 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             } => self.case(operand.as_deref(), conditions, else_result.as_deref())?,
             Expr::Collate { expr, collation } => {
                 let inner = self.bind(expr)?;
-                let name = collation
-                    .0
-                    .last()
-                    .and_then(|part| part.as_ident())
-                    .map(|ident| ident.value.clone())
-                    .unwrap_or_default();
-                self.collate(inner, &name)?
+                self.collate(inner, &collation.last().value)?
             }
-            Expr::Substring {
-                expr,
-                substring_from,
-                substring_for,
-                ..
-            } => {
-                let mut args = vec![self.bind(expr)?];
-                for part in [substring_from, substring_for].into_iter().flatten() {
-                    args.push(self.bind(part)?);
-                }
-                if args.len() < 2 {
-                    return Err(DbError::Syntax("SUBSTRING needs a position".into()));
-                }
-                self.resolved(Func::Substring, "substr", args)?
-            }
-            Expr::Trim {
-                trim_where,
-                trim_what,
-                expr,
-                ..
-            } => {
-                let func = match trim_where {
-                    Some(TrimWhereField::Leading) => Func::TrimLeading,
-                    Some(TrimWhereField::Trailing) => Func::TrimTrailing,
-                    _ => Func::Trim,
+            Expr::Trim { side, what, expr } => {
+                let func = match side {
+                    Some(TrimSide::Leading) => Func::TrimLeading,
+                    Some(TrimSide::Trailing) => Func::TrimTrailing,
+                    None | Some(TrimSide::Both) => Func::Trim,
                 };
                 let mut args = vec![self.bind(expr)?];
-                if let Some(what) = trim_what {
+                if let Some(what) = what {
                     args.push(self.bind(what)?);
                 }
                 self.resolved(func, "trim", args)?
@@ -363,28 +339,29 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 let args = vec![self.bind(expr)?, self.bind(r#in)?];
                 self.resolved(Func::Locate, "locate", args)?
             }
-            Expr::Ceil { expr, .. } => {
+            Expr::Extract { field, expr } => {
                 let args = vec![self.bind(expr)?];
-                self.resolved(Func::Ceil, "ceiling", args)?
+                self.resolved(Func::Extract(unit(field)?), "extract", args)?
             }
-            Expr::Floor { expr, .. } => {
-                let args = vec![self.bind(expr)?];
-                self.resolved(Func::Floor, "floor", args)?
-            }
-            Expr::TypedString(literal) => {
-                let text = literal
-                    .value
-                    .value
-                    .clone()
-                    .into_string()
-                    .ok_or_else(|| DbError::Syntax("a typed literal holds a string".into()))?;
-                let kind = match literal.data_type {
-                    AstDataType::Date => "DATE",
-                    AstDataType::Time(..) => "TIME",
-                    _ => "TIMESTAMP",
+            Expr::AtTimeZone {
+                timestamp,
+                time_zone,
+            } => {
+                let instant = self.bind(timestamp)?;
+                let system = || BoundExpr::literal(Value::Varchar("SYSTEM".into()));
+                let zone = match time_zone {
+                    Some(zone) => self.bind(zone)?,
+                    None => system(),
                 };
-                self.temporal_literal(kind, &text)?
+                self.resolved(Func::ConvertTz, "convert_tz", vec![instant, system(), zone])?
             }
+            Expr::TypedString { kind, value } => {
+                let text = value
+                    .as_string()
+                    .ok_or_else(|| DbError::Syntax("a typed literal holds a string".into()))?;
+                self.temporal_literal(*kind, text)?
+            }
+            Expr::MySql(form) => self.form(form)?,
             Expr::Tuple(_) => return Err(my(1241, "Operand should contain 1 column(s)")),
             Expr::Interval(_) => {
                 return Err(DbError::Syntax(
@@ -397,26 +374,21 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
 
     fn literal(&mut self, value: &AstValue) -> Result<Option<BoundExpr>> {
         Ok(Some(match value {
-            AstValue::Number(text, _) => number(text)?,
-            AstValue::SingleQuotedString(text) | AstValue::DoubleQuotedString(text) => {
-                self.text(text)
-            }
-            AstValue::NationalStringLiteral(text) => {
-                self.text_in(text, CollationId::UTF8MB3_GENERAL_CI)
-            }
-            AstValue::HexStringLiteral(digits) => bytes_literal(hex(digits)?),
-            AstValue::SingleQuotedByteStringLiteral(digits)
-            | AstValue::DoubleQuotedByteStringLiteral(digits) => bytes_literal(bits(digits)?),
+            AstValue::Number(text) => number(text)?,
+            AstValue::String(text) => self.text(text),
+            AstValue::National(text) => self.text_in(text, CollationId::UTF8MB3_GENERAL_CI),
+            AstValue::Hex(digits) => bytes_literal(hex(digits)?),
+            AstValue::Bits(digits) => bytes_literal(bits(digits)?),
             AstValue::Boolean(flag) => BoundExpr::literal(Value::Bool(*flag)),
             AstValue::Null => BoundExpr::literal(Value::Null),
-            _ => return Ok(None),
+            AstValue::Bind(_) => return Ok(None),
         }))
     }
 
-    fn temporal_literal(&self, kind: &str, text: &str) -> Result<BoundExpr> {
+    fn temporal_literal(&self, kind: TemporalKind, text: &str) -> Result<BoundExpr> {
         let refused = |kind: &str| my(1525, format!("Incorrect {kind} value: '{text}'"));
         let modes = self.settings().modes;
-        if kind == "TIME" {
+        if kind == TemporalKind::Time {
             let parsed = temporal::parse_time(text)
                 .filter(|parsed| {
                     !parsed.truncated && parsed.fields.to_time().abs() <= temporal::MAX_TIME
@@ -427,7 +399,7 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 Ty::time(parsed.decimals),
             ));
         }
-        let shown = if kind == "DATE" { "DATE" } else { "DATETIME" };
+        let shown = if kind == TemporalKind::Date { "DATE" } else { "DATETIME" };
         let parsed = temporal::parse_datetime(text).ok_or_else(|| refused(shown))?;
         let fields = parsed.fields;
         let zero = fields.is_zero_date();
@@ -440,10 +412,10 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 || fields.day <= temporal::days_in_month(fields.year, fields.month)
         };
         let is_date = fields.kind == Kind::Date;
-        if !possible || parsed.truncated || (kind == "DATE") != is_date && kind == "DATE" {
+        if !possible || parsed.truncated || kind == TemporalKind::Date && !is_date {
             return Err(refused(shown));
         }
-        Ok(if kind == "DATE" {
+        Ok(if kind == TemporalKind::Date {
             typed(BoundExpr::literal(fields.to_value()), Ty::DATE)
         } else if is_date {
             return Err(refused(shown));
@@ -457,8 +429,7 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
 
     fn unary(&mut self, op: UnaryOperator, expr: &Expr) -> Result<BoundExpr> {
         if op == UnaryOperator::Minus
-            && let Expr::Value(value) = expr
-            && let AstValue::Number(text, _) = &value.value
+            && let Expr::Value(AstValue::Number(text)) = expr
         {
             return number(&format!("-{text}"));
         }
@@ -466,13 +437,8 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         Ok(match op {
             UnaryOperator::Plus => inner,
             UnaryOperator::Minus => self.resolved(Func::Neg, "-", vec![inner])?,
-            UnaryOperator::Not | UnaryOperator::BangNot => {
-                BoundExpr::unary(UnaryOp::Not, condition(inner))
-            }
+            UnaryOperator::Not => BoundExpr::unary(UnaryOp::Not, condition(inner)),
             UnaryOperator::BitwiseNot => self.resolved(Func::BitNot, "~", vec![inner])?,
-            other => {
-                return Err(DbError::Syntax(format!("`{other}` is no MySQL operator")));
-            }
         })
     }
 
@@ -531,13 +497,13 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             Op::Minus => Func::Sub,
             Op::Multiply => Func::Mul,
             Op::Divide => Func::Div,
-            Op::MyIntegerDivide => Func::IntDiv,
+            Op::IntegerDivide => Func::IntDiv,
             Op::Modulo => Func::Mod,
             Op::BitwiseAnd => Func::BitAnd,
             Op::BitwiseOr => Func::BitOr,
             Op::BitwiseXor => Func::BitXor,
-            Op::PGBitwiseShiftLeft => Func::ShiftLeft,
-            Op::PGBitwiseShiftRight => Func::ShiftRight,
+            Op::ShiftLeft => Func::ShiftLeft,
+            Op::ShiftRight => Func::ShiftRight,
             Op::Xor => Func::Xor,
             Op::StringConcat => Func::Concat,
             Op::Arrow | Op::LongArrow => {
@@ -548,7 +514,6 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                     Ok(extracted)
                 };
             }
-            Op::Regexp => return self.regexp_like(args, false),
             other => {
                 return Err(DbError::Syntax(format!("`{other}` is no MySQL operator")));
             }
@@ -1121,9 +1086,7 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
     }
 
     fn cast(&mut self, expr: BoundExpr, data_type: &AstDataType) -> Result<BoundExpr> {
-        let uuid = matches!(data_type, AstDataType::Uuid)
-            || matches!(data_type, AstDataType::Custom(name, _) if name.to_string().eq_ignore_ascii_case("UUID"));
-        if uuid {
+        if *data_type == AstDataType::Uuid {
             if self.host.strict_vendor() {
                 return Err(DbError::Unsupported(
                     "UUID requires TrixDB extensions".into(),
@@ -1163,7 +1126,6 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
 
     /// The type `CAST` gives for a written type.
     fn cast_target(&self, from: &Ty, data_type: &AstDataType) -> Result<Ty> {
-        use sqlparser::ast::ExactNumberInfo as Info;
         let fraction = |precision: Option<u64>| -> Result<u8> {
             match precision.unwrap_or(0) {
                 digits @ 0..=6 => Ok(digits as u8),
@@ -1176,16 +1138,26 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         let text = |collation: CollationId, len: Option<u32>| {
             Ty::text(len.unwrap_or(from.len), collation, coercibility::IMPLICIT)
         };
+        // Without a length nothing is cut.
+        let cut = |length: Option<u64>| -> Result<u32> {
+            length.map_or(Ok(u32::MAX), |length| {
+                u32::try_from(length)
+                    .map_err(|_| DbError::Syntax(format!("`{length}` is no length")))
+            })
+        };
+        let char_in = |collation: CollationId, length: Option<u64>| -> Result<Ty> {
+            Ok(if collation == CollationId::BINARY {
+                Ty::binary(cut(length)?)
+            } else {
+                text(collation, Some(cut(length)?))
+            })
+        };
         Ok(match data_type {
-            AstDataType::Signed | AstDataType::SignedInteger => Ty::INT,
-            AstDataType::Unsigned | AstDataType::UnsignedInteger => Ty::UINT,
-            AstDataType::Decimal(info) | AstDataType::Dec(info) | AstDataType::Numeric(info) => {
-                let (digits, scale) = match info {
-                    Info::None => (10, 0),
-                    Info::Precision(digits) => (*digits, 0),
-                    Info::PrecisionAndScale(digits, scale) => (*digits, *scale),
-                };
-                let digits = if digits == 0 { 10 } else { digits };
+            AstDataType::Whole { unsigned: false } => Ty::INT,
+            AstDataType::Whole { unsigned: true } => Ty::UINT,
+            AstDataType::Decimal(info) => {
+                let digits = info.precision.filter(|digits| *digits != 0).unwrap_or(10);
+                let scale = info.scale.unwrap_or(0);
                 if scale > 30 {
                     return Err(my(
                         1425,
@@ -1208,60 +1180,54 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 }
                 Ty::decimal(digits as u32, scale as u8)
             }
-            AstDataType::Float(info) => match info {
-                Info::Precision(digits) if *digits > 53 => {
+            AstDataType::Float(info) => match info.precision {
+                Some(digits) if digits > 53 => {
                     return Err(my(
                         1426,
                         format!("Too-big precision {digits} specified for 'CAST'. Maximum is 53."),
                     ));
                 }
-                Info::Precision(digits) if *digits > 24 => Ty::DOUBLE,
+                Some(digits) if digits > 24 => Ty::DOUBLE,
                 _ => Ty {
                     class: Class::Float,
                     ..Ty::DOUBLE
                 },
             },
-            AstDataType::Real if self.settings().modes.has(SqlModes::REAL_AS_FLOAT) => Ty {
+            AstDataType::Real { .. } if self.settings().modes.has(SqlModes::REAL_AS_FLOAT) => Ty {
                 class: Class::Float,
                 ..Ty::DOUBLE
             },
-            AstDataType::Real | AstDataType::Double(_) | AstDataType::DoublePrecision => Ty::DOUBLE,
+            AstDataType::Real { .. } | AstDataType::Double(_) => Ty::DOUBLE,
             AstDataType::Date => Ty::DATE,
             AstDataType::Datetime(precision) => Ty::datetime(fraction(*precision)?),
-            AstDataType::Time(precision, _) => Ty::time(fraction(*precision)?),
-            AstDataType::JSON => Ty::JSON,
-            AstDataType::Custom(name, modifiers) => {
-                let name = name.to_string().to_ascii_uppercase();
-                let length = modifiers.first().filter(|len| !len.is_empty());
-                let length: Option<u32> = match length {
-                    Some(len) => Some(
-                        len.parse()
-                            .map_err(|_| DbError::Syntax(format!("`{len}` is no length")))?,
-                    ),
-                    None => None,
-                };
-                match name.as_str() {
-                    "SIGNED" => Ty::INT,
-                    "UNSIGNED" => Ty::UINT,
-                    "YEAR" => Ty {
-                        class: Class::Year,
-                        unsigned: true,
-                        ..Ty::int(4)
-                    },
-                    "BINARY" => Ty::binary(length.unwrap_or(u32::MAX)),
-                    "CHAR" => {
-                        let collation = match modifiers.get(1) {
-                            Some(charset) => charset_named(charset)?.default_collation(),
-                            None => self.connection(),
-                        };
-                        if collation == CollationId::BINARY {
-                            return Ok(Ty::binary(length.unwrap_or(u32::MAX)));
-                        }
-                        // Without a length nothing is cut.
-                        text(collation, length.or(Some(u32::MAX)))
-                    }
-                    _ => Ty::GEOMETRY,
-                }
+            AstDataType::Time(precision) => Ty::time(fraction(*precision)?),
+            AstDataType::Json => Ty::JSON,
+            AstDataType::Year(_) => Ty {
+                class: Class::Year,
+                unsigned: true,
+                ..Ty::int(4)
+            },
+            AstDataType::Binary(length) => Ty::binary(cut(*length)?),
+            AstDataType::Char(length) => char_in(self.connection(), length.length)?,
+            AstDataType::Nchar(length) => {
+                char_in(CharsetId::UTF8MB3.default_collation(), length.length)?
+            }
+            AstDataType::CharIn { length, charset } => {
+                char_in(charset_named(charset)?.default_collation(), *length)?
+            }
+            AstDataType::Custom(custom)
+                if matches!(
+                    custom.0.last().value.to_ascii_uppercase().as_str(),
+                    "POINT"
+                        | "LINESTRING"
+                        | "POLYGON"
+                        | "MULTIPOINT"
+                        | "MULTILINESTRING"
+                        | "MULTIPOLYGON"
+                        | "GEOMETRYCOLLECTION"
+                ) =>
+            {
+                Ty::GEOMETRY
             }
             other => {
                 return Err(DbError::Syntax(format!("`{other}` is no type to cast to")));
@@ -1270,56 +1236,36 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
     }
 
     fn date_add(&mut self, date: &Expr, interval: &Interval, negative: bool) -> Result<BoundExpr> {
-        let Some(DateTimeField::Custom(unit)) = &interval.leading_field else {
+        let Some(field) = &interval.leading_field else {
             return Err(DbError::Syntax("an INTERVAL needs its unit".into()));
         };
-        let unit = Unit::parse(&unit.value)
-            .ok_or_else(|| DbError::Syntax(format!("`{}` is no interval unit", unit.value)))?;
+        let unit = unit(field)?;
         let args = vec![self.bind(date)?, self.bind(&interval.value)?];
         self.resolved(Func::DateAdd { unit, negative }, "date_add_interval", args)
     }
 
+    /// The schema a call is looked for in.
+    fn called_schema(&self, qualifier: Option<&str>) -> String {
+        qualifier
+            .or_else(|| self.host.selected_schema())
+            .unwrap_or_else(|| self.host.schema_name())
+            .to_string()
+    }
+
     fn function(&mut self, function: &Function) -> Result<Option<BoundExpr>> {
-        let Some((qualifier, name)) = call_name(function) else {
-            return Ok(None);
-        };
-        if let Some(form) = name.strip_prefix(FORM) {
-            let args = arguments(function);
-            return self.form(form, &args).map(Some);
-        }
+        let (qualifier, name) = call_name(function);
         // A quoted name is an ordinary function identifier; `INTERVAL` is a
         // reserved word in this position and MySQL reports the name-parsing
         // diagnostic instead of resolving the native function.
-        if name == "INTERVAL"
-            && function
-                .name
-                .0
-                .last()
-                .and_then(|part| part.as_ident())
-                .is_some_and(|ident| ident.quote_style.is_some())
-        {
-            let schema = match function.name.0.as_slice() {
-                [qualifier, _] => qualifier.as_ident().map_or_else(
-                    || self.host.schema_name().to_string(),
-                    |ident| ident.value.clone(),
-                ),
-                _ => self
-                    .host
-                    .selected_schema()
-                    .unwrap_or(self.host.schema_name())
-                    .to_string(),
-            };
-            let written = function
-                .name
-                .0
-                .last()
-                .and_then(|part| part.as_ident())
-                .map_or_else(String::new, |ident| ident.value.clone());
+        let called = function.name.last();
+        if name == "INTERVAL" && called.quote_style.is_some() {
+            let schema = self.called_schema(qualifier);
             return Err(my(
                 1630,
                 format!(
-                    "FUNCTION {schema}.{written} does not exist. Check the 'Function Name Parsing and \
-                     Resolution' section in the Reference Manual"
+                    "FUNCTION {schema}.{} does not exist. Check the 'Function Name Parsing and \
+                     Resolution' section in the Reference Manual",
+                    called.value
                 ),
             ));
         }
@@ -1412,27 +1358,10 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             )
         };
         let Some(signature) = function_of(&name).filter(|_| qualifier.is_none()) else {
-            let written = function
-                .name
-                .0
-                .last()
-                .and_then(|part| part.as_ident())
-                .map(|ident| ident.value.clone())
-                .unwrap_or_default();
-            let schema = match function.name.0.as_slice() {
-                [qualifier, _] => qualifier.as_ident().map_or_else(
-                    || self.host.schema_name().to_string(),
-                    |ident| ident.value.clone(),
-                ),
-                _ => self
-                    .host
-                    .selected_schema()
-                    .unwrap_or(self.host.schema_name())
-                    .to_string(),
-            };
+            let schema = self.called_schema(qualifier);
             return Err(my(
                 1305,
-                format!("FUNCTION {schema}.{written} does not exist"),
+                format!("FUNCTION {schema}.{} does not exist", called.value),
             ));
         };
         if written != args.len() || !(signature.min..=signature.max).contains(&written) {
@@ -1637,59 +1566,42 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         }))
     }
 
-    /// The calls [`crate::dialect::mysql::lexical`] makes of forms with their own syntax.
-    fn form(&mut self, name: &str, args: &[&Expr]) -> Result<BoundExpr> {
-        let word = |at: usize| -> String {
-            match args.get(at) {
-                Some(Expr::Value(value)) => value.value.clone().into_string().unwrap_or_default(),
-                _ => String::new(),
-            }
-        };
-        let rest = |this: &mut Self, from: usize| -> Result<Vec<BoundExpr>> {
-            args[from..].iter().map(|arg| this.bind(arg)).collect()
-        };
-        let unit = |at: usize| {
-            Unit::parse(&word(at)).ok_or_else(|| DbError::Syntax("no time unit".into()))
-        };
-        Ok(match name {
-            "TRUTH" => condition(self.bind(args[0])?),
-            "INTERVAL" => {
-                let bound = rest(self, 0)?;
+    /// The calls and operators with their own syntax.
+    fn form(&mut self, form: &MySqlExpr) -> Result<BoundExpr> {
+        Ok(match form {
+            MySqlExpr::Truth(value) => condition(self.bind(value)?),
+            MySqlExpr::IntervalIndex(args) => {
+                let bound = self.all(args)?;
                 self.resolved(Func::Interval, "interval", bound)?
             }
-            "EXTRACT" => {
-                let bound = rest(self, 1)?;
-                self.resolved(Func::Extract(unit(0)?), "extract", bound)?
+            MySqlExpr::TimestampDiff { unit: of, from, to } => {
+                let bound = vec![self.bind(from)?, self.bind(to)?];
+                self.resolved(Func::TimestampDiff(unit(of)?), "timestampdiff", bound)?
             }
-            "TIMESTAMPDIFF" => {
-                let bound = rest(self, 1)?;
-                self.resolved(Func::TimestampDiff(unit(0)?), "timestampdiff", bound)?
-            }
-            "TIMESTAMPADD" => {
-                let mut bound = rest(self, 1)?;
-                bound.swap(0, 1);
+            MySqlExpr::TimestampAdd {
+                unit: of,
+                amount,
+                instant,
+            } => {
+                let amount = self.bind(amount)?;
+                let bound = vec![self.bind(instant)?, amount];
                 let func = Func::DateAdd {
-                    unit: unit(0)?,
+                    unit: unit(of)?,
                     negative: false,
                 };
                 self.resolved(func, "date_add_interval", bound)?
             }
-            "GET_FORMAT" => {
-                let kind = BoundExpr::literal(Value::Varchar(word(0)));
-                let style = self.bind(args[1])?;
+            MySqlExpr::GetFormat { kind, style } => {
+                let kind = BoundExpr::literal(Value::Varchar(kind.value.to_uppercase()));
+                let style = self.bind(style)?;
                 self.resolved(Func::GetFormat, "get_format", vec![kind, style])?
             }
-            "DATE" | "TIME" | "TIMESTAMP" => self.temporal_literal(name, &word(0))?,
-            "INTRODUCED" => {
-                let charset = charset_named(&word(0))?;
-                let Expr::Value(value) = args[1] else {
-                    return Err(DbError::Syntax("an introducer needs a literal".into()));
-                };
-                introduced(charset, &value.value)?
+            MySqlExpr::Introduced { charset, value } => {
+                introduced(charset_named(charset)?, value)?
             }
-            "CONVERT_USING" => {
-                let charset = charset_named(&word(1))?;
-                let inner = self.bind(args[0])?;
+            MySqlExpr::ConvertUsing { expr, charset } => {
+                let charset = charset_named(charset)?;
+                let inner = self.bind(expr)?;
                 let len = ty(&inner).len;
                 let target = if charset == CharsetId::BINARY {
                     Ty::binary(len)
@@ -1698,30 +1610,27 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 };
                 call(Func::ConvertUsing, target, vec![inner])
             }
-            "CHAR" => {
-                let bound = rest(self, 1)?;
+            MySqlExpr::Char { args, charset } => {
+                let bound = self.all(args)?;
                 let len = bound.len() as u32 * 4;
-                let charset = word(0);
-                let target = if charset.is_empty() || charset == "binary" {
-                    Ty::binary(len)
-                } else {
-                    Ty::text(
+                let target = match charset.as_deref() {
+                    None => Ty::binary(len),
+                    Some(name) if name.eq_ignore_ascii_case("binary") => Ty::binary(len),
+                    Some(name) => Ty::text(
                         len,
-                        charset_named(&charset)?.default_collation(),
+                        charset_named(name)?.default_collation(),
                         coercibility::LITERAL,
-                    )
+                    ),
                 };
                 call(Func::CharFn, target, bound)
             }
-            "WEIGHT_STRING" => {
-                let inner = self.bind(args[0])?;
-                let mut bound = vec![inner];
-                let mut binary = false;
-                if args.len() > 1 {
-                    bound.push(self.bind(args[1])?);
-                    binary = word(2) == "BINARY";
-                }
+            MySqlExpr::WeightString { expr, cut } => {
+                let mut bound = vec![self.bind(expr)?];
                 let len = ty(&bound[0]).len.saturating_mul(32);
+                if let Some((length, _)) = cut {
+                    bound.push(number(&length.to_string())?);
+                }
+                let binary = matches!(cut, Some((_, true)));
                 BoundExpr::scalar(
                     ScalarFunc::MySql(
                         Call::new(Func::WeightString, Ty::binary(len)).flagged(binary),
@@ -1729,53 +1638,67 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                     bound,
                 )
             }
-            "JSON_VALUE" => {
-                let bound = rest(self, 0)?;
+            MySqlExpr::JsonValue {
+                document,
+                path,
+                on_empty,
+                on_error,
+            } => {
+                let mut bound = vec![self.bind(document)?, self.bind(path)?];
+                let mut response = |response: &JsonFallback| -> Result<(i64, BoundExpr)> {
+                    Ok(match response {
+                        JsonFallback::Null => (0, BoundExpr::literal(Value::Null)),
+                        JsonFallback::Error => (1, BoundExpr::literal(Value::Null)),
+                        JsonFallback::Default(value) => (2, self.bind(value)?),
+                    })
+                };
+                let (empty, empty_default) = response(on_empty)?;
+                let (error, error_default) = response(on_error)?;
+                bound.extend([
+                    BoundExpr::literal(Value::Int64(empty | error << 2)),
+                    empty_default,
+                    error_default,
+                ]);
                 call(
                     Func::JsonValue,
                     Ty::text(512, CollationId::UTF8MB4_0900_AI_CI, coercibility::IMPLICIT),
                     bound,
                 )
             }
-            "MEMBER_OF" => {
-                let bound = rest(self, 0)?;
+            MySqlExpr::MemberOf { value, array } => {
+                let bound = vec![self.bind(value)?, self.bind(array)?];
                 call(Func::MemberOf, Ty::BOOL, bound)
             }
-            "SOUNDS_LIKE" => {
-                let mut bound = rest(self, 0)?.into_iter();
-                let mut sound = || -> Result<BoundExpr> {
-                    let arg = bound
-                        .next()
-                        .ok_or_else(|| DbError::Syntax("SOUNDS LIKE".into()))?;
+            MySqlExpr::SoundsLike { left, right } => {
+                let mut sound = |expr: &Expr| {
+                    let arg = self.bind(expr)?;
                     self.resolved(Func::Soundex, "soundex", vec![arg])
                 };
-                let (a, b) = (sound()?, sound()?);
-                self.compare_bound(a, Some(CompareOp::Eq), b)?
+                let (left, right) = (sound(left)?, sound(right)?);
+                self.compare_bound(left, Some(CompareOp::Eq), right)?
             }
-            "AT_TIME_ZONE" => {
-                let instant = self.bind(args[0])?;
-                let zone = self.bind(args[1])?;
-                let from = BoundExpr::literal(Value::Varchar("SYSTEM".into()));
-                self.resolved(Func::ConvertTz, "convert_tz", vec![instant, from, zone])?
-            }
-            "CAST_ARRAY" => {
-                return Err(my(
-                    3905,
-                    "CAST( .. AS .. ARRAY) is not supported outside of functional index definition",
-                ));
-            }
-            "MATCH" => {
-                let mode = match word(0).as_str() {
-                    "BOOLEAN" => MatchMode::Boolean,
-                    "EXPANSION" => MatchMode::Expansion,
-                    _ => MatchMode::NaturalLanguage,
+            MySqlExpr::Match {
+                columns,
+                query,
+                mode,
+            } => {
+                let mode = match mode {
+                    AstMatchMode::Boolean => MatchMode::Boolean,
+                    AstMatchMode::Expansion => MatchMode::Expansion,
+                    AstMatchMode::Natural => MatchMode::NaturalLanguage,
                 };
-                let bound = rest(self, 1)?;
+                let mut bound = vec![self.bind(query)?];
+                bound.append(&mut self.all(columns)?);
                 self.host.full_text(mode, bound, self.scope)?
             }
-            other => return Err(DbError::Internal(format!("unknown form {other}"))),
         })
     }
+}
+
+/// The unit an `INTERVAL`, `EXTRACT` or `TIMESTAMPADD` names.
+fn unit(field: &DateTimeField) -> Result<Unit> {
+    let written = field.to_string();
+    Unit::parse(&written).ok_or_else(|| DbError::Syntax(format!("`{written}` is no interval unit")))
 }
 
 /// The result of a branch in the common type.
@@ -1843,13 +1766,13 @@ fn comparison(op: &BinaryOperator) -> Option<CompareOp> {
 
 /// The expressions among the arguments of a call.
 pub fn arguments(function: &Function) -> Vec<&Expr> {
-    use sqlparser::ast::{FunctionArg, FunctionArgExpr};
+    use trixdb_syntax::ast::FunctionArg;
     match &function.args {
         FunctionArguments::List(list) => list
             .args
             .iter()
             .filter_map(|arg| match arg {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+                FunctionArg::Unnamed(expr) => Some(expr),
                 _ => None,
             })
             .collect(),
@@ -1959,12 +1882,9 @@ pub fn collation_named(name: &str) -> Result<CollationId> {
 /// A literal read in the character set its introducer names.
 fn introduced(charset: CharsetId, value: &AstValue) -> Result<BoundExpr> {
     let bytes = match value {
-        AstValue::HexStringLiteral(digits) => hex(digits)?,
-        AstValue::SingleQuotedByteStringLiteral(digits)
-        | AstValue::DoubleQuotedByteStringLiteral(digits) => bits(digits)?,
-        AstValue::SingleQuotedString(text) | AstValue::DoubleQuotedString(text) => {
-            text.as_bytes().to_vec()
-        }
+        AstValue::Hex(digits) => hex(digits)?,
+        AstValue::Bits(digits) => bits(digits)?,
+        AstValue::String(text) => text.as_bytes().to_vec(),
         _ => return Err(DbError::Syntax("an introducer needs a literal".into())),
     };
     if charset == CharsetId::BINARY {
@@ -1998,10 +1918,7 @@ fn introduced(charset: CharsetId, value: &AstValue) -> Result<BoundExpr> {
 /// The fraction digits of `NOW(3)`: an integer literal from 0 to 6.
 fn clock_digits(argument: &Expr, name: &str) -> Result<u8> {
     let digits = match argument {
-        Expr::Value(value) => match &value.value {
-            AstValue::Number(digits, _) => digits.parse::<u32>().ok(),
-            _ => None,
-        },
+        Expr::Value(AstValue::Number(digits)) => digits.parse::<u32>().ok(),
         _ => None,
     }
     .ok_or_else(|| DbError::Syntax(format!("`{argument}` is no number of decimals")))?;

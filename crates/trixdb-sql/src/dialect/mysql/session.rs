@@ -2,14 +2,11 @@
 //! database DDL and `DESCRIBE` (G14.B). The engine runs them; only the reading
 //! of the text is decided here.
 
-use sqlparser::ast::{
-    Expr, ObjectName, ObjectType, SchemaName, SelectItem, SetExpr, ShowStatementFilter,
-    ShowStatementFilterPosition, ShowStatementIn, ShowStatementInClause, ShowStatementOptions,
-    Statement, Use,
+use trixdb_syntax::ast::{
+    Expr, Ident, ObjectName, ObjectType, SelectItem, SetExpr, Show, ShowFilter, ShowKind,
+    Statement, Value,
 };
-use sqlparser::keywords::Keyword;
-use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::Token;
+use trixdb_syntax::{Dialect, Kw, Parser, SmolStr, Tk};
 use trixdb_compiler_port::{Target, VariableScope};
 use trixdb_core::DbError;
 use trixdb_ir::mysql::SqlModes;
@@ -72,21 +69,21 @@ pub fn session_command(sql: &str, modes: SqlModes) -> Option<SessionCommand> {
     {
         return None;
     }
-    let grammar = crate::dialect::mysql::lexical::grammar(modes);
-    let mut parser = Parser::new(grammar).try_with_sql(sql).ok()?;
+    let mut parser = Parser::new(sql, Dialect::MySql(modes)).ok()?;
     match keyword.as_str() {
         "DO" => {
-            parser.next_token();
-            let expressions = parser.parse_comma_separated(Parser::parse_expr).ok()?;
-            let _ = parser.consume_token(&Token::SemiColon);
-            parser.expect_token(&Token::EOF).ok()?;
+            parser.advance();
+            let mut expressions = parser.comma_separated(Parser::parse_expr).ok()?;
+            parser.finish_statement().ok()?;
+            crate::dialect::mysql::conditions::mark(&mut expressions);
             return Some(SessionCommand::Do(expressions));
         }
         "SET" => return set(&mut parser),
         "SHOW" => {
-            if let Some(command) = show(&mut parser, modes) {
+            if let Some(command) = show(&mut parser) {
                 return Some(command);
             }
+            parser.rewind(0);
         }
         "RESET" => {
             return Some(SessionCommand::Refused(DbError::Syntax(format!(
@@ -94,19 +91,10 @@ pub fn session_command(sql: &str, modes: SqlModes) -> Option<SessionCommand> {
             ))));
         }
         "KILL" => {
-            parser.next_token();
-            let modifier = match &parser.peek_token_ref().token {
-                Token::Word(word) if word.quote_style.is_none() => {
-                    Some(word.value.to_ascii_uppercase())
-                }
-                _ => None,
-            };
-            if matches!(modifier.as_deref(), Some("CONNECTION" | "QUERY")) {
-                parser.next_token();
-            }
-            let id = parser.parse_literal_uint().ok()?;
-            let _ = parser.consume_token(&Token::SemiColon);
-            parser.expect_token(&Token::EOF).ok()?;
+            parser.advance();
+            let _ = parser.eat_word("CONNECTION") || parser.eat_word("QUERY");
+            let id = parser.parse_uint().ok()?;
+            parser.finish_statement().ok()?;
             return Some(SessionCommand::Refused(DbError::Mysql {
                 code: 1094,
                 message: format!("Unknown thread id: {id}"),
@@ -114,137 +102,76 @@ pub fn session_command(sql: &str, modes: SqlModes) -> Option<SessionCommand> {
         }
         _ => {}
     }
-    let mut statements = Parser::parse_sql(grammar, sql).ok()?;
-    if statements.len() != 1 {
-        return None;
-    }
-    Some(match statements.remove(0) {
-        // sqlparser reads any word here; DEFAULT is reserved and names a
-        // database only when it is quoted.
-        Statement::Use(Use::Object(name))
-            if name.0.iter().any(|part| {
-                part.as_ident().is_some_and(|ident| {
-                    ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("DEFAULT")
-                })
-            }) =>
-        {
+    let statement = parser.parse_statement().ok()?;
+    parser.finish_statement().ok()?;
+    Some(match statement {
+        // DEFAULT is reserved and names a database only when it is quoted.
+        Statement::Use(name) if name.0.iter().any(|part| part.is_word("DEFAULT")) => {
             SessionCommand::Refused(DbError::Syntax(
                 "DEFAULT is a reserved word; quote it to select that database".into(),
             ))
         }
-        Statement::Use(Use::Object(name) | Use::Database(name) | Use::Schema(name)) => {
-            SessionCommand::Use(name)
-        }
-        Statement::ShowDatabases { show_options, .. } => {
-            let pattern = match show_options.filter_position {
-                Some(
-                    ShowStatementFilterPosition::Infix(ShowStatementFilter::Like(pattern))
-                    | ShowStatementFilterPosition::Suffix(ShowStatementFilter::Like(pattern)),
-                ) => Some(pattern),
-                _ => None,
-            };
-            SessionCommand::ShowDatabases { pattern }
+        Statement::Use(name) => SessionCommand::Use(name),
+        Statement::Show(show) if show.kind == ShowKind::Databases => {
+            SessionCommand::ShowDatabases {
+                pattern: match show.filter {
+                    Some(ShowFilter::Like(pattern)) => Some(pattern.into()),
+                    _ => None,
+                },
+            }
         }
         Statement::CreateDatabase {
-            db_name,
+            name,
             if_not_exists,
-            ..
         } => SessionCommand::CreateDatabase {
-            name: db_name,
+            name,
             if_not_exists,
         },
-        Statement::CreateSchema {
-            schema_name,
-            if_not_exists,
-            ..
-        } => match schema_name {
-            SchemaName::Simple(name) => SessionCommand::CreateDatabase {
-                name,
-                if_not_exists,
-            },
-            other => SessionCommand::Refused(DbError::Unsupported(format!(
-                "CREATE SCHEMA form `{other}`"
-            ))),
-        },
-        Statement::Drop {
-            object_type: ObjectType::Database | ObjectType::Schema,
-            if_exists,
-            mut names,
-            ..
-        } => {
+        Statement::Drop(mut drop) if drop.object_type == ObjectType::Database => {
             // One name only, as in MariaDB and MySQL (error 1064). Nothing
             // has been committed or dropped when this is refused.
-            if names.len() != 1 {
+            if drop.names.len() != 1 {
                 SessionCommand::Refused(DbError::Syntax(
                     "DROP DATABASE takes exactly one database name".into(),
                 ))
             } else {
                 SessionCommand::DropDatabase {
-                    name: names.remove(0),
-                    if_exists,
+                    name: drop.names.remove(0),
+                    if_exists: drop.if_exists,
                 }
             }
         }
-        Statement::ExplainTable { table_name, .. } => {
-            let statement = Statement::ShowColumns {
-                extended: false,
+        Statement::ExplainTable(table) => {
+            SessionCommand::Stands(Box::new(Statement::Show(Box::new(Show {
+                kind: ShowKind::Columns,
                 full: false,
-                show_options: ShowStatementOptions {
-                    show_in: Some(ShowStatementIn {
-                        clause: ShowStatementInClause::FROM,
-                        parent_type: None,
-                        parent_name: Some(table_name),
-                    }),
-                    starts_with: None,
-                    limit: None,
-                    limit_from: None,
-                    filter_position: None,
-                },
-            };
-            SessionCommand::Stands(Box::new(statement))
+                extended: false,
+                global: false,
+                object: Some(table),
+                schema: None,
+                filter: None,
+            }))))
         }
         _ => return None,
     })
 }
 
-fn word(parser: &Parser) -> Option<String> {
-    match &parser.peek_token_ref().token {
-        Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_uppercase()),
-        _ => None,
-    }
-}
-
-fn eat(parser: &mut Parser, wanted: &str) -> bool {
-    let found = word(parser).as_deref() == Some(wanted);
-    if found {
-        parser.next_token();
-    }
-    found
-}
-
 /// `SET`, unless it is one of the statements that only share the keyword.
-fn set(parser: &mut Parser) -> Option<SessionCommand> {
-    parser.next_token();
-    let next_word = |parser: &Parser, at: usize| match &parser.peek_nth_token_ref(at).token {
-        Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_uppercase()),
-        _ => None,
-    };
-    let transaction = match word(parser).as_deref() {
-        Some("TRANSACTION" | "PASSWORD" | "ROLE" | "RESOURCE") => true,
-        Some("SESSION" | "LOCAL" | "GLOBAL") => {
-            next_word(parser, 1).as_deref() == Some("TRANSACTION")
-        }
-        _ => false,
-    };
-    if transaction {
+fn set(parser: &mut Parser<'_>) -> Option<SessionCommand> {
+    parser.advance();
+    let scoped = ["SESSION", "LOCAL", "GLOBAL"]
+        .iter()
+        .any(|scope| parser.is_word(scope));
+    if ["TRANSACTION", "PASSWORD", "ROLE", "RESOURCE"]
+        .iter()
+        .any(|word| parser.is_word(word))
+        || scoped && parser.nth(1).is(Kw::Transaction)
+    {
         return None;
     }
     let parsed = parser
-        .parse_comma_separated(assignment)
-        .and_then(|assignments| {
-            let _ = parser.consume_token(&Token::SemiColon);
-            parser.expect_token(&Token::EOF).map(|_| assignments)
-        });
+        .comma_separated(assignment)
+        .and_then(|assignments| parser.finish_statement().map(|()| assignments));
     Some(match parsed {
         // `SET autocommit = 0` runs through the statement driver.
         Ok(assignments)
@@ -257,156 +184,142 @@ fn set(parser: &mut Parser) -> Option<SessionCommand> {
             return None;
         }
         Ok(assignments) => SessionCommand::Assign(assignments),
-        Err(error) => SessionCommand::Refused(DbError::Syntax(error.to_string())),
+        Err(error) => SessionCommand::Refused(error),
     })
 }
 
-fn assignment(parser: &mut Parser) -> Result<(Target, Option<Expr>), ParserError> {
-    let string = |parser: &mut Parser| -> Result<Option<String>, ParserError> {
-        if parser.parse_keyword(Keyword::DEFAULT) {
-            return Ok(None);
-        }
-        match parser.next_token().token {
-            Token::Word(word) => Ok(Some(word.value)),
-            Token::SingleQuotedString(text) | Token::DoubleQuotedString(text) => Ok(Some(text)),
-            other => Err(ParserError::ParserError(format!(
-                "Expected: a name, found: {other}"
-            ))),
-        }
-    };
-    let text = |text: String| Expr::value(sqlparser::ast::Value::SingleQuotedString(text));
-    let follows_name = |parser: &Parser| {
-        !matches!(
-            parser.peek_nth_token_ref(1).token,
-            Token::Eq | Token::Assignment
-        )
-    };
-    if word(parser).as_deref() == Some("NAMES") && follows_name(parser) {
-        parser.next_token();
-        let charset = string(parser)?;
-        let collation = if eat(parser, "COLLATE") {
-            string(parser)?
+fn text(text: SmolStr) -> Expr {
+    Expr::Value(Value::String(text))
+}
+
+/// A name or a string; `None` is `DEFAULT`.
+fn name_or_string(parser: &mut Parser<'_>) -> Result<Option<SmolStr>, DbError> {
+    if parser.eat_kw(Kw::Default) {
+        return Ok(None);
+    }
+    match parser.kind() {
+        Tk::Word | Tk::QuotedName => Ok(Some(parser.parse_ident()?.value)),
+        Tk::String => parser.parse_string().map(Some),
+        _ => Err(parser.expected("a name")),
+    }
+}
+
+fn variable(parser: &mut Parser<'_>) -> Result<SmolStr, DbError> {
+    match parser.kind() {
+        Tk::Word | Tk::QuotedName => Ok(parser.parse_ident()?.value),
+        _ => Err(parser.expected("a variable")),
+    }
+}
+
+fn equals(parser: &mut Parser<'_>) -> Result<(), DbError> {
+    if !parser.eat(Tk::Assign) {
+        parser.expect(Tk::Eq)?;
+    }
+    Ok(())
+}
+
+fn assignment(parser: &mut Parser<'_>) -> Result<(Target, Option<Expr>), DbError> {
+    let follows_name = !matches!(parser.nth(1).kind, Tk::Eq | Tk::Assign);
+    if follows_name && parser.eat_word("NAMES") {
+        let charset = name_or_string(parser)?;
+        let collation = if parser.eat_word("COLLATE") {
+            name_or_string(parser)?
         } else {
             None
         };
-        return Ok((Target::Names(collation), charset.map(text)));
+        return Ok((
+            Target::Names(collation.map(String::from)),
+            charset.map(text),
+        ));
     }
-    if matches!(
-        word(parser).as_deref(),
-        Some("CHARSET" | "CHARACTER" | "CHAR")
-    ) && follows_name(parser)
+    if follows_name
+        && (parser.eat_kws(&[Kw::Character, Kw::Set])
+            || parser.eat_kws(&[Kw::Char, Kw::Set])
+            || parser.eat_kw(Kw::Charset))
     {
-        if !eat(parser, "CHARSET") {
-            parser.next_token();
-            parser.expect_keyword_is(Keyword::SET)?;
-        }
-        return Ok((Target::CharacterSet, string(parser)?.map(text)));
+        return Ok((Target::CharacterSet, name_or_string(parser)?.map(text)));
     }
-    let mut scope = match word(parser).as_deref() {
-        Some("GLOBAL") => Some(VariableScope::Global),
-        Some("SESSION" | "LOCAL") => Some(VariableScope::Session),
-        Some("PERSIST" | "PERSIST_ONLY") => {
-            return Err(ParserError::ParserError(
+    let mut scope = VariableScope::Session;
+    if follows_name {
+        if parser.eat_word("GLOBAL") {
+            scope = VariableScope::Global;
+        } else if parser.is_word("PERSIST") || parser.is_word("PERSIST_ONLY") {
+            return Err(DbError::Syntax(
                 "persisted variables are not supported".into(),
             ));
+        } else {
+            let _ = parser.eat_word("SESSION") || parser.eat_word("LOCAL");
         }
-        _ => None,
     }
-    .filter(|_| follows_name(parser));
-    if scope.is_some() {
-        parser.next_token();
+    if parser.eat(Tk::At) {
+        // @'quoted name'
+        let name = name_or_string(parser)?.unwrap_or_default();
+        equals(parser)?;
+        return Ok((Target::User(name.into()), Some(parser.parse_expr()?)));
     }
-    let Token::Word(written) = parser.next_token().token else {
-        return Err(ParserError::ParserError("Expected: a variable".into()));
-    };
-    let mut name = written.value;
+    let mut name = String::from(variable(parser)?);
     if let Some(user) = name.strip_prefix('@').filter(|name| !name.starts_with('@')) {
-        let user = match (user, &parser.peek_token_ref().token) {
-            // @'quoted name'
-            ("", _) => string(parser)?.unwrap_or_default(),
-            _ => user.to_string(),
-        };
-        if !parser.consume_token(&Token::Assignment) {
-            parser.expect_token(&Token::Eq)?;
-        }
+        let user = user.to_string();
+        equals(parser)?;
         return Ok((Target::User(user), Some(parser.parse_expr()?)));
     }
     if let Some(system) = name.strip_prefix("@@") {
-        name = system.to_string();
-        let prefix = match name.to_ascii_uppercase().as_str() {
+        let prefix = match system.to_ascii_uppercase().as_str() {
             "GLOBAL" => Some(VariableScope::Global),
             "SESSION" | "LOCAL" => Some(VariableScope::Session),
             _ => None,
         };
-        if prefix.is_some() && parser.consume_token(&Token::Period) {
+        name = system.to_string();
+        if let Some(prefix) = prefix
+            && parser.eat(Tk::Period)
+        {
             scope = prefix;
-            let Token::Word(written) = parser.next_token().token else {
-                return Err(ParserError::ParserError("Expected: a variable".into()));
-            };
-            name = written.value;
+            name = variable(parser)?.into();
         }
     }
-    while parser.consume_token(&Token::Period) {
-        let Token::Word(written) = parser.next_token().token else {
-            return Err(ParserError::ParserError("Expected: a variable".into()));
-        };
-        name = format!("{name}.{}", written.value);
+    while parser.eat(Tk::Period) {
+        name = format!("{name}.{}", variable(parser)?);
     }
-    if !parser.consume_token(&Token::Assignment) {
-        parser.expect_token(&Token::Eq)?;
-    }
-    let target = Target::System {
-        scope: scope.unwrap_or(VariableScope::Session),
-        name,
-    };
-    // A word that is no expression of its own names a value.
-    if matches!(word(parser).as_deref(), Some("DEFAULT")) {
-        parser.next_token();
+    equals(parser)?;
+    let target = Target::System { scope, name };
+    if parser.eat_kw(Kw::Default) {
         return Ok((target, None));
     }
-    let bare = match word(parser).as_deref() {
-        Some(word @ ("ON" | "ALL" | "BINARY" | "ROW" | "SYSTEM")) => Some(word.to_string()),
-        _ => None,
-    };
-    if let Some(bare) = bare {
-        parser.next_token();
-        return Ok((target, Some(text(bare))));
+    // A word that is no expression of its own names a value.
+    for word in ["ON", "ALL", "BINARY", "ROW", "SYSTEM"] {
+        if parser.eat_word(word) {
+            return Ok((target, Some(text(word.into()))));
+        }
     }
-    Ok((
-        target,
-        Some(match parser.parse_expr()? {
-            Expr::Identifier(ident) if !ident.value.starts_with('@') => text(ident.value),
-            other => other,
-        }),
-    ))
+    let value = match parser.parse_expr()? {
+        Expr::Identifier(ident) if !ident.value.starts_with('@') => text(ident.value),
+        other => other,
+    };
+    Ok((target, Some(value)))
 }
 
-/// The `SHOW` forms `sqlparser` has no tree for.
-fn show(parser: &mut Parser, modes: SqlModes) -> Option<SessionCommand> {
-    parser.next_token();
-    let count = if eat(parser, "COUNT") {
-        parser.expect_token(&Token::LParen).ok()?;
-        parser.expect_token(&Token::Mul).ok()?;
-        parser.expect_token(&Token::RParen).ok()?;
-        true
-    } else {
-        false
-    };
-    if let Some(kind @ ("WARNINGS" | "ERRORS")) = word(parser).as_deref() {
-        let errors = kind == "ERRORS";
-        parser.next_token();
+/// The `SHOW` forms that are lists kept in system tables or in the session.
+fn show(parser: &mut Parser<'_>) -> Option<SessionCommand> {
+    parser.advance();
+    let count = parser.eat_word("COUNT");
+    if count {
+        parser.expect(Tk::LParen).ok()?;
+        parser.expect(Tk::Star).ok()?;
+        parser.expect(Tk::RParen).ok()?;
+    }
+    let errors = parser.eat_word("ERRORS");
+    if errors || parser.eat_word("WARNINGS") {
         let (mut skip, mut limit) = (0, None);
-        if !count && parser.parse_keyword(Keyword::LIMIT) {
-            let first = parser.parse_literal_uint().ok()?;
+        if !count && parser.eat_kw(Kw::Limit) {
+            let first = parser.parse_uint().ok()?;
             limit = Some(first);
-            if parser.consume_token(&Token::Comma) {
-                (skip, limit) = (first, Some(parser.parse_literal_uint().ok()?));
-            } else if eat(parser, "OFFSET") {
-                skip = parser.parse_literal_uint().ok()?;
+            if parser.eat(Tk::Comma) {
+                (skip, limit) = (first, Some(parser.parse_uint().ok()?));
+            } else if parser.eat_word("OFFSET") {
+                skip = parser.parse_uint().ok()?;
             }
         }
-        let _ = parser.consume_token(&Token::SemiColon);
-        parser.expect_token(&Token::EOF).ok()?;
+        parser.finish_statement().ok()?;
         return Some(SessionCommand::ShowConditions {
             errors,
             count,
@@ -415,70 +328,53 @@ fn show(parser: &mut Parser, modes: SqlModes) -> Option<SessionCommand> {
         });
     }
     let mut table = "performance_schema.session_variables";
-    if eat(parser, "GLOBAL") {
+    if parser.eat_word("GLOBAL") {
         table = "performance_schema.global_variables";
-    } else if !eat(parser, "SESSION") {
-        eat(parser, "LOCAL");
+    } else {
+        let _ = parser.eat_word("SESSION") || parser.eat_word("LOCAL");
     }
-    let (list, filtered) = match word(parser).as_deref() {
-        Some("VARIABLES") => (
+    let (list, filtered) = if parser.eat_word("VARIABLES") {
+        (
             format!(
                 "SELECT VARIABLE_NAME AS `Variable_name`, VARIABLE_VALUE AS `Value` FROM {table}"
             ),
-            "`Variable_name`",
-        ),
-        Some("COLLATION") => (
+            "Variable_name",
+        )
+    } else if parser.eat_word("COLLATION") {
+        (
             "SELECT COLLATION_NAME AS `Collation`, CHARACTER_SET_NAME AS `Charset`, ID AS `Id`, \
              IS_DEFAULT AS `Default`, IS_COMPILED AS `Compiled`, SORTLEN AS `Sortlen`, \
              PAD_ATTRIBUTE AS `Pad_attribute` FROM information_schema.COLLATIONS"
                 .to_string(),
-            "`Collation`",
-        ),
-        Some("CHARSET" | "CHARACTER") => {
-            if !eat(parser, "CHARSET") {
-                parser.next_token();
-                parser.expect_keyword_is(Keyword::SET).ok()?;
-                parser.prev_token();
-            } else {
-                parser.prev_token();
-            }
-            (
-                "SELECT CHARACTER_SET_NAME AS `Charset`, DESCRIPTION AS `Description`, \
-                 DEFAULT_COLLATE_NAME AS `Default collation`, MAXLEN AS `Maxlen` FROM \
-                 information_schema.CHARACTER_SETS"
-                    .to_string(),
-                "`Charset`",
-            )
-        }
-        _ => return None,
+            "Collation",
+        )
+    } else if parser.eat_word("CHARSET") || parser.eat_kws(&[Kw::Character, Kw::Set]) {
+        (
+            "SELECT CHARACTER_SET_NAME AS `Charset`, DESCRIPTION AS `Description`, \
+             DEFAULT_COLLATE_NAME AS `Default collation`, MAXLEN AS `Maxlen` FROM \
+             information_schema.CHARACTER_SETS"
+                .to_string(),
+            "Charset",
+        )
+    } else {
+        return None;
     };
-    parser.next_token();
-    let condition = if parser.parse_keyword(Keyword::LIKE) {
-        let pattern = parser.parse_prefix().ok()?;
+    let condition = if parser.eat_kw(Kw::Like) {
         Some(Expr::Like {
             negated: false,
-            any: false,
-            expr: Box::new(Expr::Identifier(sqlparser::ast::Ident::with_quote(
-                '`',
-                filtered.trim_matches('`'),
-            ))),
-            pattern: Box::new(pattern),
-            escape_char: None,
+            fold: false,
+            expr: Box::new(Expr::Identifier(Ident::with_quote('`', filtered))),
+            pattern: Box::new(text(parser.parse_string().ok()?)),
+            escape: None,
         })
-    } else if parser.parse_keyword(Keyword::WHERE) {
+    } else if parser.eat_kw(Kw::Where) {
         Some(parser.parse_expr().ok()?)
     } else {
         None
     };
-    let _ = parser.consume_token(&Token::SemiColon);
-    parser.expect_token(&Token::EOF).ok()?;
-    let filter = if condition.is_some() {
-        " WHERE NULL"
-    } else {
-        ""
-    };
-    let text = format!("SELECT * FROM ({list}) AS `shown`{filter} ORDER BY 1");
-    let mut statement = match crate::dialect::mysql::statement::parse(&text, SqlModes(0)) {
+    parser.finish_statement().ok()?;
+    let listing = format!("SELECT * FROM ({list}) AS `shown` ORDER BY 1");
+    let mut statement = match crate::dialect::mysql::statement::parse(&listing, SqlModes(0)) {
         Ok(parsed) => parsed.statement,
         Err(error) => return Some(SessionCommand::Refused(error)),
     };
@@ -486,7 +382,7 @@ fn show(parser: &mut Parser, modes: SqlModes) -> Option<SessionCommand> {
         && let SetExpr::Select(select) = query.body.as_mut()
     {
         select.selection = Some(condition);
-        crate::dialect::mysql::grammar::adjust(&mut statement, modes);
+        crate::dialect::mysql::conditions::mark(&mut statement);
     }
     Some(SessionCommand::Stands(Box::new(statement)))
 }
@@ -498,12 +394,15 @@ pub fn value_query(expression: &Expr, modes: SqlModes) -> Result<Statement, DbEr
     if let Statement::Query(query) = &mut statement
         && let SetExpr::Select(select) = query.body.as_mut()
     {
-        select.projection = vec![SelectItem::UnnamedExpr(expression.clone())];
+        select.projection = vec![SelectItem::UnnamedExpr {
+            expr: expression.clone(),
+            text: SmolStr::default(),
+        }];
     }
     // `FROM DUAL` and conditions inside a subquery mean what they mean in any
     // statement.
-    crate::dialect::mysql::grammar::adjust(&mut statement, modes);
-    crate::dialect::mysql::headings::pin_headings(&mut statement, "");
+    crate::dialect::mysql::conditions::mark(&mut statement);
+    crate::dialect::mysql::headings::pin_headings(&mut statement);
     Ok(statement)
 }
 

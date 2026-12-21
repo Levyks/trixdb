@@ -1,44 +1,57 @@
 //! Declared column and cast types of MySQL SQL.
 
-use sqlparser::ast::{
-    CharacterLength, DataType as AstDataType, EnumMember, ExactNumberInfo, ObjectNamePart,
-};
+use trixdb_syntax::SmolStr;
+use trixdb_syntax::ast::{DataType as AstDataType, Length, Precision, Width};
 use trixdb_core::{CollationId, DataType, DbError, GeometryShape};
 
 /// The canonical type `ast` declares.
 pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
     use AstDataType::*;
-    Ok(match ast {
-        Numeric(info) | Decimal(info) | Dec(info) | BigNumeric(info) | BigDecimal(info) => {
-            decimal(*info)?
+    let integer = |width: &Width, bits: u8| {
+        if width.unsigned {
+            DataType::Unsigned { bits }
+        } else {
+            DataType::Int64
         }
-        Int2(_) | SmallInt(_) | TinyInt(_) | MediumInt(_) | Int(_) | Int4(_) | Int8(_)
-        | Integer(_) | BigInt(_) | Signed | SignedInteger => DataType::Int64,
-        DecimalUnsigned(info) | DecUnsigned(info) => decimal(*info)?,
+    };
+    let national = |length: Option<u32>| DataType::Collated {
+        max_len: length,
+        collation: CollationId::UTF8MB3_GENERAL_CI,
+    };
+    Ok(match ast {
+        Decimal(info) => decimal(*info)?,
+        TinyInt(width) => integer(width, 8),
+        SmallInt(width) => integer(width, 16),
+        MediumInt(width) => integer(width, 24),
+        Int(width) => integer(width, 32),
+        BigInt(width) => integer(width, 64),
+        Whole { unsigned } => integer(
+            &Width {
+                digits: None,
+                unsigned: *unsigned,
+            },
+            64,
+        ),
         // A single precision up to 24 digits is a FLOAT.
-        Float(ExactNumberInfo::Precision(digits))
-        | FloatUnsigned(ExactNumberInfo::Precision(digits)) => match digits {
+        Float(Precision {
+            precision: Some(digits),
+            scale: None,
+            ..
+        }) => match digits {
             0..=24 => DataType::Float32,
             25..=53 => DataType::Float64,
             _ => return Err(incorrect_specifier()),
         },
-        Float(_) | FloatUnsigned(_) | Float4 | Float32 => DataType::Float32,
-        Real
-        | RealUnsigned
-        | Float64
-        | Float8
-        | Double(_)
-        | DoubleUnsigned(_)
-        | DoublePrecision
-        | DoublePrecisionUnsigned => DataType::Float64,
-        Character(length) | Char(length) => {
+        Float(_) => DataType::Float32,
+        Real { .. } | Double(_) => DataType::Float64,
+        Char(length) => {
             let len = character_len(*length).unwrap_or(1);
             if len > 255 {
                 return Err(too_long(255));
             }
             text(Some(len))
         }
-        CharacterVarying(length) | CharVarying(length) | Varchar(length) => {
+        Varchar(length) => {
             let len = character_len(*length)
                 .ok_or_else(|| DbError::Syntax("VARCHAR needs a length".into()))?;
             if len > 65_535 {
@@ -46,18 +59,9 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
             }
             text(Some(len))
         }
-        Nvarchar(length) => DataType::Collated {
-            max_len: character_len(*length),
-            collation: CollationId::UTF8MB3_GENERAL_CI,
-        },
-        Clob(_)
-        | CharacterLargeObject(_)
-        | CharLargeObject(_)
-        | Text
-        | TinyText
-        | MediumText
-        | LongText
-        | String(_) => text(None),
+        Nchar(length) => national(character_len(*length).or(Some(1))),
+        Nvarchar(length) => national(character_len(*length)),
+        Clob | Text(_) | Long => text(None),
         Bit(bits) => match bits.unwrap_or(1) {
             bits @ 1..=64 => DataType::Bit { bits: bits as u8 },
             0 => return Err(my(3013, "Invalid size for column 'bit'.")),
@@ -73,17 +77,17 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
                 return Err(my(1097, "Too many strings for column and SET"));
             }
             DataType::Set {
-                members: trimmed(members.iter()),
+                members: trimmed(members),
             }
         }
         // MySQL DATE is a calendar date only.
         Date => DataType::DateOnly,
         // MySQL TIMESTAMP has no stored offset.
-        Datetime(precision) | Timestamp(precision, _) | TimestampNtz(precision) => {
+        Datetime(precision) | Timestamp { precision, .. } => {
             // MySQL temporal types default to whole seconds.
             DataType::checked_timestamp(*precision, 0, 6, false)?
         }
-        Time(precision, _) => {
+        Time(precision) => {
             let precision = precision.unwrap_or(0);
             if precision > 6 {
                 return Err(DbError::TypeMismatch(format!(
@@ -94,48 +98,20 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
                 precision: precision as u8,
             }
         }
-        Binary(_) | Varbinary(_) | Blob(_) | TinyBlob | MediumBlob | LongBlob | Bytes(_)
-        | Bytea => DataType::Bytes,
-        Bool | Boolean => DataType::Bool,
-        JSON => DataType::Json,
+        Year(None | Some(4)) => DataType::Year,
+        Year(_) => return Err(my(1818, "Supports only YEAR or YEAR(4) column.")),
+        Binary(_) | Varbinary(_) | Blob(_) => DataType::Bytes,
+        Boolean => DataType::Bool,
+        Json => DataType::Json,
         Uuid => DataType::Uuid,
-        TinyIntUnsigned(_) | UTinyInt => DataType::Unsigned { bits: 8 },
-        SmallIntUnsigned(_) | Int2Unsigned(_) | USmallInt => DataType::Unsigned { bits: 16 },
-        MediumIntUnsigned(_) => DataType::Unsigned { bits: 24 },
-        IntUnsigned(_) | Int4Unsigned(_) | IntegerUnsigned(_) => DataType::Unsigned { bits: 32 },
-        BigIntUnsigned(_) | Int8Unsigned(_) | Unsigned | UnsignedInteger | UBigInt => {
-            DataType::Unsigned { bits: 64 }
-        }
-        Enum(members, _) => DataType::Enum {
-            members: trimmed(members.iter().map(|member| match member {
-                EnumMember::Name(name) | EnumMember::NamedValue(name, _) => name,
-            })),
+        Enum(members) => DataType::Enum {
+            members: trimmed(members),
         },
-        Custom(name, modifiers) => {
-            let Some(ObjectNamePart::Identifier(ident)) = name.0.first() else {
-                return Err(DbError::Unsupported(format!("unsupported type `{ast}`")));
-            };
-            match crate::dialect::mysql::naming::normalize_ident(ident).as_str() {
-                "NCHAR" => DataType::Collated {
-                    max_len: custom_length(modifiers).or(Some(1)),
-                    collation: CollationId::UTF8MB3_GENERAL_CI,
-                },
-                "LONG" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => text(None),
-                "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => DataType::Bytes,
-                "JSON" => DataType::Json,
-                "UUID" => DataType::Uuid,
-                "INTEGER" | "INT" | "TINYINT" | "MEDIUMINT" => DataType::Int64,
-                "YEAR" => match custom_length(modifiers) {
-                    None | Some(4) => DataType::Year,
-                    Some(_) => {
-                        return Err(my(1818, "Supports only YEAR or YEAR(4) column."));
-                    }
-                },
-                name if GeometryShape::from_name(name).is_some() => DataType::Geometry {
-                    shape: GeometryShape::from_name(name).unwrap_or(GeometryShape::Any),
-                    srid: None,
-                },
-                _ => return Err(DbError::Unsupported(format!("unsupported type `{ast}`"))),
+        Custom(custom) => {
+            let name = custom.0.last().value.to_ascii_uppercase();
+            match GeometryShape::from_name(&name) {
+                Some(shape) => DataType::Geometry { shape, srid: None },
+                None => return Err(DbError::Unsupported(format!("unsupported type `{ast}`"))),
             }
         }
         other => return Err(DbError::Unsupported(format!("unsupported type `{other}`"))),
@@ -144,10 +120,10 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
 
 /// `DECIMAL` without arguments is `DECIMAL(10,0)`, and the scale lies between
 /// zero and the precision.
-fn decimal(info: ExactNumberInfo) -> Result<DataType, DbError> {
-    let (precision, scale) = decimal_parts(info)?;
-    let precision = precision.unwrap_or(10);
-    if let Some(scale) = scale
+fn decimal(info: Precision) -> Result<DataType, DbError> {
+    let precision = i64::try_from(info.precision.unwrap_or(10))
+        .map_err(|_| DbError::TypeMismatch("numeric precision is out of range".into()))?;
+    if let Some(scale) = info.scale
         && (scale < 0 || scale > precision)
     {
         return Err(DbError::Mysql {
@@ -156,19 +132,13 @@ fn decimal(info: ExactNumberInfo) -> Result<DataType, DbError> {
                 .to_string(),
         });
     }
-    DataType::checked_decimal(Some(precision), scale)
+    DataType::checked_decimal(Some(precision), info.scale)
 }
 
-fn character_len(length: Option<CharacterLength>) -> Option<u32> {
-    match length {
-        Some(CharacterLength::IntegerLength { length, .. }) => u32::try_from(length).ok(),
-        Some(CharacterLength::Max) | None => None,
-    }
-}
-
-/// The length of a type the grammar reads as a custom one.
-fn custom_length(modifiers: &[String]) -> Option<u32> {
-    modifiers.first().and_then(|v| v.parse::<u32>().ok())
+fn character_len(length: Length) -> Option<u32> {
+    length
+        .length
+        .and_then(|length| u32::try_from(length).ok())
 }
 
 /// Text in the collation a column gets when nothing names another.
@@ -180,8 +150,9 @@ fn text(max_len: Option<u32>) -> DataType {
 }
 
 /// Members lose their trailing spaces.
-fn trimmed<'a>(members: impl Iterator<Item = &'a String>) -> Vec<String> {
+fn trimmed(members: &[SmolStr]) -> Vec<String> {
     members
+        .iter()
         .map(|member| member.trim_end_matches(' ').to_string())
         .collect()
 }
@@ -204,40 +175,26 @@ fn too_long(max: u32) -> DbError {
     )
 }
 
-fn decimal_parts(info: ExactNumberInfo) -> Result<(Option<i64>, Option<i64>), DbError> {
-    let (precision, scale) = match info {
-        ExactNumberInfo::None => (None, None),
-        ExactNumberInfo::Precision(p) => (Some(p), None),
-        ExactNumberInfo::PrecisionAndScale(p, s) => (Some(p), Some(s)),
-    };
-    let precision = precision
-        .map(i64::try_from)
-        .transpose()
-        .map_err(|_| DbError::TypeMismatch("numeric precision is out of range".into()))?;
-    Ok((precision, scale))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::ast::{Ident, ObjectName, Statement};
-    use sqlparser::dialect::MySqlDialect;
-    use sqlparser::parser::Parser;
+    use trixdb_syntax::ast::{Ident, ObjectName};
+
+    fn written(ty: &str) -> AstDataType {
+        trixdb_syntax::Parser::new(ty, trixdb_syntax::Dialect::MySql(trixdb_core::SqlModes::DEFAULT))
+            .and_then(|mut parser| parser.parse_data_type())
+            .unwrap()
+    }
 
     fn column(ty: &str) -> DataType {
-        let sql = format!("CREATE TABLE t (c {ty})");
-        let statements = Parser::parse_sql(&MySqlDialect {}, &sql).unwrap();
-        let Statement::CreateTable(create) = &statements[0] else {
-            panic!("expected CREATE TABLE for `{sql}`");
-        };
-        convert_data_type(&create.columns[0].data_type).unwrap()
+        convert_data_type(&written(ty)).unwrap()
     }
 
     fn custom(name: &str, mods: &[&str]) -> DataType {
-        convert_data_type(&AstDataType::Custom(
-            ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]),
-            mods.iter().map(|m| m.to_string()).collect(),
-        ))
+        convert_data_type(&AstDataType::Custom(Box::new((
+            ObjectName::from(Ident::new(name)),
+            mods.iter().map(|&modifier| modifier.into()).collect(),
+        ))))
         .unwrap()
     }
 

@@ -27,29 +27,50 @@ impl Span {
     }
 }
 
-/// A name as written, without its quotes.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// A name as written, without its quotes. Two are equal whatever their place.
+#[derive(Debug, Clone)]
 pub struct Ident {
     pub value: SmolStr,
     pub quote_style: Option<char>,
+    /// Where the name starts in the statement, or [`Ident::UNPLACED`].
+    pub start: u32,
+}
+
+impl PartialEq for Ident {
+    fn eq(&self, other: &Self) -> bool {
+        self.quote_style == other.quote_style && self.value == other.value
+    }
+}
+
+impl Eq for Ident {}
+
+impl std::hash::Hash for Ident {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.value.hash(state);
+        self.quote_style.hash(state);
+    }
 }
 
 impl Ident {
+    /// The place of a name no text holds.
+    pub const UNPLACED: u32 = u32::MAX;
+
     pub fn new(value: impl Into<SmolStr>) -> Self {
         Self {
             value: value.into(),
             quote_style: None,
+            start: Self::UNPLACED,
         }
     }
 
     pub fn with_quote(quote: char, value: impl Into<SmolStr>) -> Self {
         Self {
-            value: value.into(),
             quote_style: Some(quote),
+            ..Self::new(value)
         }
     }
 
-    /// Whether this is the unquoted word `word` in any case.
+    /// Whether this is the unquoted word `word`.
     pub fn is_word(&self, word: &str) -> bool {
         self.quote_style.is_none() && self.value.eq_ignore_ascii_case(word)
     }
@@ -598,6 +619,16 @@ pub struct Query {
     pub locks: Vec<LockClause>,
 }
 
+/// An item no statement spelled.
+impl From<Expr> for SelectItem {
+    fn from(expr: Expr) -> Self {
+        Self::UnnamedExpr {
+            expr,
+            text: SmolStr::default(),
+        }
+    }
+}
+
 impl From<SetExpr> for Query {
     fn from(body: SetExpr) -> Self {
         Self {
@@ -1132,6 +1163,8 @@ pub struct Explain {
     /// The word of `FORMAT [=] word`, in upper case.
     pub format: Option<SmolStr>,
     pub statement: Statement,
+    /// The text of `statement`.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1593,6 +1626,21 @@ pub enum ObjectType {
     Database,
     User,
     Role,
+}
+
+impl ObjectType {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Table => "TABLE",
+            Self::View => "VIEW",
+            Self::MaterializedView => "MATERIALIZED VIEW",
+            Self::Index => "INDEX",
+            Self::Sequence => "SEQUENCE",
+            Self::Database => "DATABASE",
+            Self::User => "USER",
+            Self::Role => "ROLE",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

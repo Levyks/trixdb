@@ -5,14 +5,13 @@
 pub mod aggregates;
 pub mod binds;
 pub mod command;
+mod conditions;
 pub mod diagnostic;
 pub mod dictionary;
 pub mod expression;
 pub mod functions;
-pub mod grammar;
 pub mod headings;
 mod keywords;
-pub mod lexical;
 pub mod mysql_type;
 pub mod naming;
 pub mod partition;
@@ -34,12 +33,6 @@ use trixdb_ir::dialect::DialectSemantics;
 
 pub use diagnostic::{EMITTED_CODES, MysqlProfile, code, diagnose, render, sqlstate};
 
-/// The sqlparser grammar for text written under `modes`.
-pub fn grammar_dialect(
-    modes: trixdb_ir::mysql::SqlModes,
-) -> &'static dyn sqlparser::dialect::Dialect {
-    lexical::grammar(modes)
-}
 pub use mysql_type::*;
 
 /// MySQL dialect semantics value.

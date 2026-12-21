@@ -4,9 +4,9 @@
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
-use crate::frontend::walk;
 
-use sqlparser::ast::{Ident, Query, TableAlias, TableFactor, Visitor, VisitorMut};
+use trixdb_syntax::ast::{Ident, Query, TableAlias, TableFactor};
+use trixdb_syntax::visit::{self, Visit as _, VisitMut as _, Visitor, VisitorMut};
 use trixdb_core::{DbError, Dialect};
 
 pub(crate) fn lower_query<'a>(
@@ -22,7 +22,7 @@ pub(crate) fn lower_query<'a>(
         frames: Vec::new(),
         error: None,
     };
-    let _ = walk::visit_mut(&mut owned, &mut lowering);
+    let _ = owned.visit_mut(&mut lowering);
     match lowering.error {
         Some(error) => Err(error),
         None => Ok(Cow::Owned(owned)),
@@ -32,7 +32,6 @@ pub(crate) fn lower_query<'a>(
 fn needs_lowering(query: &Query) -> bool {
     struct Probe;
     impl Visitor for Probe {
-        type Break = ();
         fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
             if query.with.is_some() {
                 return ControlFlow::Break(());
@@ -40,7 +39,7 @@ fn needs_lowering(query: &Query) -> bool {
             ControlFlow::Continue(())
         }
     }
-    walk::visit(query, &mut Probe).is_break()
+    query.visit(&mut Probe).is_break()
 }
 
 struct Cte {
@@ -76,8 +75,6 @@ impl Lowering {
 }
 
 impl VisitorMut for Lowering {
-    type Break = ();
-
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         let mut frame = Vec::new();
         // Recursive entries cannot be inlined: they stay on their query, and
@@ -86,12 +83,8 @@ impl VisitorMut for Lowering {
         if let Some(mut with) = query.with.take() {
             for mut cte in std::mem::take(&mut with.cte_tables) {
                 let name = self.name(&cte.alias.name);
-                let self_referencing = walk::visit_relations(&cte.query, |relation| {
-                    let matches = relation.0.len() == 1
-                        && relation.0[0]
-                            .as_ident()
-                            .is_some_and(|ident| self.name(ident) == name);
-                    if matches {
+                let self_referencing = visit::visit_relations(&cte.query, |relation| {
+                    if relation.0.len() == 1 && self.name(relation.last()) == name {
                         ControlFlow::Break(())
                     } else {
                         ControlFlow::Continue(())
@@ -104,7 +97,7 @@ impl VisitorMut for Lowering {
                 }
                 // Earlier names of the same list are visible to later bodies.
                 self.frames.push(std::mem::take(&mut frame));
-                let flow = walk::visit_mut(cte.query.as_mut(), self);
+                let flow = cte.query.visit_mut(self);
                 frame = self.frames.pop().unwrap_or_default();
                 flow?;
                 if frame.iter().any(|c: &Cte| c.name == name) {
@@ -140,9 +133,7 @@ impl VisitorMut for Lowering {
         if args.is_some() || name.0.len() != 1 {
             return ControlFlow::Continue(());
         }
-        let Some(wanted) = name.0[0].as_ident().map(|ident| self.name(ident)) else {
-            return ControlFlow::Continue(());
-        };
+        let wanted = self.name(&name.0[0]);
         let Some(cte) = self.lookup(&wanted) else {
             return ControlFlow::Continue(());
         };
@@ -154,13 +145,12 @@ impl VisitorMut for Lowering {
             lateral: false,
             subquery: cte.body.clone(),
             alias: Some(derived_alias),
-            sample: None,
         };
         ControlFlow::Continue(())
     }
 }
 
 /// Normalize one parsed identifier under `dialect`.
-fn normalize_ident(ident: &sqlparser::ast::Ident, dialect: trixdb_core::Dialect) -> String {
+fn normalize_ident(ident: &trixdb_syntax::ast::Ident, dialect: trixdb_core::Dialect) -> String {
     crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident)
 }

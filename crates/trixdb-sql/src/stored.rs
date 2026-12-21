@@ -71,7 +71,7 @@ pub(crate) fn client_statement(sql: &str, modes: SqlModes) -> Result<Option<Stat
     let call = matches!(program.body.as_slice(), [mysql::program::Stmt::Call(_)]);
     let arity = mysql::lex::lex(sql, modes)?
         .iter()
-        .filter(|lexeme| matches!(lexeme.token, sqlparser::tokenizer::Token::Placeholder(_)))
+        .filter(|lexeme| lexeme.kind == trixdb_syntax::Tk::Bind)
         .count();
     Ok(Some(Statement {
         source: Arc::from(sql),

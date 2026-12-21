@@ -1,13 +1,6 @@
 //! Declared column and cast types of Oracle SQL.
 
-use sqlparser::ast::{
-    CharLengthUnits, CharacterLength, DataType as AstDataType, ExactNumberInfo, IntervalFields,
-    ObjectNamePart, TimezoneInfo,
-};
-use trixdb_core::sqltext::{
-    INTERVAL_DS_TYPE, INTERVAL_YM_TYPE, LOCAL_TIMESTAMP_TYPE, LONG_RAW_TYPE, NEGATIVE_SCALE_TYPE,
-    STAR_NUMBER_TYPE,
-};
+use trixdb_syntax::ast::{DataType as AstDataType, Length, LengthUnit, TimeZone, Width};
 
 use crate::dialect::oracle::raise;
 use trixdb_core::{
@@ -18,99 +11,100 @@ use trixdb_core::{
 pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
     use AstDataType::*;
     Ok(match ast {
-        Numeric(info) | Decimal(info) | Dec(info) | BigNumeric(info) | BigDecimal(info) => {
+        // The ANSI spellings are `NUMBER`, with a binary precision for `FLOAT`.
+        TinyInt(Width { unsigned, .. })
+        | SmallInt(Width { unsigned, .. })
+        | MediumInt(Width { unsigned, .. })
+        | Int(Width { unsigned, .. })
+        | BigInt(Width { unsigned, .. })
+        | Whole { unsigned } => {
+            reject_unsigned(*unsigned)?;
+            integer_type()
+        }
+        Decimal(info) => {
+            reject_unsigned(info.unsigned)?;
             // A negative scale, or one above the precision, is legal.
-            let (precision, scale) = decimal_parts(*info)?;
-            checked_number(precision, scale)?
+            number(info.precision, info.scale)?
         }
-        Int2(_) | SmallInt(_) | TinyInt(_) | MediumInt(_) | Int(_) | Int4(_) | Int8(_)
-        | Integer(_) | BigInt(_) | Signed | SignedInteger => integer_type(),
-        // The ANSI spellings are `NUMBER` with a binary precision.
-        Float(info) => float_type(match info {
-            ExactNumberInfo::None => None,
-            ExactNumberInfo::Precision(p) | ExactNumberInfo::PrecisionAndScale(p, _) => Some(*p),
-        })?,
-        Real => float_type(Some(63))?,
-        Double(_) | DoublePrecision => float_type(None)?,
-        Float4 | Float32 => DataType::Float32,
-        Float64 | Float8 => DataType::Float64,
-        Character(length) | Char(length) => {
-            let (max_len, bytes) = character_len(*length);
-            text(TextKind::Char, max_len.or(Some(1)), bytes)
+        Float(info) => {
+            reject_unsigned(info.unsigned)?;
+            float_type(info.precision)?
         }
-        CharacterVarying(length) | CharVarying(length) | Varchar(length) => {
-            let (max_len, bytes) = character_len(*length);
-            varchar2(max_len, bytes)
+        Real { unsigned } => {
+            reject_unsigned(*unsigned)?;
+            float_type(Some(63))?
         }
-        Nvarchar(length) => text(TextKind::Nvarchar2, character_len(*length).0, false),
-        Clob(_) | CharacterLargeObject(_) | CharLargeObject(_) => DataType::CLOB,
-        Text | TinyText | MediumText | LongText | String(_) => DataType::Varchar { max_len: None },
+        Double(info) => {
+            reject_unsigned(info.unsigned)?;
+            float_type(None)?
+        }
+        // `*` leaves the precision undeclared and keeps the scale.
+        Number {
+            star: true, scale, ..
+        } => DataType::Decimal {
+            precision: None,
+            scale: match checked_number(None, *scale)? {
+                DataType::Decimal { scale, .. } => scale,
+                _ => None,
+            },
+        },
+        Number {
+            precision, scale, ..
+        } => number(*precision, *scale)?,
+        BinaryFloat => DataType::Float32,
+        BinaryDouble => DataType::Float64,
+        Char(length) => text(
+            TextKind::Char,
+            max_len(length).or(Some(1)),
+            in_bytes(length),
+        ),
+        Varchar(length) => varchar2(max_len(length), in_bytes(length)),
+        Nchar(length) => text(TextKind::Nchar, max_len(length).or(Some(1)), false),
+        Nvarchar(length) => text(TextKind::Nvarchar2, max_len(length), false),
+        Clob => DataType::CLOB,
+        Nclob => text(TextKind::Nclob, None, false),
+        Long => text(TextKind::Long, None, true),
+        LongRaw => DataType::LongRaw,
+        Raw(length) => length
+            .and_then(|length| u32::try_from(length).ok())
+            .map_or(DataType::Bytes, |max_len| DataType::Raw { max_len }),
+        RowId { universal } => DataType::RowId {
+            universal: *universal,
+        },
+        Text(_) => DataType::Varchar { max_len: None },
         // Oracle DATE carries time of day to seconds.
         Date => DataType::Date,
-        Datetime(precision) | TimestampNtz(precision) => timestamp(*precision, false)?,
-        Timestamp(precision, zone) => timestamp(
-            *precision,
-            matches!(zone, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz),
-        )?,
-        Interval { fields, precision } => interval_type(*fields, *precision)?,
-        Blob(_) => DataType::Blob,
-        Binary(_) | Varbinary(_) | TinyBlob | MediumBlob | LongBlob | Bytes(_) | Bytea => {
-            DataType::Bytes
-        }
-        Bool | Boolean => DataType::Bool,
-        JSON => DataType::Json,
+        Datetime(precision) => timestamp(*precision, false)?,
+        Timestamp {
+            precision,
+            zone: TimeZone::WithLocal,
+        } => match timestamp(*precision, false)? {
+            DataType::Timestamp { precision } => DataType::TimestampLtz { precision },
+            other => other,
+        },
+        Timestamp { precision, zone } => timestamp(*precision, *zone == TimeZone::With)?,
+        IntervalYearToMonth { precision } => DataType::IntervalYm {
+            precision: interval_digits(*precision, 2)?,
+        },
+        IntervalDayToSecond { day, fraction } => DataType::IntervalDs {
+            day_precision: interval_digits(*day, 2)?,
+            fraction_precision: interval_digits(*fraction, 6)?,
+        },
+        Blob(trixdb_syntax::ast::BlobSize::Regular) => DataType::Blob,
+        Binary(_) | Varbinary(_) | Blob(_) => DataType::Bytes,
+        Boolean => DataType::Bool,
+        Json => DataType::Json,
         Uuid => DataType::Uuid,
-        TinyIntUnsigned(_) | UTinyInt | SmallIntUnsigned(_) | Int2Unsigned(_) | USmallInt
-        | MediumIntUnsigned(_) | IntUnsigned(_) | Int4Unsigned(_) | IntegerUnsigned(_)
-        | BigIntUnsigned(_) | Int8Unsigned(_) | Unsigned | UnsignedInteger | UBigInt => {
-            return Err(DbError::Unsupported("UNSIGNED is MySQL syntax".into()));
-        }
-        Custom(name, modifiers) => {
-            let Some(ObjectNamePart::Identifier(ident)) = name.0.first() else {
-                return Err(DbError::Unsupported(format!("unsupported type `{ast}`")));
-            };
-            let type_name = crate::dialect::oracle::naming::normalize_ident(ident);
-            match type_name.as_str() {
-                "NUMBER" => number(modifiers)?,
-                STAR_NUMBER_TYPE | NEGATIVE_SCALE_TYPE => {
-                    marked_number(type_name == NEGATIVE_SCALE_TYPE, modifiers)?
-                }
-                "VARCHAR2" => varchar2(custom_length(modifiers), !character_unit(modifiers)),
-                "NVARCHAR2" | "NVARCHAR" => {
-                    text(TextKind::Nvarchar2, custom_length(modifiers), false)
-                }
-                "CHAR" => text(
-                    TextKind::Char,
-                    custom_length(modifiers).or(Some(1)),
-                    !character_unit(modifiers),
-                ),
-                "NCHAR" => text(TextKind::Nchar, custom_length(modifiers).or(Some(1)), false),
-                "CLOB" => DataType::CLOB,
-                "NCLOB" => text(TextKind::Nclob, None, false),
-                "BLOB" => DataType::Blob,
-                "LONG" => text(TextKind::Long, None, true),
-                LONG_RAW_TYPE => DataType::LongRaw,
-                "RAW" => custom_length(modifiers)
-                    .map_or(DataType::Bytes, |max_len| DataType::Raw { max_len }),
-                "ROWID" => DataType::RowId { universal: false },
-                "UROWID" => DataType::RowId { universal: true },
-                "BINARY_DOUBLE" => DataType::Float64,
-                "BINARY_FLOAT" => DataType::Float32,
-                "JSON" => DataType::Json,
-                "UUID" => DataType::Uuid,
-                LOCAL_TIMESTAMP_TYPE => DataType::TimestampLtz {
-                    precision: modifiers.first().and_then(|v| v.parse().ok()).unwrap_or(6),
-                },
-                "INTEGER" | "INT" => integer_type(),
-                "TINYINT" | "MEDIUMINT" | "YEAR" => DataType::Int64,
-                INTERVAL_YM_TYPE | INTERVAL_DS_TYPE => {
-                    marked_interval(type_name == INTERVAL_YM_TYPE, modifiers)?
-                }
-                _ => return Err(DbError::Unsupported(format!("unsupported type `{ast}`"))),
-            }
-        }
+        Custom(custom) if custom.0.is_word("YEAR") => DataType::Int64,
         other => return Err(DbError::Unsupported(format!("unsupported type `{other}`"))),
     })
+}
+
+fn reject_unsigned(unsigned: bool) -> Result<(), DbError> {
+    if unsigned {
+        return Err(DbError::Unsupported("UNSIGNED is MySQL syntax".into()));
+    }
+    Ok(())
 }
 
 /// Oracle integer spellings are `NUMBER(38,0)`.
@@ -126,47 +120,14 @@ fn timestamp(precision: Option<u64>, zoned: bool) -> Result<DataType, DbError> {
         .map_err(|_| raise::datetime_precision_out_of_range())
 }
 
-/// An `INTERVAL` column the grammar pass spelled as a marker type, with its
-/// leading and fraction precisions.
-fn marked_interval(year_month: bool, modifiers: &[String]) -> Result<DataType, DbError> {
-    let digits = |index: usize| modifiers.get(index).and_then(|v| v.parse::<u64>().ok());
-    let (fields, precision) = if year_month {
-        (IntervalFields::YearToMonth, digits(0))
-    } else {
-        (IntervalFields::DayToSecond, digits(1))
-    };
-    let mut data_type = interval_type(Some(fields), precision)?;
-    if let DataType::IntervalDs { day_precision, .. } = &mut data_type {
-        *day_precision = digits(0).map_or(2, |v| v as u8);
-    }
-    if let DataType::IntervalYm { precision } = &mut data_type {
-        *precision = digits(0).map_or(2, |v| v as u8);
-    }
-    Ok(data_type)
-}
-
-fn interval_type(
-    fields: Option<IntervalFields>,
-    precision: Option<u64>,
-) -> Result<DataType, DbError> {
-    let digits = |value: Option<u64>, default: u64| {
-        u8::try_from(value.unwrap_or(default))
+/// The digits an `INTERVAL` declares for a field.
+fn interval_digits(declared: Option<u64>, default: u8) -> Result<u8, DbError> {
+    declared.map_or(Ok(default), |digits| {
+        u8::try_from(digits)
             .ok()
-            .filter(|v| *v <= 9)
+            .filter(|digits| *digits <= 9)
             .ok_or_else(raise::datetime_precision_out_of_range)
-    };
-    match fields {
-        Some(IntervalFields::YearToMonth) => Ok(DataType::IntervalYm {
-            precision: digits(precision, 2)?,
-        }),
-        Some(IntervalFields::DayToSecond) => Ok(DataType::IntervalDs {
-            day_precision: digits(None, 2)?,
-            fraction_precision: digits(precision, 6)?,
-        }),
-        _ => Err(DbError::Unsupported(
-            "only INTERVAL YEAR TO MONTH and DAY TO SECOND columns are supported".into(),
-        )),
-    }
+    })
 }
 
 fn text(kind: TextKind, max_len: Option<u32>, bytes: bool) -> DataType {
@@ -191,66 +152,23 @@ fn float_type(precision: Option<u64>) -> Result<DataType, DbError> {
     }
 }
 
-/// The declared length and whether it counts bytes.
-fn character_len(length: Option<CharacterLength>) -> (Option<u32>, bool) {
-    match length {
-        Some(CharacterLength::IntegerLength { length, unit }) => (
-            u32::try_from(length).ok(),
-            !matches!(unit, Some(CharLengthUnits::Characters)),
-        ),
-        Some(CharacterLength::Max) | None => (None, true),
-    }
+fn max_len(length: &Length) -> Option<u32> {
+    length
+        .length
+        .and_then(|length| u32::try_from(length).ok())
 }
 
-/// Whether the modifiers end in `CHAR`.
-fn character_unit(modifiers: &[String]) -> bool {
-    modifiers.iter().any(|word| {
-        word.rsplit(' ')
-            .next()
-            .is_some_and(|unit| unit.eq_ignore_ascii_case("CHAR"))
-    })
+/// A length without a unit counts bytes.
+fn in_bytes(length: &Length) -> bool {
+    length.unit != Some(LengthUnit::Char)
 }
 
-/// `VARCHAR2(n)` and `CHAR(n)` spelled as custom types.
-fn custom_length(modifiers: &[String]) -> Option<u32> {
-    modifiers
-        .first()
-        .and_then(|v| v.split(' ').next())
-        .and_then(|v| v.parse::<u32>().ok())
-}
-
-fn number(modifiers: &[String]) -> Result<DataType, DbError> {
-    let parse = |index: usize| {
-        modifiers
-            .get(index)
-            .filter(|v| v.as_str() != "*")
-            .map(|v| {
-                v.parse::<i64>()
-                    .map_err(|_| DbError::Syntax(format!("invalid NUMBER modifier `{v}`")))
-            })
-            .transpose()
-    };
-    checked_number(parse(0)?, parse(1)?)
-}
-
-/// A `NUMBER` the grammar pass respelled: a zero precision stands for `*`, and
-/// the scale may be negative.
-fn marked_number(negative: bool, modifiers: &[String]) -> Result<DataType, DbError> {
-    let digits = |index: usize| modifiers.get(index).and_then(|v| v.parse::<i64>().ok());
-    let scale = digits(1).map(|scale| if negative { -scale } else { scale });
-    match digits(0) {
-        // `*` leaves the precision undeclared and keeps the scale.
-        None | Some(0) => {
-            let DataType::Decimal { scale, .. } = checked_number(None, scale)? else {
-                unreachable!("a checked number is a decimal");
-            };
-            Ok(DataType::Decimal {
-                precision: None,
-                scale,
-            })
-        }
-        precision => checked_number(precision, scale),
-    }
+fn number(precision: Option<u64>, scale: Option<i64>) -> Result<DataType, DbError> {
+    let precision = precision
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| DbError::TypeMismatch("numeric precision is out of range".into()))?;
+    checked_number(precision, scale)
 }
 
 fn checked_number(precision: Option<i64>, scale: Option<i64>) -> Result<DataType, DbError> {
@@ -260,41 +178,18 @@ fn checked_number(precision: Option<i64>, scale: Option<i64>) -> Result<DataType
     DataType::checked_decimal(precision, scale).map_err(|_| raise::number_scale_out_of_range())
 }
 
-fn decimal_parts(info: ExactNumberInfo) -> Result<(Option<i64>, Option<i64>), DbError> {
-    let (precision, scale) = match info {
-        ExactNumberInfo::None => (None, None),
-        ExactNumberInfo::Precision(p) => (Some(p), None),
-        ExactNumberInfo::PrecisionAndScale(p, s) => (Some(p), Some(s)),
-    };
-    let precision = precision
-        .map(i64::try_from)
-        .transpose()
-        .map_err(|_| DbError::TypeMismatch("numeric precision is out of range".into()))?;
-    Ok((precision, scale))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::ast::{Ident, ObjectName, Statement};
-    use sqlparser::dialect::OracleDialect;
-    use sqlparser::parser::Parser;
 
-    fn column(ty: &str) -> DataType {
-        let sql = format!("CREATE TABLE t (c {ty})");
-        let statements = Parser::parse_sql(&OracleDialect {}, &sql).unwrap();
-        let Statement::CreateTable(create) = &statements[0] else {
-            panic!("expected CREATE TABLE for `{sql}`");
-        };
-        convert_data_type(&create.columns[0].data_type).unwrap()
+    fn written(ty: &str) -> AstDataType {
+        trixdb_syntax::Parser::new(ty, trixdb_syntax::Dialect::Oracle)
+            .and_then(|mut parser| parser.parse_data_type())
+            .unwrap()
     }
 
-    fn custom(name: &str, mods: &[&str]) -> DataType {
-        convert_data_type(&AstDataType::Custom(
-            ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]),
-            mods.iter().map(|m| m.to_string()).collect(),
-        ))
-        .unwrap()
+    fn column(ty: &str) -> DataType {
+        convert_data_type(&written(ty)).unwrap()
     }
 
     #[test]
@@ -322,28 +217,47 @@ mod tests {
             assert_eq!(column(ty), data_type, "{ty}");
         }
         assert_eq!(
-            custom("nvarchar", &["32"]),
+            column("nvarchar(32)"),
             text(TextKind::Nvarchar2, Some(32), false)
         );
     }
 
-    // The Oracle grammar in sqlparser does not yet produce this node for a
-    // column, so the mapping is checked directly.
     #[test]
     fn interval_column_types_carry_their_precisions() {
-        let interval =
-            |fields, precision| convert_data_type(&AstDataType::Interval { fields, precision });
-        assert_eq!(
-            interval(Some(IntervalFields::YearToMonth), None).unwrap(),
-            DataType::IntervalYm { precision: 2 }
-        );
-        assert_eq!(
-            interval(Some(IntervalFields::DayToSecond), Some(3)).unwrap(),
-            DataType::IntervalDs {
-                day_precision: 2,
-                fraction_precision: 3
-            }
-        );
-        assert!(interval(Some(IntervalFields::Year), None).is_err());
+        for (ty, data_type) in [
+            (
+                "INTERVAL YEAR TO MONTH",
+                DataType::IntervalYm { precision: 2 },
+            ),
+            (
+                "INTERVAL YEAR(4) TO MONTH",
+                DataType::IntervalYm { precision: 4 },
+            ),
+            (
+                "INTERVAL DAY TO SECOND(3)",
+                DataType::IntervalDs {
+                    day_precision: 2,
+                    fraction_precision: 3,
+                },
+            ),
+            (
+                "INTERVAL DAY(3) TO SECOND",
+                DataType::IntervalDs {
+                    day_precision: 3,
+                    fraction_precision: 6,
+                },
+            ),
+        ] {
+            assert_eq!(column(ty), data_type, "{ty}");
+        }
+        assert!(convert_data_type(&written("INTERVAL DAY TO SECOND(10)")).is_err());
+    }
+
+    #[test]
+    fn number_scales() {
+        let number = |precision, scale| DataType::Decimal { precision, scale };
+        assert_eq!(column("NUMBER(*,2)"), number(None, Some(2)));
+        assert_eq!(column("NUMBER(5,-2)"), number(Some(5), Some(-2)));
+        assert!(convert_data_type(&written("NUMBER(39)")).is_err());
     }
 }

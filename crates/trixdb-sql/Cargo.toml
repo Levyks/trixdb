@@ -24,8 +24,8 @@ trixdb-ir.workspace = true
 trixdb-rowstore.workspace = true
 trixdb-planner.workspace = true
 trixdb-executor.workspace = true
-sqlparser.workspace = true
-# Shared with sqlparser for recursion guards on frontend trees.
+trixdb-syntax.workspace = true
+# Recursion guards on frontend trees, shared with the parser.
 stacker = "0.1"
 
 [dev-dependencies]

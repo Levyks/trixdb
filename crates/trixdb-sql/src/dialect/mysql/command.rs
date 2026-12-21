@@ -1,7 +1,9 @@
-//! The MySQL statements `sqlparser` has no tree for, read from their tokens.
+//! The MySQL statements the shared tree has no node for, read from their
+//! tokens.
 
-use sqlparser::tokenizer::Token;
 use trixdb_catalog::ProgramUnitKind;
+use trixdb_compiler_port::account::AccountStatement;
+use trixdb_syntax::Tk;
 use trixdb_core::{DbError, SqlModes};
 
 use crate::dialect::mysql::dictionary::ShowCommand;
@@ -28,8 +30,10 @@ pub enum MysqlCommand {
         kind: ProgramUnitKind,
         name: Vec<String>,
     },
-    /// Other MySQL SHOW forms outside sqlparser's tree.
+    /// Other MySQL SHOW forms outside the shared tree.
     Show(ShowCommand),
+    /// `CREATE ROLE` and `DROP ROLE`.
+    Role(AccountStatement),
 }
 
 impl MysqlCommand {
@@ -44,6 +48,7 @@ impl MysqlCommand {
             Self::CreateUnit(_) => "CREATE",
             Self::AlterEvent(_) | Self::AlterRoutine { .. } => "ALTER",
             Self::DropUnit { .. } => "DROP",
+            Self::Role(_) => "account",
             Self::ShowCreateUnit { .. } | Self::Show(_) => "SHOW",
         }
     }
@@ -70,16 +75,25 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<MysqlCommand>, DbError
         return Ok(None);
     }
     let lexemes = lex(sql, modes)?;
-    let mut cursor = Cursor::new(sql, &lexemes);
+    let mut cursor = Cursor::new(sql, &lexemes, modes);
     cursor.at += 1;
     let finished = |cursor: &mut Cursor<'_>| {
-        cursor.take(&Token::SemiColon);
+        cursor.take(Tk::Semicolon);
         if cursor.done() {
             Ok(())
         } else {
             Err(cursor.error())
         }
     };
+    if word != "ALTER" && cursor.take_words(&["ROLE"]) {
+        let role = cursor.name()?.to_lowercase();
+        finished(&mut cursor)?;
+        return Ok(Some(MysqlCommand::Role(if word == "DROP" {
+            AccountStatement::DropRole(role)
+        } else {
+            AccountStatement::CreateRole(role)
+        })));
+    }
     match word.as_str() {
         "DROP" => {
             let Some(kind) = unit_kind(cursor.word_at(0).as_deref()) else {

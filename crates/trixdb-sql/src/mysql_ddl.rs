@@ -1,4 +1,4 @@
-//! Lowering of the MySQL definition statements `sqlparser` has no tree for.
+//! Lowering of the MySQL definition statements the shared tree has no node for.
 
 use std::sync::Arc;
 
@@ -39,7 +39,9 @@ pub(crate) fn lower(command: &MysqlCommand, input: &CompileInput<'_>) -> Result<
             if_exists,
             name,
         } => lowering.drop_unit(*kind, *if_exists, name)?,
-        MysqlCommand::ShowCreateUnit { .. } | MysqlCommand::Show(_) => {
+        MysqlCommand::ShowCreateUnit { .. }
+        | MysqlCommand::Show(_)
+        | MysqlCommand::Role(_) => {
             return Err(DbError::Internal("SHOW is not a definition".into()));
         }
     }))

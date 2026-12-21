@@ -1,9 +1,6 @@
-//! Oracle partition `CREATE TABLE` suffix, which sqlparser cannot read.
-//!
-//! Supports native Oracle `PARTITION BY RANGE` (static and interval), `LIST`
-//! and `HASH` clauses. The base `CREATE TABLE` is parsed by sqlparser; this
-//! small parser extracts the partition clause first and lowers it to the
-//! compiler's typed partitioning contract.
+//! The `PARTITION BY` clause of an Oracle `CREATE TABLE`: `RANGE` (static and
+//! interval), `LIST` and `HASH`, lowered to the compiler's typed partitioning
+//! contract.
 
 use trixdb_compiler_port::schema::{
     FixedPartitionDefinitions, HashPartitioning, InitialPartition, ListPartition,
@@ -13,106 +10,30 @@ use trixdb_core::datetime::{parse_timestamp, parse_timestamp_with_format};
 use trixdb_core::numeric::parse_rounded_decimal;
 use trixdb_core::{DbError, IntervalUnit, PartitionMethod, Value};
 
-use crate::dialect::oracle::grammar::is_ident_byte;
+use trixdb_syntax::{Dialect, Kw, Parser, Tk, lexer};
 
-/// Remove and parse an Oracle `PARTITION BY RANGE|LIST|HASH` suffix. sqlparser
-/// does not understand this Oracle DDL form, so the base `CREATE TABLE` is
-/// parsed by sqlparser and this clause is parsed here.
-pub fn extract_partition_clause(sql: &str) -> Result<(String, Option<Partitioning>), DbError> {
-    let upper = sql.to_uppercase();
-    if !upper.trim_start().starts_with("CREATE") || !upper.contains("TABLE") {
-        return Ok((sql.to_string(), None));
+/// Read the partition clause at the cursor of `parser`.
+pub fn parse(parser: &mut Parser<'_>) -> Result<Partitioning, DbError> {
+    let (tokens, ends) = clause(parser)?;
+    let mut pos = 0usize;
+    let partitioning = partitioning(&tokens, &mut pos)?;
+    // Only the end, another clause of the table or its query may follow.
+    let taken = pos.checked_sub(1).map_or(0, |last| ends[last]);
+    for _ in 0..taken {
+        parser.advance();
     }
-    let Some(partition_pos) = find_top_level_partition_by(sql) else {
-        return Ok((sql.to_string(), None));
+    let follows = match parser.kind() {
+        Tk::End | Tk::Semicolon => true,
+        Tk::Word => matches!(parser.kw(), Kw::Enable | Kw::Disable | Kw::As),
+        _ => false,
     };
-    let base = sql[..partition_pos].trim().to_string();
-    let suffix = sql[partition_pos..].trim();
-    let partitioning = parse_partition_suffix(suffix)?;
-    Ok((base, Some(partitioning)))
-}
-
-pub(crate) fn row_movement(sql: &str) -> Result<Option<bool>, DbError> {
-    let Some(start) = find_top_level_partition_by(sql) else {
-        return Ok(None);
-    };
-    let tokens = lex_clause(&sql[start..])?;
-    let end = tokens.len() - usize::from(matches!(tokens.last(), Some(Token::Semicolon)));
-    if end >= 3 && peek_word(&tokens, end - 2, "ROW") && peek_word(&tokens, end - 1, "MOVEMENT") {
-        if peek_word(&tokens, end - 3, "ENABLE") {
-            return Ok(Some(true));
-        }
-        if peek_word(&tokens, end - 3, "DISABLE") {
-            return Ok(Some(false));
-        }
+    if follows {
+        Ok(partitioning)
+    } else {
+        Err(DbError::Syntax(
+            "unexpected trailing text in partition clause".into(),
+        ))
     }
-    Ok(None)
-}
-
-fn find_top_level_partition_by(sql: &str) -> Option<usize> {
-    let bytes = sql.as_bytes();
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    let mut single = false;
-    let mut double = false;
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if single {
-            if ch == '\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 1;
-                } else {
-                    single = false;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if double {
-            if ch == '"' {
-                double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match ch {
-            '\'' => single = true,
-            '"' => double = true,
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            'P' | 'p' if depth == 0 && word_at(sql, i, "PARTITION") => {
-                let mut cursor = i + "PARTITION".len();
-                cursor = skip_ws(sql, cursor);
-                if word_at(sql, cursor, "BY") {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-pub(crate) fn word_at(text: &str, pos: usize, word: &str) -> bool {
-    let end = pos.saturating_add(word.len());
-    if end > text.len()
-        || !text.is_char_boundary(pos)
-        || !text.is_char_boundary(end)
-        || !text[pos..end].eq_ignore_ascii_case(word)
-    {
-        return false;
-    }
-    let before_ok = pos == 0 || !is_ident_byte(text.as_bytes()[pos - 1]);
-    let after_ok = end == text.len() || !is_ident_byte(text.as_bytes()[end]);
-    before_ok && after_ok
-}
-
-pub(crate) fn skip_ws(text: &str, mut pos: usize) -> usize {
-    while pos < text.len() && text.as_bytes()[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    pos
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,211 +48,74 @@ enum Token {
     Semicolon,
 }
 
-fn lex_clause(text: &str) -> Result<Vec<Token>, DbError> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if byte.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if byte == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+/// The tokens a partition clause is made of, up to the first of another kind,
+/// and for each how many of the parser's tokens it ends after.
+fn clause(parser: &Parser<'_>) -> Result<(Vec<Token>, Vec<usize>), DbError> {
+    let sql = parser.sql();
+    let rest = parser.rest();
+    let mut tokens = Vec::new();
+    let mut ends = Vec::new();
+    let mut at = 0;
+    while at < rest.len() {
+        let token = rest[at];
+        at += 1;
+        let text = token.text(sql);
+        tokens.push(match token.kind {
+            Tk::End => break,
+            Tk::LParen => Token::LParen,
+            Tk::RParen => Token::RParen,
+            Tk::Comma => Token::Comma,
+            Tk::Semicolon => Token::Semicolon,
+            Tk::Word => Token::Word(text.to_uppercase()),
+            Tk::QuotedName => {
+                Token::QuotedWord(lexer::decode(sql, token, Dialect::Oracle)?.into())
             }
-            continue;
-        }
-        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            let mut closed = false;
-            while i + 1 < bytes.len() {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    closed = true;
+            Tk::String | Tk::Quoting => {
+                Token::Str(lexer::decode(sql, token, Dialect::Oracle)?.into())
+            }
+            Tk::Number => Token::Number(text.to_string()),
+            Tk::Plus | Tk::Minus if rest[at].kind == Tk::Number => {
+                let number = rest[at].text(sql);
+                at += 1;
+                Token::Number(format!("{text}{number}"))
+            }
+            _ => {
+                // The query of a `CREATE TABLE ... AS` may hold any token.
+                if tokens.contains(&Token::Word("AS".into())) {
                     break;
                 }
-                i += 1;
-            }
-            if !closed {
-                return Err(DbError::Syntax(
-                    "unterminated comment in partition clause".into(),
-                ));
-            }
-            continue;
-        }
-        match byte {
-            b'(' => {
-                out.push(Token::LParen);
-                i += 1;
-            }
-            b')' => {
-                out.push(Token::RParen);
-                i += 1;
-            }
-            b',' => {
-                out.push(Token::Comma);
-                i += 1;
-            }
-            b';' => {
-                out.push(Token::Semicolon);
-                i += 1;
-            }
-            b'\'' => {
-                i += 1;
-                let mut value = String::new();
-                loop {
-                    if i >= bytes.len() {
-                        return Err(DbError::Syntax(
-                            "unterminated string in partition clause".into(),
-                        ));
-                    }
-                    if bytes[i] == b'\'' {
-                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                            value.push('\'');
-                            i += 2;
-                        } else {
-                            i += 1;
-                            break;
-                        }
-                    } else {
-                        let ch = text[i..]
-                            .chars()
-                            .next()
-                            .expect("byte index remains on a UTF-8 boundary");
-                        value.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                out.push(Token::Str(value));
-            }
-            b'"' => {
-                i += 1;
-                let mut value = String::new();
-                loop {
-                    if i >= bytes.len() {
-                        return Err(DbError::Syntax("unterminated quoted identifier".into()));
-                    }
-                    if bytes[i] == b'"' {
-                        if bytes.get(i + 1) == Some(&b'"') {
-                            value.push('"');
-                            i += 2;
-                        } else {
-                            i += 1;
-                            break;
-                        }
-                    } else {
-                        let ch = text[i..]
-                            .chars()
-                            .next()
-                            .expect("byte index remains on a UTF-8 boundary");
-                        value.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                out.push(Token::QuotedWord(value));
-            }
-            b'0'..=b'9' => {
-                let start = i;
-                i = scan_number(bytes, i);
-                out.push(Token::Number(text[start..i].to_string()));
-            }
-            b'+' | b'-'
-                if bytes.get(i + 1).is_some_and(|next| next.is_ascii_digit())
-                    || (bytes.get(i + 1) == Some(&b'.')
-                        && bytes.get(i + 2).is_some_and(|next| next.is_ascii_digit())) =>
-            {
-                let start = i;
-                i = scan_number(bytes, i + 1);
-                out.push(Token::Number(text[start..i].to_string()));
-            }
-            b'.' if bytes.get(i + 1).is_some_and(|next| next.is_ascii_digit()) => {
-                let start = i;
-                i = scan_number(bytes, i);
-                out.push(Token::Number(text[start..i].to_string()));
-            }
-            _ if is_ident_byte(byte) => {
-                let start = i;
-                while i < bytes.len() && is_ident_byte(bytes[i]) {
-                    i += 1;
-                }
-                out.push(Token::Word(text[start..i].to_uppercase()));
-            }
-            other => {
                 return Err(DbError::Syntax(format!(
                     "unexpected character `{}` in partition clause",
-                    other as char
+                    text.chars().next().unwrap_or_default()
                 )));
             }
-        }
+        });
+        ends.push(at);
     }
-    Ok(out)
+    Ok((tokens, ends))
 }
 
-fn scan_number(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b'.') {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-    }
-    if matches!(bytes.get(i), Some(b'e' | b'E')) {
-        let mut cursor = i + 1;
-        if matches!(bytes.get(cursor), Some(b'+' | b'-')) {
-            cursor += 1;
-        }
-        if bytes.get(cursor).is_some_and(|b| b.is_ascii_digit()) {
-            i = cursor;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-    }
-    i
-}
-
-fn parse_partition_suffix(suffix: &str) -> Result<Partitioning, DbError> {
-    let tokens = lex_clause(suffix)?;
-    let mut pos = 0usize;
-    expect_word(&tokens, &mut pos, "PARTITION")?;
-    expect_word(&tokens, &mut pos, "BY")?;
-    let partitioning = if peek_word(&tokens, pos, "RANGE") {
-        pos += 1;
-        parse_range_clause(&tokens, &mut pos)?
-    } else if peek_word(&tokens, pos, "LIST") {
-        pos += 1;
-        parse_list_clause(&tokens, &mut pos)?
-    } else if peek_word(&tokens, pos, "HASH") {
-        pos += 1;
-        parse_hash_clause(&tokens, &mut pos)?
+fn partitioning(tokens: &[Token], pos: &mut usize) -> Result<Partitioning, DbError> {
+    expect_word(tokens, pos, "PARTITION")?;
+    expect_word(tokens, pos, "BY")?;
+    if peek_word(tokens, *pos, "RANGE") {
+        *pos += 1;
+        parse_range_clause(tokens, pos)
+    } else if peek_word(tokens, *pos, "LIST") {
+        *pos += 1;
+        parse_list_clause(tokens, pos)
+    } else if peek_word(tokens, *pos, "HASH") {
+        *pos += 1;
+        parse_hash_clause(tokens, pos)
     } else {
-        let method = match tokens.get(pos) {
-            Some(Token::Word(word)) => word.clone(),
-            _ => "missing".to_string(),
+        let method = match tokens.get(*pos) {
+            Some(Token::Word(word)) => word.as_str(),
+            _ => "missing",
         };
-        return Err(DbError::Unsupported(format!(
+        Err(DbError::Unsupported(format!(
             "unsupported Oracle partitioning method {method}"
-        )));
-    };
-    if peek_word(&tokens, pos, "ENABLE") || peek_word(&tokens, pos, "DISABLE") {
-        pos += 1;
-        expect_word(&tokens, &mut pos, "ROW")?;
-        expect_word(&tokens, &mut pos, "MOVEMENT")?;
+        )))
     }
-    if matches!(tokens.get(pos), Some(Token::Semicolon)) {
-        pos += 1;
-    }
-    if pos != tokens.len() {
-        return Err(DbError::Syntax(
-            "unexpected trailing text in partition clause".into(),
-        ));
-    }
-    Ok(partitioning)
 }
 
 fn key_inputs(columns: Vec<String>) -> Vec<PartitionKeyInput> {
@@ -884,10 +668,15 @@ fn expect_token(tokens: &[Token], pos: &mut usize, expected: &Token) -> Result<(
 mod tests {
     use super::*;
 
+    fn clause_of(sql: &str) -> Result<Option<Partitioning>, DbError> {
+        crate::dialect::oracle::statement::parse(sql, trixdb_core::Release::Current)
+            .map(|parsed| parsed.partition_clause)
+    }
+
     #[test]
     fn extracts_oracle_partition_clause_with_initial_partition() {
         let sql = "CREATE TABLE events (id NUMBER PRIMARY KEY, ts TIMESTAMP)              PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))              (PARTITION p0 VALUES LESS THAN (TIMESTAMP '2020-02-01 00:00:00'))              RETENTION (NUMTOYMINTERVAL(6, 'MONTH'))";
-        let (_, clause) = extract_partition_clause(sql).unwrap();
+        let clause = clause_of(sql).unwrap();
         let Partitioning::Interval {
             initial, retention, ..
         } = clause.unwrap()
@@ -902,8 +691,7 @@ mod tests {
     #[test]
     fn extracts_oracle_partition_clause() {
         let sql = "CREATE TABLE events (id NUMBER PRIMARY KEY, ts TIMESTAMP) PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) RETENTION (NUMTOYMINTERVAL(6, 'MONTH'))";
-        let (base, clause) = extract_partition_clause(sql).unwrap();
-        assert!(!base.contains("PARTITION"));
+        let clause = clause_of(sql).unwrap();
         let Partitioning::Interval {
             column,
             interval_unit,
@@ -920,7 +708,7 @@ mod tests {
 
     #[test]
     fn extracts_static_range_with_multi_column_bounds() {
-        let (_, clause) = extract_partition_clause(
+        let clause = clause_of(
             "CREATE TABLE t (a NUMBER, b NUMBER) PARTITION BY RANGE (a, b) \
              (PARTITION p1 VALUES LESS THAN (10, 20), \
               PARTITION pm VALUES LESS THAN (MAXVALUE, MAXVALUE))",
@@ -953,7 +741,7 @@ mod tests {
 
     #[test]
     fn extracts_static_range_temporal_string_and_numeric_literals() {
-        let (_, clause) = extract_partition_clause(
+        let clause = clause_of(
             "CREATE TABLE t (d DATE, n NUMBER, s VARCHAR2(10)) PARTITION BY RANGE (d, n, s) \
              (PARTITION p1 VALUES LESS THAN (DATE '2020-01-01', -.5, 'abc'), \
               PARTITION p2 VALUES LESS THAN (TO_TIMESTAMP('2021-01-01 00:00:00','YYYY-MM-DD HH24:MI:SS'), 2e2, 'def'))",
@@ -982,7 +770,7 @@ mod tests {
 
     #[test]
     fn extracts_dictionary_spelled_to_date_bound() {
-        let (_, clause) = extract_partition_clause(
+        let clause = clause_of(
             "CREATE TABLE t (d DATE) PARTITION BY RANGE (d) \
              (PARTITION p VALUES LESS THAN (TO_DATE(' 2024-02-01 00:00:00', \
               'SYYYY-MM-DD HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN')))",
@@ -1005,7 +793,7 @@ mod tests {
 
     #[test]
     fn extracts_static_list_with_null_and_default() {
-        let (_, clause) = extract_partition_clause(
+        let clause = clause_of(
             "CREATE TABLE t (region VARCHAR2(10)) PARTITION BY LIST (region) \
              (PARTITION p1 VALUES ('a', NULL, 'it''s'), PARTITION pd VALUES (DEFAULT))",
         )
@@ -1027,7 +815,7 @@ mod tests {
 
     #[test]
     fn extracts_multi_column_list_tuple_values() {
-        let (_, clause) = extract_partition_clause(
+        let clause = clause_of(
             "CREATE TABLE t (a NUMBER, b VARCHAR2(10)) PARTITION BY LIST (a, b)              (PARTITION p1 VALUES ((1, 'x'), (NULL, 'y')), PARTITION pf VALUES (2, 'z'), PARTITION pd VALUES (DEFAULT))",
         )
         .unwrap();
@@ -1053,7 +841,7 @@ mod tests {
 
     #[test]
     fn extracts_hash_count_multi_column_and_explicit_names() {
-        let (_, clause) = extract_partition_clause(
+        let clause = clause_of(
             "CREATE TABLE t (a NUMBER, b NUMBER) PARTITION BY HASH (a, b) PARTITIONS 4",
         )
         .unwrap();
@@ -1070,7 +858,7 @@ mod tests {
         assert_eq!(hash.partition_count, Some(4));
         assert!(hash.partition_names.is_none());
 
-        let (_, clause) = extract_partition_clause(
+        let clause = clause_of(
             "CREATE TABLE t (id NUMBER) PARTITION BY HASH (id) (PARTITION pa, PARTITION pb)",
         )
         .unwrap();
@@ -1099,7 +887,7 @@ mod tests {
             "CREATE TABLE t (id NUMBER) PARTITION BY RANGE (id) (PARTITION p VALUES LESS THAN (10)) trailing",
         ] {
             assert!(
-                extract_partition_clause(sql).is_err(),
+                clause_of(sql).is_err(),
                 "{sql} must not be ignored"
             );
         }

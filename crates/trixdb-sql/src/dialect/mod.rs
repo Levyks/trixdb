@@ -90,11 +90,11 @@ pub trait BindConfigExt: BindConfig {
         configured_ops(self.dialect(), self.strict_vendor(), self.mysql().modes)
     }
 
-    fn normalize_ident(&self, ident: &sqlparser::ast::Ident) -> String {
+    fn normalize_ident(&self, ident: &trixdb_syntax::ast::Ident) -> String {
         self.frontend().normalize_ident(ident)
     }
 
-    fn object_name_parts(&self, name: &sqlparser::ast::ObjectName) -> Result<Vec<String>, DbError> {
+    fn object_name_parts(&self, name: &trixdb_syntax::ast::ObjectName) -> Result<Vec<String>, DbError> {
         self.frontend().object_name_parts(name)
     }
 
@@ -113,22 +113,28 @@ pub trait BindConfigExt: BindConfig {
 impl<T: BindConfig + ?Sized> BindConfigExt for T {}
 
 #[cfg(test)]
-mod stored_text_tests {
+mod tests {
     use super::*;
-
-    fn written(source: &str, name: Option<&str>, expr_sql: &str) -> String {
-        let frontend = Frontend::for_dialect(Dialect::Oracle);
-        let expr = frontend.parse_scalar_expression(expr_sql).unwrap();
-        frontend.expression_text(source, name, &expr)
-    }
 
     #[test]
     fn defaults_and_checks_keep_the_written_text() {
+        use trixdb_syntax::ast::{ColumnOption, ConstraintKind, Statement};
         let sql = "CREATE TABLE t (a NUMBER DEFAULT 1  +  /* one */ 2 NOT NULL, \
                    b NUMBER DEFAULT 1+2, CONSTRAINT c CHECK (a>0   AND b>0))";
-        assert_eq!(written(sql, Some("A"), "1 + 2"), "1  +  /* one */ 2");
-        assert_eq!(written(sql, Some("B"), "1 + 2"), "1+2");
-        assert_eq!(written(sql, Some("C"), "a > 0 AND b > 0"), "a>0   AND b>0");
+        let parsed = crate::parser::parse_statement(sql, Dialect::Oracle).unwrap();
+        let Statement::CreateTable(create) = &parsed.statement else {
+            panic!("expected a table");
+        };
+        let default = |column: usize| match &create.columns[column].options[0].option {
+            ColumnOption::Default { value, .. } => value.span.text(sql),
+            other => panic!("expected a default, got {other:?}"),
+        };
+        assert_eq!(default(0), "1  +  /* one */ 2");
+        assert_eq!(default(1), "1+2");
+        let ConstraintKind::Check(check) = &create.constraints[0].kind else {
+            panic!("expected a check");
+        };
+        assert_eq!(check.span.text(sql), "a>0   AND b>0");
     }
 
     #[test]
@@ -138,12 +144,11 @@ mod stored_text_tests {
             Dialect::Oracle,
         )
         .unwrap();
-        let sqlparser::ast::Statement::CreateView(view) = &parsed.statement else {
+        let trixdb_syntax::ast::Statement::CreateView(view) = &parsed.statement else {
             panic!("expected a view");
         };
-        let frontend = Frontend::for_dialect(Dialect::Oracle);
         assert_eq!(
-            frontend.view_query_text(&parsed.original_sql, &view.query),
+            view.query_span.text(&parsed.original_sql),
             "select   '\u{fffd}',  q'[;]' /* kept */ from dual"
         );
     }
@@ -166,10 +171,5 @@ mod stored_text_tests {
         assert_eq!(default.dialect(), Dialect::Oracle);
         assert_eq!(default.schema(), "OWNER");
         assert_eq!(default.user(), caller.user());
-    }
-
-    #[test]
-    fn a_definition_absent_from_the_text_is_formatted() {
-        assert_eq!(written("ALTER TABLE t ADD a NUMBER", None, "7"), "7");
     }
 }
