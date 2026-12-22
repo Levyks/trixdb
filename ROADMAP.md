@@ -51,7 +51,7 @@ Freeze the candidate. Execute [qualification](QUALIFICATION.md) across platforms
 
 ## Wire dependency
 
-Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `fdcf368631a95b9454058410ac0c0045a2b68b36`, including for embedded Cargo builds. CI checks these pins. This tnswire revision combines cached cursor prefetch with temporary LOB, LONG and output bind support. The matching registry dependency is tnswire 0.1.8. Preserve unrelated sibling work.
+Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `c2b50e17e46781d7728335782c862b29243315dc`, including for embedded Cargo builds. CI checks these pins. This tnswire revision combines cached cursor prefetch with temporary LOB, LONG and output bind support. The matching registry dependency is tnswire 0.1.8. Preserve unrelated sibling work.
 
 ## Correctness
 
