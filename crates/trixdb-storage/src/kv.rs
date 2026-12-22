@@ -73,6 +73,17 @@ pub trait KvSnapshot: Send + Sync {
         Ok(count)
     }
 
+    /// About how many keys `[start, end)` holds, without walking them. `None`
+    /// when the store cannot tell.
+    fn estimate_range(
+        &self,
+        _partition: PartitionId,
+        _start: &[u8],
+        _end: &[u8],
+    ) -> Result<Option<u64>, DbError> {
+        Ok(None)
+    }
+
     /// Zero-copy point lookup invoking `f` with the raw value slice if present.
     /// Returns `Ok(true)` if the key existed and `f` ran, `Ok(false)` otherwise.
     fn get_with(
@@ -314,6 +325,22 @@ struct InMemorySnapshot {
 }
 
 impl KvSnapshot for InMemorySnapshot {
+    fn estimate_range(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<u64>, DbError> {
+        // Subtree counts make the exact number as cheap as an estimate.
+        self.count_range(
+            partition,
+            start,
+            end,
+            &trixdb_core::cancel::Cancel::default(),
+        )
+        .map(Some)
+    }
+
     fn count_range(
         &self,
         partition: PartitionId,
@@ -1868,6 +1895,22 @@ mod redb_backend {
     }
 
     impl KvSnapshot for RedbSnapshot {
+        fn estimate_range(
+            &self,
+            partition: PartitionId,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<Option<u64>, DbError> {
+            let Some(partition) = self.partitions.get(&partition) else {
+                return Ok(Some(0));
+            };
+            partition
+                .table()?
+                .estimate_range(start, end)
+                .map(Some)
+                .map_err(storage_error)
+        }
+
         fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
             let Some(partition) = self.partitions.get(&partition) else {
                 return Ok(None);

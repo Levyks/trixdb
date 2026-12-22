@@ -300,10 +300,51 @@ impl<E: VolcanoExpr> Executor for JoinExec<E> {
     }
 }
 
-/// Equi-join executor that hashes the right input once and probes it with
-/// rows from the left input. SQL NULL keys never match. Residual non-equality
-/// predicates are evaluated against the combined row exactly as in the
-/// nested-loop operator.
+/// What a join by probes hands over to go on as a hash join.
+pub struct ProbedJoin<E> {
+    pub left_keys: Vec<usize>,
+    pub right_keys: Vec<usize>,
+    pub residual: Option<E>,
+    pub keep_unmatched: bool,
+    /// The columns of the inner table as the join names them.
+    pub right_schema: Vec<ColumnMeta>,
+}
+
+/// The hash join a join by probes can turn into.
+pub trait HashAlternative<E>: Send {
+    /// Whether hashing is the better way to join every row of the outer
+    /// table. False when what drives the join is not a whole table.
+    fn pays_for_whole_table(&self) -> Result<bool, DbError>;
+
+    /// The number of outer rows to probe for before hashing the inner side,
+    /// or `None` to go on probing whatever comes.
+    fn probes_worth(&self) -> Result<Option<u64>, DbError>;
+
+    /// Join what is left of `left` by hash. Its rows keep their order.
+    fn hash(
+        self: Box<Self>,
+        left: Box<dyn Executor>,
+        join: ProbedJoin<E>,
+    ) -> Result<Box<dyn Executor>, DbError>;
+}
+
+/// The first outer rows are always probed for: they decide nothing, and a
+/// short join should not pay for the question.
+pub(crate) const PROBED_BEFORE_ASKING: u64 = 1024;
+
+/// The input of a join that handed its own over.
+struct Taken;
+
+impl Executor for Taken {
+    fn schema(&self) -> &[ColumnMeta] {
+        &[]
+    }
+
+    fn next_into(&mut self, _out: &mut RowBuf) -> Result<bool, DbError> {
+        Ok(false)
+    }
+}
+
 /// Batched indexed nested loop join (P3.3): replaces the fixed-cutoff
 /// scan restriction with a streaming operator. Each chunk pulls at most
 /// 256 left rows or 256 KiB, groups the eligible non-NULL key values by
@@ -355,6 +396,11 @@ pub struct IndexedNestedLoopExec<E: VolcanoExpr> {
     matched: Vec<bool>,
     /// The next chunk row to consider for unmatched output.
     unmatched_next: usize,
+    alternative: Option<Box<dyn HashAlternative<E>>>,
+    /// Outer rows after which the alternative takes over, once asked.
+    switch_at: Option<u64>,
+    /// The hash join that joins the rest.
+    hashed: Option<Box<dyn Executor>>,
 }
 
 const JOIN_CHUNK_ROWS: usize = 256;
@@ -399,7 +445,54 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             keep_unmatched: false,
             matched: Vec::new(),
             unmatched_next: 0,
+            alternative: None,
+            switch_at: None,
+            hashed: None,
         }
+    }
+
+    /// Go on as `alternative` once that has become the better way.
+    pub fn switching(mut self, alternative: Box<dyn HashAlternative<E>>) -> Self {
+        self.alternative = Some(alternative);
+        self
+    }
+
+    /// Between two chunks: hand the rest of the outer rows to the hash join
+    /// if probing for them has cost as much already.
+    fn switch_if_better(&mut self) -> Result<bool, DbError> {
+        if self.examined < PROBED_BEFORE_ASKING || self.left_exhausted {
+            return Ok(false);
+        }
+        let Some(alternative) = &self.alternative else {
+            return Ok(false);
+        };
+        let at = match self.switch_at {
+            Some(at) => at,
+            None => *self
+                .switch_at
+                .insert(alternative.probes_worth()?.unwrap_or(u64::MAX)),
+        };
+        if self.examined < at {
+            return Ok(false);
+        }
+        let alternative = self.alternative.take().expect("just asked");
+        let left = std::mem::replace(&mut self.left, Box::new(Taken));
+        for row in self.chunk_rows.drain(..) {
+            self.limits.release_workspace(estimate_row_bytes(&row));
+        }
+        let right_schema = self.schema[left.schema().len()..].to_vec();
+        self.left_exhausted = true;
+        self.hashed = Some(alternative.hash(
+            left,
+            ProbedJoin {
+                left_keys: std::mem::take(&mut self.left_keys),
+                right_keys: std::mem::take(&mut self.right_keys),
+                residual: self.residual.take(),
+                keep_unmatched: self.keep_unmatched,
+                right_schema,
+            },
+        )?);
+        Ok(true)
     }
 
     pub fn keeping_unmatched(mut self, keep_unmatched: bool) -> Self {
@@ -570,12 +663,35 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
         &self.schema
     }
 
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let mut out = RowBuf::with_capacity(self.schema.len());
+        while self.hashed.is_none() {
+            if !self.next_into(&mut out)? {
+                return Ok(());
+            }
+            sink(out.as_row_mut())?;
+        }
+        match &mut self.hashed {
+            Some(hashed) => hashed.drain(sink),
+            None => Ok(()),
+        }
+    }
+
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        if let Some(hashed) = &mut self.hashed {
+            return hashed.next_into(out);
+        }
         loop {
             if self.active_scan.is_none() {
                 let Some((key_values, coerced, positions)) = self.groups.pop_front() else {
                     if self.keep_unmatched && self.next_unmatched(out) {
                         return Ok(true);
+                    }
+                    if self.switch_if_better()? {
+                        return self.next_into(out);
                     }
                     if !self.refill_chunk()? {
                         return Ok(false);
@@ -1368,6 +1484,10 @@ impl<E: VolcanoExpr> Executor for SpillNestedJoinExec<E> {
     }
 }
 
+/// Equi-join executor that hashes the right input once and probes it with
+/// rows from the left input. SQL NULL keys never match. Residual non-equality
+/// predicates are evaluated against the combined row exactly as in the
+/// nested-loop operator.
 pub struct HashJoinExec<E: VolcanoExpr> {
     left: Option<Box<dyn Executor>>,
     right: Option<Box<dyn Executor>>,
@@ -1983,6 +2103,11 @@ pub struct LookupJoinExec<E: VolcanoExpr, P: UniqueLookup> {
     schema: Vec<ColumnMeta>,
     limits: OperatorLimits,
     examined: u64,
+    /// What joins a large outer table instead when all of it is wanted, and
+    /// the inner columns of the key.
+    alternative: Option<(Box<dyn HashAlternative<E>>, Vec<usize>)>,
+    /// The hash join that joins the rest.
+    hashed: Option<Box<dyn Executor>>,
 }
 
 struct LookupProbeState<E: VolcanoExpr, P: UniqueLookup> {
@@ -2049,7 +2174,7 @@ impl LookupCache {
 }
 
 /// Bytes of probed inner rows one join keeps.
-const LOOKUP_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+const LOOKUP_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 
 impl<E: VolcanoExpr, P: UniqueLookup> LookupProbeState<E, P> {
     /// Probe the inner table/cache for the outer values in `values`, checking
@@ -2158,7 +2283,37 @@ impl<E: VolcanoExpr, P: UniqueLookup> LookupJoinExec<E, P> {
             schema,
             limits: OperatorLimits::default(),
             examined: 0,
+            alternative: None,
+            hashed: None,
         }
+    }
+
+    /// Hand the outer rows not read yet to a hash join, if that is the better
+    /// way to join a whole table of them.
+    fn switch_if_better(&mut self) -> Result<(), DbError> {
+        let Some((alternative, right_keys)) = self.alternative.take() else {
+            return Ok(());
+        };
+        if alternative.pays_for_whole_table()? {
+            let left = std::mem::replace(&mut self.left, Box::new(Taken));
+            let join = ProbedJoin {
+                left_keys: std::mem::take(&mut self.state.left_keys),
+                right_keys,
+                residual: self.state.residual.take(),
+                keep_unmatched: self.keep_unmatched,
+                right_schema: self.schema[self.schema.len() - self.inner_width..].to_vec(),
+            };
+            self.hashed = Some(alternative.hash(left, join)?);
+        }
+        Ok(())
+    }
+
+    pub fn switching(
+        mut self,
+        alternative: Option<(Box<dyn HashAlternative<E>>, Vec<usize>)>,
+    ) -> Self {
+        self.alternative = alternative;
+        self
     }
 
     pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
@@ -2173,6 +2328,13 @@ impl<E: VolcanoExpr, P: UniqueLookup> Executor for LookupJoinExec<E, P> {
     }
 
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        // A consumer that pulls may stop early, so the first rows are probed.
+        if self.examined >= PROBED_BEFORE_ASKING && self.alternative.is_some() {
+            self.switch_if_better()?;
+        }
+        if let Some(hashed) = &mut self.hashed {
+            return hashed.next_into(out);
+        }
         let cache_limit = LOOKUP_CACHE_BYTES.min(self.limits.budget_bytes / 4);
         while self.left.next_into(out)? {
             self.examined += 1;
@@ -2197,6 +2359,12 @@ impl<E: VolcanoExpr, P: UniqueLookup> Executor for LookupJoinExec<E, P> {
         &mut self,
         sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
     ) -> Result<(), DbError> {
+        if self.hashed.is_none() {
+            self.switch_if_better()?;
+        }
+        if let Some(hashed) = &mut self.hashed {
+            return hashed.drain(sink);
+        }
         let limits = &mut self.limits;
         let mut examined = self.examined;
         let cache_limit = LOOKUP_CACHE_BYTES.min(limits.budget_bytes / 4);

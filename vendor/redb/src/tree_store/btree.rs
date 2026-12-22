@@ -798,6 +798,35 @@ impl<K: Key, V: Value> Btree<K, V> {
         }
     }
 
+    /// The share of all entries that sort before `query`, taking the children
+    /// of a branch to be alike: one descent, no counting.
+    pub(crate) fn rank(&self, query: &[u8]) -> Result<f64> {
+        let Some(mut page) = self.cached_root.clone() else {
+            return Ok(0.0);
+        };
+        let (mut before, mut width) = (0.0, 1.0);
+        loop {
+            let child_page = match page.memory()[0] {
+                LEAF => {
+                    let accessor =
+                        LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
+                    let (position, _) = accessor.position::<K>(query);
+                    let share = position as f64 / accessor.num_pairs().max(1) as f64;
+                    return Ok(before + width * share);
+                }
+                BRANCH => {
+                    let accessor = BranchAccessor::new(&page, K::fixed_width());
+                    let (child, child_page) = accessor.child_for_key::<K>(query);
+                    width /= accessor.count_children() as f64;
+                    before += width * child as f64;
+                    child_page
+                }
+                _ => unreachable!(),
+            };
+            page = self.mem.get_page_extended(child_page, self.hint)?;
+        }
+    }
+
     pub(crate) fn first(
         &self,
     ) -> Result<Option<(AccessGuard<'static, K>, AccessGuard<'static, V>)>> {

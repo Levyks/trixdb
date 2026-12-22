@@ -282,7 +282,7 @@ fn write_row_and_indexes_scratch_impl(
         Some(crate::keyutil::encode_guard_owner(
             partition,
             0,
-            &scratch.key_buf[5..],
+            &scratch.key_buf[key_codec::row_prefix_len(table.id)..],
         ))
     } else {
         None
@@ -351,7 +351,7 @@ fn write_row_and_indexes_impl(
         Some(crate::keyutil::encode_guard_owner(
             partition,
             0,
-            &row_key[5..],
+            &row_key[key_codec::row_prefix_len(table.id)..],
         ))
     } else {
         None

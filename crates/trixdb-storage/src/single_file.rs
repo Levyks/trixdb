@@ -37,6 +37,8 @@ use super::redb_file::{
 };
 
 const META_PREFIX: u8 = 0x00;
+/// First byte of the first partition's data keys. Each byte the partition id
+/// needs adds one to it.
 const DATA_PREFIX: u8 = 0x01;
 const META_MARKER_TAG: u8 = 0x01;
 const META_LAYOUT_TAG: u8 = 0x02;
@@ -45,7 +47,7 @@ const META_WAL_TAG: u8 = 0x04;
 const GROUP_MARKER_KEY: [u8; 2] = [META_PREFIX, META_MARKER_TAG];
 const GROUP_LAYOUT_KEY: [u8; 2] = [META_PREFIX, META_LAYOUT_TAG];
 const GROUP_WAL_KEY: [u8; 2] = [META_PREFIX, META_WAL_TAG];
-const GROUP_MARKER_VALUE: &[u8] = b"TRIXDB-LAYOUT\x02";
+const GROUP_MARKER_VALUE: &[u8] = b"TRIXDB-LAYOUT\x03";
 const COMMIT_RECORD_VERSION: u8 = 1;
 
 const LIFECYCLE_PENDING: u8 = b'P';
@@ -107,25 +109,42 @@ fn group_of(divider: Option<u64>, partition: PartitionId) -> u64 {
     divider.map_or(0, |size| partition / size)
 }
 
-fn data_prefix(partition: PartitionId) -> [u8; 9] {
-    let mut prefix = [0u8; 9];
-    prefix[0] = DATA_PREFIX;
-    prefix[1..9].copy_from_slice(&partition.to_be_bytes());
-    prefix
+/// What the data keys of `partition` start with: how many bytes the id has,
+/// then those bytes. Partition zero, most of any database, takes one byte.
+fn data_prefix(partition: PartitionId) -> DataPrefix {
+    let len = 8 - partition.leading_zeros() as usize / 8;
+    let mut bytes = [0u8; 9];
+    bytes[0] = DATA_PREFIX + len as u8;
+    bytes[1..=len].copy_from_slice(&partition.to_be_bytes()[8 - len..]);
+    DataPrefix {
+        bytes,
+        len: len + 1,
+    }
+}
+
+struct DataPrefix {
+    bytes: [u8; 9],
+    len: usize,
+}
+
+impl DataPrefix {
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 fn data_key(partition: PartitionId, key: &[u8]) -> Vec<u8> {
     let mut encoded = Vec::with_capacity(9 + key.len());
-    encoded.extend_from_slice(&data_prefix(partition));
+    encoded.extend_from_slice(data_prefix(partition).as_slice());
     encoded.extend_from_slice(key);
     encoded
 }
 
 fn partition_end(partition: PartitionId) -> Vec<u8> {
     if partition == u64::MAX {
-        vec![DATA_PREFIX + 1]
+        vec![DATA_PREFIX + 9]
     } else {
-        data_prefix(partition + 1).to_vec()
+        data_prefix(partition + 1).as_slice().to_vec()
     }
 }
 
@@ -465,6 +484,22 @@ impl GroupedSnapshot {
 }
 
 impl KvSnapshot for GroupedSnapshot {
+    fn estimate_range(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<u64>, DbError> {
+        let Some(file) = self.file(partition) else {
+            return Ok(Some(0));
+        };
+        let (start, end) = (data_key(partition, start), data_key(partition, end));
+        file.table()?
+            .estimate_range(start.as_slice(), end.as_slice())
+            .map(Some)
+            .map_err(storage_error)
+    }
+
     fn count_range(
         &self,
         partition: PartitionId,
@@ -561,7 +596,7 @@ impl KvSnapshot for GroupedSnapshot {
         {
             let (key, value) = item.map_err(storage_error)?;
             let raw = key.value();
-            let user_key = raw.strip_prefix(&prefix[..]).unwrap_or(raw).to_vec();
+            let user_key = raw.strip_prefix(prefix.as_slice()).unwrap_or(raw).to_vec();
             rows.push((user_key, value.value().to_vec()));
         }
         Ok(Box::new(rows.into_iter().map(Ok)))
@@ -590,7 +625,7 @@ impl KvSnapshot for GroupedSnapshot {
         {
             let (key, value) = item.map_err(storage_error)?;
             let raw = key.value();
-            let user_key = raw.strip_prefix(&prefix[..]).unwrap_or(raw);
+            let user_key = raw.strip_prefix(prefix.as_slice()).unwrap_or(raw);
             if visitor(user_key, value.value())? == Visit::Stop {
                 break;
             }
@@ -622,7 +657,7 @@ impl KvSnapshot for GroupedSnapshot {
         {
             let (key, value) = item.map_err(storage_error)?;
             let raw = key.value();
-            let user_key = raw.strip_prefix(&prefix[..]).unwrap_or(raw);
+            let user_key = raw.strip_prefix(prefix.as_slice()).unwrap_or(raw);
             if visitor(user_key, value.value())? == Visit::Stop {
                 break;
             }
@@ -635,16 +670,13 @@ impl KvSnapshot for GroupedSnapshot {
             return Ok(());
         };
         let prefix = data_prefix(partition);
-        let start = prefix.to_vec();
+        let start = prefix.as_slice();
         let end = partition_end(partition);
         let table = file.table()?;
-        for item in table
-            .range(start.as_slice()..end.as_slice())
-            .map_err(storage_error)?
-        {
+        for item in table.range(start..end.as_slice()).map_err(storage_error)? {
             let (key, value) = item.map_err(storage_error)?;
             let raw = key.value();
-            let user_key = raw.strip_prefix(&prefix[..]).unwrap_or(raw);
+            let user_key = raw.strip_prefix(prefix.as_slice()).unwrap_or(raw);
             visitor(user_key, value.value())?;
         }
         Ok(())
@@ -2213,6 +2245,37 @@ mod count_cache_tests {
         assert_eq!(worker.join().unwrap(), 1);
         assert_eq!(kv.counts.read().unwrap().get(0, b"a", b"b"), None);
         assert_eq!(count(kv.snapshot().unwrap().as_ref(), 0, b"a", b"b"), 2);
+    }
+
+    #[test]
+    fn range_estimates_are_close_to_the_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = SingleFileRedbKv::open(dir.path().join("db")).unwrap();
+        let writes = (0u32..20_000)
+            .map(|row| {
+                let value = vec![7; 20 + row as usize % 60];
+                (row.to_be_bytes().to_vec(), WriteOp::Put(value))
+            })
+            .collect();
+        kv.apply_batch(&[(0, writes)]).unwrap();
+        let snapshot = kv.snapshot().unwrap();
+        for (from, to) in [
+            (0u32, 20_000u32),
+            (0, 5_000),
+            (3_000, 3_400),
+            (12_000, 19_999),
+        ] {
+            let estimate = snapshot
+                .estimate_range(0, &from.to_be_bytes(), &to.to_be_bytes())
+                .unwrap()
+                .unwrap();
+            let actual = u64::from(to - from);
+            assert!(
+                estimate * 2 >= actual && estimate <= actual * 2,
+                "{from}..{to}: {estimate}"
+            );
+        }
+        assert_eq!(snapshot.estimate_range(3, b"a", b"b").unwrap(), Some(0));
     }
 
     #[test]

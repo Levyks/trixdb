@@ -32,6 +32,19 @@ const MAX_ADJUSTED: i32 = 126;
 /// `|x| >= 10^(MIN_ADJUSTED - 1)`, i.e. `1E-130`.
 const MIN_ADJUSTED: i32 = -129;
 
+/// Exponents at which any 64-bit coefficient is inside the domain.
+const SMALL_EXPONENTS: std::ops::RangeInclusive<i32> = -128..=100;
+/// Powers of ten whose product with a 64-bit coefficient fits an `i128`.
+const POWERS: [u64; 19] = {
+    let mut powers = [1; 19];
+    let mut at = 1;
+    while at < powers.len() {
+        powers[at] = powers[at - 1] * 10;
+        at += 1;
+    }
+    powers
+};
+
 /// Exact Oracle `NUMBER` value.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Number {
@@ -106,6 +119,51 @@ impl Number {
         (self.top == 0).then_some((u128::from(self.hi) << 64) | u128::from(self.lo))
     }
 
+    /// The coefficient as a signed integer when a machine word holds it, as
+    /// it does for nearly every number stored. What follows from these takes
+    /// one or two machine operations.
+    #[inline]
+    fn small(&self) -> Option<i128> {
+        (self.hi == 0 && self.top == 0).then(|| {
+            let magnitude = i128::from(self.lo);
+            if self.neg { -magnitude } else { magnitude }
+        })
+    }
+
+    /// `±coefficient * 10^exp` for a coefficient of one machine word and an
+    /// exponent that keeps the value inside the domain.
+    #[inline]
+    fn from_small(neg: bool, mut coefficient: u64, mut exp: i32) -> Self {
+        debug_assert!((SMALL_EXPONENTS).contains(&exp));
+        if coefficient == 0 {
+            return Self::ZERO;
+        }
+        while coefficient.is_multiple_of(10) {
+            coefficient /= 10;
+            exp += 1;
+        }
+        Self::raw(neg, u128::from(coefficient), exp as i16)
+    }
+
+    /// Two small coefficients at the smaller of the exponents, when aligning
+    /// them stays within 128 bits.
+    #[inline]
+    fn aligned_small(&self, other: &Self) -> Option<(i128, i128, i32)> {
+        let (a, b) = (self.small()?, other.small()?);
+        let shift = i32::from(self.exp) - i32::from(other.exp);
+        let factor = |shift: i32| {
+            POWERS
+                .get(shift.unsigned_abs() as usize)
+                .copied()
+                .map(i128::from)
+        };
+        Some(if shift >= 0 {
+            (a * factor(shift)?, b, i32::from(other.exp))
+        } else {
+            (a, b * factor(shift)?, i32::from(self.exp))
+        })
+    }
+
     fn coefficient(&self) -> Wide {
         Wide([self.lo, self.hi, u64::from(self.top), 0, 0])
     }
@@ -132,6 +190,11 @@ impl Number {
 
     /// Canonicalize a coefficient that already fits `MAX_DIGITS`.
     fn canonical(neg: bool, mut coefficient: u128, mut exp: i32) -> Option<Self> {
+        if SMALL_EXPONENTS.contains(&exp)
+            && let Ok(small) = u64::try_from(coefficient)
+        {
+            return Some(Self::from_small(neg, small, exp));
+        }
         if coefficient == 0 {
             return Some(Self::ZERO);
         }
@@ -225,6 +288,11 @@ impl Number {
         mut exp: i32,
     ) -> Result<Self, NumberError> {
         let mut coefficient = coefficient.into();
+        if let Some(native) = coefficient.native()
+            && native <= u128::from(u64::MAX)
+        {
+            return Self::canonical(neg, native, exp).ok_or(NumberError::Range);
+        }
         while !coefficient.is_zero() {
             let mut next = coefficient;
             if next.div_rem_small(10) != 0 {
@@ -342,6 +410,9 @@ impl Number {
     /// fast form.
     #[must_use]
     pub fn to_i64(&self) -> Option<i64> {
+        if self.exp == 0 {
+            return self.small().and_then(|v| i64::try_from(v).ok());
+        }
         self.to_i128().and_then(|v| i64::try_from(v).ok())
     }
 
@@ -473,7 +544,12 @@ impl Number {
         if self.is_zero() {
             return Some(other);
         }
-        // Small form: equal exponents add as machine integers.
+        if let Some((a, b, exp)) = self.aligned_small(&other)
+            && let Some(sum) = a.checked_add(b)
+        {
+            return Self::from_wide(sum < 0, Wide::from_u128(sum.unsigned_abs()), exp);
+        }
+        // Equal exponents add as machine integers.
         if self.exp == other.exp
             && self.top == 0
             && other.top == 0
@@ -526,6 +602,14 @@ impl Number {
 
     #[must_use]
     pub fn checked_mul(self, other: Self) -> Option<Self> {
+        if let (Some(a), Some(b)) = (self.small(), other.small()) {
+            let product = a.unsigned_abs() * b.unsigned_abs();
+            return Self::from_wide(
+                self.neg != other.neg,
+                Wide::from_u128(product),
+                i32::from(self.exp) + i32::from(other.exp),
+            );
+        }
         Self::from_wide(
             self.neg != other.neg,
             Wide::product(&self.coefficient(), &other.coefficient()),
@@ -638,6 +722,9 @@ impl Default for Number {
 
 impl Ord for Number {
     fn cmp(&self, other: &Self) -> Ordering {
+        if let Some((a, b, _)) = self.aligned_small(other) {
+            return a.cmp(&b);
+        }
         let sign = |n: &Self| match (n.is_zero(), n.neg) {
             (true, _) => 0i8,
             (false, false) => 1,
@@ -677,8 +764,8 @@ macro_rules! from_integer {
     ($($ty:ty),*) => {$(
         impl From<$ty> for Number {
             fn from(value: $ty) -> Self {
-                // At most 20 digits: always representable.
-                Self::from_i128_with_scale(i128::from(value), 0)
+                let value = i128::from(value);
+                Self::from_small(value < 0, value.unsigned_abs() as u64, 0)
             }
         }
     )*};
@@ -1247,6 +1334,82 @@ mod tests {
             // Multi-limb division: (a*b)/b is exact.
             if b != 0 {
                 assert_eq!(((x * y) / y).to_i128(), Some(a));
+            }
+        }
+    }
+
+    /// One operand or both past a machine word, or far apart: every path
+    /// gives what aligning the wide coefficients gives.
+    #[test]
+    fn small_and_wide_paths_agree() {
+        let coefficients = [
+            "1",
+            "7",
+            "99",
+            "9223372036854775807",
+            "18446744073709551615",
+            "18446744073709551617",
+            "99999999999999999999999999999999999999",
+        ];
+        let mut numbers = vec![Number::ZERO];
+        for coefficient in coefficients {
+            for exp in [
+                -130, -128, -40, -19, -18, -2, 0, 1, 18, 19, 60, 87, 100, 106,
+            ] {
+                for sign in ["", "-"] {
+                    if let Ok(number) = format!("{sign}{coefficient}E{exp}").parse() {
+                        numbers.push(number);
+                    }
+                }
+            }
+        }
+        let align = |n: &Number, exp: i32| {
+            let mut wide = n.coefficient();
+            wide.mul_pow10((i32::from(n.exp) - exp) as u32);
+            wide
+        };
+        for a in &numbers {
+            for b in &numbers {
+                let exp = i32::from(a.exp.min(b.exp));
+                // Where the wide form holds both, it decides.
+                if a.adjusted().max(b.adjusted()) - exp > 90 {
+                    continue;
+                }
+                let (x, y) = (align(a, exp), align(b, exp));
+                let signed = |n: &Number| !n.is_zero() && n.neg;
+                let expected = match (signed(a), signed(b)) {
+                    (false, false) => x.cmp(&y),
+                    (true, true) => y.cmp(&x),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                };
+                assert_eq!(a.cmp(b), expected, "{a} {b}");
+                let mut sum = x;
+                let neg = if signed(a) == signed(b) {
+                    sum.add(&y);
+                    signed(a)
+                } else if x >= y {
+                    sum.sub(&y);
+                    signed(a)
+                } else {
+                    sum = y;
+                    sum.sub(&x);
+                    signed(b)
+                };
+                let expected = Number::from_wide(neg, sum, exp);
+                // Past the kept digits the small operand is dropped whole.
+                if a.adjusted().abs_diff(b.adjusted()) <= MAX_DIGITS {
+                    assert_eq!(a.checked_add(*b), expected, "{a} + {b}");
+                }
+                assert_eq!(
+                    a.checked_mul(*b),
+                    Number::from_wide(
+                        signed(a) != signed(b),
+                        Wide::product(&a.coefficient(), &b.coefficient()),
+                        i32::from(a.exp) + i32::from(b.exp),
+                    ),
+                    "{a} * {b}"
+                );
             }
         }
     }

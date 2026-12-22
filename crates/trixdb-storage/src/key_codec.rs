@@ -4,16 +4,26 @@
 //! SQL sort order for the column type, which lets range predicates and ORDER
 //! BY map directly onto ordered KV scans.
 //!
-//! Row keys are `[table_id: u32 BE][0x01][encoded pk...]`; secondary index
-//! keys are `[table_id][0x02][index_id: u32 BE][encoded index columns...]
-//! [encoded ascending pk...]`. SQL NULL is tag `0x00` and sorts first. Every
-//! non-null payload starts with tag `0x01`; distinct type tags are deliberately
-//! unnecessary because the catalog fixes one type per key column. Signed
-//! integers/timestamps use sign-bit-flipped big-endian u64, floats use the
-//! standard IEEE-754 sign/magnitude total-order transform with `-0.0`
-//! canonicalized to `+0.0`, bytes/strings escape NUL as `00 ff` and terminate
-//! with `00 00`, and decimals use normalized scientific notation: sign byte,
-//! order-preserving exponent, base-100 digits (at most 19) and a terminator.
+//! Row keys are `[table][0x01][encoded pk...]`; secondary index keys are
+//! `[table][0x02][index][encoded index columns...][encoded ascending pk...]`.
+//! Both ids are a length byte (1 to 4) and that many big-endian bytes, so
+//! keys follow id order and never meet the catalog kinds below.
+//!
+//! Every component is self-delimiting. SQL NULL is `0x00` and sorts first; no
+//! other component starts with `0x00` or `0xff`, which a descending NULL is.
+//! Column types come from the catalog, so equal leading bytes of different
+//! types are deliberate.
+//!
+//! - Signed integers, dates, times, intervals and timestamps: `0x80 + n` and
+//!   the `n` significant big-endian bytes of a value from zero up, `0x7f - n`
+//!   and the inverted bytes of `-1 - value` below zero.
+//! - Decimals: a sign and exponent byte, then digit pairs whose low bit says
+//!   whether another follows (`encode_decimal_order_into`).
+//! - Floats, booleans, UUIDs: `0x01` and the fixed-width payload; floats use
+//!   the IEEE-754 sign/magnitude total-order transform with `-0.0`
+//!   canonicalized to `+0.0`.
+//! - Bytes and strings: `0x01`, NUL escaped as `00 ff`, terminator `00 00`.
+//!
 //! Zone-aware timestamps order by instant alone, so their offset lives only in
 //! the row. A descending column bitwise-inverts only that
 //! column's complete encoding before composite concatenation.
@@ -32,28 +42,67 @@ use trixdb_core::{DbError, Decimal, Value};
 pub const KIND_ROW: u8 = 0x01;
 pub const KIND_INDEX: u8 = 0x02;
 
+/// Split a key of a table's rows, indexes or guards into the table id and what
+/// follows it, kind byte first. Catalog and storage-private keys have none.
+pub fn split_table_key(key: &[u8]) -> Option<(u32, &[u8])> {
+    split_id(key).filter(|(_, rest)| !rest.is_empty())
+}
+
 /// Identify the SQL object owning a physical row or secondary-index key.
 /// Catalog, guard and storage-private keys have no SQL row owner.
 pub fn key_owner(key: &[u8]) -> Option<(u32, Option<u32>)> {
-    let table = u32::from_be_bytes(key.get(..4)?.try_into().ok()?);
-    match *key.get(4)? {
+    let (table, rest) = split_table_key(key)?;
+    match rest[0] {
         KIND_ROW => Some((table, None)),
-        KIND_INDEX => Some((
-            table,
-            Some(u32::from_be_bytes(key.get(5..9)?.try_into().ok()?)),
-        )),
+        KIND_INDEX => split_id(&rest[1..]).map(|(index, _)| (table, Some(index))),
         _ => None,
     }
 }
-/// Alias using namespace terminology from the storage specification.
-pub const NAMESPACE_ROW: u8 = KIND_ROW;
-/// Alias using namespace terminology from the storage specification.
-pub const NAMESPACE_INDEX: u8 = KIND_INDEX;
+
+const MAX_ID_LEN: usize = 5;
+
+fn encode_id(id: u32) -> ([u8; MAX_ID_LEN], usize) {
+    let bytes = id.to_be_bytes();
+    let len = (4 - id.leading_zeros() as usize / 8).max(1);
+    let mut out = [0; MAX_ID_LEN];
+    out[0] = len as u8;
+    out[1..=len].copy_from_slice(&bytes[4 - len..]);
+    (out, len + 1)
+}
+
+fn split_id(key: &[u8]) -> Option<(u32, &[u8])> {
+    let (&len, rest) = key.split_first()?;
+    if !(1..=4).contains(&len) {
+        return None;
+    }
+    let (id, rest) = rest.split_at_checked(usize::from(len))?;
+    let id = id.iter().fold(0, |id, byte| (id << 8) | u32::from(*byte));
+    Some((id, rest))
+}
+
+/// Append the prefix every key of `table_id` starts with.
+pub fn push_table_prefix(table_id: u32, out: &mut Vec<u8>) {
+    let (bytes, len) = encode_id(table_id);
+    out.extend_from_slice(&bytes[..len]);
+}
+
+/// Append an index id as index and guard keys carry it.
+pub fn push_index_id(index_id: u32, out: &mut Vec<u8>) {
+    push_table_prefix(index_id, out);
+}
+
+/// Half-open range of every key of `table_id`: rows, indexes and guards.
+pub fn table_range(table_id: u32) -> (Vec<u8>, Vec<u8>) {
+    let mut start = Vec::with_capacity(MAX_ID_LEN);
+    push_table_prefix(table_id, &mut start);
+    let end = prefix_successor(&start).unwrap_or_default();
+    (start, end)
+}
 
 /// Key tag for SQL NULL. It is deliberately smaller than every non-null key.
 pub const KEY_TAG_NULL: u8 = 0x00;
-/// Common tag for non-null values. Column type is supplied by the catalog, so
-/// type tags are not needed to separate int/string/etc. within one key column.
+/// Tag of fixed-width and terminated non-null values. Integers and decimals
+/// start with a byte above it, so it is a lower bound of every value.
 pub const KEY_TAG_NON_NULL: u8 = 0x01;
 
 pub const META_TABLE_CATALOG: u8 = 0x10;
@@ -84,18 +133,12 @@ pub fn encode_key_component_into(value: &Value, desc: bool, out: &mut Vec<u8>) {
             out.push(KEY_TAG_NON_NULL);
             out.push(u8::from(*v));
         }
-        Value::Int64(v) => {
-            out.push(KEY_TAG_NON_NULL);
-            out.extend_from_slice(&encode_i64_order(*v));
-        }
-        Value::Timestamp(v) | Value::Time(v) | Value::IntervalDs(v) => {
-            out.push(KEY_TAG_NON_NULL);
-            out.extend_from_slice(&encode_i64_order(*v));
-        }
-        Value::IntervalYm(months) => {
-            out.push(KEY_TAG_NON_NULL);
-            out.extend_from_slice(&encode_i64_order(i64::from(*months)));
-        }
+        Value::Int64(v)
+        | Value::Timestamp(v)
+        | Value::Time(v)
+        | Value::IntervalDs(v)
+        | Value::TimestampTz { utc_micros: v, .. } => push_int(*v, out),
+        Value::IntervalYm(months) => push_int(i64::from(*months), out),
         Value::Float64(v) => {
             out.push(KEY_TAG_NON_NULL);
             out.extend_from_slice(&encode_f64_order(*v));
@@ -112,14 +155,7 @@ pub fn encode_key_component_into(value: &Value, desc: bool, out: &mut Vec<u8>) {
             out.push(KEY_TAG_NON_NULL);
             encode_terminated_bytes(v, out);
         }
-        Value::Decimal(v) => {
-            out.push(KEY_TAG_NON_NULL);
-            encode_decimal_order_into(v, out);
-        }
-        Value::TimestampTz { utc_micros, .. } => {
-            out.push(KEY_TAG_NON_NULL);
-            out.extend_from_slice(&encode_i64_order(*utc_micros));
-        }
+        Value::Decimal(v) => encode_decimal_order_into(v, out),
     }
     if desc {
         for byte in &mut out[start..] {
@@ -167,33 +203,37 @@ pub fn row_key(table_id: u32, pk_values: &[Value]) -> Vec<u8> {
 
 /// Write a row key into a caller-owned buffer after clearing it.
 pub fn row_key_into(table_id: u32, pk_values: &[Value], out: &mut Vec<u8>) {
-    out.clear();
-    out.extend_from_slice(&table_id.to_be_bytes());
-    out.push(KIND_ROW);
+    row_prefix_into(table_id, out);
     encode_composite_key_into(pk_values, &[], out);
 }
 
-/// Stack-allocated row key for a single ascending `Int64` primary key.
-#[inline]
-pub fn row_key_i64_buf(table_id: u32, id: i64) -> [u8; 14] {
-    let tb = table_id.to_be_bytes();
-    let ib = encode_i64_order(id);
-    [
-        tb[0],
-        tb[1],
-        tb[2],
-        tb[3],
-        KIND_ROW,
-        KEY_TAG_NON_NULL,
-        ib[0],
-        ib[1],
-        ib[2],
-        ib[3],
-        ib[4],
-        ib[5],
-        ib[6],
-        ib[7],
-    ]
+/// Row key of a single ascending `Int64` primary key, held inline.
+#[derive(Clone, Copy)]
+pub struct IntRowKey {
+    bytes: [u8; MAX_ID_LEN + 1 + MAX_INT_LEN],
+    len: u8,
+}
+
+impl IntRowKey {
+    #[inline]
+    pub fn new(table_id: u32, id: i64) -> Self {
+        let mut bytes = [0; MAX_ID_LEN + 1 + MAX_INT_LEN];
+        let (table, table_len) = encode_id(table_id);
+        bytes[..table_len].copy_from_slice(&table[..table_len]);
+        bytes[table_len] = KIND_ROW;
+        let (int, int_len) = encode_int(id);
+        let len = table_len + 1 + int_len;
+        bytes[table_len + 1..len].copy_from_slice(&int[..int_len]);
+        Self {
+            bytes,
+            len: len as u8,
+        }
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
 }
 
 pub fn row_prefix(table_id: u32) -> Vec<u8> {
@@ -202,22 +242,22 @@ pub fn row_prefix(table_id: u32) -> Vec<u8> {
     out
 }
 
-/// Write `[table_id BE][KIND_ROW]` into `out` after clearing it.
-pub fn row_prefix_into(table_id: u32, out: &mut Vec<u8>) {
-    out.clear();
-    out.extend_from_slice(&table_id.to_be_bytes());
-    out.push(KIND_ROW);
+/// Length of [`row_prefix`].
+pub fn row_prefix_len(table_id: u32) -> usize {
+    encode_id(table_id).1 + 1
 }
 
-/// Alias for [`row_prefix`], using table terminology.
-pub fn table_prefix(table_id: u32) -> Vec<u8> {
-    row_prefix(table_id)
+/// Write `[table][KIND_ROW]` into `out` after clearing it.
+pub fn row_prefix_into(table_id: u32, out: &mut Vec<u8>) {
+    out.clear();
+    push_table_prefix(table_id, out);
+    out.push(KIND_ROW);
 }
 
 /// Exclusive end prefix covering every row key but no secondary-index key.
 pub fn row_prefix_end(table_id: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5);
-    out.extend_from_slice(&table_id.to_be_bytes());
+    let mut out = Vec::with_capacity(MAX_ID_LEN + 1);
+    push_table_prefix(table_id, &mut out);
     out.push(KIND_INDEX);
     out
 }
@@ -264,12 +304,17 @@ pub fn index_prefix(table_id: u32, index_id: u32) -> Vec<u8> {
     out
 }
 
-/// Write `[table_id BE][KIND_INDEX][index_id BE]` into `out` after clearing it.
+/// Length of [`index_prefix`].
+pub fn index_prefix_len(table_id: u32, index_id: u32) -> usize {
+    encode_id(table_id).1 + 1 + encode_id(index_id).1
+}
+
+/// Write `[table][KIND_INDEX][index]` into `out` after clearing it.
 pub fn index_prefix_into(table_id: u32, index_id: u32, out: &mut Vec<u8>) {
     out.clear();
-    out.extend_from_slice(&table_id.to_be_bytes());
+    push_table_prefix(table_id, out);
     out.push(KIND_INDEX);
-    out.extend_from_slice(&index_id.to_be_bytes());
+    push_index_id(index_id, out);
 }
 
 /// Smallest strict byte-string successor of `prefix`, or `None` for a prefix
@@ -300,7 +345,7 @@ pub fn prefix_successor_into(prefix: &[u8], out: &mut Vec<u8>) -> bool {
 }
 
 /// Half-open scan range containing every row of `table_id`.
-pub fn table_range(table_id: u32) -> (Vec<u8>, Vec<u8>) {
+pub fn row_range(table_id: u32) -> (Vec<u8>, Vec<u8>) {
     (row_prefix(table_id), row_prefix_end(table_id))
 }
 
@@ -359,8 +404,50 @@ fn prefixed_u32(tag: u8, value: u32) -> Vec<u8> {
     out
 }
 
-fn encode_i64_order(value: i64) -> [u8; 8] {
-    ((value as u64) ^ (1u64 << 63)).to_be_bytes()
+const MAX_INT_LEN: usize = 9;
+
+#[inline]
+fn encode_int(value: i64) -> ([u8; MAX_INT_LEN], usize) {
+    // `!value` is `-1 - value`: the distance below zero without overflow.
+    let mask = value >> 63;
+    let magnitude = (value ^ mask) as u64;
+    let len = 8 - magnitude.leading_zeros() as usize / 8;
+    let mut out = [0; MAX_INT_LEN];
+    out[0] = if mask == 0 {
+        0x80 + len as u8
+    } else {
+        0x7f - len as u8
+    };
+    out[1..=len].copy_from_slice(&value.to_be_bytes()[8 - len..]);
+    (out, len + 1)
+}
+
+fn push_int(value: i64, out: &mut Vec<u8>) {
+    let (bytes, len) = encode_int(value);
+    out.extend_from_slice(&bytes[..len]);
+}
+
+/// Split the integer component `key` starts with, inverted when `desc`, from
+/// what follows it. `None` when the bytes are not one.
+#[inline]
+pub fn split_int(key: &[u8], desc: bool) -> Option<(i64, &[u8])> {
+    let flip = if desc { 0xff } else { 0 };
+    let (&head, rest) = key.split_first()?;
+    let head = head ^ flip;
+    let (len, sign) = if head >= 0x80 {
+        (head - 0x80, 0)
+    } else {
+        (0x7f - head, 0xff)
+    };
+    if len > 8 {
+        return None;
+    }
+    let (payload, rest) = rest.split_at_checked(usize::from(len))?;
+    let mut bytes = [sign; 8];
+    for (to, from) in bytes[8 - usize::from(len)..].iter_mut().zip(payload) {
+        *to = from ^ flip;
+    }
+    Some((i64::from_be_bytes(bytes), rest))
 }
 
 fn encode_f64_order(value: f64) -> [u8; 8] {
@@ -384,46 +471,132 @@ fn encode_terminated_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&[0x00, 0x00]);
 }
 
-/// Decimal order encoding. A nonzero value is `0.<digits> * 10^exponent`:
-/// sign byte `0xC0`, order-preserving i16 exponent, the digits packed in pairs
-/// as `pair + 1`, and a zero terminator, so a digit prefix sorts first. Zero
-/// is the sentinel `0x80`; negative values invert every byte of the positive
-/// encoding (the sign byte becomes `0x3F`).
+/// `encode_decimal_order_into` writes at most this many digit pairs.
+const MAX_DECIMAL_PAIRS: usize = 20;
+const DECIMAL_ZERO: u8 = 0x80;
+/// Leading bytes of a positive value: an exponent of `1..=DECIMAL_INLINE` is
+/// part of the byte, others follow it in a byte of their own.
+const DECIMAL_LOW: u8 = 0x81;
+const DECIMAL_INLINE: i32 = 40;
+const DECIMAL_HIGH: u8 = DECIMAL_LOW + DECIMAL_INLINE as u8 + 1;
+/// Exponents of a `NUMBER` are `-129..=126`.
+const DECIMAL_BIAS: i32 = 129;
+
+/// Decimal order encoding. A nonzero value is `0.<digits> * 10^exponent`: the
+/// exponent, then the digits in pairs as `pair * 2`, plus one when another
+/// pair follows, so a digit prefix sorts first. Negative values invert every
+/// byte of the positive encoding, which puts them below zero's `0x80`.
 fn encode_decimal_order_into(value: &Decimal, out: &mut Vec<u8>) {
     let (negative, mut coefficient, power) = value.parts();
     if coefficient.is_zero() {
-        out.push(0x80);
+        out.push(DECIMAL_ZERO);
         return;
     }
     let start = out.len();
-    let mut digits = [0u8; 40];
-    let mut len = 0usize;
-    // Extract right to left, in the narrowest division that holds the rest.
-    while coefficient
+    let mut pairs = [0u8; MAX_DECIMAL_PAIRS];
+    let mut first = MAX_DECIMAL_PAIRS;
+    let digits;
+    if let Some(small) = coefficient
         .native()
-        .is_none_or(|rest| rest > u128::from(u64::MAX))
+        .and_then(|native| u64::try_from(native).ok())
+        .filter(|small| *small < 10u64.pow(18))
     {
-        digits[39 - len] = coefficient.div_rem_small(10) as u8;
-        len += 1;
+        digits = small.ilog10() as i32 + 1;
+        let mut rest = if digits % 2 == 0 { small } else { small * 10 };
+        while rest > 0 {
+            first -= 1;
+            pairs[first] = (rest % 100) as u8;
+            rest /= 100;
+        }
+    } else {
+        let mut reversed = [0u8; 2 * MAX_DECIMAL_PAIRS];
+        let mut len = 0usize;
+        while !coefficient.is_zero() {
+            reversed[len] = coefficient.div_rem_small(10) as u8;
+            len += 1;
+        }
+        digits = len as i32;
+        first -= len.div_ceil(2);
+        for (index, digit) in reversed[..len].iter().rev().enumerate() {
+            pairs[first + index / 2] += if index % 2 == 0 { digit * 10 } else { *digit };
+        }
     }
-    let mut low = coefficient.native().unwrap_or_default() as u64;
-    while low > 0 {
-        digits[39 - len] = (low % 10) as u8;
-        low /= 10;
-        len += 1;
+    let exponent = digits + power;
+    if (1..=DECIMAL_INLINE).contains(&exponent) {
+        out.push(DECIMAL_LOW + exponent as u8);
+    } else {
+        out.push(if exponent < 1 {
+            DECIMAL_LOW
+        } else {
+            DECIMAL_HIGH
+        });
+        out.push((exponent + DECIMAL_BIAS) as u8);
     }
-    let exponent = len as i32 + power;
-    out.push(0xC0);
-    out.extend_from_slice(&(((exponent as i16) as u16) ^ 0x8000).to_be_bytes());
-    for pair in digits[40 - len..].chunks(2) {
-        out.push(pair[0] * 10 + pair.get(1).copied().unwrap_or(0) + 1);
+    out.extend(pairs[first..].iter().map(|pair| pair * 2 + 1));
+    if let Some(last) = out.last_mut() {
+        *last -= 1;
     }
-    out.push(0x00);
     if negative {
         for byte in &mut out[start..] {
             *byte = !*byte;
         }
     }
+}
+
+/// Split the decimal component `key` starts with, inverted when `desc`, from
+/// what follows it: the bytes alone, without computing the value.
+pub fn split_decimal(key: &[u8], desc: bool) -> Option<(&[u8], &[u8])> {
+    let head = *key.first()?;
+    if head == if desc { !DECIMAL_ZERO } else { DECIMAL_ZERO } {
+        return Some(key.split_at(1));
+    }
+    // A leading byte in the upper half is stored as a positive value is.
+    let flip = if head >= 0x80 { 0 } else { 0xff };
+    let digits = match head ^ flip {
+        DECIMAL_LOW | DECIMAL_HIGH => 2,
+        DECIMAL_LOW..DECIMAL_HIGH => 1,
+        _ => return None,
+    };
+    let last = key
+        .get(digits..)?
+        .iter()
+        .take(MAX_DECIMAL_PAIRS)
+        .position(|pair| (pair ^ flip) & 1 == 0)?;
+    Some(key.split_at(digits + last + 1))
+}
+
+/// The value of one component [`split_decimal`] returned.
+pub fn decode_decimal(component: &[u8], desc: bool) -> Option<Decimal> {
+    let head = *component.first()?;
+    let zero = if desc { !DECIMAL_ZERO } else { DECIMAL_ZERO };
+    if head == zero {
+        return Some(Decimal::ZERO);
+    }
+    let flip = if head >= 0x80 { 0 } else { 0xff };
+    let (exponent, pairs) = match head ^ flip {
+        DECIMAL_LOW | DECIMAL_HIGH => (
+            i32::from(component.get(1)? ^ flip) - DECIMAL_BIAS,
+            component.get(2..)?,
+        ),
+        head @ DECIMAL_LOW..DECIMAL_HIGH => (i32::from(head - DECIMAL_LOW), &component[1..]),
+        _ => return None,
+    };
+    let pair = |byte: u8| Some((byte ^ flip) >> 1).filter(|pair| *pair < 100);
+    let negative = (flip == 0xff) != desc;
+    let power = exponent - 2 * pairs.len() as i32;
+    if pairs.len() <= 9 {
+        let mut coefficient = 0u64;
+        for byte in pairs {
+            coefficient = coefficient * 100 + u64::from(pair(*byte)?);
+        }
+        return Decimal::try_from_parts(negative, u128::from(coefficient), power).ok();
+    }
+    let mut coefficient = trixdb_core::Wide::from(0);
+    for byte in pairs {
+        coefficient.mul_pow10(2);
+        coefficient.add(&trixdb_core::Wide::from(u128::from(pair(*byte)?)));
+    }
+    Decimal::try_from_parts(negative, coefficient, power).ok()
 }
 
 #[cfg(test)]
@@ -460,12 +633,17 @@ mod tests {
         assert_eq!(lifted, integral);
         assert_eq!(integral, scaled);
         assert_eq!(scaled, scaled2);
-        // Decimal zero is the single-byte special case 0x80 after the tags;
-        // nonzero values carry sign/exponent/digit payloads and must be
-        // longer — probes rely on this ordering shape.
-        let zero = encode_key_component(&Value::Decimal(Decimal::ZERO), false);
-        assert_eq!(zero, vec![KEY_TAG_NON_NULL, 0x80]);
-        assert!(lifted.len() > zero.len());
+        for (text, bytes) in [
+            ("5", &[0x82, 100][..]),
+            ("0", &[0x80]),
+            ("-5", &[0x7d, !100]),
+            ("1234.5", &[0x85, 25, 69, 100]),
+            ("0.05", &[0x81, 128, 100]),
+            ("1E100", &[0xaa, 230, 20]),
+        ] {
+            let value = Value::Decimal(text.parse().unwrap());
+            assert_eq!(encode_key_component(&value, false), bytes, "{text}");
+        }
     }
 
     /// Golden ordering: canonical numeric keys sort numerically across
@@ -578,5 +756,82 @@ mod tests {
                 "{a:?} vs {b:?}"
             );
         }
+    }
+
+    /// Every component stops at its own end, is a value when read back, and
+    /// is no value when cut short.
+    #[test]
+    fn numeric_components_split_and_decode() {
+        let mut ints = vec![0, 1, -1, i64::MAX, i64::MIN];
+        for shift in 1..63 {
+            let power = 1i64 << shift;
+            ints.extend([power, power - 1, power + 1, -power, -power - 1, 1 - power]);
+        }
+        ints.sort_unstable();
+        ints.dedup();
+        let mut decimals: Vec<Decimal> = ints.iter().map(|v| Decimal::from(*v)).collect();
+        for digits in ["1", "12", "123", "99999999999999999999999999999999999999"] {
+            for exp in [-130, -129, -100, -41, -7, -1, 0, 3, 39, 40, 41, 80, 88, 125] {
+                for sign in ["", "-"] {
+                    decimals.extend(format!("{sign}{digits}E{exp}").parse::<Decimal>());
+                }
+            }
+        }
+        decimals.sort();
+        decimals.dedup();
+        for desc in [false, true] {
+            let keys: Vec<_> = ints
+                .iter()
+                .map(|v| encode_key_component(&Value::Int64(*v), desc))
+                .collect();
+            assert!(keys.is_sorted_by(|a, b| if desc { a > b } else { a < b }));
+            for (value, key) in ints.iter().zip(&keys) {
+                assert!(!matches!(key[0], 0x00 | 0x01 | 0xff | 0xfe));
+                let followed = [key.as_slice(), &[7, 7]].concat();
+                assert_eq!(split_int(&followed, desc), Some((*value, &[7u8, 7][..])));
+                for len in 0..key.len() {
+                    assert_eq!(split_int(&key[..len], desc), None);
+                }
+            }
+            let keys: Vec<_> = decimals
+                .iter()
+                .map(|v| encode_key_component(&Value::Decimal(*v), desc))
+                .collect();
+            assert!(keys.is_sorted_by(|a, b| if desc { a > b } else { a < b }));
+            for (value, key) in decimals.iter().zip(&keys) {
+                assert!(!matches!(key[0], 0x00 | 0x01 | 0xff | 0xfe));
+                let followed = [key.as_slice(), &[7, 8]].concat();
+                assert_eq!(
+                    split_decimal(&followed, desc),
+                    Some((key.as_slice(), &[7u8, 8][..])),
+                    "{value}"
+                );
+                assert_eq!(decode_decimal(key, desc), Some(*value));
+                for len in 0..key.len() {
+                    assert_eq!(split_decimal(&key[..len], desc), None, "{value}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn object_keys_follow_id_order_and_name_their_owner() {
+        let ids = [0, 1, 255, 256, 65_535, 65_536, 1 << 24, u32::MAX];
+        let mut previous = Vec::new();
+        for table in ids {
+            let (start, end) = table_range(table);
+            let row = row_key(table, &[Value::Int64(9)]);
+            assert_eq!(row, IntRowKey::new(table, 9).as_bytes());
+            assert_eq!(key_owner(&row), Some((table, None)));
+            assert!(previous <= start && start < row && row < end);
+            assert!(end.as_slice() <= &[META_TABLE_CATALOG][..]);
+            for index in ids {
+                let entry = index_key(table, index, &[Value::Int64(3)], &[], &[Value::Int64(9)]);
+                assert_eq!(key_owner(&entry), Some((table, Some(index))));
+                assert!(row < entry && entry < end);
+            }
+            previous = end;
+        }
+        assert_eq!(key_owner(&meta_partition_key(1, 0)), None);
     }
 }

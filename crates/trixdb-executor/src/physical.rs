@@ -14,12 +14,14 @@ use trixdb_ir::expr::{AggregateSpec, BoundExpr, ExprKind, ExprRef, SortKey, map_
 use trixdb_ir::spec::{JoinType, SetOperator};
 use trixdb_storage::FrozenReadView;
 
+use crate::join_cost::{HashSwitch, whole_table};
 use crate::operators::{
     CoerceExec, ConcatExec, ConnectByExec, DistinctExec, Executor, FilterExec, HashAggregateExec,
     HashJoinExec, IndexedNestedLoopExec, JoinExec, LimitExec, LockRowsExec, LookupJoinExec,
     MergeJoinExec, OperatorLimits, ProjectExec, RownumExec, RownumFilterExec, ScanExec,
     SemiJoinExec, SetOpExec, SetOpKind, SortExec, UsingCoalesceExec, VecExec, WindowExec,
 };
+use crate::volcano::HashAlternative;
 use crate::{LazyScan, ScanInlAccess, UniqueKey, UniqueProbe};
 
 /// What building operators needs from the statement being executed.
@@ -446,6 +448,28 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
             output_reachable,
             keep_unmatched,
         } => {
+            // Partitions the outer row's own key picks from cost one probe.
+            let keyed_partition = matches!(
+                &table.partition,
+                Some(trixdb_core::PartitionSpec::Interval { column_idx, .. })
+                    if right_keys.contains(column_idx)
+            );
+            let switch = HashSwitch {
+                frozen: Arc::clone(ctx.frozen),
+                table: Arc::clone(&table),
+                fanout: if keyed_partition {
+                    1
+                } else {
+                    partitions.len().max(1)
+                },
+                partitions: partitions.clone(),
+                needed_columns: needed_columns.clone(),
+                inner_filter: None,
+                outer: whole_table(&left),
+                limits: limits(),
+                instr: ctx.instr.clone(),
+                cancel: ctx.cancel.clone(),
+            };
             let left_exec = build_node(*left, ctx)?;
             let access = ScanInlAccess::new(
                 Arc::clone(ctx.frozen),
@@ -469,6 +493,7 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
                     &left_key_types,
                 )
                 .keeping_unmatched(keep_unmatched)
+                .switching(Box::new(switch))
                 .with_limits(limits()),
             )
         }
@@ -484,8 +509,35 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
             inner_filter,
             schema,
         } => {
-            let left_exec = build_node(*left, ctx)?;
             let inner_width = table.columns.len();
+            // Probing remembers rows, so only an outer side known to be large
+            // makes hashing the whole inner table worth it.
+            let switch = whole_table(&left).map(|outer| {
+                let right_keys = match &key {
+                    UniqueKey::Primary => table.primary_key.clone(),
+                    UniqueKey::Index(index) => index.columns.iter().map(|c| c.column_idx).collect(),
+                };
+                let switch = HashSwitch {
+                    frozen: Arc::clone(ctx.frozen),
+                    table: Arc::clone(&table),
+                    partitions: vec![PartitionMeta {
+                        id: partition,
+                        ..PartitionMeta::unpartitioned()
+                    }],
+                    fanout: 1,
+                    needed_columns: needed_columns.clone(),
+                    inner_filter: inner_filter.clone(),
+                    outer: Some(outer),
+                    limits: limits(),
+                    instr: ctx.instr.clone(),
+                    cancel: ctx.cancel.clone(),
+                };
+                (
+                    Box::new(switch) as Box<dyn HashAlternative<BoundExpr>>,
+                    right_keys,
+                )
+            });
+            let left_exec = build_node(*left, ctx)?;
             let mut probe = UniqueProbe::new(
                 Arc::clone(ctx.frozen),
                 table,
@@ -507,6 +559,7 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
                     inner_width,
                     schema,
                 )
+                .switching(switch)
                 .with_limits(limits()),
             )
         }

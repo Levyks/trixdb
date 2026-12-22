@@ -16,13 +16,10 @@ fn physical_counts(engine: &Engine, partition: u64) -> (usize, usize, usize) {
     let mut rows = 0usize;
     let mut secondary = 0usize;
     for (key, _) in &data {
-        // Table-prefixed keys are <table_id be32><kind><...> with the first
-        // byte below 0x10 by the K1 table-id bound; metadata keys (0x10+)
-        // and counters are excluded before classifying the kind byte.
-        if key.first().copied().unwrap_or(0xff) >= 0x10 {
+        let Some((_, rest)) = trixdb_storage::key_codec::split_table_key(key) else {
             continue;
-        }
-        match key.get(4) {
+        };
+        match rest.first() {
             Some(0x01) => rows += 1,
             Some(0x02) => secondary += 1,
             _ => {}
@@ -32,7 +29,10 @@ fn physical_counts(engine: &Engine, partition: u64) -> (usize, usize, usize) {
         .scan(0, &[0x00], &[0x10])
         .unwrap()
         .iter()
-        .filter(|(key, _)| key.len() >= 6 && matches!(key[4], 0x03 | 0x04))
+        .filter(|(key, _)| {
+            trixdb_storage::key_codec::split_table_key(key)
+                .is_some_and(|(_, rest)| matches!(rest[0], 0x03 | 0x04))
+        })
         .count();
     txn.rollback();
     (rows, secondary, guards)

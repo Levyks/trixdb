@@ -20,7 +20,10 @@ fn count_guard_keys(engine: &Engine) -> usize {
     let scanned = txn.scan(0, &[0x00], &[0x10]).unwrap();
     let count = scanned
         .iter()
-        .filter(|(key, _)| key.len() >= 6 && matches!(key[4], 0x03 | 0x04))
+        .filter(|(key, _)| {
+            trixdb_storage::key_codec::split_table_key(key)
+                .is_some_and(|(_, rest)| matches!(rest[0], 0x03 | 0x04))
+        })
         .count();
     txn.rollback();
     count
@@ -200,7 +203,10 @@ fn malformed_owner_bytes_fail_closed_during_sweep() {
     let scanned = txn.scan(0, &[0x00], &[0x10]).unwrap();
     let victim = scanned
         .iter()
-        .find(|(key, _)| key.len() >= 6 && matches!(key[4], 0x03 | 0x04))
+        .find(|(key, _)| {
+            trixdb_storage::key_codec::split_table_key(key)
+                .is_some_and(|(_, rest)| matches!(rest[0], 0x03 | 0x04))
+        })
         .map(|(key, _)| key.clone())
         .expect("a guard key exists");
     txn.put(0, victim, vec![0xEE]);

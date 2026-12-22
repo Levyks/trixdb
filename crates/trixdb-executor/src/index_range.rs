@@ -221,9 +221,7 @@ impl IndexWalk {
                             index_id,
                             index_columns,
                         )?;
-                        row_key.clear();
-                        row_key.extend_from_slice(&table_id.to_be_bytes());
-                        row_key.push(key_codec::KIND_ROW);
+                        key_codec::row_prefix_into(table_id, row_key);
                         row_key.extend_from_slice(suffix);
                         let mut flow = ControlFlow::Continue(());
                         read_row_bytes_with(read, 0, row_key, cancel, &mut |bytes| {

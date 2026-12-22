@@ -12,6 +12,7 @@ use trixdb_storage::Transaction;
 
 mod index_range;
 mod inl;
+pub mod join_cost;
 pub mod operators;
 mod physical;
 mod raw;

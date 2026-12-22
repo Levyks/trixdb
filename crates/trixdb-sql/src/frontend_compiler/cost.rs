@@ -8,13 +8,6 @@ use trixdb_compiler_port::Frame;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::expr::{ExprKind, ExprRef};
 
-/// Relative costs, calibrated on the join probe (`examples/join_lab.rs`): one
-/// index probe per outer row, one row reached through it, one inner row read
-/// into a hash table, and one lookup in that table.
-const PROBE: u128 = 10;
-const MATCH: u128 = 6;
-const BUILD: u128 = 7;
-const LOOKUP: u128 = 1;
 /// Assumed bytes per hashed row, for the memory budget test.
 const HASH_ROW_BYTES: u64 = 256;
 
@@ -284,26 +277,5 @@ pub(super) fn prefer_hash(
     };
     let keys = distinct(&inner_stats, inner_key).max(distinct(&outer_stats, outer_key));
     let matches = u128::from(outer.rows) * u128::from(inner_stats.rows) / u128::from(keys.max(1));
-    hash_is_cheaper(outer.rows, inner_stats.rows, matches, fanout)
-}
-
-fn hash_is_cheaper(outer: u64, inner: u64, matches: u128, fanout: usize) -> bool {
-    let probe = u128::from(outer) * PROBE * fanout as u128 + matches * MATCH;
-    let hash = u128::from(inner) * BUILD + u128::from(outer) * LOOKUP;
-    probe * 5 > hash * 6
-}
-
-#[cfg(test)]
-mod tests {
-    use super::hash_is_cheaper;
-
-    #[test]
-    fn hash_wins_only_when_the_outer_side_is_large_for_the_inner() {
-        assert!(!hash_is_cheaper(50, 500, 5, 1));
-        assert!(!hash_is_cheaper(50, 50_000, 500, 1));
-        assert!(hash_is_cheaper(5_000, 500, 500, 1));
-        assert!(hash_is_cheaper(5_000, 5_000, 5_000, 1));
-        assert!(!hash_is_cheaper(5_000, 50_000, 50_000, 1));
-        assert!(hash_is_cheaper(5_000, 50_000, 50_000, 10));
-    }
+    trixdb_executor::join_cost::hash_is_cheaper(outer.rows, inner_stats.rows, matches, fanout)
 }

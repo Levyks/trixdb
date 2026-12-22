@@ -110,7 +110,7 @@ pub fn check_table_consistency(
             expected_secondaries.insert(index_key, *partition);
         }
         // Expected unique guards with owner values.
-        let pk_suffix = row_key[key_codec::row_prefix(table.id).len()..].to_vec();
+        let pk_suffix = row_key[key_codec::row_prefix_len(table.id)..].to_vec();
         let owner = encode_guard_owner(*partition, 0, &pk_suffix);
         for index in table
             .physical_indexes()

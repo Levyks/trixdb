@@ -173,7 +173,7 @@ pub(super) fn build_index(
     for column in &index.columns {
         needed[column.column_idx] = true;
     }
-    let row_prefix = key_codec::table_range(table.id).0.len();
+    let row_prefix = key_codec::row_range(table.id).0.len();
     let entry_prefix = key_codec::index_prefix(table.id, index.id);
     let view = FrozenReadView::capture(txn);
     let mut guards: Vec<(Vec<u8>, WriteOp)> = Vec::new();

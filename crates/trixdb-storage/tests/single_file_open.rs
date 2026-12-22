@@ -15,7 +15,7 @@ use trixdb_storage::{
 const KV_TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
 const MARKER_KEY: [u8; 2] = [0x00, 0x01];
 const LAYOUT_KEY: [u8; 2] = [0x00, 0x02];
-const MARKER_VALUE: &[u8] = b"TRIXDB-LAYOUT\x02";
+const MARKER_VALUE: &[u8] = b"TRIXDB-LAYOUT\x03";
 
 fn tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {

@@ -549,7 +549,8 @@ pub fn sweep_guard_debt(
         for (key, value) in &guards {
             report.inspected += 1;
             report.bytes_inspected += key.len() + value.len();
-            let table_id = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
+            let (table_id, _) = key_codec::split_table_key(key)
+                .ok_or_else(|| DbError::Storage("guard key names no table".into()))?;
             let (owner_partition, _generation, pk_suffix) = keyutil::decode_guard_owner(value)?;
             let table = state.tables().find(|table| table.id == table_id).cloned();
             let is_debt = match table {
@@ -623,7 +624,9 @@ fn guard_batch(
     loop {
         let mut next: Option<Vec<u8>> = None;
         txn.scan_visit(0, &from, end, &mut |key, value| {
-            if key.len() >= 6 && keyutil::is_guard_kind(key[4]) {
+            if key_codec::split_table_key(key)
+                .is_some_and(|(_, rest)| rest.len() > 1 && keyutil::is_guard_kind(rest[0]))
+            {
                 found.push((key.to_vec(), value.to_vec()));
                 if found.len() < limit {
                     return Ok(trixdb_storage::Visit::Continue);
@@ -649,21 +652,17 @@ fn guard_seek(key: &[u8]) -> Vec<u8> {
         next.push(0);
         next
     };
-    let Some((table, rest)) = key.split_first_chunk::<4>() else {
+    let Some((table, rest)) = key_codec::split_table_key(key) else {
         return successor();
     };
-    match rest.first() {
-        Some(kind) if keyutil::is_guard_kind(*kind) => successor(),
-        Some(kind) if *kind < keyutil::FIRST_GUARD_KIND => {
-            let mut next = table.to_vec();
-            next.push(keyutil::FIRST_GUARD_KIND);
-            next
+    let (mut start, end) = key_codec::table_range(table);
+    match rest[0] {
+        kind if keyutil::is_guard_kind(kind) => successor(),
+        kind if kind < keyutil::FIRST_GUARD_KIND => {
+            start.push(keyutil::FIRST_GUARD_KIND);
+            start
         }
-        Some(_) => match u32::from_be_bytes(*table).checked_add(1) {
-            Some(table) => table.to_be_bytes().to_vec(),
-            None => vec![0xFF; 5],
-        },
-        None => successor(),
+        _ => end,
     }
 }
 

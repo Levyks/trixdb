@@ -216,7 +216,7 @@ pub fn encode_row_key_scratch(
             scratch.key_buf.clear();
             scratch
                 .key_buf
-                .extend_from_slice(&key_codec::row_key_i64_buf(table.id, id));
+                .extend_from_slice(key_codec::IntRowKey::new(table.id, id).as_bytes());
             return Ok(());
         }
         scratch.pk_buf.push(canon);
@@ -243,21 +243,21 @@ pub fn row_key_for_pk_values(table: &TableDef, pk_values: &[Value]) -> Result<Ve
 /// Keep the common single signed key on the stack until the storage lookup.
 /// Other key domains and composite keys retain the ordinary ordered encoding.
 pub enum EncodedPkKey {
-    Signed([u8; 14]),
+    Signed(key_codec::IntRowKey),
     Other(Vec<u8>),
 }
 
 impl EncodedPkKey {
     pub fn as_bytes(&self) -> &[u8] {
         match self {
-            Self::Signed(bytes) => bytes,
+            Self::Signed(key) => key.as_bytes(),
             Self::Other(bytes) => bytes,
         }
     }
 
     fn into_vec(self) -> Vec<u8> {
         match self {
-            Self::Signed(bytes) => bytes.to_vec(),
+            Self::Signed(key) => key.as_bytes().to_vec(),
             Self::Other(bytes) => bytes,
         }
     }
@@ -308,7 +308,7 @@ pub fn encode_canonical_pk_key(table: &TableDef, keys: &[Value]) -> Result<Encod
         }
     }
     if let [Value::Int64(id)] = keys {
-        return Ok(EncodedPkKey::Signed(key_codec::row_key_i64_buf(
+        return Ok(EncodedPkKey::Signed(key_codec::IntRowKey::new(
             table.id, *id,
         )));
     }

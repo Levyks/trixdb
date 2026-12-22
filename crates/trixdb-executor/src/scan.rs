@@ -747,7 +747,7 @@ pub(crate) fn analyze_covering(
         pk_slot_column,
         index_columns: index_columns.to_vec(),
         pk_types,
-        prefix_len: key_codec::index_prefix(table.id, index.id).len(),
+        prefix_len: key_codec::index_prefix_len(table.id, index.id),
     })
 }
 
@@ -1108,12 +1108,11 @@ impl UniqueProbe {
         out.clear();
         let columns: &[trixdb_catalog::IndexColumnDef] = match &self.key {
             UniqueKey::Primary => {
-                out.extend_from_slice(&self.table.id.to_be_bytes());
-                out.push(key_codec::KIND_ROW);
+                key_codec::row_prefix_into(self.table.id, out);
                 &[]
             }
             UniqueKey::Index(index) => {
-                out.extend_from_slice(&key_codec::index_prefix(self.table.id, index.id));
+                key_codec::index_prefix_into(self.table.id, index.id, out);
                 &index.columns
             }
         };

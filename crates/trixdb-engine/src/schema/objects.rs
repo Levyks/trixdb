@@ -575,7 +575,7 @@ fn drop_table(
     }
     drop_triggers(txn, catalog, compiler, &table.schema, &table.name);
     let partitions = table_partitions(txn, table)?;
-    let mut ranges = vec![key_codec::table_range(table.id)];
+    let mut ranges = vec![key_codec::row_range(table.id)];
     ranges.extend(
         table
             .indexes

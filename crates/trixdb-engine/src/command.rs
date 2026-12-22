@@ -4,7 +4,7 @@
 use trixdb_catalog::CatalogState;
 use trixdb_core::{DbError, PartitionMeta, ReferencedTarget, SequenceFault};
 use trixdb_executor::remove_visible_row as delete_row_and_indexes;
-use trixdb_storage::key_codec::table_range;
+use trixdb_storage::key_codec::row_range;
 use trixdb_storage::{Transaction, key_codec, row_codec};
 
 use crate::catalog::{
@@ -79,7 +79,7 @@ pub fn execute_truncate(
             referencing: None,
         });
     }
-    let (row_start, row_end) = table_range(table.id);
+    let (row_start, row_end) = row_range(table.id);
     let mut affected = 0u64;
     for partition in selected {
         let keys: Vec<(Vec<u8>, Vec<u8>)> = txn

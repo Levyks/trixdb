@@ -372,7 +372,7 @@ fn table_partitions(txn: &Transaction, table: &TableDef) -> Result<Vec<Partition
 type RawRow = (u64, Vec<u8>, Vec<Value>);
 
 fn stored_rows(txn: &Transaction, table: &TableDef) -> Result<Vec<RawRow>, DbError> {
-    let (start, end) = key_codec::table_range(table.id);
+    let (start, end) = key_codec::row_range(table.id);
     let mut out = Vec::new();
     for partition in table_partitions(txn, table)? {
         for (key, encoded) in txn.scan(partition.id, &start, &end)? {

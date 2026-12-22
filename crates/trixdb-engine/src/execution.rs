@@ -736,26 +736,26 @@ pub(crate) fn lock_new_writes(
     temporary: &[u32],
     token: StatementFrameToken,
 ) -> Result<bool, DbError> {
-    let keys = txn.statement_new_keys(token);
+    let mut keys = txn.statement_new_keys(token);
+    // Temporary table rows are private: every key of theirs starts with the
+    // table id in partition 0.
+    if !temporary.is_empty() {
+        keys.retain(|(partition, key)| {
+            *partition != 0
+                || !trixdb_storage::key_codec::split_table_key(key)
+                    .is_some_and(|(table, _)| temporary.contains(&table))
+        });
+    }
     if keys.is_empty() {
         return Ok(false);
     }
-    // Temporary table rows are private: every key of theirs starts with the
-    // table id in partition 0.
+    let wait = LockWait::Wait(txn.lock_wait());
+    txn.lock_keys(&keys, wait)?;
     let mut stale = false;
-    for key in keys {
-        if key.0 == 0
-            && temporary
-                .iter()
-                .any(|table_id| key.1.starts_with(&table_id.to_be_bytes()))
-        {
-            continue;
-        }
-        let wait = LockWait::Wait(txn.lock_wait());
-        txn.lock_key(key.clone(), LockMode::Exclusive, wait)?;
-        if engine.storage.current_seq() > txn.snapshot_seq() {
-            let (_, committed) = engine.storage.committed_get(key.0, &key.1)?;
-            stale |= committed != txn.snapshot_raw_get(key.0, &key.1)?;
+    if engine.storage.current_seq() > txn.snapshot_seq() {
+        for (partition, key) in &keys {
+            let (_, committed) = engine.storage.committed_get(*partition, key)?;
+            stale |= committed != txn.snapshot_raw_get(*partition, key)?;
         }
     }
     Ok(stale)

@@ -71,6 +71,9 @@ pub struct PlanStats {
     pub scan_entries_examined: AtomicU64,
     /// Joins where gathered statistics preferred hashing over probing.
     pub cost_hash_joins: AtomicU64,
+    /// Joins by probes that went on as hash joins once probing had cost as
+    /// much as hashing would.
+    pub adaptive_hash_joins: AtomicU64,
     /// Compiled immutable programs executed for prepared/text direct reads.
     pub program_executions: AtomicU64,
     /// Prepared-handle validity checks rejected against the pinned cut.
@@ -123,6 +126,7 @@ impl PlanStats {
             scan_buffered_rows,
             scan_entries_examined,
             cost_hash_joins,
+            adaptive_hash_joins,
             program_executions,
             program_validation_failures,
             program_fallbacks,
@@ -153,6 +157,7 @@ impl PlanStats {
             &self.scan_buffered_rows,
             &self.scan_entries_examined,
             &self.cost_hash_joins,
+            &self.adaptive_hash_joins,
             &self.program_executions,
             &self.program_validation_failures,
             &self.program_fallbacks,
@@ -187,6 +192,7 @@ pub struct PlanStatsSnapshot {
     pub scan_buffered_rows: u64,
     pub scan_entries_examined: u64,
     pub cost_hash_joins: u64,
+    pub adaptive_hash_joins: u64,
     pub program_executions: u64,
     pub program_validation_failures: u64,
     pub program_fallbacks: u64,

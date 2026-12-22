@@ -495,8 +495,8 @@ impl SessionCore {
         );
         let table_set: std::collections::BTreeSet<u32> = tables.keys().copied().collect();
         self.temp_rows.retain(|(_, key), _| {
-            key.first_chunk::<4>()
-                .is_some_and(|id| table_set.contains(&u32::from_be_bytes(*id)))
+            trixdb_storage::key_codec::split_table_key(key)
+                .is_some_and(|(id, _)| table_set.contains(&id))
         });
         if let Some(txn) = txn_manager.txn.as_mut() {
             for ((partition, key), value) in &self.temp_rows {
@@ -551,12 +551,11 @@ impl SessionCore {
             .map(|(id, _)| *id)
             .collect();
         preserved.retain(|(_, key), _| {
-            key.first_chunk::<4>()
-                .is_some_and(|id| preserve_ids.contains(&u32::from_be_bytes(*id)))
+            trixdb_storage::key_codec::split_table_key(key)
+                .is_some_and(|(id, _)| preserve_ids.contains(&id))
         });
         for (table_id, scope) in tables {
-            let start_key = table_id.to_be_bytes().to_vec();
-            let end_key = (table_id + 1).to_be_bytes().to_vec();
+            let (start_key, end_key) = trixdb_storage::key_codec::table_range(table_id);
             let start: RowKey = (0, start_key.clone());
             let end: RowKey = (0, end_key.clone());
             let context = txn.context_mut();

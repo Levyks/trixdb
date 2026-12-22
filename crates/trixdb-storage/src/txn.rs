@@ -618,6 +618,20 @@ impl LockTableState {
         out
     }
 
+    /// Whether `txn_id` can take `key` exclusively without looking further: no
+    /// transaction holds it and none that is committing writes it.
+    fn is_free(&self, txn_id: TxnId, key: &ConflictKey) -> bool {
+        !self.keys.contains_key(key)
+            && self.ranges_over(key.0, &key.1).next().is_none()
+            && self
+                .committing_in(txn_id, key.0, |ops| {
+                    ops.binary_search_by(|(written, _)| written[..].cmp(&key.1))
+                        .is_ok()
+                })
+                .next()
+                .is_none()
+    }
+
     fn has_wait_cycle(&self, blockers: &HashSet<TxnId>, target: TxnId) -> bool {
         let mut stack: Vec<TxnId> = blockers.iter().copied().collect();
         let mut visited: HashSet<TxnId> = HashSet::new();
@@ -639,6 +653,31 @@ impl LockTableState {
 impl LockTable {
     fn state(&self) -> std::sync::MutexGuard<'_, LockTableState> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Take exclusively every key nothing stands in the way of, telling
+    /// `taken`, and return the others.
+    fn acquire_free<'k>(
+        &self,
+        txn_id: TxnId,
+        keys: &'k [ConflictKey],
+        mut taken: impl FnMut(&ConflictKey),
+    ) -> Vec<&'k ConflictKey> {
+        let mut state = self.state();
+        let mut contended = Vec::new();
+        for key in keys {
+            // Signals take no lock, and exclusive relation locks are counted.
+            if key.0 == SIGNAL_PUBLISH
+                || locked_relation(key).is_some()
+                || !state.is_free(txn_id, key)
+            {
+                contended.push(key);
+                continue;
+            }
+            state.hold_key(key.clone(), None, txn_id, LockMode::Exclusive);
+            taken(key);
+        }
+        contended
     }
 
     fn publish_signal(&self, signal: &[u8], sequence: u64) {
@@ -2603,6 +2642,18 @@ impl Transaction {
         Ok(acquired)
     }
 
+    /// Lock every one of `keys` exclusively, waiting for each as `wait` says.
+    pub fn lock_keys(&mut self, keys: &[ConflictKey], wait: LockWait) -> Result<(), DbError> {
+        let log = &mut self.ctx.lock_log;
+        let contended = self.lock_table.acquire_free(self.txn_id, keys, |key| {
+            log.push((key.clone(), None));
+        });
+        for key in contended {
+            self.lock_key(key.clone(), LockMode::Exclusive, wait)?;
+        }
+        Ok(())
+    }
+
     /// Lock a whole relation. Writers of its rows hold
     /// [`LockMode::WriteIntent`], so an explicit table lock excludes them
     /// whether or not the table has rows.
@@ -4364,6 +4415,35 @@ pub struct FrozenReadView {
 }
 
 impl FrozenReadView {
+    /// About how many keys `[start, end)` holds, without walking them. `None`
+    /// when the store cannot tell.
+    pub fn estimate_range(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<u64>, DbError> {
+        /// Uncommitted writes counted before the estimate settles for less.
+        const OWN_WRITES: usize = 1 << 16;
+        if start >= end {
+            return Ok(Some(0));
+        }
+        let own = self.overlay.get(&partition).map_or(0, |part| {
+            part.range::<[u8], _>((
+                std::ops::Bound::Included(start),
+                std::ops::Bound::Excluded(end),
+            ))
+            .take(OWN_WRITES)
+            .count() as u64
+        });
+        Ok(match &self.snapshot {
+            Some(snapshot) => snapshot
+                .estimate_range(partition, start, end)?
+                .map(|stored| stored + own),
+            None => Some(own),
+        })
+    }
+
     /// Count the keys visible in this cut, including this transaction's writes.
     pub fn count_range(
         &self,

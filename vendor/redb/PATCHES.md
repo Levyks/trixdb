@@ -1,6 +1,6 @@
 # redb 2.6.4 with TrixDB's page policy
 
-`src/` is the crates.io release except for the two places below. Neither
+`src/` is the crates.io release except for the places below. None
 changes the file format: either version reads the other's files.
 
 1. **Leaf splits** (`tree_store/btree_base.rs`, `LeafBuilder::split_point`).
@@ -13,5 +13,9 @@ changes the file format: either version reads the other's files.
 2. **File growth** (`tree_store/page_store/page_manager.rs`, `grow`). Upstream
    doubles the file until it reaches 4 GiB. Past 8 MiB it now grows by an
    eighth.
+
+3. **Range estimates** (`table.rs`, `ReadOnlyTable::estimate_range`). New: the
+   approximate number of entries between two keys from the position of each in
+   the tree, for the planner.
 
 `python.rs` and the optional `log` dependency are left out.

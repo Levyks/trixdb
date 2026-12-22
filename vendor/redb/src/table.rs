@@ -488,6 +488,17 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
         self.tree.get(key.borrow())
     }
 
+    /// About how many entries lie from `start` up to `end`, at the cost of two lookups.
+    pub fn estimate_range<'a>(
+        &self,
+        start: impl Borrow<K::SelfType<'a>>,
+        end: impl Borrow<K::SelfType<'a>>,
+    ) -> Result<u64> {
+        let start = self.tree.rank(K::as_bytes(start.borrow()).as_ref())?;
+        let end = self.tree.rank(K::as_bytes(end.borrow()).as_ref())?;
+        Ok(((end - start).max(0.0) * self.tree.len()? as f64) as u64)
+    }
+
     /// This method is like [`ReadableTable::range()`], but the iterator is reference counted and keeps the transaction
     /// alive until it is dropped.
     pub fn range<'a, KR>(&self, range: impl RangeBounds<KR>) -> Result<Range<'static, K, V>>

@@ -6,6 +6,8 @@ mod support;
 
 #[path = "suites/accounts.rs"]
 mod accounts;
+#[path = "suites/adaptive_joins.rs"]
+mod adaptive_joins;
 #[path = "suites/analyze_stats.rs"]
 mod analyze_stats;
 #[path = "suites/audit_correctness.rs"]
