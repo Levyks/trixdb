@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use trixdb_catalog::TableStats;
-use trixdb_executor::join_cost::{BUILD, LOOKUP, Probe, SCAN};
+use trixdb_executor::join_cost::{BUILD, FOLLOW, LOOKUP, PASS, Probe, SCAN};
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, collect_expr_columns};
 use trixdb_ir::spec::JoinType;
 use trixdb_ir::{BinaryOp, Scope};
@@ -504,7 +504,24 @@ fn estimate(plan: &LogicalPlan, ctx: &ReadContext<'_, '_>) -> Estimate {
     let mut kept = rows;
     let mut read = rows * SCAN as f64;
     for conjunct in conjuncts {
-        let (column, share) = condition_share(conjunct, &known);
+        let (column, assumed) = condition_share(conjunct, &known);
+        // Values known now say more than the shape of the condition.
+        let share = known
+            .estimate
+            .stats
+            .as_ref()
+            .filter(|stats| {
+                column.is_some_and(|column| stats.columns.contains_key(&column))
+                    && !trixdb_ir::expr::contains_open_value(conjunct)
+            })
+            .map_or(assumed, |stats| {
+                let kept = estimate_predicate(stats, Some(&conjunct.to_expr())) as f64;
+                if kept < rows {
+                    kept / rows
+                } else {
+                    assumed.max(0.9)
+                }
+            });
         kept *= share;
         let Some(column) = column else { continue };
         if matches!(
@@ -524,10 +541,6 @@ fn estimate(plan: &LogicalPlan, ctx: &ReadContext<'_, '_>) -> Estimate {
         }
     }
     input = known.estimate;
-    // Literals and a histogram tell more than a share assumed for the shape.
-    if let Some(stats) = &input.stats {
-        kept = kept.min(estimate_predicate(stats, Some(predicate)) as f64);
-    }
     if is_unique(scan, &equal) {
         kept = kept.min(1.0);
         read = Probe::Unique.cost() as f64;
@@ -639,6 +652,7 @@ fn step(
     let mut keys = Vec::new();
     let mut yielded = rows * estimate.kept;
     let mut share = 1.0f64;
+    let mut follows = false;
     for condition in conditions {
         if condition.inputs & 1 << next == 0 || condition.inputs & !(have | 1 << next) != 0 {
             continue;
@@ -650,6 +664,14 @@ fn step(
                 (right, left.1)
             };
             keys.push(own);
+            // The first input comes in the order of its primary key.
+            follows |= have == 1 << other.0
+                && [(other.0, other.1), (next, own)]
+                    .into_iter()
+                    .all(|(input, column)| {
+                        table_scan(&inputs[input].plan)
+                            .is_some_and(|scan| leads_primary_key(scan, column))
+                    });
             share /= input.distinct(own).max(inputs[other.0].distinct(other.1));
         } else {
             share /= 3.0;
@@ -679,7 +701,12 @@ fn step(
                 .map(|column| {
                     let probe = Probe::of(&scan.table, *column);
                     let matches = estimate.rows / input.distinct(*column);
-                    rows * (probe.cost() as f64 + matches * probe.per_match() as f64)
+                    let mut cost = probe.cost() as f64;
+                    if follows && probe == Probe::PrimaryRange {
+                        let passed = estimate.rows / rows.max(1.0);
+                        cost = cost.min(FOLLOW as f64 + passed * PASS as f64);
+                    }
+                    rows * (cost + matches * probe.per_match() as f64)
                 })
                 .min_by(f64::total_cmp)
         });

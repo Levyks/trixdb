@@ -17,6 +17,7 @@ mod narrowed;
 pub mod operators;
 mod physical;
 mod raw;
+mod read_ahead;
 mod scan;
 pub mod seqproj;
 pub mod spill;

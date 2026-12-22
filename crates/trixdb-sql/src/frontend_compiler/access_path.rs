@@ -350,6 +350,17 @@ fn compile_node(
                         LogicalPlan::TableScan(scan) => scan.scan_predicate.clone(),
                         _ => None,
                     },
+                    follows: left.scan_ordering.as_ref().is_some_and(|(order, desc)| {
+                        !desc
+                            && plan
+                                .left_keys
+                                .iter()
+                                .zip(&plan.right_keys)
+                                .any(|(left, right)| {
+                                    order.first() == Some(left)
+                                        && plan.table.primary_key.first() == Some(right)
+                                })
+                    }),
                     hashed: if cand.count_only && plan.table.partition.is_none() {
                         None
                     } else {

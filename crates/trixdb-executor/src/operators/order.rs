@@ -3,17 +3,161 @@
 use std::cmp::Ordering;
 
 use trixdb_core::{DbError, Domain, Row, Value};
-use trixdb_ir::expr::{BoundExpr, SortKey};
+use trixdb_ir::expr::SortKey;
 
 use super::compare_keys_for_sort;
+use crate::volcano::VolcanoExpr;
 
-/// One row's place in the order: its first key as a word that orders as the
-/// key does, led by where NULL goes. Most comparisons end here, without
+/// Which way one key sorts.
+#[derive(Clone, Copy)]
+pub(crate) struct Direction {
+    pub(crate) desc: bool,
+    pub(crate) nulls_first: bool,
+}
+
+/// The sort keys of `rows`: read where they are when each is a column, and
+/// evaluated ahead, once per row, otherwise.
+pub(crate) struct RowKeys<'a> {
+    rows: &'a [Row],
+    columns: Vec<usize>,
+    computed: Option<Vec<Value>>,
+}
+
+impl<'a> RowKeys<'a> {
+    pub(crate) fn new<E: VolcanoExpr>(rows: &'a [Row], keys: &[&E]) -> Result<Self, DbError> {
+        if u32::try_from(rows.len()).is_err() {
+            return Err(DbError::ResourceExceeded(
+                "sort of more than 2^32 rows".into(),
+            ));
+        }
+        let columns: Option<Vec<usize>> = keys.iter().map(|key| key.column_index()).collect();
+        if let Some(columns) = columns {
+            let width = columns.iter().max().map_or(0, |last| last + 1);
+            if rows.iter().any(|row| row.values.len() < width) {
+                return Err(DbError::Internal(format!(
+                    "sort key column {} out of bounds",
+                    width - 1
+                )));
+            }
+            return Ok(Self {
+                rows,
+                columns,
+                computed: None,
+            });
+        }
+        let mut values = Vec::with_capacity(rows.len() * keys.len());
+        for row in rows {
+            for key in keys {
+                values.push(key.eval_row(row)?);
+            }
+        }
+        Ok(Self {
+            rows,
+            columns: (0..keys.len()).collect(),
+            computed: Some(values),
+        })
+    }
+
+    pub(crate) fn value(&self, row: u32, position: usize) -> &Value {
+        let row = row as usize;
+        match &self.computed {
+            Some(values) => &values[row * self.columns.len() + position],
+            None => &self.rows[row].values[self.columns[position]],
+        }
+    }
+}
+
+/// One row's place in the order: its first keys as words that order as the
+/// keys do, each led by where NULL goes. Most comparisons end here, without
 /// touching the rows.
-struct Item {
-    word: u64,
-    class: u8,
+struct Item<const WORDS: usize> {
+    words: [u64; WORDS],
+    classes: [u8; WORDS],
     row: u32,
+}
+
+/// The rows in the order of their keys; those with equal keys keep the order
+/// they are in.
+pub(crate) fn sorted_order(
+    keys: &RowKeys<'_>,
+    directions: &[Direction],
+    domains: &[Option<Domain>],
+) -> Vec<u32> {
+    match directions.len() {
+        0 => (0..keys.rows.len() as u32).collect(),
+        1 => order_by_words::<1>(keys, directions, domains),
+        _ => order_by_words::<2>(keys, directions, domains),
+    }
+}
+
+fn order_by_words<const WORDS: usize>(
+    keys: &RowKeys<'_>,
+    directions: &[Direction],
+    domains: &[Option<Domain>],
+) -> Vec<u32> {
+    let mut items: Vec<Item<WORDS>> = (0..keys.rows.len() as u32)
+        .map(|row| Item {
+            words: [0; WORDS],
+            classes: [0; WORDS],
+            row,
+        })
+        .collect();
+    // Whether the words of a key decide it by themselves.
+    let mut whole = [true; WORDS];
+    let mut scratch = Vec::new();
+    for position in 0..WORDS {
+        let direction = directions[position];
+        for at in 0..items.len() {
+            let key = keys.value(items[at].row, position);
+            let (class, word) = if key.is_null() {
+                (if direction.nulls_first { 0 } else { 2 }, 0)
+            } else {
+                let Some((word, exact)) = domains[position]
+                    .as_ref()
+                    .and_then(|domain| leading_word(domain, key, &mut scratch))
+                else {
+                    // The domain does not order this value itself, so no word
+                    // stands for any of them.
+                    for item in &mut items {
+                        item.words[position] = 0;
+                        item.classes[position] = 0;
+                    }
+                    whole[position] = false;
+                    break;
+                };
+                whole[position] &= exact;
+                (1, if direction.desc { !word } else { word })
+            };
+            items[at].words[position] = word;
+            items[at].classes[position] = class;
+        }
+    }
+    items.sort_unstable_by(|a, b| {
+        for position in 0..directions.len() {
+            if position < WORDS {
+                let ordering = (a.classes[position], a.words[position])
+                    .cmp(&(b.classes[position], b.words[position]));
+                if ordering.is_ne() {
+                    return ordering;
+                }
+                if whole[position] {
+                    continue;
+                }
+            }
+            let ordering = compare_keys_for_sort(
+                domains[position].as_ref(),
+                keys.value(a.row, position),
+                keys.value(b.row, position),
+                directions[position].desc,
+                directions[position].nulls_first,
+            );
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        a.row.cmp(&b.row)
+    });
+    items.into_iter().map(|item| item.row).collect()
 }
 
 /// Sort `rows` by `keys`; rows with equal keys keep their arrival order.
@@ -24,107 +168,23 @@ pub(crate) fn sort_rows(
     keys: &[SortKey],
     domains: &[Option<Domain>],
 ) -> Result<(), DbError> {
-    let Some(first) = keys.first() else {
-        return Ok(());
-    };
-    if rows.len() < 2 {
+    if keys.is_empty() || rows.len() < 2 {
         return Ok(());
     }
-    if u32::try_from(rows.len()).is_err() {
-        return Err(DbError::ResourceExceeded(
-            "sort of more than 2^32 rows".into(),
-        ));
-    }
-    // Keys that are not columns of the row, evaluated ahead of the sort.
-    let computed = if keys.iter().all(|key| column(&key.expr).is_some()) {
-        None
-    } else {
-        let mut values = Vec::with_capacity(rows.len() * keys.len());
-        for row in rows.iter() {
-            for key in keys {
-                values.push(key.expr.eval_ref(row)?.into_owned());
-            }
-        }
-        Some(values)
-    };
-    let columns: Vec<usize> = keys
+    let exprs: Vec<_> = keys.iter().map(|key| &key.expr).collect();
+    let directions: Vec<_> = keys
         .iter()
-        .map(|key| column(&key.expr).unwrap_or(0))
+        .map(|key| Direction {
+            desc: key.desc,
+            nulls_first: key.nulls_first,
+        })
         .collect();
-    for row in rows.iter() {
-        if let Some(column) = columns.iter().find(|column| **column >= row.values.len()) {
-            return Err(DbError::Internal(format!(
-                "sort key column {column} out of bounds"
-            )));
-        }
-    }
-    let value = |row: u32, position: usize| -> &Value {
-        match &computed {
-            Some(values) => &values[row as usize * keys.len() + position],
-            None => &rows[row as usize].values[columns[position]],
-        }
-    };
-
-    let mut items = Vec::with_capacity(rows.len());
-    let mut whole = true;
-    let mut scratch = Vec::new();
-    for row in 0..rows.len() as u32 {
-        let key = value(row, 0);
-        let (class, word) = if key.is_null() {
-            (if first.nulls_first { 0 } else { 2 }, 0)
-        } else {
-            let Some((word, exact)) = domains[0]
-                .as_ref()
-                .and_then(|domain| leading_word(domain, key, &mut scratch))
-            else {
-                // The domain does not order this value itself, so no word
-                // stands for any of them.
-                items.clear();
-                items.extend((0..rows.len() as u32).map(|row| Item {
-                    word: 0,
-                    class: 0,
-                    row,
-                }));
-                whole = false;
-                break;
-            };
-            whole &= exact;
-            (1, if first.desc { !word } else { word })
-        };
-        items.push(Item { word, class, row });
-    }
-    // The words decide the first key by themselves when each is exact.
-    let from = usize::from(whole);
-    items.sort_unstable_by(|a, b| {
-        (a.class, a.word)
-            .cmp(&(b.class, b.word))
-            .then_with(|| {
-                for position in from..keys.len() {
-                    let ordering = compare_keys_for_sort(
-                        domains[position].as_ref(),
-                        value(a.row, position),
-                        value(b.row, position),
-                        keys[position].desc,
-                        keys[position].nulls_first,
-                    );
-                    if ordering != Ordering::Equal {
-                        return ordering;
-                    }
-                }
-                Ordering::Equal
-            })
-            .then(a.row.cmp(&b.row))
-    });
-    let sorted = items
-        .iter()
-        .map(|item| Row::new(std::mem::take(&mut rows[item.row as usize].values)))
+    let order = sorted_order(&RowKeys::new(rows, &exprs)?, &directions, domains);
+    *rows = order
+        .into_iter()
+        .map(|row| Row::new(std::mem::take(&mut rows[row as usize].values)))
         .collect();
-    *rows = sorted;
     Ok(())
-}
-
-fn column(expr: &BoundExpr) -> Option<usize> {
-    crate::volcano::VolcanoExpr::column_index(expr)
 }
 
 /// A word that orders as `value` does in `domain`, and whether equal words
@@ -187,6 +247,7 @@ mod tests {
     use super::*;
     use crate::operators::{compare_rows_for_sort, sort_domain};
     use trixdb_core::{CollationId, DataType};
+    use trixdb_ir::expr::BoundExpr;
 
     /// Every pair of `values`, sorted by one key each way, against a sort that
     /// compares the values themselves.

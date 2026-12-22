@@ -10,6 +10,7 @@ use trixdb_ir::access::{AccessPath, KeyBound, ProbeShape};
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_storage::{FrozenReadView, key_codec};
 
+use crate::read_ahead::ReadAhead;
 use crate::scan::{
     CoveringLayout, KeyAccess, LazyScan, analyze_covering, encode_access, index_column_types,
 };
@@ -44,6 +45,9 @@ pub struct ScanInlAccess {
     probes: Vec<Probe>,
     needed_columns: Option<Vec<bool>>,
     instr: Option<Arc<PlanInstrumentation>>,
+    /// The rows after those of the last probe by a primary key prefix, when
+    /// there is one partition to read them from.
+    ahead: Option<Box<ReadAhead>>,
     /// The last probe, kept with its scan so the next probe re-aims both.
     spare_probe: Option<Box<ScanProbe>>,
     /// A probe's primary key values, reused.
@@ -55,13 +59,16 @@ pub struct ScanInlAccess {
 }
 
 struct ScanProbe {
-    /// Always present while the probe is handed out; empty only while
-    /// [`ScanInlAccess::open`] re-aims it.
+    /// Present while the probe is handed out, unless `ahead` serves it.
     scan: Option<LazyScan>,
+    ahead: Option<Box<ReadAhead>>,
 }
 
 impl crate::volcano::RowProbe for ScanProbe {
     fn next_row_into(&mut self, out: &mut Vec<Value>) -> Result<bool, DbError> {
+        if let Some(ahead) = &mut self.ahead {
+            return ahead.next_row_into(out);
+        }
         self.scan
             .as_mut()
             .expect("an open probe has its scan")
@@ -132,7 +139,23 @@ impl ScanInlAccess {
                 .map(|position| (*column_idx, position)),
             _ => None,
         };
+        let ahead = match partitions.as_slice() {
+            [partition]
+                if partition_key_position.is_none()
+                    && matches!(probes.first(), Some(Probe::PrimaryPrefix { .. })) =>
+            {
+                Some(Box::new(ReadAhead::new(
+                    Arc::clone(&read),
+                    partition.id,
+                    needed_columns.clone(),
+                    instr.clone(),
+                    key_codec::row_prefix_end(table.id),
+                )))
+            }
+            _ => None,
+        };
         Ok(Self {
+            ahead,
             read,
             table,
             partitions,
@@ -177,6 +200,43 @@ impl ScanInlAccess {
             self.instr.clone(),
             covering,
         )
+    }
+
+    /// Serve the probe from the rows read ahead, if its key is one they are
+    /// kept by.
+    fn aim_ahead(&mut self, key_values: &[Value]) -> Result<Option<Box<ReadAhead>>, DbError> {
+        let Some(mut ahead) = self.ahead.take() else {
+            return Ok(None);
+        };
+        if let Some(Probe::PrimaryPrefix { positions }) = self.probes.first() {
+            let values = &mut self.key_scratch;
+            values.clear();
+            values.extend(self.table.primary_key.iter().zip(positions).map_while(
+                |(column, position)| self.table.columns[*column].probe_key(&key_values[*position]),
+            ));
+            if values.len() == positions.len() {
+                let (start, end) = (&mut self.start_scratch, &mut self.end_scratch);
+                key_codec::row_key_into(self.table.id, values, start);
+                if !key_codec::prefix_successor_into(start, end) {
+                    *end = key_codec::row_prefix_end(self.table.id);
+                }
+                if let (None, None) = &self.primary_bounds {
+                    ahead.aim(start, end)?;
+                    return Ok(Some(ahead));
+                }
+                let path = AccessPath::PrimaryRange {
+                    prefix: std::mem::take(values),
+                    lower: self.primary_bounds.0.clone(),
+                    upper: self.primary_bounds.1.clone(),
+                };
+                if let KeyAccess::RowRange { start, end } = encode_access(&self.table, &path)? {
+                    ahead.aim(&start, &end)?;
+                    return Ok(Some(ahead));
+                }
+            }
+        }
+        self.ahead = Some(ahead);
+        Ok(None)
     }
 
     fn build_probe(
@@ -284,18 +344,31 @@ impl ScanInlAccess {
 
 impl crate::volcano::InlAccess for ScanInlAccess {
     fn open(&mut self, key_values: &[Value]) -> Result<Box<dyn crate::volcano::RowProbe>, DbError> {
-        let mut probe = self
-            .spare_probe
-            .take()
-            .unwrap_or_else(|| Box::new(ScanProbe { scan: None }));
+        let mut probe = self.spare_probe.take().unwrap_or_else(|| {
+            Box::new(ScanProbe {
+                scan: None,
+                ahead: None,
+            })
+        });
+        probe.ahead = self.aim_ahead(key_values)?;
+        if probe.ahead.is_some() {
+            return Ok(probe);
+        }
         let spare = probe.scan.take();
         probe.scan = Some(self.build_probe(key_values, spare)?);
         Ok(probe)
     }
 
+    fn runs_ahead(&self) -> bool {
+        self.ahead.as_ref().is_some_and(|ahead| ahead.pays())
+    }
+
     fn recycle(&mut self, probe: Box<dyn crate::volcano::RowProbe>) {
         let any = probe.into_any();
-        if let Ok(probe) = any.downcast::<ScanProbe>() {
+        if let Ok(mut probe) = any.downcast::<ScanProbe>() {
+            if let Some(ahead) = probe.ahead.take() {
+                self.ahead = Some(ahead);
+            }
             self.spare_probe = Some(probe);
         }
     }

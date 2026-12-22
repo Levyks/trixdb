@@ -227,6 +227,9 @@ pub(super) struct IndexedSpec {
     pub(super) output_reachable: Vec<bool>,
     /// A `LEFT JOIN`: a left row nothing matches comes out once with NULLs.
     pub(super) keep_unmatched: bool,
+    /// Outer rows come in the order of the inner table's primary key, so
+    /// probing reads that table once from front to back.
+    pub(super) follows: bool,
     /// The join to run instead when the statistics of an execution favor
     /// hashing the inner side.
     pub(super) hashed: Option<GeneralJoin>,
@@ -1373,6 +1376,7 @@ fn open_join(
                 fanout > 1 && outer.is_none() && !single_outer_row(&left.plan);
             if let Some(general) = &spec.hashed
                 && !frame.is_describing()
+                && !(spec.follows && partitions.len() == 1)
                 && (unselective_outer
                     || unknown_broad_fanout
                     || outer.is_some_and(|outer| {

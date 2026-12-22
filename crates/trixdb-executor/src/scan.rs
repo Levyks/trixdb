@@ -904,7 +904,7 @@ impl RawChunk {
 
 /// A predicate the scan applies while reading: rows it rejects are decoded
 /// only as far as the columns the predicate reads, into a reused buffer.
-struct ScanFilter {
+pub(crate) struct ScanFilter {
     predicate: BoundExpr,
     raw: Option<RawFilter>,
     mask: Vec<bool>,
@@ -971,7 +971,7 @@ impl ScanFilter {
 }
 
 /// Apply the filter and decode an accepted row into `out`.
-fn decode_accepted(
+pub(crate) fn decode_accepted(
     filter: Option<&mut ScanFilter>,
     bytes: &[u8],
     needed: Option<&[bool]>,

@@ -72,6 +72,9 @@ pub trait InlAccess: Send {
         groups: &mut std::collections::VecDeque<(Vec<Value>, Vec<Value>, Vec<usize>)>,
         cancel: &trixdb_core::cancel::Cancel,
     ) -> Result<u64, DbError>;
+    /// Whether the keys come so nearly in the order of the inner rows that
+    /// probes hardly ever seek. No other join does better then.
+    fn runs_ahead(&self) -> bool;
 }
 
 /// Primary-key / unique-index lookup used by `LookupJoinExec`.

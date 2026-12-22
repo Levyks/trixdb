@@ -472,7 +472,7 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
                 .switch_at
                 .insert(alternative.probes_worth()?.unwrap_or(u64::MAX)),
         };
-        if self.examined < at {
+        if self.examined < at || self.access.runs_ahead() {
             return Ok(false);
         }
         let alternative = self.alternative.take().expect("just asked");

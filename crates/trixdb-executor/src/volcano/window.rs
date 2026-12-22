@@ -12,7 +12,8 @@ use super::{
     sort_domain,
 };
 use crate::operators::{
-    SpillMerge, SpillRun, SpillRunReader, SpillRunWriter, compact_spill_runs, compare_rows_for_sort,
+    Direction, RowKeys, SpillMerge, SpillRun, SpillRunReader, SpillRunWriter, compact_spill_runs,
+    compare_rows_for_sort, sorted_order,
 };
 use crate::spill::{SpillFile, SpillFileReader, SpillScope};
 use trixdb_ir::expr::{BoundExpr, SortKey, value_to_f64};
@@ -1311,42 +1312,18 @@ impl<E: VolcanoExpr> Executor for WindowExec<E> {
     }
 }
 
-struct Keys {
-    partition: Vec<Value>,
-    order: Vec<Value>,
-    index: usize,
-}
-
-/// The comparison domains of one window's partition and order keys.
-struct KeyDomains {
-    partition: Vec<Option<Domain>>,
-    order: Vec<Option<Domain>>,
-}
-
-fn compare_partition(domains: &KeyDomains, a: &Keys, b: &Keys) -> Ordering {
-    a.partition
-        .iter()
-        .zip(&b.partition)
-        .zip(&domains.partition)
-        .map(|((x, y), domain)| compare_keys_for_sort(domain.as_ref(), x, y, false, false))
-        .find(|o| o.is_ne())
-        .unwrap_or(Ordering::Equal)
-}
-
-fn compare_order<E: VolcanoExpr>(
-    spec: &WindowSpec<E>,
-    domains: &KeyDomains,
-    a: &Keys,
-    b: &Keys,
-) -> Ordering {
-    for (i, (key, domain)) in spec.order.iter().zip(&domains.order).enumerate() {
-        let (x, y) = (&a.order[i], &b.order[i]);
-        let ordering = compare_keys_for_sort(domain.as_ref(), x, y, key.desc, key.nulls_first);
-        if ordering.is_ne() {
-            return ordering;
-        }
-    }
-    Ordering::Equal
+/// Whether two rows agree on the keys at `positions`.
+fn tied(
+    keys: &RowKeys<'_>,
+    domains: &[Option<Domain>],
+    positions: std::ops::Range<usize>,
+    a: u32,
+    b: u32,
+) -> bool {
+    positions.into_iter().all(|position| {
+        let (a, b) = (keys.value(a, position), keys.value(b, position));
+        compare_keys_for_sort(domains[position].as_ref(), a, b, false, false).is_eq()
+    })
 }
 
 fn evaluate<E: VolcanoExpr>(
@@ -1354,59 +1331,81 @@ fn evaluate<E: VolcanoExpr>(
     rows: &[Row],
     limits: &mut OperatorLimits,
 ) -> Result<Vec<Value>, DbError> {
-    let mut keys = Vec::with_capacity(rows.len());
-    for (index, row) in rows.iter().enumerate() {
-        let eval = |e: &E| e.eval_row(row);
-        keys.push(Keys {
-            partition: spec.partition.iter().map(eval).collect::<Result<_, _>>()?,
-            order: spec
-                .order
-                .iter()
-                .map(|k| eval(&k.expr))
-                .collect::<Result<_, _>>()?,
-            index,
-        });
-    }
-    let domains = KeyDomains {
-        partition: spec
-            .partition
-            .iter()
-            .map(|key| sort_domain(&key.expr_type()))
-            .collect(),
-        order: spec
-            .order
-            .iter()
-            .map(|key| sort_domain(&key.expr.expr_type()))
-            .collect(),
-    };
-    keys.sort_by(|a, b| {
-        compare_partition(&domains, a, b).then_with(|| compare_order(spec, &domains, a, b))
-    });
+    // The partition keys, then those of the order.
+    let exprs: Vec<&E> = spec
+        .partition
+        .iter()
+        .chain(spec.order.iter().map(|key| &key.expr))
+        .collect();
+    let domains: Vec<_> = exprs
+        .iter()
+        .map(|key| sort_domain(&key.expr_type()))
+        .collect();
+    let mut directions = vec![
+        Direction {
+            desc: false,
+            nulls_first: false,
+        };
+        spec.partition.len()
+    ];
+    directions.extend(spec.order.iter().map(|key| Direction {
+        desc: key.desc,
+        nulls_first: key.nulls_first,
+    }));
+    let keys = RowKeys::new(rows, &exprs)?;
+    let sorted = sorted_order(&keys, &directions, &domains);
 
+    let in_partition = 0..spec.partition.len();
+    let in_order = spec.partition.len()..exprs.len();
     let mut out = vec![Value::Null; rows.len()];
     let mut work = 0u64;
     let mut start = 0;
-    while start < keys.len() {
+    let mut peers = Vec::new();
+    while start < sorted.len() {
         let mut end = start + 1;
-        while end < keys.len() && compare_partition(&domains, &keys[start], &keys[end]).is_eq() {
+        while end < sorted.len()
+            && tied(
+                &keys,
+                &domains,
+                in_partition.clone(),
+                sorted[start],
+                sorted[end],
+            )
+        {
             end += 1;
         }
-        let partition = &keys[start..end];
+        let partition = &sorted[start..end];
         // peers[i] = [first, last) of the rows tied with row i in the order.
-        let mut peers = vec![(0, 0); partition.len()];
+        peers.clear();
+        peers.resize(partition.len(), (0, 0));
         let mut first = 0;
         for i in 1..=partition.len() {
             if i == partition.len()
-                || compare_order(spec, &domains, &partition[first], &partition[i]).is_ne()
+                || !tied(
+                    &keys,
+                    &domains,
+                    in_order.clone(),
+                    partition[first],
+                    partition[i],
+                )
             {
                 peers[first..i].fill((first, i));
                 first = i;
             }
         }
+        let order_keys = || -> OrderKeys<'_> {
+            Box::new(partition.iter().map(|row| {
+                Ok(in_order
+                    .clone()
+                    .map(|position| keys.value(*row, position).clone())
+                    .collect())
+            }))
+        };
         partition_values(
             spec,
             rows,
             partition,
+            order_keys,
             &peers,
             &mut out,
             &mut *limits,
@@ -1424,10 +1423,11 @@ fn argument<E: VolcanoExpr>(spec: &WindowSpec<E>, i: usize, row: &Row) -> Result
 }
 
 #[allow(clippy::too_many_arguments)]
-fn partition_values<E: VolcanoExpr>(
-    spec: &WindowSpec<E>,
+fn partition_values<'a, E: VolcanoExpr>(
+    spec: &'a WindowSpec<E>,
     rows: &[Row],
-    partition: &[Keys],
+    partition: &[u32],
+    order_keys: impl Fn() -> OrderKeys<'a>,
     peers: &[(usize, usize)],
     out: &mut [Value],
     limits: &mut OperatorLimits,
@@ -1442,13 +1442,12 @@ fn partition_values<E: VolcanoExpr>(
         }
         Ok(())
     };
-    let mut frames = Frames::new(spec, n, || {
-        Box::new(partition.iter().map(|key| Ok(key.order.clone())))
-    })?;
+    let mut frames = Frames::new(spec, n, order_keys)?;
+    let row_at = |position: usize| partition[position] as usize;
     let candidates = if spec.ignore_nulls {
         let mut positions = Vec::new();
         for (position, key) in partition.iter().enumerate() {
-            if !argument(spec, 0, &rows[key.index])?.is_null() {
+            if !argument(spec, 0, &rows[*key as usize])?.is_null() {
                 positions.push(position);
             }
         }
@@ -1469,7 +1468,7 @@ fn partition_values<E: VolcanoExpr>(
                 if peers[i].0 == i {
                     dense += 1;
                 }
-                out[partition[i].index] = match spec.func {
+                out[row_at(i)] = match spec.func {
                     WindowFunc::<E>::RowNumber => Value::Int64(i as i64 + 1),
                     WindowFunc::<E>::Rank => Value::Int64(peers[i].0 as i64 + 1),
                     WindowFunc::<E>::DenseRank => Value::Int64(dense),
@@ -1481,7 +1480,7 @@ fn partition_values<E: VolcanoExpr>(
             }
         }
         WindowFunc::<E>::Ntile => {
-            let first = &rows[partition[0].index];
+            let first = &rows[row_at(0)];
             let value = argument(spec, 0, first)?;
             if value.is_null() {
                 return Ok(());
@@ -1503,13 +1502,13 @@ fn partition_values<E: VolcanoExpr>(
                 } else {
                     extra + (i - boundary) / size.max(1)
                 };
-                out[partition[i].index] = Value::Int64(bucket as i64 + 1);
+                out[row_at(i)] = Value::Int64(bucket as i64 + 1);
             }
         }
         WindowFunc::<E>::Lag | WindowFunc::<E>::Lead => {
             for i in 0..n {
                 tick(1)?;
-                let row = &rows[partition[i].index];
+                let row = &rows[row_at(i)];
                 let offset = match spec.args.get(1) {
                     Some(_) => {
                         let value = argument(spec, 1, row)?;
@@ -1520,8 +1519,8 @@ fn partition_values<E: VolcanoExpr>(
                     }
                     None => 1,
                 };
-                out[partition[i].index] = match candidates.away(spec, i, offset) {
-                    Some(t) => argument(spec, 0, &rows[partition[t].index])?,
+                out[row_at(i)] = match candidates.away(spec, i, offset) {
+                    Some(t) => argument(spec, 0, &rows[row_at(t)])?,
                     None => argument(spec, 2, row)?,
                 };
             }
@@ -1529,23 +1528,23 @@ fn partition_values<E: VolcanoExpr>(
         WindowFunc::<E>::FirstValue | WindowFunc::<E>::LastValue | WindowFunc::<E>::NthValue => {
             for i in 0..n {
                 tick(1)?;
-                let row = &rows[partition[i].index];
+                let row = &rows[row_at(i)];
                 let frame = frames.of(i, peers[i], row)?;
                 if let Some(t) = candidates.in_frame(spec, frame, row)? {
-                    out[partition[i].index] = argument(spec, 0, &rows[partition[t].index])?;
+                    out[row_at(i)] = argument(spec, 0, &rows[row_at(t)])?;
                 }
             }
         }
         WindowFunc::<E>::RatioToReport => {
             let mut total = Value::Int64(0);
             for key in partition {
-                let value = argument(spec, 0, &rows[key.index])?;
+                let value = argument(spec, 0, &rows[*key as usize])?;
                 total = add_to_total(total, &value)?;
             }
             for key in partition {
                 tick(1)?;
-                let value = argument(spec, 0, &rows[key.index])?;
-                out[key.index] = share_of_total(&spec.data_type, &value, &total)?;
+                let value = argument(spec, 0, &rows[*key as usize])?;
+                out[*key as usize] = share_of_total(&spec.data_type, &value, &total)?;
             }
         }
         WindowFunc::<E>::Aggregate(aggregate) => {
@@ -1558,17 +1557,17 @@ fn partition_values<E: VolcanoExpr>(
             let mut state = AggState::<E>::new(aggregate);
             let mut filled = 0;
             for i in 0..n {
-                let (lo, hi) = frames.of(i, peers[i], &rows[partition[i].index])?;
+                let (lo, hi) = frames.of(i, peers[i], &rows[row_at(i)])?;
                 if !growing {
                     state = AggState::<E>::new(aggregate);
                     filled = lo;
                 }
                 for key in &partition[filled.min(hi)..hi] {
                     tick(1)?;
-                    state.update(aggregate, &rows[key.index])?;
+                    state.update(aggregate, &rows[*key as usize])?;
                 }
                 filled = filled.max(hi);
-                out[partition[i].index] = state.finish()?;
+                out[row_at(i)] = state.finish()?;
             }
         }
     }

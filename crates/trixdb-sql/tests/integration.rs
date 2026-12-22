@@ -202,6 +202,8 @@ mod plsql_ext;
 mod primary_alias;
 #[path = "suites/query_paths.rs"]
 mod query_paths;
+#[path = "suites/read_ahead_joins.rs"]
+mod read_ahead_joins;
 #[path = "suites/read_committed.rs"]
 mod read_committed;
 #[path = "suites/receipts.rs"]

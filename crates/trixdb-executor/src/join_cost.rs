@@ -34,6 +34,11 @@ pub enum Probe {
     Index,
 }
 
+/// A probe that finds its rows read ahead, and each row passed over on the
+/// way to them.
+pub const FOLLOW: u64 = 12;
+pub const PASS: u64 = 1;
+
 impl Probe {
     /// The probe that equality with `column` of `table` makes.
     pub fn of(table: &TableDef, column: usize) -> Self {

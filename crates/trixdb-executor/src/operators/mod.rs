@@ -12,7 +12,7 @@ mod values;
 mod merge_join_tests;
 
 pub use filter::*;
-pub(crate) use order::sort_rows;
+pub(crate) use order::{Direction, RowKeys, sort_rows, sorted_order};
 pub use sort::*;
 pub(crate) use sort::{
     SpillMerge, SpillRun, SpillRunReader, SpillRunWriter, compact_spill_runs, compare_rows_for_sort,
