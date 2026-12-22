@@ -5,7 +5,7 @@
 
 pub use trixdb_catalog::catalog;
 pub use trixdb_catalog::catalog_codec;
-pub use trixdb_catalog::upgrade;
+pub use trixdb_catalog::format;
 pub use trixdb_ir as ir;
 pub use trixdb_ir::controls;
 pub use trixdb_rowstore::keyutil;
@@ -19,14 +19,15 @@ pub mod command;
 pub mod config;
 pub mod constraints;
 pub mod cursor;
-pub mod db_upgrade;
 pub mod dialect;
 pub mod dml;
 pub mod engine;
 pub mod events;
-mod named_locks;
 mod execution;
+#[cfg(feature = "redb")]
+mod layout;
 mod login;
+mod named_locks;
 pub mod password;
 pub mod prepared;
 mod procedure;
@@ -54,16 +55,13 @@ pub use cursor::{
     BatchFailure, ChunkedBatch, CursorCell, FetchLimits, FetchedBatch, OwnedRowIter, QueryCursor,
     value_cost,
 };
-pub use db_upgrade::upgrade_database_catalog;
-#[cfg(feature = "redb")]
-pub use db_upgrade::{
-    inspect_database_directory, migrate_database_layout, upgrade_database_directory,
-};
 pub use dialect::fold_unquoted;
 pub use engine::{
     Engine, EngineInner, EngineInnerToken, ReadAdmissionGuard, SchemaAdmissionGate,
     SweepBarrierSlot, SweepReport, WriteAdmissionGuard,
 };
+#[cfg(feature = "redb")]
+pub use layout::migrate_database_layout;
 pub use prepared::{Prepared, StatementRef, validate_bound_params};
 pub use result::{
     BatchMode, BindKind, BoundParam, ContextFingerprint, Description, Execution, MutationResult,

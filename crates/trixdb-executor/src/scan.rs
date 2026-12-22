@@ -16,6 +16,7 @@ use trixdb_rowstore::partition_runtime::{
     prune_fixed_partitions, prune_sorted_timestamp_partitions,
 };
 use trixdb_storage::key_codec;
+use trixdb_storage::row_codec::{RawCol, RawRow};
 use trixdb_storage::{FrozenReadView, Transaction};
 
 use crate::volcano::{Executor, READ_AHEAD_BYTES, RowBuf};
@@ -996,10 +997,9 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
 
 #[inline]
 pub(crate) fn eval_raw_preds(
-    raw: &key_codec::RawV2Row<'_>,
+    raw: &RawRow<'_>,
     preds: &[RawSlicePred],
 ) -> Result<RawEvalResult, DbError> {
-    use key_codec::RawCol;
     for pred in preds {
         let passed = match pred {
             RawSlicePred::AlwaysFalse => false,
@@ -1122,9 +1122,8 @@ fn decode_accepted(
             return filter.accepts_values(out);
         }
         filter.poll()?;
-        if let Some(raw_preds) = &filter.raw_preds
-            && let Some(raw_row) = key_codec::RawV2Row::parse(bytes)?
-        {
+        let raw_row = RawRow::parse(bytes)?;
+        if let Some(raw_preds) = &filter.raw_preds {
             match eval_raw_preds(&raw_row, raw_preds)? {
                 RawEvalResult::Reject => {
                     trixdb_core::stage::count(trixdb_core::stage::Counter::RawPredicateFailed, 1);
@@ -1160,7 +1159,7 @@ fn decode_accepted(
                 RawEvalResult::Fallback => {}
             }
         }
-        key_codec::decode_row_projected_reuse(bytes, &filter.mask, &mut filter.scratch.values)?;
+        raw_row.decode_into(Some(&filter.mask), &mut filter.scratch.values)?;
         if !filter.accepts_row(&filter.scratch)? {
             if let Some(instr) = instr {
                 instr.stats.count(&instr.stats.projected_row_decodes, 1);
@@ -1174,15 +1173,8 @@ fn decode_accepted(
             }
             return Ok(true);
         }
-        if !instr.is_some_and(|i| i.controls.poison_decode)
-            && key_codec::decode_row_v2_complement_into(
-                bytes,
-                needed,
-                &filter.mask,
-                &filter.scratch.values,
-                out,
-            )?
-        {
+        if !instr.is_some_and(|i| i.controls.poison_decode) {
+            raw_row.decode_rest_into(needed, &filter.mask, &filter.scratch.values, out)?;
             if let Some(instr) = instr {
                 if needed.is_some() {
                     instr.stats.count(&instr.stats.projected_row_decodes, 1);

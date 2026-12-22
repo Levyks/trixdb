@@ -1,10 +1,7 @@
 use std::cmp::Ordering;
 
-use trixdb_core::Decimal;
-use trixdb_core::{Row, Value};
-use trixdb_storage::key_codec::{
-    decode_row_struct, encode_composite_key, encode_key_component, encode_row_struct,
-};
+use trixdb_core::{Decimal, Value};
+use trixdb_storage::key_codec::{encode_composite_key, encode_key_component};
 
 struct XorShift(u64);
 
@@ -235,34 +232,6 @@ fn composite_null_desc_ordering_1000_deterministic_pairs() {
             "{a:?} vs {b:?}"
         );
     }
-}
-
-#[test]
-fn row_struct_roundtrip_and_trailing_rejection() {
-    let row = Row::new(vec![
-        Value::Null,
-        Value::Bool(true),
-        Value::Int64(-7),
-        Value::Float64(2.5),
-        Value::Decimal(Decimal::new(12345, 2)),
-        Value::Varchar("hello\0world".into()),
-        Value::Timestamp(-123456789),
-        Value::Bytes(vec![0, 1, 0xff]),
-        Value::Decimal("-12345678901234567890.123456789012345678".parse().unwrap()),
-        Value::TimestampTz {
-            utc_micros: -5,
-            offset_minutes: -210,
-        },
-        Value::Time(-3_020_399_000_000),
-        Value::IntervalYm(-14),
-        Value::IntervalDs(i64::MAX),
-    ]);
-    let encoded = encode_row_struct(&row).unwrap();
-    assert_eq!(decode_row_struct(&encoded).unwrap(), row);
-
-    let mut trailing = encoded;
-    trailing.push(0xaa);
-    assert!(decode_row_struct(&trailing).is_err());
 }
 
 #[test]

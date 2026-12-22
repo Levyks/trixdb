@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use trixdb_core::{DataType, DbError, Dialect, PartitionId, PartitionMeta, UniqueKey, Value};
-use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
+use trixdb_storage::{key_codec, row_codec};
 
 use crate::keyutil::{
     index_key_pk_suffix_slice, partitioned_primary_key_guard_key, row_key_for_pk_suffix,
@@ -298,7 +298,7 @@ fn write_row_and_indexes_scratch_impl(
         })?;
     }
     enforce_unique_indexes_impl(txn, catalog, table, partition, row, None)?;
-    key_codec::encode_row_into(row, &mut scratch.row_bytes)?;
+    row_codec::encode_row_into(row, &mut scratch.row_bytes)?;
     let encoded_row = scratch.row_bytes.to_vec();
     let row_key = scratch.key_buf.to_vec();
     if let Some(owner_value) = owner_value {
@@ -367,7 +367,7 @@ fn write_row_and_indexes_impl(
         })?;
     }
     enforce_unique_indexes_impl(txn, catalog, table, partition, row, None)?;
-    let encoded_row = key_codec::encode_row(row)?;
+    let encoded_row = row_codec::encode_row(row)?;
     if let Some(owner_value) = owner_value {
         if let Some(guard_key) = pk_guard {
             txn.put(0, guard_key, owner_value.clone());
@@ -527,7 +527,9 @@ fn enforce_unique_indexes_impl(
                 }
                 all_partitions = Some(ids.into_iter().collect());
             }
-            all_partitions.as_deref().expect("partition directory loaded")
+            all_partitions
+                .as_deref()
+                .expect("partition directory loaded")
         };
         for scan_partition in partitions {
             #[cfg(feature = "test-support")]
@@ -704,7 +706,7 @@ pub fn find_conflicting_row(
         Ok(Some(ConflictingRow {
             partition,
             key,
-            values: key_codec::decode_row(&bytes)?,
+            values: row_codec::decode_row(&bytes)?,
         }))
     };
     let (row_key, _) = row_and_index_keys(table, row)?;

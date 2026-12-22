@@ -13,6 +13,7 @@ pub mod memory_tree;
 pub mod profile;
 #[cfg(feature = "redb")]
 mod redb_file;
+pub mod row_codec;
 #[cfg(feature = "redb")]
 mod single_file;
 mod txn;

@@ -3,7 +3,7 @@
 use trixdb_catalog::{ColumnDef, TableDef};
 use trixdb_core::{DbError, Value};
 use trixdb_ir::controls::PlanInstrumentation;
-use trixdb_storage::key_codec;
+use trixdb_storage::{key_codec, row_codec};
 
 fn column_key(column: &ColumnDef, value: &Value) -> Result<Value, DbError> {
     column.domain.canonical_key(value)
@@ -35,7 +35,7 @@ pub fn decode_scanned_row_into(
             out.clear();
             return Ok(());
         }
-        key_codec::decode_row_projected_into(bytes, needed, out)?;
+        row_codec::decode_row_projected_into(bytes, needed, out)?;
         if trixdb_core::stage::ENABLED {
             let decoded = needed.iter().filter(|needed| **needed).count() as u64;
             trixdb_core::stage::count(trixdb_core::stage::Counter::DecodedColumns, decoded);
@@ -53,7 +53,7 @@ pub fn decode_scanned_row_into(
         if let Some(instr) = instr {
             instr.stats.count(&instr.stats.full_row_decodes, 1);
         }
-        key_codec::decode_row_into(bytes, out)?;
+        row_codec::decode_row_into(bytes, out)?;
         trixdb_core::stage::count(
             trixdb_core::stage::Counter::DecodedColumns,
             out.len() as u64,
@@ -86,7 +86,7 @@ pub fn decode_scanned_row(
             return Ok(Vec::new());
         }
         #[allow(unused_mut)]
-        let mut row = key_codec::decode_row_projected(bytes, needed)?;
+        let mut row = row_codec::decode_row_projected(bytes, needed)?;
         #[cfg(feature = "test-support")]
         if instr.is_some_and(|instr| instr.controls.poison_decode) {
             for (value, needed) in row.iter_mut().zip(needed.iter().copied()) {
@@ -100,7 +100,7 @@ pub fn decode_scanned_row(
         if let Some(instr) = instr {
             instr.stats.count(&instr.stats.full_row_decodes, 1);
         }
-        key_codec::decode_row(bytes)
+        row_codec::decode_row(bytes)
     }
 }
 
@@ -329,51 +329,10 @@ pub fn decode_projected_into(
         trixdb_core::stage::Counter::DecodedColumns,
         col_indices.len() as u64,
     );
-    let col_count = key_codec::row_column_count(bytes)?;
-    for &idx in col_indices {
-        if idx >= col_count {
-            return Err(DbError::Internal(format!(
-                "projected column index {idx} out of bounds for {col_count}-column row"
-            )));
-        }
-    }
-    if col_indices.is_empty() {
-        out.clear();
-        return Ok(());
-    }
-
-    let sorted_unique = col_indices.windows(2).all(|w| w[0] < w[1]);
-    let mut mask_stack = [false; 64];
-    let mut mask_heap: Vec<bool>;
-    let mask: &mut [bool] = if col_count <= mask_stack.len() {
-        for &idx in col_indices {
-            mask_stack[idx] = true;
-        }
-        &mut mask_stack[..col_count]
-    } else {
-        mask_heap = vec![false; col_count];
-        for &idx in col_indices {
-            mask_heap[idx] = true;
-        }
-        &mut mask_heap
-    };
-
-    key_codec::decode_row_projected_into(bytes, mask, out)?;
-    let vals = out;
-    if sorted_unique {
-        for (dst, &src) in col_indices.iter().enumerate() {
-            if dst != src {
-                vals.swap(dst, src);
-            }
-        }
-        vals.truncate(col_indices.len());
-    } else {
-        let mut reordered = Vec::with_capacity(col_indices.len());
-        for &src in col_indices {
-            reordered.push(vals[src].clone());
-        }
-        vals.clear();
-        vals.extend(reordered);
+    let row = row_codec::RawRow::parse(bytes)?;
+    out.resize(col_indices.len(), Value::Null);
+    for (&at, slot) in col_indices.iter().zip(out) {
+        row.decode_column_into(at, slot)?;
     }
     Ok(())
 }
@@ -396,8 +355,8 @@ mod projected_decode_tests {
             Value::Bool(false),
             Value::Varchar("keep-2".into()),
         ];
-        let b1 = key_codec::encode_row(&row1).unwrap();
-        let b2 = key_codec::encode_row(&row2).unwrap();
+        let b1 = row_codec::encode_row(&row1).unwrap();
+        let b2 = row_codec::encode_row(&row2).unwrap();
 
         let mut buf: Vec<Value> = Vec::with_capacity(4);
         decode_projected_into(&b1, &[0, 3], &mut buf).unwrap();

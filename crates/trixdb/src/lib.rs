@@ -118,7 +118,6 @@ pub use trixdb_core::{
     ColumnMeta, DataType, DbError, Decimal, DefinitionFrame, Diagnostic, Dialect, Domain, Fault,
     FaultContext, OwnedBind, Phase, Retry, Row, Value, Vendor,
 };
-pub use trixdb_sql::{ObjectUsage, StorageUsage};
 #[cfg(feature = "mysql")]
 pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
 #[cfg(any(feature = "tns", feature = "tns-smol"))]
@@ -132,6 +131,7 @@ pub use trixdb_sql::Durability;
 pub use trixdb_sql::LayoutMigrationReport;
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
 pub use trixdb_sql::ListenerAuth;
+pub use trixdb_sql::{ObjectUsage, StorageUsage};
 
 pub use trixdb_sql::{ChunkedBatch, CursorCell};
 
@@ -144,12 +144,12 @@ pub fn render_diagnostic(dialect: Dialect, fault: &Fault) -> Diagnostic {
 }
 pub use trixdb_sql::{
     AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam,
-    Cancel, CancelHandle, CancelSignal, CatalogHeader, CatalogInspection,
-    DEFAULT_PERSISTENT_LAYOUT, Description, EngineOptions, Execution, FetchLimits, FetchedBatch,
-    InsertedKeys, KeyColumns, LanguageState, MutationResult, Outcome, OwnedRowIter, ParameterMeta,
-    Prepared, PrincipalLease, QueryCursor, Receipts, ResultColumn, ScopeId, Session, SessionConfig,
-    SessionStatus, SpillPolicy, StatementKind, StatementRef, StorageLayout, SweepReport, TxnState,
-    validate_bound_params, value_cost,
+    Cancel, CancelHandle, CancelSignal, CatalogHeader, DEFAULT_PERSISTENT_LAYOUT, Description,
+    EngineOptions, Execution, FetchLimits, FetchedBatch, InsertedKeys, KeyColumns, LanguageState,
+    MutationResult, Outcome, OwnedRowIter, ParameterMeta, Prepared, PrincipalLease, QueryCursor,
+    Receipts, ResultColumn, ScopeId, Session, SessionConfig, SessionStatus, SpillPolicy,
+    StatementKind, StatementRef, StorageLayout, SweepReport, TxnState, validate_bound_params,
+    value_cost,
 };
 pub use typed::{
     BindParams, FromCell, LendingCursor, OwnedRow, Param, RowRef, ToParam, TypedBind, ValueRef,
@@ -668,30 +668,6 @@ impl Database {
     /// independent in-memory child forked from the current committed state.
     pub fn fork_in_memory(&self) -> Result<Self, DbError> {
         self.memory_template()?.fork()
-    }
-
-    /// Report the catalog format and contents of the database at `path`
-    /// without decoding rows or changing the catalog. The database must not be
-    /// open elsewhere.
-    #[cfg(feature = "redb")]
-    pub fn inspect_catalog(path: impl AsRef<Path>) -> Result<CatalogInspection, DbError> {
-        trixdb_sql::inspect_database_directory(path.as_ref())
-    }
-
-    /// Upgrade the database at `source` into a new database at `dest`, which
-    /// must not exist. Every record, row key, index entry and uniqueness guard
-    /// is copied or rebuilt and verified before `dest` appears; `source` keeps
-    /// its contents.
-    ///
-    /// Stop writers before the call. To cut over, open `dest`; to roll back,
-    /// open `source` again, which is only safe while nothing has been written
-    /// to `dest`.
-    #[cfg(feature = "redb")]
-    pub fn upgrade_catalog(
-        source: impl AsRef<Path>,
-        dest: impl AsRef<Path>,
-    ) -> Result<CatalogInspection, DbError> {
-        trixdb_sql::upgrade_database_directory(source.as_ref(), dest.as_ref())
     }
 
     /// Migrate an existing persistent database from its recorded layout (for

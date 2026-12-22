@@ -4,17 +4,18 @@
 pub mod catalog;
 pub mod catalog_codec;
 pub mod creation;
+pub mod format;
 pub mod principal;
 pub mod relation;
 pub mod statistics;
 pub mod unit;
-pub mod upgrade;
 
 pub use catalog::*;
 pub use creation::{
     BindSettings, CompiledSlot, CreationContext, DefinitionCache, DefinitionKey,
     DefinitionLanguage, MySqlLanguage, RightsPolicy, bound_table_expressions,
 };
+pub use format::{CATALOG_MAJOR, CATALOG_MINOR, CatalogHeader, FeatureBits, tag_registry};
 pub use principal::{
     Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, META_GRANT, META_PRINCIPAL, ObjectClass,
     ObjectRef, PUBLIC_ID, Principal, PrincipalKind, Privilege, RESOURCE_ID, SYS_ID,
@@ -30,7 +31,3 @@ pub use statistics::{
     StatisticsStore, TableStats,
 };
 pub use unit::{EventSchedule, EventTimes, IntervalField, UnitAttributes};
-pub use upgrade::{
-    CATALOG_MAJOR, CATALOG_MINOR, CatalogHeader, CatalogInspection, FeatureBits, UpgradeWriter,
-    inspect_catalog, tag_registry, upgrade_catalog_copy,
-};

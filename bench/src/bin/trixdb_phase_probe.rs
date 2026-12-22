@@ -54,12 +54,12 @@ fn main() -> Result<()> {
         trixdb::Value::Int64(102_500),
         trixdb::Value::Varchar("account-00002500-benchmark-key".to_string()),
     ];
-    let encoded_codec_row = trixdb_storage::key_codec::encode_row(&codec_row).unwrap();
+    let encoded_codec_row = trixdb_storage::row_codec::encode_row(&codec_row).unwrap();
     timeit("postcard encode bench row", 50_000, |_| {
-        black_box(trixdb_storage::key_codec::encode_row(black_box(&codec_row)).unwrap());
+        black_box(trixdb_storage::row_codec::encode_row(black_box(&codec_row)).unwrap());
     });
     timeit("postcard decode bench row", 50_000, |_| {
-        black_box(trixdb_storage::key_codec::decode_row(black_box(&encoded_codec_row)).unwrap());
+        black_box(trixdb_storage::row_codec::decode_row(black_box(&encoded_codec_row)).unwrap());
     });
 
     {

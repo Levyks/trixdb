@@ -7,7 +7,7 @@ use trixdb_core::{PartitionMeta, Value};
 use trixdb_executor::LazyScan;
 use trixdb_ir::access::AccessPath;
 use trixdb_sql::{Engine, EngineExt as _, Outcome, Session, SessionConfig};
-use trixdb_storage::{FrozenReadView, Visit, key_codec};
+use trixdb_storage::{FrozenReadView, Visit, key_codec, row_codec};
 
 const ROWS: i64 = 2_500;
 
@@ -53,7 +53,7 @@ fn every_scan_form_reads_the_same_rows() {
         &key_codec::row_prefix_end(table.id),
         &mut |_, value| {
             let mut row = Vec::new();
-            key_codec::decode_row_into(value, &mut row).unwrap();
+            row_codec::decode_row_into(value, &mut row).unwrap();
             decoded.push(row);
             Ok(Visit::Continue)
         },

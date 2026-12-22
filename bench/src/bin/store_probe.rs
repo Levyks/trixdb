@@ -42,7 +42,7 @@ async fn main() {
     let start = Instant::now();
     for i in 0..n {
         let key =
-            trixdb_storage::key_codec::encode_row(&[trixdb_core::Value::Int64(i as i64)]).unwrap();
+            trixdb_storage::row_codec::encode_row(&[trixdb_core::Value::Int64(i as i64)]).unwrap();
         std::hint::black_box(&key);
     }
     println!(
@@ -59,7 +59,7 @@ async fn main() {
     ];
     let start = Instant::now();
     for _ in 0..n {
-        let enc = trixdb_storage::key_codec::encode_row(&row).unwrap();
+        let enc = trixdb_storage::row_codec::encode_row(&row).unwrap();
         std::hint::black_box(&enc);
     }
     println!(

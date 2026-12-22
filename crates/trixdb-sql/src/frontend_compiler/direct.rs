@@ -18,7 +18,8 @@ use trixdb_ir::expr::{AggregateFunc, BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::{BinaryOp, CompareOp};
 use trixdb_planner::access::{choose_access, exactly_enforced, partition_bounds};
 use trixdb_planner::{IndexRangeChoice, RangeConjunct, RangeOrder, choose_index_range};
-use trixdb_storage::{FrozenReadView, KvSnapshot, Transaction, key_codec};
+use trixdb_storage::row_codec::{RawCol, RawRow};
+use trixdb_storage::{FrozenReadView, KvSnapshot, Transaction};
 
 use super::{LogicalPlan, LogicalQuery};
 use crate::catalog::TableDef;
@@ -1216,12 +1217,11 @@ type DirectQueryRows = (Arc<[ColumnMeta]>, Vec<Row>);
 
 #[inline]
 fn eval_conjunct_raw(
-    raw: &key_codec::RawV2Row<'_>,
+    raw: &RawRow<'_>,
     cmp: &Conjunct,
     binds: &[Value],
     config: &dyn BindConfig,
 ) -> Result<RawEvalResult, DbError> {
-    use key_codec::RawCol;
     let (col_idx, col_ty, domain, declared, raw_op, other) = match (&cmp.left, &cmp.right) {
         (
             Operand::Column {
@@ -1322,7 +1322,8 @@ fn eval_residual_and_decode(
     row_vals: &mut Vec<Value>,
 ) -> Result<bool, DbError> {
     let full_decode = instr.is_some_and(|i| i.controls.full_decode);
-    if !full_decode && let Some(raw_row) = key_codec::RawV2Row::parse(bytes)? {
+    if !full_decode {
+        let raw_row = RawRow::parse(bytes)?;
         let mut fallback = false;
         for &pred_idx in residual_indices {
             match eval_conjunct_raw(&raw_row, &plan.predicate[pred_idx], binds, config)? {

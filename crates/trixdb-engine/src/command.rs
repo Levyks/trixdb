@@ -5,7 +5,7 @@ use trixdb_catalog::CatalogState;
 use trixdb_core::{DbError, PartitionMeta, ReferencedTarget, SequenceFault};
 use trixdb_executor::remove_visible_row as delete_row_and_indexes;
 use trixdb_storage::key_codec::table_range;
-use trixdb_storage::{Transaction, key_codec};
+use trixdb_storage::{Transaction, key_codec, row_codec};
 
 use crate::catalog::{
     SequenceDef, allocate_counter_range, ensure_namespace_in_txn, persist_sequence, scan_partitions,
@@ -87,7 +87,7 @@ pub fn execute_truncate(
             .into_iter()
             .collect();
         for (row_key, encoded) in keys {
-            let row = key_codec::decode_row(&encoded)?;
+            let row = row_codec::decode_row(&encoded)?;
             delete_row_and_indexes(txn, &table, partition.id, row_key, &row)?;
             affected += 1;
         }

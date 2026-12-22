@@ -15,7 +15,7 @@ use trixdb_storage::{
 const KV_TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
 const MARKER_KEY: [u8; 2] = [0x00, 0x01];
 const LAYOUT_KEY: [u8; 2] = [0x00, 0x02];
-const MARKER_VALUE: &[u8] = b"TRIXDB-LAYOUT\x01";
+const MARKER_VALUE: &[u8] = b"TRIXDB-LAYOUT\x02";
 
 fn tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
@@ -299,4 +299,42 @@ fn explicit_layout_agrees_with_recorded_layout_and_valid_store_reopens() {
         Some(b"value".to_vec())
     );
     kv.close().unwrap();
+}
+
+/// Rows of two tables and an index of each arrive interleaved, in key order
+/// within each. The pages behind them stay full and the file stays close to
+/// what it stores.
+#[test]
+fn ordered_loads_leave_full_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let kv = SingleFileRedbKv::open(&root).unwrap();
+    const BATCHES: u64 = 40;
+    const ROWS: u64 = 1_000;
+    let mut logical = 0;
+    for batch in 0..BATCHES {
+        let mut writes = BTreeMap::new();
+        for row in batch * ROWS..(batch + 1) * ROWS {
+            for (table, kind) in [(1u32, 1u8), (1, 2), (2, 1), (2, 2)] {
+                let mut key = table.to_be_bytes().to_vec();
+                key.push(kind);
+                key.extend_from_slice(&row.to_be_bytes());
+                logical += key.len() + 60;
+                writes.insert(key, WriteOp::Put(vec![kind; 60]));
+            }
+        }
+        kv.apply_batch(&[(0, writes.into_iter().collect())])
+            .unwrap();
+    }
+    let pages = kv.physical_usage().unwrap().unwrap().leaf_pages as usize;
+    assert!(
+        pages * 4096 < logical * 5 / 4 + 256 * 1024,
+        "{pages} leaf pages hold {logical} bytes of rows"
+    );
+    drop(kv);
+    let file = std::fs::metadata(root.join("single.redb")).unwrap().len() as usize;
+    assert!(
+        file < logical * 7 / 4,
+        "{file} bytes hold {logical} bytes of rows"
+    );
 }

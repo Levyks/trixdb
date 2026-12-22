@@ -462,7 +462,7 @@ fn table_version_and_dependency_list_roundtrip() {
 fn catalog_header_codec_and_compatibility_checks() {
     use trixdb_core::DomainProvenance;
     use trixdb_sql::catalog_codec::CATALOG_FORMAT_VERSION;
-    use trixdb_sql::upgrade::{CATALOG_MAJOR, CatalogHeader, FeatureBits, tag_registry};
+    use trixdb_sql::format::{CATALOG_MAJOR, CatalogHeader, FeatureBits, tag_registry};
     assert_eq!(CATALOG_FORMAT_VERSION, 1);
     let header = CatalogHeader::default();
     assert_eq!(CatalogHeader::decode(&header.encode()).unwrap(), header);

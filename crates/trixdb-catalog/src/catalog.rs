@@ -14,17 +14,17 @@ use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
 /// Catalog key namespace extensions. All tags are owned by the documented
-/// registry in [`crate::upgrade::tag_registry`] (G11.A); storage reserves
+/// registry in [`crate::format::tag_registry`] (G11.A); storage reserves
 /// `0x10..=0x14`, and `0x1A` is the storage format marker (kv.rs).
-const META_COUNTER: u8 = crate::upgrade::tag_registry::META_COUNTER;
-const META_SEQUENCE_CATALOG: u8 = crate::upgrade::tag_registry::META_SEQUENCE_CATALOG;
-const META_PARTITION_BUCKET: u8 = crate::upgrade::tag_registry::META_PARTITION_BUCKET;
-const META_VIEW_CATALOG: u8 = crate::upgrade::tag_registry::META_VIEW_CATALOG;
-const META_NAMESPACE_CATALOG: u8 = crate::upgrade::tag_registry::META_NAMESPACE_CATALOG;
-const META_COMMENT_CATALOG: u8 = crate::upgrade::tag_registry::META_COMMENT_CATALOG;
-const META_SYNONYM_CATALOG: u8 = crate::upgrade::tag_registry::META_SYNONYM_CATALOG;
-const META_TABLE_EXT_CATALOG: u8 = crate::upgrade::tag_registry::META_TABLE_EXT_CATALOG;
-const META_PROGRAM_UNIT_CATALOG: u8 = crate::upgrade::tag_registry::META_PROGRAM_UNIT_CATALOG;
+const META_COUNTER: u8 = crate::format::tag_registry::META_COUNTER;
+const META_SEQUENCE_CATALOG: u8 = crate::format::tag_registry::META_SEQUENCE_CATALOG;
+const META_PARTITION_BUCKET: u8 = crate::format::tag_registry::META_PARTITION_BUCKET;
+const META_VIEW_CATALOG: u8 = crate::format::tag_registry::META_VIEW_CATALOG;
+const META_NAMESPACE_CATALOG: u8 = crate::format::tag_registry::META_NAMESPACE_CATALOG;
+const META_COMMENT_CATALOG: u8 = crate::format::tag_registry::META_COMMENT_CATALOG;
+const META_SYNONYM_CATALOG: u8 = crate::format::tag_registry::META_SYNONYM_CATALOG;
+const META_TABLE_EXT_CATALOG: u8 = crate::format::tag_registry::META_TABLE_EXT_CATALOG;
+const META_PROGRAM_UNIT_CATALOG: u8 = crate::format::tag_registry::META_PROGRAM_UNIT_CATALOG;
 
 pub use crate::creation::{BindSettings, CompiledSlot, CreationContext, RightsPolicy};
 
@@ -1410,13 +1410,14 @@ impl CatalogState {
     }
 
     /// The first kind of persisted object in which the two cuts differ.
-    /// Generation, statistics and compiled caches are not persisted.
+    /// Generation, statistics and compiled caches are not persisted. Partitions
+    /// are left out: a pinned cut takes in the interval partitions other
+    /// sessions add after its snapshot.
     pub fn contents_difference(&self, other: &CatalogState) -> Option<&'static str> {
         [
             ("tables", self.tables == other.tables),
             ("views", self.views == other.views),
             ("sequences", self.sequences == other.sequences),
-            ("partitions", self.partitions == other.partitions),
             ("namespaces", self.namespaces == other.namespaces),
             ("principals", self.principals == other.principals),
             ("grants", self.grants == other.grants),
@@ -1899,7 +1900,7 @@ impl Catalog {
     /// partition-zero writes. Copy-upgrade uses this to verify a destination
     /// before that destination is committed.
     pub fn read_state(txn: &Transaction) -> Result<CatalogState, DbError> {
-        Self::load_state_checked(txn, true)
+        Self::load_state(txn)
     }
 
     /// `base`, the cut `txn` began from, with the catalog writes `txn` has
@@ -1916,38 +1917,19 @@ impl Catalog {
         )
     }
 
-    /// Read-only inspection entry used before reporting compatibility: it
-    /// decodes objects without failing the inspection on a newer header.
-    pub(crate) fn read_state_for_inspection(txn: &Transaction) -> Result<CatalogState, DbError> {
-        Self::load_state_checked(txn, false)
-    }
-
     /// Read the committed catalog contents from an open partition-zero
     /// snapshot into one immutable state.
-    fn load_state_checked(txn: &Transaction, check_header: bool) -> Result<CatalogState, DbError> {
-        if check_header {
-            // A newer major or minor version or an unknown required feature
-            // fails closed before any object is decoded.
-            crate::upgrade::check_header_in_txn(txn)?;
-        }
-        // A store without the versioned header is the legacy v1 format:
-        // its table records predate the trailing field 12 and decode as
-        // definition version 0. New-format records require that field so a
-        // truncated encoding cannot masquerade as legacy.
-        let legacy_tables = txn
-            .get(0, &[crate::upgrade::tag_registry::META_CATALOG_HEADER])?
-            .is_none();
+    fn load_state(txn: &Transaction) -> Result<CatalogState, DbError> {
+        // A newer major or minor version or an unknown required feature fails
+        // closed before any object is decoded.
+        crate::format::check_header_in_txn(txn)?;
         let mut tables = BTreeMap::new();
         let mut views = BTreeMap::new();
         let mut sequences = BTreeMap::new();
         let mut partitions = BTreeMap::new();
         for (_, value) in scan_prefix(txn, 0, &key_codec::meta_table_catalog_prefix())? {
-            let table: TableDef = if legacy_tables {
-                crate::catalog_codec::decode_table_legacy(&value)
-            } else {
-                crate::catalog_codec::decode_table(&value)
-            }
-            .map_err(|e| DbError::Storage(format!("corrupt table catalog entry: {e}")))?;
+            let table: TableDef = crate::catalog_codec::decode_table(&value)
+                .map_err(|e| DbError::Storage(format!("corrupt table catalog entry: {e}")))?;
             tables.insert((table.schema.clone(), table.name.clone()), Arc::new(table));
         }
         for (_, value) in scan_prefix(txn, 0, &[META_VIEW_CATALOG])? {
@@ -1965,7 +1947,9 @@ impl Catalog {
         }
         for table in tables.values() {
             let parts = scan_partitions(txn, table.id)?;
-            partitions.insert(table.id, parts);
+            if !parts.is_empty() {
+                partitions.insert(table.id, parts);
+            }
         }
         let mut namespaces = BTreeMap::new();
         for (key, value) in scan_prefix(txn, 0, &[META_NAMESPACE_CATALOG])? {
@@ -2198,7 +2182,7 @@ fn next_definition_version(version: u64) -> u64 {
 }
 
 pub fn persist_table(txn: &mut Transaction, table: &TableDef) -> Result<(), DbError> {
-    crate::upgrade::stamp_header_in_txn(txn)?;
+    crate::format::stamp_header_in_txn(txn)?;
     let mut record = table.clone();
     stamp_owner(txn, &record.schema, &mut record.creation)?;
     for column in &mut record.columns {
@@ -2357,7 +2341,7 @@ fn view_catalog_key(view_id: u32) -> Vec<u8> {
 }
 
 pub fn persist_view(txn: &mut Transaction, view: &ViewDef) -> Result<(), DbError> {
-    crate::upgrade::stamp_header_in_txn(txn)?;
+    crate::format::stamp_header_in_txn(txn)?;
     let mut record = view.clone();
     stamp_owner(txn, &record.schema, &mut record.creation)?;
     let previous = match txn.get(0, &view_catalog_key(view.id))? {
@@ -2392,7 +2376,7 @@ fn sequence_catalog_key(schema: &str, name: &str) -> Vec<u8> {
 }
 
 pub fn persist_sequence(txn: &mut Transaction, sequence: &SequenceDef) -> Result<(), DbError> {
-    crate::upgrade::stamp_header_in_txn(txn)?;
+    crate::format::stamp_header_in_txn(txn)?;
     let mut record = sequence.clone();
     record.definition_version = next_definition_version(sequence.definition_version);
     let payload = crate::catalog_codec::encode_sequence(&record);
@@ -2699,7 +2683,7 @@ fn decode_program_unit_entry(key: &[u8], value: &[u8]) -> Result<ProgramUnitDef,
 }
 
 pub fn persist_program_unit(txn: &mut Transaction, unit: &ProgramUnitDef) -> Result<(), DbError> {
-    crate::upgrade::stamp_header_in_txn(txn)?;
+    crate::format::stamp_header_in_txn(txn)?;
     let key = program_unit_catalog_key(&unit.schema, unit.kind, &unit.name);
     let previous = match txn.get(0, &key)? {
         Some(bytes) => decode_program_unit_entry(&key, &bytes)?.definition_version,
@@ -2717,7 +2701,7 @@ pub fn delete_program_unit(txn: &mut Transaction, schema: &str, kind: ProgramUni
 }
 
 pub fn persist_synonym(txn: &mut Transaction, synonym: &SynonymDef) -> Result<(), DbError> {
-    crate::upgrade::stamp_header_in_txn(txn)?;
+    crate::format::stamp_header_in_txn(txn)?;
     let key = synonym_catalog_key(&synonym.schema, &synonym.name);
     let previous = match txn.get(0, &key)? {
         Some(bytes) => decode_synonym_entry(&key, &bytes)?.definition_version,
@@ -2752,7 +2736,7 @@ pub fn persist_table_extras(
     if extras.is_empty() {
         txn.delete(0, table_extras_key(table_id));
     } else {
-        crate::upgrade::stamp_header_in_txn(txn)?;
+        crate::format::stamp_header_in_txn(txn)?;
         let mut record = extras.clone();
         for column in record.columns.values_mut() {
             if let Some(creation) = &mut column.generated_creation {
@@ -3734,7 +3718,7 @@ mod shared_maps {
 mod record_fixtures {
     use super::*;
     use crate::catalog_codec::{decode_column, decode_program_unit, decode_sequence, decode_view};
-    use trixdb_core::{Domain, DomainProvenance, Value};
+    use trixdb_core::{Domain, DomainProvenance};
 
     /// A column as the interrupted format wrote it: tag 7 declaration, no
     /// typed domain.
@@ -3766,12 +3750,6 @@ mod record_fixtures {
         \x03\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x2a\
         \x04\x00\x00\x00\x03src";
 
-    /// Row `(1, 'a', NULL)` in both row formats.
-    const ROW_V1: &[u8] = b"\x01\x03\x02\x02\x05\x01a\x00";
-    const ROW_V2: &[u8] = b"\x02\x03\x00\
-        \x00\x00\x00\x00\x02\x00\x00\x00\x05\x00\x00\x00\x06\x00\x00\x00\
-        \x02\x02\x05\x01a\x00";
-
     #[test]
     fn tagged_records_decode_from_fixed_bytes() {
         let column = decode_column(COLUMN_TAG7).unwrap();
@@ -3790,13 +3768,6 @@ mod record_fixtures {
         assert_eq!((unit.owner_id, unit.source.as_str()), (42, "src"));
         let legacy = decode_program_unit(b"src", "S", ProgramUnitKind::Procedure, "P").unwrap();
         assert_eq!((legacy.owner_id, legacy.definition_version), (0, 0));
-
-        for row in [ROW_V1, ROW_V2] {
-            assert_eq!(
-                key_codec::decode_row(row).unwrap(),
-                vec![Value::Int64(1), Value::Varchar("a".into()), Value::Null]
-            );
-        }
     }
 
     #[test]

@@ -6,8 +6,8 @@ use trixdb_compiler_port::{
 };
 use trixdb_core::{ColumnMeta, DbError, NotNullColumn, Row, Value};
 use trixdb_storage::FrozenReadView;
-use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
+use trixdb_storage::{key_codec, row_codec};
 
 use crate::catalog::{
     ColumnDef, DefinitionKey, DeleteRule, IdentityGeneration, TableDef, allocate_table_rowids,
@@ -742,7 +742,7 @@ impl<'a> TableWriter<'a> {
             return Ok(Some(selected));
         }
         txn.get(partition, key)?
-            .map(|bytes| key_codec::decode_row(&bytes))
+            .map(|bytes| row_codec::decode_row(&bytes))
             .transpose()
     }
 
@@ -1163,7 +1163,7 @@ pub fn acquire_dml_row_lock(
         // Without an expected image (an insert), the key conflicts only if it
         // differs from what this transaction's snapshot holds.
         let seen = match expected_values {
-            Some(values) => Some(key_codec::encode_row(values)?),
+            Some(values) => Some(row_codec::encode_row(values)?),
             None => txn.snapshot_raw_get(partition, key)?,
         };
         if latest_seq > snapshot_seq && latest_bytes != seen {

@@ -2229,17 +2229,6 @@ pub fn encode_table(table: &TableDef) -> Vec<u8> {
 }
 
 pub fn decode_table(data: &[u8]) -> Result<TableDef, DbError> {
-    decode_table_impl(data, false)
-}
-
-/// Decode a legacy catalog table record written before `definition_version`
-/// was appended to the table encoding. Used only when the store has no catalog
-/// header (the legacy v1 format); new-format records require the field.
-pub fn decode_table_legacy(data: &[u8]) -> Result<TableDef, DbError> {
-    decode_table_impl(data, true)
-}
-
-fn decode_table_impl(data: &[u8], allow_missing_version: bool) -> Result<TableDef, DbError> {
     let body = open_envelope(data, KIND_TABLE)?;
     let r = TlvReader::parse(body)?;
     r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])?;
@@ -2303,11 +2292,7 @@ fn decode_table_impl(data: &[u8], allow_missing_version: bool) -> Result<TableDe
         creation: decode_creation(r.required(8)?)?,
         checks,
         foreign_keys,
-        definition_version: if allow_missing_version {
-            r.opt_u64f(12)?.unwrap_or(0)
-        } else {
-            r.u64f(12)?
-        },
+        definition_version: r.u64f(12)?,
         dependencies,
     };
     validate_table(&table)?;

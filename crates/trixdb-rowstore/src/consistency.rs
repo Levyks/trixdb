@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use trixdb_core::{DbError, PartitionMeta};
 use trixdb_storage::Transaction;
-use trixdb_storage::key_codec;
+use trixdb_storage::{key_codec, row_codec};
 
 use crate::keyutil::{
     decode_guard_owner, encode_guard_owner, partitioned_primary_key_guard_key,
@@ -99,7 +99,7 @@ pub fn check_table_consistency(
     let mut expected_secondaries: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
     let mut expected_guards: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     for (row_key, (partition, payload)) in &actual_rows {
-        let row = key_codec::decode_row(payload)?;
+        let row = row_codec::decode_row(payload)?;
         let (expected_row_key, index_keys) = crate::encode::row_and_index_keys(table, &row)?;
         if &expected_row_key != row_key {
             // The physical row key disagrees with the key its payload would
@@ -150,7 +150,7 @@ pub fn check_table_consistency(
     // the same physical ownership rule here as writers use at insert time.
     if let Some(spec) = &table.partition {
         for (row_key, (partition, payload)) in &actual_rows {
-            let row = key_codec::decode_row(payload)?;
+            let row = row_codec::decode_row(payload)?;
             match crate::partition_runtime::locate_partition(spec, partitions, &row)? {
                 crate::partition_runtime::PartitionRoute::Existing(meta)
                     if meta.id == *partition => {}

@@ -364,7 +364,7 @@ fn migration_verification_failure_rolls_back_destination_and_preserves_source() 
         let mut txn = storage.begin().unwrap();
         txn.put(
             0,
-            vec![trixdb_sql::upgrade::tag_registry::META_CATALOG_HEADER],
+            vec![trixdb_sql::format::tag_registry::META_CATALOG_HEADER],
             vec![0, 0, 0],
         );
         txn.commit().unwrap();

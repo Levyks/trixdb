@@ -748,6 +748,11 @@ pub fn refresh_dependency_edges(
     compiler: &dyn Compiler,
 ) -> Result<(), DbError> {
     let catalog = Catalog::staged_state(base, txn)?;
+    debug_assert_eq!(
+        catalog.contents_difference(&Catalog::read_state(txn)?),
+        None,
+        "staged catalog differs from the stored one"
+    );
     let mut edges = external_edges(&catalog, compiler)?;
     for table in catalog.tables() {
         if edges.is_empty()

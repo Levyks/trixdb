@@ -70,34 +70,29 @@ pub use classify::{GuardSqlClass, classify_for_guard, enforce_guard_sql};
 pub use dialect::fold_unquoted;
 
 // The engine's runtime surface, so embedders name one crate.
+pub use crate::frontend::bind::{BindLabel, BindLayout};
 pub use trixdb_catalog::catalog;
 pub use trixdb_catalog::catalog_codec;
-pub use trixdb_catalog::upgrade;
-pub use trixdb_catalog::{
-    CatalogHeader, CatalogInspection, CatalogState, CreationContext, FeatureBits, RightsPolicy,
-    inspect_catalog,
-};
+pub use trixdb_catalog::format;
+pub use trixdb_catalog::{CatalogHeader, CatalogState, CreationContext, FeatureBits, RightsPolicy};
 pub use trixdb_core::cancel::{Cancel, CancelHandle, CancelSignal};
 pub use trixdb_core::{IsolationLevel, Scope, ScopeId, TxnState};
+pub use trixdb_engine::engine::{ObjectUsage, StorageUsage};
+#[cfg(feature = "redb")]
+pub use trixdb_engine::migrate_database_layout;
 pub use trixdb_engine::{
     AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BoundParam, ChunkedBatch,
     ContextFingerprint, CursorCell, Description, DevCredentials, Engine, EngineOptions, Execution,
     FetchLimits, FetchedBatch, InsertedKeys, KeyColumns, LanguageState, ListenerAuth, LoginTicket,
     MutationResult, Outcome, OwnedRowIter, ParameterMeta, Prepared, PrincipalLease, QueryCursor,
     Receipts, ResultColumn, Session, SessionConfig, SessionStatus, SpillPolicy, StatementKind,
-    StatementRef, SweepReport, VarValue, is_literal_loopback, upgrade_database_catalog,
-    validate_bound_params, validate_listener_bind, value_cost,
+    StatementRef, SweepReport, VarValue, is_literal_loopback, validate_bound_params,
+    validate_listener_bind, value_cost,
 };
-pub use trixdb_engine::engine::{ObjectUsage, StorageUsage};
 pub use trixdb_engine::{
-    access, admission, auth, config, constraints, db_upgrade, dml, password, prepared, rights,
-    rowstore, session, trigger, upsert,
+    access, admission, auth, config, constraints, dml, password, prepared, rights, rowstore,
+    session, trigger, upsert,
 };
-#[cfg(feature = "redb")]
-pub use trixdb_engine::{
-    inspect_database_directory, migrate_database_layout, upgrade_database_directory,
-};
-pub use crate::frontend::bind::{BindLabel, BindLayout};
 pub use trixdb_ir as ir;
 pub use trixdb_ir::controls;
 pub use trixdb_ir::controls::{PlanControls, PlanInstrumentation, PlanStats, PlanStatsSnapshot};
@@ -222,9 +217,4 @@ pub mod mysql {
     pub fn sqlstate(code: u16) -> &'static str {
         crate::dialect::mysql::sqlstate(code)
     }
-}
-
-/// Inspect a persisted storage catalog read-only through `trixdb-catalog` (G11.C).
-pub fn inspect_database_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> {
-    trixdb_catalog::inspect_catalog(storage)
 }

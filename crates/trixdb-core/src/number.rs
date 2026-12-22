@@ -240,6 +240,72 @@ impl Number {
         Self::from_wide(neg, coefficient, exp).ok_or(NumberError::Range)
     }
 
+    /// Append the stored form: nothing for zero, else a byte of the sign and
+    /// the exponent (biased by 64, or 127 and two more bytes) and the
+    /// coefficient in as few little-endian bytes as hold it.
+    pub fn write_compact(&self, out: &mut Vec<u8>) {
+        if self.is_zero() {
+            return;
+        }
+        let sign = u8::from(self.neg) << 7;
+        match self.exp {
+            exp @ -64..=62 => out.push(sign | (exp + 64) as u8),
+            exp => {
+                out.push(sign | 0x7f);
+                out.extend_from_slice(&exp.to_le_bytes());
+            }
+        }
+        let mut digits = [0; 17];
+        digits[..8].copy_from_slice(&self.lo.to_le_bytes());
+        digits[8..16].copy_from_slice(&self.hi.to_le_bytes());
+        digits[16] = self.top;
+        let len = match (self.top, self.hi) {
+            (0, 0) => 8 - self.lo.leading_zeros() as usize / 8,
+            (0, hi) => 16 - hi.leading_zeros() as usize / 8,
+            _ => 17,
+        };
+        out.extend_from_slice(&digits[..len]);
+    }
+
+    /// Read what [`Self::write_compact`] wrote. `None` for any other bytes:
+    /// equality compares the parts, so only the canonical form may enter.
+    #[must_use]
+    pub fn read_compact(bytes: &[u8]) -> Option<Self> {
+        let Some((&head, rest)) = bytes.split_first() else {
+            return Some(Self::ZERO);
+        };
+        let neg = head & 0x80 != 0;
+        let (exp, digits) = match head & 0x7f {
+            0x7f => {
+                let (exp, digits) = rest.split_first_chunk::<2>()?;
+                (i16::from_le_bytes(*exp), digits)
+            }
+            biased => (i16::from(biased) - 64, rest),
+        };
+        if *digits.last()? == 0 {
+            return None;
+        }
+        if digits.len() <= 8 {
+            let lo = digits
+                .iter()
+                .rev()
+                .fold(0, |value, byte| value << 8 | u64::from(*byte));
+            // At most twenty digits, so an exponent this small is in range.
+            if (-64..=62).contains(&exp) {
+                return (lo % 10 != 0).then_some(Self::raw(neg, u128::from(lo), exp));
+            }
+        }
+        if digits.len() > 17 {
+            return None;
+        }
+        let mut wide = [0; 24];
+        wide[..digits.len()].copy_from_slice(digits);
+        let word = |at: usize| u64::from_le_bytes(wide[at..at + 8].try_into().expect("8 bytes"));
+        let coefficient = Wide([word(0), word(8), word(16), 0, 0]);
+        let value = Self::try_from_parts(neg, coefficient, i32::from(exp)).ok()?;
+        (value.exp == exp && value.coefficient().0 == coefficient.0).then_some(value)
+    }
+
     #[must_use]
     pub fn parts(&self) -> (bool, Wide, i32) {
         (self.neg, self.coefficient(), i32::from(self.exp))
@@ -972,6 +1038,48 @@ mod tests {
         }
         assert_eq!(n("1E-130").to_string().len(), 132);
         assert_eq!(n("1E125").to_string().len(), 126);
+    }
+
+    #[test]
+    fn compact_form_round_trips_and_rejects_other_bytes() {
+        let edges = [
+            "0",
+            "1",
+            "-1",
+            "255",
+            "256",
+            "0.01",
+            "-12345678.91",
+            "18446744073709551615",
+            "18446744073709551616",
+            "340282366920938463463374607431768211455",
+            "9999999999999999999999999999999999999999",
+            "-12.34567890123456789012345678901234567891",
+            "1e62",
+            "1e63",
+            "1e125",
+            "-1e-130",
+            "1e-64",
+            "1e-65",
+        ];
+        for text in edges {
+            let value = n(text);
+            let mut bytes = Vec::new();
+            value.write_compact(&mut bytes);
+            assert_eq!(Number::read_compact(&bytes), Some(value), "{text}");
+            bytes.push(0);
+            assert_eq!(Number::read_compact(&bytes), None, "{text} padded");
+        }
+        // No digits, a trailing decimal zero, out of range, too many digits.
+        for bytes in [
+            &[64][..],
+            &[64, 10],
+            &[0x7f, 126, 0, 1],
+            &[0x7f, 64, 0, 1, 0],
+            &[64; 19],
+        ] {
+            assert_eq!(Number::read_compact(bytes), None, "{bytes:?}");
+        }
     }
 
     #[test]

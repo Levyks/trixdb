@@ -16,7 +16,7 @@ use trixdb_compiler_port::{Compiler, DefinitionExpr, DefinitionRole};
 use trixdb_core::cancel::Cancel;
 use trixdb_core::{DbError, ObjectKind, PartitionMeta, Value};
 use trixdb_ir::expr::BoundExpr;
-use trixdb_storage::{LockMode, LockWait, Storage, Transaction, key_codec};
+use trixdb_storage::{LockMode, LockWait, Storage, Transaction, key_codec, row_codec};
 
 use crate::config::{CreationContextExt as _, LanguageState};
 
@@ -376,7 +376,7 @@ fn stored_rows(txn: &Transaction, table: &TableDef) -> Result<Vec<RawRow>, DbErr
     let mut out = Vec::new();
     for partition in table_partitions(txn, table)? {
         for (key, encoded) in txn.scan(partition.id, &start, &end)? {
-            out.push((partition.id, key, key_codec::decode_row(&encoded)?));
+            out.push((partition.id, key, row_codec::decode_row(&encoded)?));
         }
     }
     Ok(out)

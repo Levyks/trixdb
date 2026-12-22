@@ -193,7 +193,7 @@ pub fn rewrite_visible_payload(
     row: &[Value],
 ) -> Result<(), DbError> {
     txn.intend_write(table.id)?;
-    let encoded = trixdb_storage::key_codec::encode_row(row)?;
+    let encoded = trixdb_storage::row_codec::encode_row(row)?;
     txn.put(partition, row_key, encoded);
     Ok(())
 }

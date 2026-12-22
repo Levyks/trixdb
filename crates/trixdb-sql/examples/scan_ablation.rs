@@ -116,7 +116,7 @@ fn main() {
         let start = trixdb_storage::key_codec::row_prefix(big.id);
         let end = trixdb_storage::key_codec::row_prefix_end(big.id);
         txn.scan_visit(0, &start, &end, &mut |_key, value| {
-            trixdb_storage::key_codec::decode_row_into(value, &mut scratch).unwrap();
+            trixdb_storage::row_codec::decode_row_into(value, &mut scratch).unwrap();
             count += 1;
             Ok(Visit::Continue)
         })

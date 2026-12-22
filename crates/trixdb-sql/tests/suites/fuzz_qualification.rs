@@ -19,10 +19,8 @@ use trixdb_sql::catalog_codec::{
 };
 use trixdb_sql::keyutil::{decode_canonical_key_component, decode_exact_key_component};
 use trixdb_sql::{Engine, Session, SessionConfig, validate_bound_params};
-use trixdb_storage::key_codec::{
-    RawV2Row, decode_row, decode_row_v2_complement_into, encode_key_component, encode_row,
-    row_column_count,
-};
+use trixdb_storage::key_codec::encode_key_component;
+use trixdb_storage::row_codec::{RawRow, decode_row, encode_row, row_column_count};
 
 const CATALOG_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 const KEY_ROW_SEED: u64 = 0x1319_8a2e_0370_7344;
@@ -723,7 +721,7 @@ fn key_and_row_decoders_never_panic_on_malformed_bytes() {
     for _ in 0..1200 {
         let bytes = rng.bytes(48);
         no_panic("decode_row", &bytes, || {
-            let _ = trixdb_storage::key_codec::decode_row(&bytes);
+            let _ = trixdb_storage::row_codec::decode_row(&bytes);
         });
         for ty in &types {
             for desc in [false, true] {
@@ -798,25 +796,14 @@ fn row_decoders_never_panic_on_mutated_valid_encoded_rows() {
     }
     let mut encoded = encode_row(&values).unwrap();
     let mut scratch = Vec::new();
-    trixdb_storage::key_codec::encode_row_into(&values, &mut scratch).unwrap();
+    trixdb_storage::row_codec::encode_row_into(&values, &mut scratch).unwrap();
     assert_eq!(scratch, encoded);
     assert_eq!(row_column_count(&encoded).unwrap(), values.len());
-    // Minimized overflow regression: a V2 row whose varchar length varint
-    // decodes to a huge usize must be rejected without `pos + len` overflow.
-    let huge_length_row = [
-        0x02, 0x01, 0x00, // version v2, one column
-        0, 0, 0, 0, // offset 0
-        11, 0, 0, 0,    // offset 11
-        0x05, // VARCHAR tag
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
-    ];
-    assert!(decode_row(&huge_length_row).is_err());
-
     let inspect_bytes = |bytes: &[u8]| {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let _ = decode_row(bytes);
             let _ = row_column_count(bytes);
-            if let Ok(Some(row)) = RawV2Row::parse(bytes) {
+            if let Ok(row) = RawRow::parse(bytes) {
                 let count = row.col_count();
                 let _ = row.col_is_null(0);
                 let _ = row.col_i64(0);
@@ -829,14 +816,8 @@ fn row_decoders_never_panic_on_mutated_valid_encoded_rows() {
                 let _ = row.decode_into(Some(&needed), &mut out);
                 let already = vec![false; count];
                 let present = Vec::new();
-                let _ = decode_row_v2_complement_into(bytes, None, &already, &present, &mut out);
-                let _ = decode_row_v2_complement_into(
-                    bytes,
-                    Some(&needed),
-                    &already,
-                    &present,
-                    &mut out,
-                );
+                let _ = row.decode_rest_into(None, &already, &present, &mut out);
+                let _ = row.decode_rest_into(Some(&needed), &already, &present, &mut out);
             }
         }));
         assert!(

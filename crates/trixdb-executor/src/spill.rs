@@ -847,11 +847,10 @@ fn row_checksum(bytes: &[u8]) -> u64 {
 }
 
 fn encode_row(row: &Row) -> Result<Vec<u8>, DbError> {
-    postcard::to_allocvec(row)
-        .map_err(|error| DbError::ResourceExceeded(format!("spill row encode failed: {error}")))
+    trixdb_storage::row_codec::encode_row(&row.values)
 }
 
-/// Encoded record size (framing plus postcard row payload).
+/// Encoded record size (framing plus row payload).
 pub(crate) fn encoded_record_size(row: &Row) -> Result<u64, DbError> {
     let payload = encode_row(row)?;
     let length = u32::try_from(payload.len()).map_err(|_| {
@@ -1178,7 +1177,8 @@ impl SpillFileReader {
         if row_checksum(&payload) != checksum {
             return Err(corrupt("record checksum mismatch"));
         }
-        let row: Row = postcard::from_bytes(&payload)
+        let row = trixdb_storage::row_codec::decode_row(&payload)
+            .map(Row::new)
             .map_err(|error| corrupt(format!("record payload decode failed: {error}")))?;
         if row.values.len() != self.width {
             return Err(corrupt(format!(
