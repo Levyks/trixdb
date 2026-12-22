@@ -55,7 +55,7 @@ changes it.
 | Whole number in a key | A byte for sign and length, then only the significant bytes |
 | Decimal in a key | A byte for sign and exponent, then pairs of digits |
 | Row | The end of each column, in the smallest width that fits, then the columns. A column is a tag and its bytes. A whole number up to 127 is a tag alone, and NULL is nothing |
-| Page | `redb` 5 with [one change](vendor/redb/PATCHES.md). A page that fills is halved, except where keys arrive in order, where it is left full |
+| Page | `redb` 5 with [three changes](vendor/redb/PATCHES.md). A page that fills is halved, except where keys arrive in order, where it is left full |
 
 [key_codec.rs](crates/trixdb-storage/src/key_codec.rs)
 and [row_codec.rs](crates/trixdb-storage/src/row_codec.rs) own the

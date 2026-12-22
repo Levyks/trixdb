@@ -26,11 +26,13 @@ decoding, prefix sorts, and release builds with link-time optimization and a
 profile. [Measurements](PERFORMANCE.md#position-against-sqlite) show about half
 the time and a quarter to a half of the disk space. Stores from earlier builds are
 refused, as none was deployed. Every dependency is now at its latest release.
-`redb` 5.0.1 is vendored with [one change](vendor/redb/PATCHES.md) to how full
-pages split, to be dropped once upstream has it. Files are about 13% faster than
-on `redb` 2.6 and [smaller once loaded](PERFORMANCE.md#redb-5-against-the-patched-redb-26),
-but larger after many updates.
-2,074 Windows tests, the FFI tests, the Wasm check
+`redb` 5.0.1 is vendored with [three changes](vendor/redb/PATCHES.md) to page
+splits, free page choice and range estimates, to be dropped once upstream has
+them. Files are 10 to 14% faster than on `redb` 2.6 and
+[smaller](PERFORMANCE.md#redb-5-against-the-patched-redb-26), also after many
+updates. [Bulk writes](PERFORMANCE.md#bulk-writes) take 11 to 15% less time in
+memory and remain far behind SQLite.
+2,078 Windows tests, the FFI tests, the Wasm check
 and the architecture checks pass. The profiled Linux x64 JNI
 passes the native, JDBC and Flyway tests on Java 21 and those and Micronaut's on
 Java 25. It needs glibc 2.35. Linux arm64 and Windows x86 have not been rebuilt,

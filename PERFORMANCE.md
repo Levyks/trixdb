@@ -141,37 +141,62 @@ the `redb` 5 now in use.
 
 Three versions of `redb` under the same statements: the 2.6 vendored before, with
 its own page split and file growth, the published 5.0.1, and 5.0.1 with
-[one change](vendor/redb/PATCHES.md) to the page split, which is the one in use.
+[three changes](vendor/redb/PATCHES.md), which is the one in use.
 The first is from before every other dependency was brought up to date. Best of
 three alternated rounds on files, geometric mean of time over patched 2.6, no
-build profiled. Stores in memory do not use `redb`.
+build profiled. Stores in memory do not use `redb`. The published crate was timed
+with statistics gathered, the one in use without, and it includes the
+[faster bulk writes](#bulk-writes) above `redb`.
 
 | File store | Published 5.0.1, Oracle | MySQL | In use, Oracle | MySQL |
 |---|---:|---:|---:|---:|
-| All statements | 0.90 | 0.90 | 0.87 | 0.88 |
-| Reads | 0.90 | 0.91 | 0.88 | 0.89 |
-| Writes | 0.88 | 0.88 | 0.81 | 0.82 |
+| All statements | 0.90 | 0.90 | 0.86 | 0.90 |
+| Reads | 0.90 | 0.91 | 0.89 | 0.92 |
+| Writes | 0.88 | 0.88 | 0.75 | 0.79 |
 
-The first query after reopening an Oracle store takes 1.12 times as long as on
-2.6, and point reads from eight threads on MySQL 1.09 times.
+The first query after reopening a MySQL store takes 1.12 times as long as on
+2.6, and point reads from eight threads 1.09 times.
 
 | Closed file, MB | Patched 2.6 | Published 5.0.1 | In use | SQLite |
 |---|---:|---:|---:|---:|
 | Loaded, Oracle | 44.4 | 72.9 | 37.9 | 28.6 |
 | Loaded, MySQL | 44.4 | 74.3 | 38.9 | 28.6 |
-| After 100,000 updates, Oracle | 44.4 | 145.2 | 75.9 | |
-| After 100,000 updates, MySQL | 44.4 | 148.7 | 77.7 | |
+| After 100,000 updates, Oracle | 44.4 | 145.2 | 38.5 | |
+| After 100,000 updates, MySQL | 44.4 | 148.7 | 39.4 | |
 
 The published crate leaves pages full only at the end of its table, and a store
 keeps all its tables and indexes in one, so an ordered load leaves most pages
-half full. The change leaves them full wherever keys arrive in order. The file
-still doubles after many updates, as on the published crate.
+half full. The first change leaves them full wherever keys arrive in order. The
+published crate also leaves files at twice their size after many updates, since
+it takes free pages at the end of the file first. The second takes the lowest.
+
+The third tells the planner about how many rows a table in a shared file has.
+The published crate cannot, so there a table of more than 65,536 rows is taken to
+be as large as the file until statistics are gathered. A join that reads few of
+such rows then took 134 ms instead of 0.7.
 
 Memory in use after loading a file is the median of three runs: 76, 148 and
 123 MB on Oracle and 44, 155 and 132 MB on MySQL, in the order above. The runs
 vary, on 2.6 from 44 to 107 MB. The profiled Windows x64 library is 16,542,720,
-16,778,752 and 16,793,088 bytes, and the unprofiled one 18,199,552, 18,489,856
-and 18,504,192.
+16,778,752 and 16,867,328 bytes, and the unprofiled one 18,199,552, 18,489,856
+and 18,507,264.
+
+### Bulk writes
+
+Milliseconds in memory before and after sorted commits went into the tree leaf by
+leaf, locks took fewer lookups, every statement shared one row encoder and whole
+numbers skipped decimal arithmetic. Best of three alternated rounds.
+
+| In memory | Oracle before | Oracle | MySQL before | MySQL |
+|---|---:|---:|---:|---:|
+| Insert 50,000 rows from a query | 109.0 | 83.2 | 107.0 | 87.3 |
+| Update 10,000 rows | 12.9 | 9.5 | 15.8 | 12.8 |
+| Update 10,000 indexed rows | 35.8 | 28.1 | 39.1 | 32.2 |
+| Delete 10,000 rows | 11.1 | 10.1 | 13.2 | 11.8 |
+| Create an index | 109.6 | 90.9 | 108.3 | 90.9 |
+
+Over all writes that is 0.85 (Oracle) and 0.89 (MySQL) of the time, and on files
+0.94 and 0.95. Reads and commits of one row did not change.
 
 ### Profile-guided release builds
 
