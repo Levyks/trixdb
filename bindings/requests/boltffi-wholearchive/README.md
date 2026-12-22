@@ -30,7 +30,7 @@ The failing linker command includes `/WHOLEARCHIVE:C:\...\target\x86_64-pc-windo
 
 ## Root cause captured from the archive
 
-Parsing the COFF archive `trixdb_ffi.lib` shows two identical sets of raw-dylib import object members (both named `api-ms-win-core-synch-l1-2-0.dll`, at archive member indices 1357 and 1910, plus `bcryptprimitives.dll` sets). One set comes from Rust `std`, and the other from cargo `windows-link 0.2.1` (pulled by `sqlparser -> recursive -> stacker -> windows-sys 0.61.2 -> windows-link`). Both sets define the same `__IMPORT_DESCRIPTOR_*`, `__NULL_IMPORT_DESCRIPTOR_*` and NULL thunk symbols.
+Parsing the COFF archive `trixdb_ffi.lib` shows two identical sets of raw-dylib import object members (both named `api-ms-win-core-synch-l1-2-0.dll`, at archive member indices 1357 and 1910, plus `bcryptprimitives.dll` sets). One set comes from Rust `std`, and the other from cargo `windows-link 0.2.1` (pulled by `trixdb-syntax -> stacker -> windows-sys 0.61.2 -> windows-link`). Both sets define the same `__IMPORT_DESCRIPTOR_*`, `__NULL_IMPORT_DESCRIPTOR_*` and NULL thunk symbols.
 
 Without `/WHOLEARCHIVE`, ordinary archive resolution links the JNI DLL cleanly (the `jni_glue.obj` references pull the needed Rust objects), with cargo's reported `native-static-libs` (`bcrypt.lib advapi32.lib legacy_stdio_definitions.lib kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib`) and no global suppression. BoltFFI's `/WHOLEARCHIVE` forces both copies of the raw-dylib import descriptors to be linked, producing LNK2005 even when the application has no duplicate symbols of its own.
 

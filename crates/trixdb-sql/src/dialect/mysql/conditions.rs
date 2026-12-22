@@ -2,7 +2,9 @@
 
 use std::ops::ControlFlow;
 
-use trixdb_syntax::ast::{BinaryOperator, Expr, MySqlExpr, Select, Statement, UnaryOperator, Value};
+use trixdb_syntax::ast::{
+    BinaryOperator, Expr, MySqlExpr, Select, Statement, UnaryOperator, Value,
+};
 use trixdb_syntax::visit::{VisitMut, VisitorMut};
 
 /// Have every value that stands as a condition tested for truth: MySQL takes
@@ -94,7 +96,8 @@ fn condition(expr: &mut Expr) {
         | Expr::RLike { .. }
         | Expr::Exists { .. }
         | Expr::Quantified { .. }
-        | Expr::MySql(_) if !is_value(expr) => {}
+        | Expr::MySql(_)
+            if !is_value(expr) => {}
         other => {
             let value = std::mem::replace(other, Expr::Value(Value::Null));
             *other = Expr::MySql(Box::new(MySqlExpr::Truth(value)));

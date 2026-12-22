@@ -232,6 +232,8 @@ mod stable_user_ids;
 mod statement_undo;
 #[path = "suites/subquery_shortcircuit.rs"]
 mod subquery_shortcircuit;
+#[path = "suites/syntax_surface.rs"]
+mod syntax_surface;
 #[path = "suites/sysrel_cross.rs"]
 mod sysrel_cross;
 #[path = "suites/table_id_bounds.rs"]
@@ -251,5 +253,3 @@ mod uuids;
 #[cfg(feature = "test-support")]
 #[path = "suites/work_counts.rs"]
 mod work_counts;
-#[path = "suites/syntax_surface.rs"]
-mod syntax_surface;

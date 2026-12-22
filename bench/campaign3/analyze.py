@@ -399,7 +399,7 @@ def cpu_profile(path, label, own):
     skip = ("std::", "core::", "alloc::", "query_patterns::", "main", "__scrt", "BaseThreadInitThunk",
             "RtlUserThreadStart", "invoke_main")
     interesting = [(n, c) for n, c in total_cpu.most_common(400)
-                   if n.startswith(("trixdb", "sqlparser", "redb", "tnswire", "<trixdb", "<sqlparser", "<redb"))
+                   if n.startswith(("trixdb", "redb", "tnswire", "<trixdb", "<redb"))
                    and not n.startswith(skip)][:20]
     rows = [[f"{100 * c / kept:.1f}%", n[:160]] for n, c in interesting]
     md.append("\n**Inclusive time, engine functions**\n\n" + md_table(["total", "function"], rows))

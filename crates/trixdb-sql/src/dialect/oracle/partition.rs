@@ -67,9 +67,7 @@ fn clause(parser: &Parser<'_>) -> Result<(Vec<Token>, Vec<usize>), DbError> {
             Tk::Comma => Token::Comma,
             Tk::Semicolon => Token::Semicolon,
             Tk::Word => Token::Word(text.to_uppercase()),
-            Tk::QuotedName => {
-                Token::QuotedWord(lexer::decode(sql, token, Dialect::Oracle)?.into())
-            }
+            Tk::QuotedName => Token::QuotedWord(lexer::decode(sql, token, Dialect::Oracle)?.into()),
             Tk::String | Tk::Quoting => {
                 Token::Str(lexer::decode(sql, token, Dialect::Oracle)?.into())
             }
@@ -841,10 +839,9 @@ mod tests {
 
     #[test]
     fn extracts_hash_count_multi_column_and_explicit_names() {
-        let clause = clause_of(
-            "CREATE TABLE t (a NUMBER, b NUMBER) PARTITION BY HASH (a, b) PARTITIONS 4",
-        )
-        .unwrap();
+        let clause =
+            clause_of("CREATE TABLE t (a NUMBER, b NUMBER) PARTITION BY HASH (a, b) PARTITIONS 4")
+                .unwrap();
         let Partitioning::Fixed {
             method,
             key,
@@ -886,10 +883,7 @@ mod tests {
             "CREATE TABLE t (id NUMBER) PARTITION BY REFERENCE (fk)",
             "CREATE TABLE t (id NUMBER) PARTITION BY RANGE (id) (PARTITION p VALUES LESS THAN (10)) trailing",
         ] {
-            assert!(
-                clause_of(sql).is_err(),
-                "{sql} must not be ignored"
-            );
+            assert!(clause_of(sql).is_err(), "{sql} must not be ignored");
         }
     }
 }

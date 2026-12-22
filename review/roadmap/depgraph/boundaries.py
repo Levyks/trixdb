@@ -183,7 +183,7 @@ def public_export_violations(repo: Path, rules, graph: dict) -> list[dict]:
         def classify(path: list[str]) -> tuple[str, str] | None:
             first = path[0]
             if first in parser_idents:
-                return ("parser", "sqlparser")
+                return ("parser", first.replace("_", "-"))
             target = ident_to_pkg.get(first)
             if target is not None:
                 target_pkg, target_comp = target

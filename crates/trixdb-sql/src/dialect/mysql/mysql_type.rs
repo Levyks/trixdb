@@ -78,7 +78,10 @@ pub fn declared_type(ast: &Ast) -> Option<String> {
         Time(digits) => fraction("time", *digits),
         Year(_) => "year".into(),
         Json => "json".into(),
-        Enum(members) => format!("enum({})", list(members.iter().map(|member| member.as_str()))),
+        Enum(members) => format!(
+            "enum({})",
+            list(members.iter().map(|member| member.as_str()))
+        ),
         Set(members) => format!(
             "set({})",
             list(members.iter().map(|member| member.trim_end_matches(' ')))

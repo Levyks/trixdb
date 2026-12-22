@@ -9,10 +9,10 @@
 
 use std::sync::Arc;
 
-use trixdb_syntax::ast::{Query, Statement};
-use trixdb_syntax::{Dialect, Tk, Token};
 use trixdb_compiler_port::schema::DefinitionTables;
 use trixdb_core::DbError;
+use trixdb_syntax::ast::{Query, Statement};
+use trixdb_syntax::{Dialect, Tk, Token};
 
 use crate::catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind, TableDef, ViewDef};
 use crate::config::{CreationContext, CreationContextExt as _};
@@ -164,7 +164,9 @@ fn name_at(source: &str, tokens: &[Token], at: usize) -> Option<String> {
 }
 
 fn is_kind(tokens: &[Token], at: usize, kinds: &[Tk]) -> bool {
-    tokens.get(at).is_some_and(|token| kinds.contains(&token.kind))
+    tokens
+        .get(at)
+        .is_some_and(|token| kinds.contains(&token.kind))
 }
 
 /// The base tables the text of a program unit names. PL/SQL is read as tokens,
@@ -237,7 +239,9 @@ pub(crate) fn unit_references(
             parts.push(part);
             end += 2;
         }
-        let before = at.checked_sub(1).and_then(|at| name_at(source, &tokens, at));
+        let before = at
+            .checked_sub(1)
+            .and_then(|at| name_at(source, &tokens, at));
         let relation = matches!(
             before.as_deref(),
             Some("FROM" | "JOIN" | "INTO" | "UPDATE" | "DELETE")

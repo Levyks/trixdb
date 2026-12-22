@@ -2,13 +2,12 @@
 //! lowering. The binder implements [`LowerHost`]; each frontend turns its own
 //! syntax into closed IR operations through it, by static dispatch.
 
-use trixdb_syntax::ast::{
-    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArguments,
-    ObjectName, Query,
-};
 use trixdb_core::{DbError, Value};
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{BoundExpr, JsonFunc, ScalarFunc, WindowOrderKey};
+use trixdb_syntax::ast::{
+    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArguments, ObjectName, Query,
+};
 
 /// A value of the statement or the session. The binder reads it once per
 /// execution, as a runtime slot when the program is reused.
@@ -150,16 +149,6 @@ pub fn call_name(function: &Function) -> (Option<&str>, String) {
         _ => None,
     };
     (qualifier, function.name.last().value.to_uppercase())
-}
-
-/// Refuse the clauses of a JSON call a frontend does not lower.
-pub fn reject_json_clauses(function: &Function, name: &str) -> Result<(), DbError> {
-    match &function.args {
-        FunctionArguments::List(list) if !list.clauses.is_empty() => Err(DbError::Unsupported(
-            format!("{name} clauses (RETURNING, ON ERROR, wrappers) are not supported"),
-        )),
-        _ => Ok(()),
-    }
 }
 
 /// A JSON call without vendor clauses.

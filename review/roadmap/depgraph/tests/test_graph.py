@@ -465,7 +465,7 @@ class SpecTests(unittest.TestCase):
         "sql-frontend": ["engine", "core", "storage", "catalog", "ir", "rowstore", "planner", "executor", "frontend-support", "dialect-oracle", "dialect-mysql"],
         "server": ["engine", "core", "sql-frontend"], "facade": ["engine", "core", "server", "sql-frontend"],
     }
-    EXTRA_COMPONENTS = {"frontend-support", "compiler-port", "sql-monolith", "observer", "wire-codec"}
+    EXTRA_COMPONENTS = {"syntax", "frontend-support", "compiler-port", "sql-monolith", "observer", "wire-codec"}
     EXTRA_EDGES = {("dialect-oracle", "frontend-support"), ("dialect-mysql", "frontend-support"),
                    ("dialect-oracle", "compiler-port"), ("dialect-mysql", "compiler-port"),
                    ("dialect-oracle", "executor"), ("dialect-mysql", "executor"),
@@ -473,7 +473,9 @@ class SpecTests(unittest.TestCase):
                    ("frontend-support", "compiler-port"),
                    ("frontend-support", "executor"), ("frontend-support", "rowstore"),
                    ("engine", "compiler-port"),
-                   ("sql-frontend", "compiler-port"), ("server", "wire-codec")}
+                   ("sql-frontend", "compiler-port"), ("server", "wire-codec"),
+                   ("dialect-oracle", "syntax"), ("dialect-mysql", "syntax"), ("frontend-support", "syntax"),
+                   ("sql-frontend", "syntax"), ("server", "syntax"), ("facade", "syntax")}
 
     def test_rules_equal_g08_table(self):
         comps = REAL_RULES["components"]
@@ -483,12 +485,13 @@ class SpecTests(unittest.TestCase):
             self.assertEqual(got, set(want), name)
         self.assertEqual(
             comps["frontend-support"]["allow"],
-            ["core", "ir", "catalog", "compiler-port", "executor", "rowstore"],
+            ["syntax", "core", "ir", "catalog", "compiler-port", "executor", "rowstore"],
         )
         self.assertEqual(
             comps["compiler-port"]["allow"],
             ["core", "storage", "catalog", "ir", "executor", "rowstore"],
         )
+        self.assertEqual(comps["syntax"]["allow"], ["core"])
         self.assertEqual(comps["observer"]["allow"], ["*"])
         self.assertNotIn("sql-monolith", [c for v in comps.values() for c in v["allow"]])
         self.assertIn("server", REAL_RULES["no_peer_edges"])

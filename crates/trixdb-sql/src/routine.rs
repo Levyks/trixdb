@@ -41,13 +41,7 @@ fn function_name(expr: &Expr, dialect: Dialect) -> Option<Vec<String>> {
         .name
         .0
         .iter()
-        .map(|part| match part {
-            ident => {
-                crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident)
-            }
-            #[allow(unreachable_patterns)]
-            _ => String::new(),
-        })
+        .map(|part| crate::dialect::Frontend::for_dialect(dialect).normalize_ident(part))
         .collect();
     (1..=3).contains(&parts.len()).then_some(parts)
 }

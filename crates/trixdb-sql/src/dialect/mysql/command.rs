@@ -3,8 +3,8 @@
 
 use trixdb_catalog::ProgramUnitKind;
 use trixdb_compiler_port::account::AccountStatement;
-use trixdb_syntax::Tk;
 use trixdb_core::{DbError, SqlModes};
+use trixdb_syntax::Tk;
 
 use crate::dialect::mysql::dictionary::ShowCommand;
 use crate::dialect::mysql::stored::lex::{Cursor, lex};

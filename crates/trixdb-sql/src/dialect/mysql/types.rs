@@ -1,8 +1,8 @@
 //! Declared column and cast types of MySQL SQL.
 
+use trixdb_core::{CollationId, DataType, DbError, GeometryShape};
 use trixdb_syntax::SmolStr;
 use trixdb_syntax::ast::{DataType as AstDataType, Length, Precision, Width};
-use trixdb_core::{CollationId, DataType, DbError, GeometryShape};
 
 /// The canonical type `ast` declares.
 pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
@@ -136,9 +136,7 @@ fn decimal(info: Precision) -> Result<DataType, DbError> {
 }
 
 fn character_len(length: Length) -> Option<u32> {
-    length
-        .length
-        .and_then(|length| u32::try_from(length).ok())
+    length.length.and_then(|length| u32::try_from(length).ok())
 }
 
 /// Text in the collation a column gets when nothing names another.
@@ -178,12 +176,14 @@ fn too_long(max: u32) -> DbError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trixdb_syntax::ast::{Ident, ObjectName};
 
     fn written(ty: &str) -> AstDataType {
-        trixdb_syntax::Parser::new(ty, trixdb_syntax::Dialect::MySql(trixdb_core::SqlModes::DEFAULT))
-            .and_then(|mut parser| parser.parse_data_type())
-            .unwrap()
+        trixdb_syntax::Parser::new(
+            ty,
+            trixdb_syntax::Dialect::MySql(trixdb_core::SqlModes::DEFAULT),
+        )
+        .and_then(|mut parser| parser.parse_data_type())
+        .unwrap()
     }
 
     fn column(ty: &str) -> DataType {

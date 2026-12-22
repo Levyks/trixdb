@@ -74,15 +74,13 @@ fn infer<'a>(
             }
             _ => return,
         },
-        Statement::Insert(insert) => {
-            (resolve(&insert.table), None)
-        }
+        Statement::Insert(insert) => (resolve(&insert.table), None),
         Statement::Update(update) => {
             let [table] = update.tables.as_slice() else {
                 return;
             };
             (single(table), update.selection.as_ref())
-        },
+        }
         Statement::Delete(delete) => {
             let table = match delete.from.as_slice() {
                 [one] => single(one),

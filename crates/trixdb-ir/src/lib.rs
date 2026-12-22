@@ -1,7 +1,7 @@
 //! Parser-free bound expressions, operator specs and access specs shared across `trixdb-sql` (G08, G15, G16).
 //!
 //! Enforced acyclic boundary: the only workspace dependency is `trixdb-core`.
-//! Zero `sqlparser`, zero `trixdb-storage`, zero async runtime, zero session refs.
+//! Zero `trixdb-syntax`, zero `trixdb-storage`, zero async runtime, zero session refs.
 //!
 //! Everything defined here is used by production code. Operators are closed
 //! enums: the single parser-to-IR conversion lives in expression binding, which

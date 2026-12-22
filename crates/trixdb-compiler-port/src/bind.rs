@@ -2,8 +2,6 @@
 
 pub const MAX_BIND_SLOTS: u32 = 65_535;
 
-const OCCURRENCE_PREFIX: char = '\u{1}';
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BindLabel {
     Numbered(u32),
@@ -52,15 +50,6 @@ impl BindLayout {
             .get(id as usize)
             .filter(|occ| occ.id == id)
             .or_else(|| self.occurrences.iter().find(|occ| occ.id == id))
-    }
-
-    pub fn decode_internal(text: &str) -> Option<u32> {
-        let rest = text.strip_prefix(OCCURRENCE_PREFIX)?;
-        rest.parse::<u32>().ok()
-    }
-
-    pub fn internal_spelling(id: u32) -> String {
-        format!("{OCCURRENCE_PREFIX}{id}")
     }
 }
 

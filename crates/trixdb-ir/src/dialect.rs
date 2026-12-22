@@ -36,8 +36,6 @@ pub struct DialectSemantics {
     pub natural_join_key_unqualified: bool,
     /// `*` headings keep the declared spelling.
     pub star_keeps_spelling: bool,
-    /// An unaliased expression is headed by its squeezed upper-case text.
-    pub source_text_headings: bool,
     /// Inferred view column names are upper-cased.
     pub upper_cases_view_columns: bool,
     /// Inferred names keep their spelling and resolve by the shared fold.
@@ -128,7 +126,6 @@ pub const ORACLE_SEMANTICS: DialectSemantics = DialectSemantics {
     implicit_dual: true,
     natural_join_key_unqualified: true,
     star_keeps_spelling: false,
-    source_text_headings: true,
     upper_cases_view_columns: true,
     folds_inferred_names: false,
     ordered_dml: false,
@@ -174,7 +171,6 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     implicit_dual: false,
     natural_join_key_unqualified: false,
     star_keeps_spelling: true,
-    source_text_headings: false,
     upper_cases_view_columns: false,
     folds_inferred_names: true,
     ordered_dml: true,

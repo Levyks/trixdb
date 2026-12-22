@@ -21,6 +21,7 @@ Trace a prepared SELECT, DDL, a trigger-driven write, a failed COMMIT and a part
 | Component | Owns | Forbidden dependencies or responsibilities |
 |---|---|---|
 | `trixdb-core` | Checked scalars, domain specifications, portable identities, neutral faults, limits | Parser, session, storage, runtime, vendor error tables |
+| `trixdb-syntax` | Lexer, syntax tree and parser of both dialects, spans, depth limit | Names, types, vendor error numbers and session state |
 | `trixdb-catalog` | Versioned objects, grants, dependencies, definition metadata, immutable lookup | Text parsing, execution and physical IO policy |
 | `trixdb-storage` | Ordered bytes, snapshots, transaction validation, durability, lifecycle | SQL, row projection, catalog name resolution |
 | `trixdb-rowstore` | Row, index and guard encoding, typed visits, validated conversions | Statement policy and wire behavior |
@@ -60,16 +61,18 @@ Move in dependency order. Extract request, result, failure and dependency types 
 
 ## Parser and compiler responsibilities
 
-Keep `sqlparser` in the SQL frontend and dialect implementations. Parser-free execution means that the engine consumes resolved operations. The compiler still uses the library to read the original SQL. A small separate compiler-port crate is appropriate if the shared frontend helpers themselves require parser types. Give the contract one owner and keep parser dependencies out of its transitive closure.
+[`trixdb-syntax`](crates/trixdb-syntax/src/lib.rs) lexes and parses both dialects into one tree. Only the SQL frontend depends on it. The engine and everything below the compiler port consume resolved operations.
+
+The crate replaced a general parser for three reasons. The tree holds only what TrixDB executes. Each dialect's grammar is read as written instead of being respelled first. The parser's cost is under our control, so a token borrows the text, a short name or number stays inline, and only tree nodes allocate. A refusal carries a neutral `Rule` or a position. The frontend turns it into the vendor's diagnostic.
 
 | Stage | Reuse first | TrixDB owns |
 |---|---|---|
-| Lex and parse | `sqlparser` tokenizer, locations, dialect hooks, expression and statement parsers, AST and visitors | Session modes, original bind occurrences, precise vendor gaps and diagnostics |
+| Lex and parse | `trixdb-syntax` tokens, spans, `Parser` cursor, tree and visitors | Session modes, original bind occurrences and diagnostics |
 | Stored languages | Existing SQL expression and statement parsing inside language-specific blocks | Block structure, declarations, scope, control flow, handlers and creation settings |
 | Bind and lower | Existing catalog resolution, domain checks, expression arena and relational and mutation lowering | Typed references, access requirements, effects, descriptor, dependency stamps and original spans |
 | Plan and run | Existing planner, query and mutation programs, operator implementations | One immutable executable program per valid shape and independent per-execution state |
 
-For each hand-written scanner, statement splitter, synthetic SELECT or fallback dialect, test the pinned library's native entry point first. Cover escaped delimiters, comments, nested statements, placeholders, malformed trailing tokens and multibyte source locations. For scalar fragments require complete consumption. Replace wrappers where the library suffices. Where an extension is necessary, isolate it in the owning frontend and test the nearest valid and invalid forms. Never format an AST to execute it again.
+For each hand-written scanner, statement splitter, synthetic SELECT or fallback dialect, extend `trixdb-syntax` first. Cover escaped delimiters, comments, nested statements, placeholders, malformed trailing tokens and multibyte source locations. For scalar fragments require complete consumption. Where a vendor grammar stays outside the crate, isolate it in the owning frontend and test the nearest valid and invalid forms. Never format an AST to execute it again.
 
 ### Proving the compiler is connected
 

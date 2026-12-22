@@ -8,12 +8,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use trixdb_syntax::ast::{Query, TableWithJoins};
 use trixdb_compiler_port::Frame;
 use trixdb_core::{ColumnMeta, DbError, Value};
 use trixdb_executor::PlannedQuery;
 use trixdb_planner::access::{AccessTemplate, BoundAccess};
 use trixdb_planner::simplify;
+use trixdb_syntax::ast::{Query, TableWithJoins};
 
 use crate::catalog::TableDef;
 

@@ -2,7 +2,7 @@
 //! bound logical tree.
 //!
 //! Enforced acyclic boundary: depends ONLY on `trixdb-core`, `trixdb-ir`, and
-//! `trixdb-catalog`. Zero `sqlparser`, zero `trixdb-storage`, zero `trixdb-executor`.
+//! `trixdb-catalog`. Zero `trixdb-syntax`, zero `trixdb-storage`, zero `trixdb-executor`.
 
 pub mod access;
 pub mod logical;

@@ -154,7 +154,6 @@ struct Scan {
 }
 
 impl Visitor for Scan {
-
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         if !query.locks.is_empty() {
             self.effects.locks_rows = true;

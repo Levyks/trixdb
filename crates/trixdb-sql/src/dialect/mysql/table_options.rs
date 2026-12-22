@@ -1,8 +1,8 @@
 //! The options of `CREATE TABLE` and `ALTER TABLE`.
 
-use trixdb_syntax::ast::TableOption;
 use trixdb_compiler_port::schema::TableOptions;
 use trixdb_core::DbError;
+use trixdb_syntax::ast::TableOption;
 
 use crate::dialect::mysql::stored::raise;
 

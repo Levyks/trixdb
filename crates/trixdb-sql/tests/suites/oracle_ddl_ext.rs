@@ -803,9 +803,7 @@ fn oracle_alter_deferrable_constraint_metadata() {
         &mut session,
         "ALTER TABLE alt_def ADD CONSTRAINT ad_u1 UNIQUE (code) DEFERRABLE",
     );
-    // sqlparser cannot represent ENABLE, so the neutralizer blanks it; the
-    // DEFERRABLE characteristic it leaves behind must still reach the
-    // catalog rather than being blanked with it.
+    // The DEFERRABLE characteristic reaches the catalog whatever state follows.
     run(
         &mut session,
         "ALTER TABLE alt_def ADD CONSTRAINT ad_u2 UNIQUE (id) DEFERRABLE ENABLE",

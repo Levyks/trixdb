@@ -1,8 +1,8 @@
 //! The grammar of MySQL transaction control.
 
 use trixdb_compiler_port::{SettingScope, TxnAction};
-use trixdb_syntax::Tk;
 use trixdb_core::{DbError, IsolationLevel};
+use trixdb_syntax::Tk;
 
 use crate::dialect::mysql::stored::lex::{Cursor, lex};
 

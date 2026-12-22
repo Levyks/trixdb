@@ -1,8 +1,8 @@
 //! Pure AST and exact-type helpers shared by the SQL frontends and planner.
 
-use trixdb_syntax::visit;
-use trixdb_syntax::ast::Expr;
 use trixdb_core::DataType;
+use trixdb_syntax::ast::Expr;
+use trixdb_syntax::visit;
 
 /// Whether an AST expression contains a subquery anywhere.
 pub fn expr_has_subquery_syntax(expr: &Expr) -> bool {

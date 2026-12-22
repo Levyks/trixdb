@@ -501,10 +501,7 @@ fn number_precision_accounts_for_scale_and_negative_scale_rounds() {
         );
     }
 
-    // sqlparser 0.62 currently rejects a negative type modifier in SQL text
-    // before execution (`NUMBER(5,-2)`), and parser.rs is outside this change's
-    // ownership. Exercise the negative-scale coercion/precision semantics
-    // directly through the type representation instead.
+    // A negative scale rounds left of the point, in the type and in SQL text.
     let negative_scale = DataType::Decimal {
         precision: Some(5),
         scale: Some(-2),

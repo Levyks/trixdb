@@ -17,6 +17,14 @@
       ],
       "allow": []
     },
+    "syntax": {
+      "packages": [
+        "trixdb-syntax"
+      ],
+      "allow": [
+        "core"
+      ]
+    },
     "storage": {
       "packages": [
         "trixdb-storage"
@@ -80,6 +88,7 @@
         "trixdb-frontend-support"
       ],
       "allow": [
+        "syntax",
         "core",
         "ir",
         "catalog",
@@ -106,6 +115,7 @@
         "trixdb-dialect-oracle"
       ],
       "allow": [
+        "syntax",
         "core",
         "ir",
         "catalog",
@@ -120,6 +130,7 @@
         "trixdb-dialect-mysql"
       ],
       "allow": [
+        "syntax",
         "core",
         "ir",
         "catalog",
@@ -149,6 +160,7 @@
         "trixdb-sql"
       ],
       "allow": [
+        "syntax",
         "engine",
         "core",
         "storage",
@@ -191,6 +203,7 @@
         "trixdb-server-mysql"
       ],
       "allow": [
+        "syntax",
         "wire-codec",
         "engine",
         "core",
@@ -202,6 +215,7 @@
         "trixdb"
       ],
       "allow": [
+        "syntax",
         "engine",
         "core",
         "server",
@@ -219,6 +233,7 @@
   },
   "comments": {
     "sql-monolith": "Removed package placeholder retained for the reviewed G08 component contract tests; the runtime implementation is owned by engine.",
+    "syntax": "The lexer, tree and parser of both dialects. The frontends read it; nothing below the compiler port may.",
     "frontend-support": "G08.A permits a private frontend-support library for shared AST utilities.",
     "observer": "difftest and bench observe the product from outside and may use any workspace package."
   },
@@ -311,6 +326,7 @@
   "forbidden_below_compiler": {
     "comment": "Packages reachable (normal graph, transitively) from lower components must not include any of these.",
     "crates": [
+      "trixdb-syntax",
       "sqlparser",
       "tokio",
       "smol",
@@ -494,6 +510,7 @@
     "crate": "trixdb-engine",
     "src": "crates/trixdb-engine/src",
     "watch_external": [
+      "trixdb_syntax",
       "sqlparser",
       "tokio",
       "smol",
@@ -506,6 +523,7 @@
     ],
     "external_forbidden_below_compiler": {
       "crates": [
+        "trixdb_syntax",
         "sqlparser",
         "tokio",
         "smol",
@@ -714,6 +732,11 @@
       },
       {
         "goal": "G15",
+        "match_crate": "trixdb_syntax",
+        "milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler"
+      },
+      {
+        "goal": "G15",
         "match_crate": "sqlparser",
         "milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler"
       }
@@ -723,6 +746,7 @@
     "comment": "Target ARCHITECTURE.md#dependency-direction boundaries. runtime-ownership is enforced unconditionally and is never waivable by graph-exceptions.json. Owner A's parser-free compiler port and engine frontend removal have landed, so engine/listener/parser public-export boundaries are enforced.",
     "enforce": true,
     "parser_crates": [
+      "trixdb-syntax",
       "sqlparser"
     ],
     "engine": {
@@ -742,6 +766,7 @@
         "observer"
       ],
       "forbidden_externals": [
+        "trixdb-syntax",
         "sqlparser",
         "trixdb-dialect-oracle",
         "trixdb-dialect-mysql",
@@ -817,6 +842,7 @@
         "server"
       ],
       "forbidden_crates": [
+        "trixdb-syntax",
         "sqlparser",
         "trixdb-dialect-oracle",
         "trixdb-dialect-mysql",

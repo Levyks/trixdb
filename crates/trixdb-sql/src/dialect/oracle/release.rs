@@ -394,8 +394,8 @@ impl Scan {
                 {
                     return Ok(());
                 }
-                let values = matches!(self.kind(at + 1), Some(Tk::LParen))
-                    && self.word(at + 2) == "VALUES";
+                let values =
+                    matches!(self.kind(at + 1), Some(Tk::LParen)) && self.word(at + 2) == "VALUES";
                 let outer = self.open.len() == 1;
                 let selects = self.words[..at].iter().any(|word| word == "SELECT");
                 if let Some(scope) = self.open.last_mut() {
@@ -465,12 +465,10 @@ impl Scan {
             "CROSS" if next == "APPLY" => Err(missing_keyword()),
             "OUTER" if next == "APPLY" => Err(self.ended()),
             "MATCH_RECOGNIZE" | "QUALIFY" if !argument => Err(self.ended()),
-            "OVER" if !matches!(self.kind(at + 1), Some(Tk::LParen)) => {
-                match self.previous(at) {
-                    Some(Tk::RParen) => Err(missing_from()),
-                    _ => Ok(()),
-                }
-            }
+            "OVER" if !matches!(self.kind(at + 1), Some(Tk::LParen)) => match self.previous(at) {
+                Some(Tk::RParen) => Err(missing_from()),
+                _ => Ok(()),
+            },
             "FILTER"
                 if matches!(self.previous(at), Some(Tk::RParen))
                     && matches!(self.kind(at + 1), Some(Tk::LParen)) =>

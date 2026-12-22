@@ -1390,7 +1390,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
- "sqlparser 0.52.0",
+ "sqlparser",
  "strum_macros 0.25.3",
  "thiserror 1.0.69",
  "uuid",
@@ -2939,26 +2939,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "recursive"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0786a43debb760f491b1bc0269fe5e84155353c67482b9e60d0cfb596054b43e"
-dependencies = [
- "recursive-proc-macro-impl",
- "stacker",
-]
-
-[[package]]
-name = "recursive-proc-macro-impl"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76009fbe0614077fc1a2ce255e3a1881a2e3a3527097d5dc6d8212c585e7e38b"
-dependencies = [
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "redb"
 version = "2.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3408,6 +3388,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
+name = "smol_str"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
+dependencies = [
+ "borsh",
+ "serde_core",
+]
+
+[[package]]
 name = "socket2"
 version = "0.5.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3470,28 +3460,6 @@ checksum = "9a875d8cd437cc8a97e9aeaeea352ec9a19aea99c23e9effb17757291de80b08"
 dependencies = [
  "bigdecimal",
  "log",
-]
-
-[[package]]
-name = "sqlparser"
-version = "0.62.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13c6d1b651dc4edf07eead2a0c6c78016ce971bc2c10da5266861b13f25e7cec"
-dependencies = [
- "log",
- "recursive",
- "sqlparser_derive",
-]
-
-[[package]]
-name = "sqlparser_derive"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6dd45d8fc1c79299bfbb7190e42ccbbdf6a5f52e4a6ad98d92357ea965bd289"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -4030,7 +3998,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "sqlparser 0.62.0",
  "stoolap",
  "tempfile",
  "tikv-jemallocator",
@@ -4188,7 +4155,6 @@ dependencies = [
 name = "trixdb-sql"
 version = "0.1.8"
 dependencies = [
- "sqlparser 0.62.0",
  "stacker",
  "trixdb-catalog",
  "trixdb-compiler-port",
@@ -4199,6 +4165,7 @@ dependencies = [
  "trixdb-planner",
  "trixdb-rowstore",
  "trixdb-storage",
+ "trixdb-syntax",
 ]
 
 [[package]]
@@ -4211,6 +4178,16 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tracing",
+ "trixdb-core",
+]
+
+[[package]]
+name = "trixdb-syntax"
+version = "0.1.8"
+dependencies = [
+ "smallvec",
+ "smol_str",
+ "stacker",
  "trixdb-core",
 ]
 

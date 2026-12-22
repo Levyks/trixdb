@@ -692,7 +692,11 @@ pub fn event_text(
 pub fn parameters(text: &str, modes: SqlModes) -> Result<Vec<(Mode, Local)>, DbError> {
     let lexemes = lex(text, modes)?;
     let compiler = NoStatements(modes);
-    let mut parser = BodyParser::new(Cursor::new(text, &lexemes, modes), &compiler, Kind::Procedure);
+    let mut parser = BodyParser::new(
+        Cursor::new(text, &lexemes, modes),
+        &compiler,
+        Kind::Procedure,
+    );
     let mut found = Vec::new();
     while !parser.cursor.done() {
         let (mode, name) = parameter(&mut parser.cursor, true)?;
@@ -753,7 +757,11 @@ pub fn compile(
     } = &definition.header
     {
         let lexemes = lex(text, compiler.modes())?;
-        let mut parser = BodyParser::new(Cursor::new(text, &lexemes, compiler.modes()), compiler, kind);
+        let mut parser = BodyParser::new(
+            Cursor::new(text, &lexemes, compiler.modes()),
+            compiler,
+            kind,
+        );
         while !parser.cursor.done() {
             let (mode, name) = parameter(&mut parser.cursor, kind == Kind::Procedure)?;
             declared.push((mode, name.clone(), parser.declared_type(&name)?));
@@ -767,7 +775,11 @@ pub fn compile(
         returns = returned.as_deref().cloned();
     }
     let lexemes = lex(&definition.body, compiler.modes())?;
-    let mut parser = BodyParser::new(Cursor::new(&definition.body, &lexemes, compiler.modes()), compiler, kind);
+    let mut parser = BodyParser::new(
+        Cursor::new(&definition.body, &lexemes, compiler.modes()),
+        compiler,
+        kind,
+    );
     parser.set_row_columns(columns);
     let parameters = declared
         .into_iter()

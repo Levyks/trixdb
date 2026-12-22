@@ -2,14 +2,14 @@
 //! database DDL and `DESCRIBE` (G14.B). The engine runs them; only the reading
 //! of the text is decided here.
 
+use trixdb_compiler_port::{Target, VariableScope};
+use trixdb_core::DbError;
+use trixdb_ir::mysql::SqlModes;
 use trixdb_syntax::ast::{
     Expr, Ident, ObjectName, ObjectType, SelectItem, SetExpr, Show, ShowFilter, ShowKind,
     Statement, Value,
 };
 use trixdb_syntax::{Dialect, Kw, Parser, SmolStr, Tk};
-use trixdb_compiler_port::{Target, VariableScope};
-use trixdb_core::DbError;
-use trixdb_ir::mysql::SqlModes;
 
 /// One session statement, ready to run.
 #[derive(Debug)]

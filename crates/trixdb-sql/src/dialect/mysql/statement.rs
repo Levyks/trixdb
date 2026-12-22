@@ -31,14 +31,14 @@ impl MysqlStatement {
         Self {
             statement: Statement::Extension,
             bind_layout: BindLayout::default(),
-            class: if command.is_query() {
-                Classification::default()
-            } else {
-                Classification {
+            class: match command {
+                MysqlCommand::Role(_) => Classification::of(&Statement::Extension),
+                _ if command.is_query() => Classification::default(),
+                _ => Classification {
                     effects: trixdb_compiler_port::Effects::schema(),
                     ddl: true,
                     ..Classification::default()
-                }
+                },
             },
             command: Some(Box::new(command)),
             partition_clause: None,

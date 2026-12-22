@@ -2,7 +2,7 @@
 //! transactional row/index mutation primitives for TrixDB (T10, G17).
 //!
 //! Enforced acyclic boundary: depends ONLY on `trixdb-core`, `trixdb-storage`,
-//! `trixdb-catalog`, `trixdb-ir`, and `chrono`. Zero `sqlparser`, zero `executor`,
+//! `trixdb-catalog`, `trixdb-ir`, and `chrono`. Zero `trixdb-syntax`, zero `executor`,
 //! zero `session` hooks.
 
 #[cfg(feature = "test-support")]

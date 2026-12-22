@@ -153,9 +153,7 @@ fn float_type(precision: Option<u64>) -> Result<DataType, DbError> {
 }
 
 fn max_len(length: &Length) -> Option<u32> {
-    length
-        .length
-        .and_then(|length| u32::try_from(length).ok())
+    length.length.and_then(|length| u32::try_from(length).ok())
 }
 
 /// A length without a unit counts bytes.

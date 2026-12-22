@@ -69,10 +69,7 @@ pub enum OracleDdlCommand {
         name: ObjectName,
     },
     /// `ALTER TRIGGER name ENABLE | DISABLE`.
-    AlterTrigger {
-        name: ObjectName,
-        disabled: bool,
-    },
+    AlterTrigger { name: ObjectName, disabled: bool },
 }
 
 /// Read the statement when it is one of [`OracleDdlCommand`]; the cursor stays

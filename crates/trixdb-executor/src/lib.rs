@@ -2,7 +2,7 @@
 //! production row publish, payload rewrite and delete entry points.
 //!
 //! Enforced acyclic boundary: depends ONLY on `trixdb-core`, `trixdb-ir`,
-//! `trixdb-rowstore`, `trixdb-catalog`, and `trixdb-storage`. Zero `sqlparser`,
+//! `trixdb-rowstore`, `trixdb-catalog`, and `trixdb-storage`. Zero `trixdb-syntax`,
 //! zero `trixdb-planner`, zero dialect/session imports.
 
 use trixdb_catalog::{CatalogState, IndexDef, TableDef};

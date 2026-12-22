@@ -713,9 +713,7 @@ impl Parser<'_> {
     fn sample_clause(&mut self) -> Result<()> {
         let block = self.nth(1).is_word(self.sql, "BLOCK");
         let open = if block { 2 } else { 1 };
-        if !self.dialect.is_oracle()
-            || !self.is_word("SAMPLE")
-            || self.nth(open).kind != Tk::LParen
+        if !self.dialect.is_oracle() || !self.is_word("SAMPLE") || self.nth(open).kind != Tk::LParen
         {
             return Ok(());
         }
