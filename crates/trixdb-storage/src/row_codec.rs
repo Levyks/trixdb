@@ -270,16 +270,12 @@ fn decode_value(column: &[u8]) -> Result<Value, DbError> {
 /// allocate a string per row.
 #[inline]
 fn decode_value_into(slot: &mut Value, column: &[u8]) -> Result<(), DbError> {
-    *slot = match (&mut *slot, column) {
-        (Value::Varchar(text), [TEXT, payload @ ..]) => {
-            text.clear();
-            text.push_str(read_text(payload)?);
-            return Ok(());
-        }
-        (_, [tag @ SMALL_INT..=u8::MAX]) => Value::Int64(i64::from(tag & !SMALL_INT)),
-        (_, [INT, payload @ ..]) => Value::Int64(read_int(payload)?),
-        _ => decode_value(column)?,
-    };
+    if let (Value::Varchar(text), [TEXT, payload @ ..]) = (&mut *slot, column) {
+        text.clear();
+        text.push_str(read_text(payload)?);
+        return Ok(());
+    }
+    *slot = decode_value(column)?;
     Ok(())
 }
 

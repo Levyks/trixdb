@@ -9,10 +9,11 @@ use trixdb_executor::operators::collect;
 use trixdb_ir::controls::{PlanControls, PlanStatsSnapshot};
 use trixdb_storage::FrozenReadView;
 use trixdb_syntax::ast::{
-    Expr, LockWait, Query, SelectItem, SetExpr, Statement as Ast, Value as AstValue,
+    Expr, LimitClause, LockWait, Query, SelectItem, SetExpr, Statement as Ast, Value as AstValue,
 };
 use trixdb_syntax::visit;
 
+use crate::frontend::expr_bind::bare_bind;
 use crate::frontend_compiler::direct::{self, DirectOutput, DirectPlan};
 use crate::frontend_compiler::{
     PartitionScanTrace, QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage,
@@ -39,7 +40,8 @@ pub(crate) struct SqlQuery {
     /// undeclared slot is planned for the types of the supplied values, as
     /// MySQL itself re-prepares when a parameter's type changes.
     replan_with_binds: bool,
-    /// By slot: every occurrence of the bind is compared with a column.
+    /// By slot: every occurrence of the bind is a row count or compared with a
+    /// column.
     compared_slots: Vec<bool>,
     /// Those plans, one per set of bind types, most recently used first.
     typed: Mutex<Vec<(Vec<trixdb_ir::mysql::Ty>, Arc<TypedPlan>)>>,
@@ -205,7 +207,7 @@ impl SqlQuery {
     /// The type a plan is compiled and cached for: a bind only ever compared
     /// with a column is planned by its type without its width, since the
     /// comparison is chosen by the type alone and the value passes through
-    /// unchanged.
+    /// unchanged. So is a row count, whose type nothing reads.
     fn plan_type(&self, slot: usize, value: &Value) -> trixdb_ir::mysql::Ty {
         let ty = trixdb_ir::mysql::Ty::of_value(value);
         if self.compared_slots.get(slot).copied().unwrap_or(false) {
@@ -409,20 +411,14 @@ fn bound_columns(query: &Query, layout: &BindLayout) -> Vec<(usize, usize)> {
     found
 }
 
-/// By slot, whether every occurrence of the bind is an operand compared with a
-/// column: `col = ?`, `col IN (?, ...)` or `col BETWEEN ? AND ?`.
+/// By slot, whether every occurrence of the bind is a row count or an operand
+/// compared with a column: `LIMIT ?`, `col = ?`, `col IN (?, ...)` or
+/// `col BETWEEN ? AND ?`.
 fn compared_slots(query: &Query, layout: &BindLayout) -> Vec<bool> {
     let slot = |expr: &Expr| {
-        let mut expr = expr;
-        while let Expr::Nested(inner) = expr {
-            expr = inner;
-        }
-        match expr {
-            Expr::Value(AstValue::Bind(id)) => layout
-                .occurrence(*id)
-                .map(|occurrence| occurrence.slot as usize),
-            _ => None,
-        }
+        layout
+            .occurrence(bare_bind(expr)?)
+            .map(|occurrence| occurrence.slot as usize)
     };
     let column = |expr: &Expr| matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
     let mut total = vec![0usize; layout.arity];
@@ -466,6 +462,16 @@ fn compared_slots(query: &Query, layout: &BindLayout) -> Vec<bool> {
         }
         std::ops::ControlFlow::<()>::Continue(())
     });
+    let (limit, offset) = match &query.limit_clause {
+        Some(LimitClause::LimitOffset { limit, offset }) => (limit.as_ref(), offset.as_ref()),
+        Some(LimitClause::OffsetCommaLimit { offset, limit }) => (Some(limit), Some(offset)),
+        None => (None, None),
+    };
+    for at in [limit, offset].into_iter().flatten().filter_map(slot) {
+        if let Some(compared) = compared.get_mut(at) {
+            *compared += 1;
+        }
+    }
     total
         .iter()
         .zip(&compared)

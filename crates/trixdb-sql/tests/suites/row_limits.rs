@@ -31,18 +31,23 @@ fn ids(
 fn seed(config: SessionConfig) -> Session {
     let engine = Engine::in_memory().unwrap();
     let mut s = engine.session(config);
-    s.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)", &[])
+    s.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT)", &[])
         .unwrap();
+    s.execute("CREATE INDEX t_m ON t (m)", &[]).unwrap();
     for id in 1..=ROWS {
-        s.execute(&format!("INSERT INTO t VALUES ({id}, {})", -id), &[])
+        s.execute(&format!("INSERT INTO t VALUES ({id}, {}, {id})", -id), &[])
             .unwrap();
     }
     s
 }
 
-/// Queries that yield 1 to 7 in order once `{}` is gone: a key walk, a sort, a
-/// derived table, a set operation, a grouped query and a subquery.
-const PATHS: [&str; 6] = [
+/// Queries that yield 1 to 7 in order once `{}` is gone: a key walk, an index
+/// range, a sort, a derived table, a set operation, a grouped query and a
+/// subquery. The first two read one row by its key.
+const PATHS: [&str; 9] = [
+    "SELECT id FROM t WHERE id = 1 {}",
+    "SELECT id FROM t WHERE m = 1 AND id = 1 {}",
+    "SELECT id FROM t WHERE m >= 1 ORDER BY m {}",
     "SELECT id FROM t ORDER BY id {}",
     "SELECT id FROM t ORDER BY n DESC {}",
     "SELECT id FROM (SELECT id, n FROM t ORDER BY n DESC {}) d ORDER BY id",
@@ -98,6 +103,11 @@ fn model(mysql: bool, skip: &Value, count: &Value) -> Option<Vec<i64>> {
     )
 }
 
+/// `path` finds the first of the rows only.
+fn by_key(path: &str) -> bool {
+    path.contains("id = 1 ")
+}
+
 #[test]
 fn every_value_means_the_same_on_every_path() {
     for (config, clause) in [
@@ -112,7 +122,12 @@ fn every_value_means_the_same_on_every_path() {
         for path in PATHS {
             for (skip, skip_text) in values() {
                 for (count, count_text) in values() {
-                    let expected = model(mysql, &skip, &count);
+                    let mut expected = model(mysql, &skip, &count);
+                    if let Some(rows) = &mut expected
+                        && by_key(path)
+                    {
+                        rows.retain(|id| *id == 1);
+                    }
                     let literal = clause.replace("{c}", count_text).replace("{o}", skip_text);
                     let bound = clause.replace("{c}", "?").replace("{o}", "?");
                     let binds = if mysql {
@@ -176,8 +191,47 @@ fn one_prepared_statement_takes_each_window_in_turn() {
                     .collect();
                 let expected: Vec<i64> = (1..=ROWS)
                     .filter(|id| *id > skip && *id <= skip + count)
+                    .filter(|id| !by_key(path) || *id == 1)
                     .collect();
                 assert_eq!(found, expected, "{path} {count} {skip}");
+            }
+        }
+    }
+}
+
+/// A limit that is a parameter reads by key as directly as a constant one.
+#[test]
+fn a_bound_limit_keeps_the_direct_path() {
+    for (config, limit, offset) in [
+        (SessionConfig::mysql(), "LIMIT ?", None),
+        (
+            SessionConfig::oracle(),
+            "FETCH FIRST ? ROWS ONLY",
+            Some("OFFSET ? ROWS"),
+        ),
+    ] {
+        let mut s = seed(config);
+        for path in &PATHS[..3] {
+            let statement = s.prepare(&path.replace("{}", limit)).unwrap();
+            let before = s.plan_stats().program_executions;
+            let found = s
+                .execute_prepared(&statement, &[Value::Int64(1)])
+                .unwrap()
+                .outcome;
+            assert!(matches!(found, Outcome::Rows(_)));
+            drop(found);
+            assert_eq!(s.plan_stats().program_executions, before + 1, "{path}");
+        }
+        if let Some(offset) = offset {
+            for (path, skip, expected) in [
+                (PATHS[0], 0, vec![1]),
+                (PATHS[0], 1, vec![]),
+                (PATHS[2], 5, vec![6, 7]),
+                (PATHS[2], 0, (1..=ROWS).collect()),
+            ] {
+                let sql = path.replace("{}", offset);
+                let found = ids(&mut s, &sql, &[Value::Int64(skip)], true).unwrap();
+                assert_eq!(found, expected, "{sql} {skip}");
             }
         }
     }

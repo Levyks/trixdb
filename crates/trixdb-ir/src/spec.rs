@@ -301,6 +301,11 @@ pub struct RowWindow {
 }
 
 impl RowWindow {
+    /// Whether no row can be kept.
+    pub fn keeps_none(&self) -> bool {
+        matches!(self.count, Some(FetchCount::Rows(0)))
+    }
+
     /// Rows needed from the start of the input, when their number is known.
     pub fn reach(&self) -> Option<u64> {
         match self.count {

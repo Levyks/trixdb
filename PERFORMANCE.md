@@ -110,32 +110,38 @@ Missing counters remain null with an `unavailable` reason. The production hooks 
 
 ### Position against SQLite
 
-Medians in milliseconds on one Windows host, 2026-12-22, one session, 10,000
-customers, 100,000 orders and their lines, statistics gathered. "Before" is the
-native parser branch at 8f2a47ef. Neither TrixDB build is profiled. A screening
-comparison, not a qualification run.
+Milliseconds on one Windows host, 2026-12-22, one session, 10,000 customers,
+100,000 orders and their lines, no statistics gathered, best of two alternated
+rounds. "Before" is this tree at b285ebe5. Neither TrixDB build is profiled. A
+screening comparison, not a qualification run.
 
 | In memory | SQLite | Oracle before | Oracle | MySQL before | MySQL |
 |---|---:|---:|---:|---:|---:|
-| Filtered sum over a scan | 6.7 | 26.5 | 6.7 | 19.3 | 8.2 |
-| Decimal sum over a scan | 10.8 | 136.5 | 54.3 | 153.4 | 70.1 |
-| Join, one row out of all orders | 20.9 | 193.5 | 62.8 | 99.1 | 61.7 |
-| Join and group | 69.3 | 124.0 | 51.3 | 93.8 | 54.7 |
-| Sort of all orders | 50.9 | 246.4 | 65.9 | 242.4 | 66.0 |
-| Window over all orders | 123.5 | 143.1 | 72.3 | 152.9 | 73.3 |
-| `IN` with a subquery | 1.0 | 59.2 | 11.4 | 36.6 | 11.8 |
-| Create an index | 51.9 | 481.2 | 100.5 | 471.2 | 103.2 |
-| Update 10,000 rows | 1.2 | 30.6 | 11.9 | 35.9 | 15.0 |
-| Insert 50,000 rows from a query | 10.2 | 211.5 | 103.6 | 197.1 | 100.9 |
+| Filtered sum over a scan | 6.4 | 7.6 | 7.4 | 9.2 | 8.3 |
+| Decimal sum over a scan | 10.8 | 59.2 | 40.0 | 76.8 | 75.3 |
+| Join, one row out of all orders | 19.6 | 66.6 | 50.3 | 64.7 | 49.0 |
+| Join and group | 65.8 | 53.7 | 45.3 | 59.2 | 50.4 |
+| Sort of all orders | 46.2 | 68.7 | 67.2 | 69.0 | 66.5 |
+| First rows of a sort | 7.1 | 27.8 | 16.7 | 27.9 | 16.8 |
+| Window over all orders | 112.2 | 72.3 | 70.6 | 73.9 | 72.9 |
+| `IN` with a subquery | 1.0 | 12.9 | 5.2 | 13.0 | 4.7 |
+| Count of distinct values | 3.4 | 11.9 | 10.3 | 12.0 | 10.3 |
+| Create an index | 42.3 | 94.8 | 103.1 | 94.7 | 99.6 |
+| Update 10,000 rows | 1.2 | 10.5 | 9.8 | 13.7 | 14.3 |
+| Delete 10,000 rows | 0.9 | 10.6 | 9.8 | 12.6 | 11.9 |
+| Insert 50,000 rows from a query | 9.7 | 90.7 | 48.1 | 89.1 | 54.9 |
 
-Over 35 such statements TrixDB took 0.45 (Oracle) and 0.56 (MySQL) of its time
-before, geometric mean, and on disk 0.48 for both. SQLite still takes about half
-of that. It is far ahead in bulk writes, where each TrixDB row keeps its versions
-and undo, and in joins that keep few rows. TrixDB is ahead in grouping and
-windows. A durable commit of one row is one sync for all of them, about 1 ms here.
+Reads took 0.88 (Oracle) and 0.91 (MySQL) of their time before, geometric mean,
+and 0.92 and 0.95 on files. Over all statements TrixDB takes 2.05 and 2.33 times
+as long as SQLite in memory, and 2.12 and 2.34 on files. It is far behind in bulk
+updates and deletes, where each row keeps its versions and undo, in recursion and
+in joins that keep few rows. It is ahead in grouping, windows, set operations and
+reads from several threads. MySQL sums of an expression did not gain, and
+creating an index measured 5 to 9% slower. The timed build decoded wide rows 12 to
+19% slower, which was then corrected and is level with before.
 
-These figures are from a patched `redb` 2.6, which the next section compares with
-the `redb` 5 now in use.
+A read by key with a parameter as its limit took 4.42 µs on MySQL and 2.76 on
+Oracle. It takes 0.86 and 1.29, as with a constant one.
 
 ### redb 5 against the patched redb 2.6
 
@@ -177,9 +183,13 @@ such rows then took 134 ms instead of 0.7.
 
 Memory in use after loading a file is the median of three runs: 76, 148 and
 123 MB on Oracle and 44, 155 and 132 MB on MySQL, in the order above. The runs
-vary, on 2.6 from 44 to 107 MB. The profiled Windows x64 library is 16,542,720,
-16,778,752 and 16,867,328 bytes, and the unprofiled one 18,199,552, 18,489,856
-and 18,507,264.
+vary, on 2.6 from 44 to 107 MB. About 44 MB of it is freed memory that the
+allocator has not returned yet, and closing the store returns the rest. Page
+caches of 16 to 128 MB gave the same memory within the variation and the same
+times within 1%, and it is limited to 64 MB, where it could grow to 1 GB. That
+file is itself about 38 MB, so what the limit costs a much larger one is unmeasured.
+The profiled Windows x64 library is 16,542,720, 16,778,752 and 16,867,328 bytes,
+and the unprofiled one 18,199,552, 18,489,856 and 18,507,264.
 
 ### Bulk writes
 
@@ -197,6 +207,10 @@ numbers skipped decimal arithmetic. Best of three alternated rounds.
 
 Over all writes that is 0.85 (Oracle) and 0.89 (MySQL) of the time, and on files
 0.94 and 0.95. Reads and commits of one row did not change.
+
+Rows inserted from a query are since held until the statement ends and written
+together, which brought 90.7 ms to 48.1 and 89.1 to 54.9. Tables with triggers,
+an identity column, partitions or unique indexes besides the key write row by row.
 
 ### Profile-guided release builds
 

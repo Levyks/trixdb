@@ -67,30 +67,6 @@ pub struct LogicalQuery<P: PlanPayload> {
     pub outer_reach: usize,
 }
 
-impl<P: PlanPayload> LogicalQuery<P> {
-    /// The row limit when no execution can change it. `Ok(None)` means it is
-    /// left to each execution.
-    pub fn constant_window(
-        &self,
-    ) -> Result<Option<trixdb_ir::spec::RowWindow>, trixdb_core::DbError> {
-        let Some(limit) = &self.row_limit else {
-            return Ok(Some(trixdb_ir::spec::RowWindow {
-                offset: 0,
-                count: None,
-            }));
-        };
-        if [&limit.offset, &limit.count]
-            .into_iter()
-            .flatten()
-            .any(trixdb_ir::expr::contains_open_value)
-        {
-            return Ok(None);
-        }
-        let empty = trixdb_core::Row::new(Vec::new());
-        limit.resolve(|operand| operand.eval(&empty)).map(Some)
-    }
-}
-
 /// Identity of one top-level `WHERE` conjunct of a select block: its position
 /// in the flattened `AND` chain. A scan that pushed a conjunct down and the
 /// selection above it refer to the same predicate through this value.

@@ -1195,7 +1195,7 @@ pub(super) fn bind_row_limit(
     binder: &mut Binder<'_>,
     clamped: bool,
 ) -> Result<Option<RowLimit<BoundExpr>>, DbError> {
-    let mut operand = |expr: &Expr| binder.bind(expr, &Scope::default());
+    let mut operand = |expr: &Expr| binder.bind_row_count(expr);
     let mut limit = RowLimit {
         offset: None,
         count: None,

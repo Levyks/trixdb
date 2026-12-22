@@ -30,9 +30,10 @@ refused, as none was deployed. Every dependency is now at its latest release.
 splits, free page choice and range estimates, to be dropped once upstream has
 them. Files are 10 to 14% faster than on `redb` 2.6 and
 [smaller](PERFORMANCE.md#redb-5-against-the-patched-redb-26), also after many
-updates. [Bulk writes](PERFORMANCE.md#bulk-writes) take 11 to 15% less time in
-memory and remain far behind SQLite.
-2,078 Windows tests, the FFI tests, the Wasm check
+updates. [Bulk writes](PERFORMANCE.md#bulk-writes) remain far behind SQLite, though
+inserting from a query takes about half the time it did. The MySQL server answers
+`COM_RESET_CONNECTION` as MySQL 8.4 does.
+2,087 Windows tests, the FFI tests, the Wasm check
 and the architecture checks pass. The profiled Linux x64 JNI
 passes the native, JDBC and Flyway tests on Java 21 and those and Micronaut's on
 Java 25. It needs glibc 2.35. Linux arm64 and Windows x86 have not been rebuilt,

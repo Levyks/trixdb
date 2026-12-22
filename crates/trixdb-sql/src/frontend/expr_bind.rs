@@ -356,15 +356,20 @@ pub struct ScalarSubqueryCapture {
     pub list: bool,
 }
 
+/// The parameter an expression is, with no more than parentheses around it.
+pub(crate) fn bare_bind(expr: &Expr) -> Option<u32> {
+    match expr {
+        Expr::Nested(inner) => bare_bind(inner),
+        Expr::Value(AstValue::Bind(id)) => Some(*id),
+        _ => None,
+    }
+}
+
 /// A placeholder compared against something is read as its value alone: the
 /// declared type matters for results, and a cast would hide the key from
 /// access planning.
 fn untype_compared_bind(ast: &Expr, bound: &mut BoundExpr) {
-    let mut ast = ast;
-    while let Expr::Nested(inner) = ast {
-        ast = inner;
-    }
-    if !matches!(ast, Expr::Value(AstValue::Bind(_))) {
+    if bare_bind(ast).is_none() {
         return;
     }
     if let ExprKind::Cast { expr, .. } = bound.node()
@@ -1341,6 +1346,21 @@ impl<'a> Binder<'a> {
         self.layout.occurrence(id).ok_or_else(|| {
             DbError::Internal(format!("unknown bind occurrence id {id} in this statement"))
         })
+    }
+
+    /// Bind an operand of `LIMIT`, `OFFSET` or `FETCH`. A parameter there is
+    /// read as a count, whatever the type of its value.
+    pub(crate) fn bind_row_count(&mut self, expr: &Expr) -> Result<BoundExpr, DbError> {
+        if self.defer_binds
+            && let Some(id) = bare_bind(expr)
+        {
+            let index = self.occurrence(id)?.slot as usize;
+            return Ok(BoundExpr::bind_slot(
+                index,
+                DataType::Varchar { max_len: None },
+            ));
+        }
+        self.bind(expr, &Scope::default())
     }
 
     fn bind_slot(&self, id: u32) -> Result<BoundExpr, DbError> {

@@ -29,7 +29,7 @@ use crate::dialect::BindConfig;
 
 const MAX_MATERIALIZED_LIMIT: usize = 1024;
 
-use trixdb_ir::spec::{FetchCount, RowWindow};
+use trixdb_ir::spec::{RowLimit, RowWindow};
 
 pub(crate) enum DirectOutput {
     Point(Arc<[ColumnMeta]>, Option<Row>),
@@ -46,7 +46,8 @@ enum ReadView<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct DirectPlan {
     pub(crate) catalog_generation: u64,
-    pub(crate) row_limit: Option<usize>,
+    /// Resolved by each execution, whose values may set it.
+    limit: Option<RowLimit<Operand>>,
     table: Arc<TableDef>,
     projection: Vec<Projection>,
     is_count_star: bool,
@@ -78,6 +79,19 @@ impl DirectPlan {
     /// or index-ordered range scan).
     pub(crate) fn has_direct_path(&self) -> bool {
         self.direct_point.is_some() || self.direct_index_range.is_some()
+    }
+
+    /// The rows an execution with `binds` keeps.
+    fn window(&self, binds: &[Value], config: &dyn BindConfig) -> Result<RowWindow, DbError> {
+        match &self.limit {
+            Some(limit) => limit.resolve(|operand| {
+                eval_operand(operand, None, binds, config).map(|value| value.into_owned())
+            }),
+            None => Ok(RowWindow {
+                offset: 0,
+                count: None,
+            }),
+        }
     }
 }
 
@@ -143,6 +157,23 @@ enum Operand {
     },
     /// A literal as the binder converted it for its comparison.
     Literal(Value),
+}
+
+/// Whether the limit says how many rows to keep, not only which to skip.
+fn counts_rows(limit: &Option<RowLimit<Operand>>) -> bool {
+    limit.as_ref().is_some_and(|limit| limit.count.is_some())
+}
+
+/// A row limit operand that is a constant or a parameter by itself.
+fn limit_operand(operand: &BoundExpr) -> Option<Operand> {
+    match operand.node() {
+        ExprKind::BindSlot { index, .. } => Some(Operand::Bind { index: *index }),
+        _ if trixdb_ir::expr::contains_open_value(operand) => None,
+        _ => operand
+            .eval(&Row::new(Vec::new()))
+            .ok()
+            .map(Operand::Literal),
+    }
 }
 
 /// Cardinality proof for the materializing gate: every column of the primary
@@ -250,17 +281,20 @@ impl DirectPlan {
         {
             return None;
         }
-        // A limit that is a parameter is left to the compiled plan.
-        let row_limit = match logical.constant_window().ok().flatten()? {
-            RowWindow {
-                offset: 0,
-                count: None,
-            } => None,
-            RowWindow {
-                offset: 0,
-                count: Some(FetchCount::Rows(count)),
-            } => Some(usize::try_from(count).ok()?),
-            _ => return None,
+        // `None` is an operand only the compiled plan can evaluate.
+        let operand = |operand: &Option<BoundExpr>| match operand {
+            Some(operand) => limit_operand(operand).map(Some),
+            None => Some(None),
+        };
+        let limit = match &logical.row_limit {
+            Some(limit) => Some(RowLimit {
+                offset: operand(&limit.offset)?,
+                count: operand(&limit.count)?,
+                percent: false,
+                ties: false,
+                clamped: limit.clamped,
+            }),
+            None => None,
         };
         let mut aggregate = None;
         let (relation, outputs) = match logical.body.as_ref() {
@@ -409,17 +443,17 @@ impl DirectPlan {
         };
         let direct_index_range = if !subquery && table.partition.is_none() && direct_point.is_none()
         {
-            build_index_spec(&table, &predicate, &sort_keys, row_limit)
+            build_index_spec(&table, &predicate, &sort_keys, counts_rows(&limit))
         } else {
             None
         };
-        if row_limit.is_some() && !uniquely_bounded && direct_index_range.is_none() {
+        if limit.is_some() && !uniquely_bounded && direct_index_range.is_none() {
             return None;
         }
 
         Some(Self {
             catalog_generation,
-            row_limit,
+            limit,
             table,
             projection,
             is_count_star,
@@ -659,7 +693,7 @@ fn oracle_prepared_plan(
             &prepared.table,
             &prepared.predicate,
             &prepared.sort_keys,
-            prepared.row_limit,
+            counts_rows(&prepared.limit),
         );
         if prepared.direct_index_range.is_none() {
             return Ok(None);
@@ -685,7 +719,7 @@ fn build_index_spec(
     table: &TableDef,
     predicate: &[Conjunct],
     sort_keys: &[DirectSortKey],
-    row_limit: Option<usize>,
+    limited: bool,
 ) -> Option<IndexSpec> {
     let order = match sort_keys {
         [] => None,
@@ -712,7 +746,7 @@ fn build_index_spec(
         })
         .collect();
     let IndexRangeChoice { mut range, covered } =
-        choose_index_range(table, &conjuncts, order, row_limit.is_some())?;
+        choose_index_range(table, &conjuncts, order, limited)?;
 
     let mut probes = Vec::new();
     let mut slot = |bound: &mut usize| -> Option<()> {
@@ -926,11 +960,7 @@ pub(crate) fn execute_with_outer(
     } else {
         plan
     };
-    let effective_limit = match (plan.row_limit, row_limit) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    if effective_limit == Some(0) {
+    if row_limit == Some(0) {
         return Ok(Some((plan.output_schema.clone(), Vec::new())));
     }
     let predicate = instantiate_predicate(plan, binds, outer_row, config)?;
@@ -1018,7 +1048,7 @@ pub(crate) fn execute_with_outer(
     let mut examined = 0u64;
     let mut charged = 0u64;
     let sorting = !plan.sort_keys.is_empty();
-    let cap = if sorting { None } else { effective_limit };
+    let cap = if sorting { None } else { row_limit };
     for located in rows {
         examined += 1;
         if examined.is_multiple_of(256) {
@@ -1062,7 +1092,7 @@ pub(crate) fn execute_with_outer(
         if !input_sorted {
             filtered.sort_by(|a, b| compare_rows_for_sort(a, b, &plan.sort_keys));
         }
-        if let Some(limit) = effective_limit
+        if let Some(limit) = row_limit
             && filtered.len() > limit
         {
             filtered.truncate(limit);
@@ -1482,7 +1512,8 @@ pub(crate) fn execute_snapshot(
     } else {
         plan
     };
-    if plan.row_limit == Some(0) {
+    let window = plan.window(binds, config)?;
+    if window.keeps_none() {
         return Ok(Some(DirectOutput::Rows(
             plan.output_schema.clone(),
             Vec::new(),
@@ -1492,6 +1523,7 @@ pub(crate) fn execute_snapshot(
         && let Some((schema, rows)) = try_execute_direct_point(
             plan,
             direct,
+            window,
             ReadView::Snapshot(snapshot.as_ref()),
             config,
             binds,
@@ -1505,6 +1537,7 @@ pub(crate) fn execute_snapshot(
         return try_execute_direct_index_range(
             plan,
             spec,
+            window,
             ReadView::Snapshot(snapshot.as_ref()),
             || {
                 Arc::new(FrozenReadView::from_snapshot(
@@ -1550,7 +1583,8 @@ pub(crate) fn execute_txn(
     } else {
         plan
     };
-    if plan.row_limit == Some(0) {
+    let window = plan.window(binds, config)?;
+    if window.keeps_none() {
         return Ok(Some(DirectOutput::Rows(
             plan.output_schema.clone(),
             Vec::new(),
@@ -1560,6 +1594,7 @@ pub(crate) fn execute_txn(
         && let Some((schema, rows)) = try_execute_direct_point(
             plan,
             direct,
+            window,
             ReadView::Txn(txn),
             config,
             binds,
@@ -1573,6 +1608,7 @@ pub(crate) fn execute_txn(
         return try_execute_direct_index_range(
             plan,
             spec,
+            window,
             ReadView::Txn(txn),
             || Arc::new(FrozenReadView::capture(txn)),
             config,
@@ -1588,6 +1624,7 @@ pub(crate) fn execute_txn(
 fn try_execute_direct_index_range(
     plan: &Arc<DirectPlan>,
     spec: &IndexSpec,
+    window: RowWindow,
     view: ReadView<'_>,
     make_frozen: impl FnOnce() -> Arc<FrozenReadView>,
     config: &dyn BindConfig,
@@ -1595,6 +1632,14 @@ fn try_execute_direct_index_range(
     instr: Option<&Arc<PlanInstrumentation>>,
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<DirectOutput>, DbError> {
+    let reach = match window.reach() {
+        Some(reach) => match usize::try_from(reach) {
+            Ok(reach) if reach <= MAX_MATERIALIZED_LIMIT => Some(reach),
+            _ => return Ok(None),
+        },
+        None if window.offset > 0 => return Ok(None),
+        None => None,
+    };
     let binding = IndexWalk::bind(&spec.range, &plan.table, &mut |slot| {
         let operand = spec
             .probes
@@ -1621,9 +1666,7 @@ fn try_execute_direct_index_range(
         instr.stats.count(&instr.stats.program_executions, 1);
     }
 
-    if let Some(limit) = plan.row_limit
-        && limit <= MAX_MATERIALIZED_LIMIT
-    {
+    if let Some(reach) = reach {
         let mut decoder = DirectRowDecoder {
             plan: plan.as_ref(),
             config: config.snapshot(),
@@ -1631,21 +1674,20 @@ fn try_execute_direct_index_range(
             instr: instr.cloned(),
             row_vals: Vec::with_capacity(plan.table.columns.len()),
         };
-        let rows = trixdb_executor::collect_index_range(
+        let mut rows = trixdb_executor::collect_index_range(
             &mut walk,
             point_read(view),
             cancel,
-            limit,
+            reach,
             &mut decoder,
         )?;
+        // At most `reach`, so it fits.
+        rows.drain(..rows.len().min(window.offset as usize));
         return Ok(Some(DirectOutput::Rows(plan.output_schema.clone(), rows)));
     }
 
-    // Unbounded result count (or huge LIMIT): stream lazily via Executor so
-    // cancellation, memory budget, and O(batch) first fetch hold (E4).
-    if plan.row_limit.is_some() {
-        return Ok(None);
-    }
+    // Without a limit, stream lazily via Executor so cancellation, memory
+    // budget, and O(batch) first fetch hold (E4).
     let decoder = DirectRowDecoder {
         plan: Arc::clone(plan),
         config: config.snapshot(),
@@ -1680,6 +1722,7 @@ type PointRow = (Arc<[ColumnMeta]>, Option<Row>);
 fn try_execute_direct_point(
     plan: &DirectPlan,
     direct: &PointSpec,
+    window: RowWindow,
     view: ReadView<'_>,
     config: &dyn BindConfig,
     binds: &[Value],
@@ -1756,7 +1799,8 @@ fn try_execute_direct_point(
             )?;
             Ok(())
         })?;
-        if matched {
+        // The one row there can be is the first an offset leaves out.
+        if matched && window.offset == 0 {
             row = Some(project_owned_point(plan, row_values)?);
         }
     }
