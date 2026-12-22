@@ -4,7 +4,7 @@ Build one embedded OLTP engine for applications using MySQL 8.4 or Oracle 11g an
 
 ## Current position
 
-**0.1.8 candidate is integrated.** Composite range selection and partitioned
+**0.2.0-rc.1 is built for Linux x64 only.** Composite range selection and partitioned
 join probes use bound values and available statistics. Safe calendar and
 case-folded predicates can reach scans, materialized membership uses bounded
 indexes, and bounded MySQL text folding accelerates repeated search patterns.
@@ -16,8 +16,7 @@ one lexer, tree and parser written for the two dialects. `sqlparser` and the
 passes that respelled statements for it are gone. An embedded Windows x64 probe
 at O3 went from 19,446,272 to 14,858,240 bytes, and compiling a three-table
 ORM query allocates 54 times while parsing instead of 709. The Linux x64 JNI
-has not been rebuilt since. It was 20,390,216 bytes at O3 with both
-listeners. The merged wire restores JDBC cursors, LONG, LOB and OUT binds.
+with both listeners went from 20,390,216 bytes to 14,764,856. The merged wire restores JDBC cursors, LONG, LOB and OUT binds.
 The frontend merge passed 2,047 Windows tests and the architecture checks.
 The [Micronaut integration](bindings/java/trixdb-micronaut/README.md) shares JDBC URL handles and starts listeners after Flyway 12 migrations.
 
@@ -27,8 +26,10 @@ decoding, prefix sorts, and release builds with link-time optimization and a
 profile. [Measurements](PERFORMANCE.md#position-against-sqlite) show about half
 the time and a quarter to a half of the disk space. Stores from earlier builds are
 refused, as none was deployed. 2,068 Windows tests, the FFI tests, the Wasm check
-and the architecture checks pass. The Linux libraries have not been rebuilt, and
-no vendor comparison has been rerun.
+and the architecture checks pass. The profiled Linux x64 JNI
+passes the native, JDBC and Flyway tests on Java 21 and those and Micronaut's on
+Java 25. It needs glibc 2.35. Linux arm64 and Windows x86 have not been rebuilt,
+and no vendor comparison has been rerun.
 
 ## Campaign 1. Architecture and embedded applications
 
