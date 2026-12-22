@@ -1,6 +1,6 @@
 # TrixDB for Micronaut 5
 
-Use Java 25 and add `com.levyks:trixdb-micronaut:0.2.0-rc.1` alongside a Micronaut
+Use Java 25 and add `com.levyks:trixdb-micronaut:0.2.0` alongside a Micronaut
 datasource provider such as `io.micronaut.sql:micronaut-jdbc-hikari`.
 The module brings in TrixDB JDBC, its native libraries, the Flyway 12.11
 plugin and Micronaut Flyway. Put versioned SQL in `src/main/resources/db/migration`.

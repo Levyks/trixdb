@@ -173,7 +173,7 @@ The first query after reopening a MySQL store takes 1.12 times as long as on
 The published crate leaves pages full only at the end of its table, and a store
 keeps all its tables and indexes in one, so an ordered load leaves most pages
 half full. The first change leaves them full wherever keys arrive in order. The
-published crate also leaves files at twice their size after many updates, since
+published crate can also leave files at up to twice the size they need, since
 it takes free pages at the end of the file first. The second takes the lowest.
 
 The third tells the planner about how many rows a table in a shared file has.

@@ -1,13 +1,12 @@
-"""Publish the TrixDB 0.2.0-rc.1 dependency closure through the repository Cargo queue.
+"""Publish the TrixDB 0.2.0 dependency closure through the repository Cargo queue.
 
-Dry-run is the default. Publishing requires --publish and one token on stdin.
-Run only from the prepared, clean release worktrees. No token is saved.
+Dry-run is the default. Publishing requires --publish and an earlier `cargo login`.
+Run only from the prepared, clean release worktrees.
 """
 import argparse
 import datetime
 import email.utils
 import json
-import getpass
 import os
 from pathlib import Path
 import re
@@ -19,10 +18,10 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "0.2.0-rc.1"
+VERSION = "0.2.0"
 ORDER = (
-    "tnswire",
-    "trixdb-core", "trixdb-ir", "trixdb-storage",
+    "tnswire", "trixdb-redb",
+    "trixdb-core", "trixdb-syntax", "trixdb-ir", "trixdb-storage",
     "trixdb-catalog", "trixdb-rowstore", "trixdb-planner", "trixdb-executor",
     "trixdb-compiler-port", "trixdb-engine",
     "trixdb-sql",
@@ -30,6 +29,9 @@ ORDER = (
 )
 MANIFESTS = {name: ROOT / "crates" / name / "Cargo.toml" for name in ORDER}
 MANIFESTS["tnswire"] = ROOT.parent / "tnswire/Cargo.toml"
+MANIFESTS["trixdb-redb"] = ROOT / "vendor/redb/Cargo.toml"
+VERSIONS = {name: VERSION for name in ORDER}
+VERSIONS["tnswire"] = "0.1.9"
 QUEUE = ROOT / "review/roadmap/check.py"
 
 
@@ -51,7 +53,7 @@ def indexed(name):
     )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
-            return any(json.loads(line)["vers"] == VERSION for line in response if line.strip())
+            return any(json.loads(line)["vers"] == VERSIONS[name] for line in response if line.strip())
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return False
@@ -63,7 +65,7 @@ def wait_for_index(name):
         if indexed(name):
             return
         time.sleep(10)
-    raise SystemExit(f"{name} {VERSION} not yet visible in the registry index; resume later")
+    raise SystemExit(f"{name} {VERSIONS[name]} not yet visible in the registry index; resume later")
 
 
 def require_clean(manifest):
@@ -108,17 +110,10 @@ def main():
         version = package.get("version")
         if isinstance(version, dict) and version.get("workspace"):
             version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-        if package["name"] != name or version != VERSION or package.get("publish") is False:
+        if package["name"] != name or version != VERSIONS[name] or package.get("publish") is False:
             raise SystemExit(f"Unexpected release manifest: {manifest}")
 
-    token = None
     if args.publish:
-        if sys.stdin.isatty():
-            token = getpass.getpass("crates.io token: ").strip()
-        else:
-            token = sys.stdin.readline().strip()
-        if not token:
-            raise SystemExit("A crates.io token on stdin is required")
         for name in names:
             require_clean(MANIFESTS[name])
 
@@ -127,28 +122,28 @@ def main():
         if not manifest.is_file():
             raise SystemExit(f"Missing manifest: {manifest}")
         if args.publish and indexed(name):
-            print(f"{name} {VERSION} already indexed; skipping", flush=True)
+            print(f"{name} {VERSIONS[name]} already indexed; skipping", flush=True)
             continue
         queue_scope = "wire" if name == "tnswire" else "root"
         command = [
             sys.executable, "-B", str(QUEUE), queue_scope, "1800", "publish",
-            "--manifest-path", str(manifest), "--locked", "--registry", "crates-io",
+            "--manifest-path", str(manifest), "--registry", "crates-io",
+            "--target-dir", str(ROOT / "target"),
         ]
+        # Outside the workspace, and without a lockfile of its own.
+        if name != "trixdb-redb":
+            command.append("--locked")
         if not args.publish:
             command.append("--dry-run")
         env = os.environ.copy()
         env["TRIXDB_CARGO_QUEUE"] = "1"
         env.pop("CARGO_REGISTRY_TOKEN", None)
         env.pop("CARGO_REGISTRIES_CRATES_IO_TOKEN", None)
-        if token is not None:
-            env["CARGO_REGISTRY_TOKEN"] = token
         for attempt in range(4):
-            print(f"{'Publishing' if args.publish else 'Checking'} {name} {VERSION}", flush=True)
+            print(f"{'Publishing' if args.publish else 'Checking'} {name} {VERSIONS[name]}", flush=True)
             result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True,
                                     text=True, errors="replace")
             output = result.stdout + result.stderr
-            if token:
-                output = output.replace(token, "[REDACTED]")
             if result.returncode == 0:
                 print(output[-3000:], flush=True)
                 break

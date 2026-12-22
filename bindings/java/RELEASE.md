@@ -4,7 +4,7 @@ The Maven coordinates are `com.levyks:trixdb-jdbc` and its transitive
 `com.levyks:trixdb-native` dependency. The parent POM is also required.
 Use JDK 25 for the complete reactor including Micronaut 5 and Flyway 12.11.
 The JDBC, native and Flyway modules still target Java 17.
-The current version is `0.2.0-rc.1-SNAPSHOT`. Select a release version before
+The current version is `0.2.0-SNAPSHOT`. Select a release version before
 publishing and update the parent references and consumer version together.
 The release profile attaches source and Javadoc JARs. It does not sign or
 publish artifacts.

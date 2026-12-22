@@ -1,16 +1,16 @@
 [package]
-name = "redb"
-version = "5.0.1"
+name = "trixdb-redb"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 authors = ["Christopher Berner <me@cberner.com>"]
-description = "Rust Embedded DataBase, with smaller files (see PATCHES.md)"
-homepage = "https://www.redb.org"
-repository = "https://github.com/cberner/redb"
+description = "Unofficial fork of redb 5.0.1 for TrixDB, with smaller files and range estimates"
+repository = "https://github.com/Levyks/trixdb"
+readme = "README.md"
 license = "MIT OR Apache-2.0"
-publish = false
 
 [lib]
+name = "redb"
 path = "src/lib.rs"
 
 [features]

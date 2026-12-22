@@ -7,7 +7,7 @@
     <parent>
         <groupId>com.levyks</groupId>
         <artifactId>trixdb-java-parent</artifactId>
-        <version>0.2.0-rc.1-SNAPSHOT</version>
+        <version>0.2.0-SNAPSHOT</version>
     </parent>
 
     <artifactId>trixdb-micronaut</artifactId>

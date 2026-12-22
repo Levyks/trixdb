@@ -16,7 +16,7 @@ and, until statistics are gathered, worse join plans over large tables.
    `tree_store/page_store/buddy_allocator.rs`). Upstream takes the smallest free
    block that fits. Those are at the end of a file that has just doubled, and one
    page in use there keeps the rest from being trimmed when the file closes, so
-   updates left files at twice their size.
+   updates left files at up to twice the size they needed.
 3. **Range estimates** (`table.rs`, `ReadOnlyTable::estimate_range`, and
    `tree_store/btree.rs`, `rank`). New: about how many entries lie between two
    keys, from the position of each in the tree, for the planner. Upstream only

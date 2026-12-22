@@ -3,7 +3,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <GenerateRuntimeConfigurationFiles>false</GenerateRuntimeConfigurationFiles>
     <PackageId>TrixDB.EntityFrameworkCore</PackageId>
-    <Version>0.2.0-rc.1</Version>
+    <Version>0.2.0</Version>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <Authors>TrixDB</Authors>
     <RepositoryUrl>https://github.com/Levyks/trixdb</RepositoryUrl>

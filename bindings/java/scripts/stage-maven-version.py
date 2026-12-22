@@ -11,7 +11,7 @@ import shutil
 
 
 MODULES = ("trixdb-native", "trixdb-jdbc", "trixdb-flyway", "trixdb-micronaut")
-DEV_VERSION = "0.2.0-rc.1-SNAPSHOT"
+DEV_VERSION = "0.2.0-SNAPSHOT"
 
 
 def main():

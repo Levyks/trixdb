@@ -4,7 +4,7 @@ Build one embedded OLTP engine for applications using MySQL 8.4 or Oracle 11g an
 
 ## Current position
 
-**0.2.0-rc.1 is built for Linux x64 only.** Composite range selection and partitioned
+**0.2.0 is being released.** Its native libraries are built for Linux x64 only. Composite range selection and partitioned
 join probes use bound values and available statistics. Safe calendar and
 case-folded predicates can reach scans, materialized membership uses bounded
 indexes, and bounded MySQL text folding accelerates repeated search patterns.
@@ -28,7 +28,7 @@ the time and a quarter to a half of the disk space. Stores from earlier builds a
 refused, as none was deployed. Every dependency is now at its latest release.
 `redb` 5.0.1 is vendored with [three changes](vendor/redb/PATCHES.md) to page
 splits, free page choice and range estimates, to be dropped once upstream has
-them. Files are 10 to 14% faster than on `redb` 2.6 and
+them, and published as `trixdb-redb`. Files are 10 to 14% faster than on `redb` 2.6 and
 [smaller](PERFORMANCE.md#redb-5-against-the-patched-redb-26), also after many
 updates. [Bulk writes](PERFORMANCE.md#bulk-writes) remain far behind SQLite, though
 inserting from a query takes about half the time it did. The MySQL server answers

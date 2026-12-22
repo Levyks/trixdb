@@ -1,4 +1,4 @@
-"""Push verified TrixDB 0.2.0-rc.1 to nuget.org. Read the API key from stdin."""
+"""Push verified TrixDB 0.2.0 to nuget.org. Read the API key from stdin."""
 import argparse
 import html
 import getpass
@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 PACKAGES = ("TrixDB", "TrixDB.EntityFrameworkCore")
-VERSION = "0.2.0-rc.1"
+VERSION = "0.2.0"
 
 
 def validate(path, package, version=VERSION):
@@ -49,7 +49,7 @@ def push(path, key):
         connection.putrequest("PUT", "/api/v2/package")
         connection.putheader("X-NuGet-ApiKey", key)
         connection.putheader("X-NuGet-Protocol-Version", "4.1.0")
-        connection.putheader("User-Agent", "TrixDB-NuGet-Publisher/0.2.0-rc.1")
+        connection.putheader("User-Agent", "TrixDB-NuGet-Publisher/0.2.0")
         connection.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
         connection.putheader("Content-Length", str(len(prefix) + path.stat().st_size + len(suffix)))
         connection.endheaders()

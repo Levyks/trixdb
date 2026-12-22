@@ -409,7 +409,7 @@
         "wasm32"
       ],
       "forbid": [
-        "redb"
+        "trixdb-redb"
       ]
     }
   },
@@ -895,7 +895,7 @@
     "tnswire",
     "mysqlwire",
     "oracle-rs",
-    "redb"
+    "trixdb-redb"
   ],
   "unsupported_target_edges": {
     "comment": "Edges cargo metadata reports only for a target no build supports, optionally for one version line (name@0.4). They are left out of the transitive closure, and reported if a graph resolved for a supported target contains them.",
