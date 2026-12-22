@@ -1,8 +1,9 @@
 //! Hash semi-join and anti-join for equality-correlated `EXISTS` / `IN`.
 
-use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row};
+use trixdb_core::numeric::NumericDomain;
+use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
-use super::{Executor, FxHashSet, OperatorLimits, RowBuf, VolcanoExpr};
+use super::{Executor, KeyDomain, KeyTable, OperatorLimits, RowBuf, VolcanoExpr};
 
 /// Hash semi-join (or anti-join) for `EXISTS` / `IN` subqueries whose only
 /// correlation is column equality: the inner side is read once into a set of
@@ -25,11 +26,23 @@ pub struct SemiJoinExec<E: VolcanoExpr> {
     /// would exceed the memory budget.
     fallback: E,
     eager: u64,
-    set: Option<FxHashSet<Vec<u8>>>,
+    keys: KeyTable,
+    built: bool,
     set_has_null: bool,
-    key: Vec<u8>,
     limits: OperatorLimits,
     examined: u64,
+}
+
+/// Whether values of the domain compare as exact numbers.
+fn exact_number(domain: &Domain) -> bool {
+    matches!(
+        domain,
+        Domain::Signed { .. } | Domain::Unsigned { .. } | Domain::Decimal { .. }
+    )
+}
+
+fn is_exact_number(value: &Value) -> bool {
+    matches!(value, Value::Int64(_) | Value::Decimal(_))
 }
 
 impl<E: VolcanoExpr> SemiJoinExec<E> {
@@ -44,6 +57,16 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
         fallback: E,
         eager: u64,
     ) -> Self {
+        let domains = types
+            .iter()
+            .map(|(_, domain)| {
+                if exact_number(domain) {
+                    KeyDomain::Numeric(NumericDomain::Decimal)
+                } else {
+                    KeyDomain::Opaque
+                }
+            })
+            .collect();
         Self {
             input,
             inner: Some(inner),
@@ -53,9 +76,9 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
             needle,
             fallback,
             eager,
-            set: None,
+            keys: KeyTable::new(domains),
+            built: false,
             set_has_null: false,
-            key: Vec::new(),
             limits: OperatorLimits::default(),
             examined: 0,
         }
@@ -66,64 +89,56 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
         self
     }
 
-    /// Read the inner side. Leaves `set` unset when it does not fit the
+    /// Read the inner side. Leaves `built` unset when it does not fit the
     /// budget.
     fn build(&mut self) -> Result<(), DbError> {
         let Some(mut inner) = self.inner.take() else {
             return Ok(());
         };
-        let mut set = FxHashSet::default();
         let mut row = RowBuf::with_capacity(self.types.len());
         let mut charged = 0u64;
         let mut read = 0u64;
         while inner.next_into(&mut row)? {
             read += 1;
             self.limits.poll_cancel(read)?;
-            self.key.clear();
-            let mut has_null = false;
+            self.keys.start();
             for (position, (value, (_, domain))) in row.values().iter().zip(&self.types).enumerate()
             {
                 if value.is_null() {
-                    has_null = true;
+                    self.keys.push(value)?;
                     if self.needle && position + 1 == self.types.len() {
                         self.set_has_null = true;
                     }
                     break;
                 }
-                let value = domain.canonical_key(value)?;
-                trixdb_storage::key_codec::encode_composite_key_into(
-                    std::slice::from_ref(&value),
-                    &[],
-                    &mut self.key,
-                );
+                if exact_number(domain) && is_exact_number(value) {
+                    self.keys.push(value)?;
+                } else {
+                    self.keys.push(&domain.canonical_key(value)?)?;
+                }
             }
-            if has_null {
+            if self.keys.has_null() || !self.keys.insert()?.1 {
                 continue;
             }
-            if !set.contains(&self.key) {
-                let bytes = 48 + self.key.len() as u64;
-                if self.limits.charge_workspace(bytes, "semi-join").is_err() {
-                    self.limits.release_workspace(charged + bytes);
-                    return Ok(());
-                }
-                charged += bytes;
-                set.insert(self.key.clone());
+            let bytes = self.keys.key_cost();
+            if self.limits.charge_workspace(bytes, "semi-join").is_err() {
+                self.limits.release_workspace(charged + bytes);
+                self.keys.clear();
+                return Ok(());
             }
+            charged += bytes;
         }
-        self.set = Some(set);
+        self.built = true;
         Ok(())
     }
 
     /// Whether the set lookup accepts `row`.
     fn probe(&mut self, row: &Row) -> Result<bool, DbError> {
-        let Some(set) = &self.set else {
-            return Ok(false);
-        };
         // `NOT IN` over an empty set is true even for a NULL needle.
-        if set.is_empty() && !self.set_has_null {
+        if self.keys.is_empty() && !self.set_has_null {
             return Ok(self.negated);
         }
-        self.key.clear();
+        self.keys.start();
         let mut unknown = false;
         let mut matchable = true;
         for (position, (probe, (data_type, domain))) in
@@ -135,19 +150,19 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
                 matchable = false;
                 break;
             }
+            if exact_number(domain) && is_exact_number(&value) {
+                self.keys.push(&value)?;
+                continue;
+            }
             match trixdb_core::probe_domain_key(data_type, domain, &value) {
-                Some(value) => trixdb_storage::key_codec::encode_composite_key_into(
-                    std::slice::from_ref(&value),
-                    &[],
-                    &mut self.key,
-                ),
+                Some(value) => self.keys.push(&value)?,
                 None => {
                     matchable = false;
                     break;
                 }
             }
         }
-        let found = matchable && set.contains(&self.key);
+        let found = matchable && self.keys.find().is_some();
         Ok(match (found, self.negated) {
             (true, negated) => !negated,
             (false, false) => false,
@@ -168,10 +183,10 @@ impl<E: VolcanoExpr> Executor for SemiJoinExec<E> {
             if self.examined.is_multiple_of(256) {
                 self.limits.cancel.check()?;
             }
-            if self.set.is_none() && self.inner.is_some() && self.examined > self.eager {
+            if !self.built && self.inner.is_some() && self.examined > self.eager {
                 self.build()?;
             }
-            let accepted = if self.set.is_some() {
+            let accepted = if self.built {
                 self.probe(out.as_row())?
             } else {
                 self.fallback.eval_row(out.as_row())?.truthy() == Some(true)

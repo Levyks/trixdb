@@ -3,6 +3,7 @@
 
 mod bound;
 mod expr;
+mod keys;
 mod runtime;
 
 pub mod agg;
@@ -15,6 +16,7 @@ pub use agg::HashAggregateExec;
 pub use connect_by::ConnectByExec;
 pub use expr::{InlAccess, RowProbe, UniqueLookup, VolcanoExpr, VolcanoShape};
 pub use join::*;
+pub use keys::KeyTable;
 pub use runtime::*;
 pub use semi::SemiJoinExec;
 pub use window::WindowExec;

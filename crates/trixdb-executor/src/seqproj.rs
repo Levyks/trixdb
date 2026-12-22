@@ -305,16 +305,15 @@ pub fn evaluate_deferred_projection(
 /// one row. `exprs` are bound value expressions (INSERT values, UPDATE
 /// assignments or default expressions); the returned expressions have every
 /// reference replaced by literals ready for synchronous evaluation. When no
-/// expression references a sequence the original tree is returned unchanged
-/// and nothing is allocated.
-pub fn allocate_for_row_exprs(
+/// expression references a sequence the originals are returned.
+pub fn allocate_for_row_exprs<'e>(
     storage: &Storage,
     catalog: &trixdb_catalog::CatalogState,
-    exprs: &[trixdb_ir::expr::BoundExpr],
+    exprs: &'e [trixdb_ir::expr::BoundExpr],
     currval: &mut SequenceCurrval,
-) -> Result<Vec<trixdb_ir::expr::BoundExpr>, DbError> {
+) -> Result<std::borrow::Cow<'e, [trixdb_ir::expr::BoundExpr]>, DbError> {
     if !exprs.iter().any(trixdb_ir::expr::contains_sequence_ref) {
-        return Ok(exprs.to_vec());
+        return Ok(exprs.into());
     }
     let demands = nextval_sequences_in_order(exprs);
     let mut row_values: HashMap<u32, i64> = HashMap::new();
@@ -336,7 +335,8 @@ pub fn allocate_for_row_exprs(
     exprs
         .iter()
         .map(|expr| materialize_sequence_refs(expr, &row_values, currval))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()
+        .map(Into::into)
 }
 
 /// Resolve sequence identities in DML value expressions. Same contract as the

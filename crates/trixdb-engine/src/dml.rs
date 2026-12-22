@@ -20,7 +20,7 @@ use crate::write_program::{
 };
 pub use trixdb_compiler_port::dml::*;
 use trixdb_compiler_port::{TriggerEvent, TriggerTiming};
-use trixdb_executor::{partitions_for_scan, scan_table_rows};
+use trixdb_executor::{RowRead, partitions_for_scan, scan_table_rows};
 use trixdb_executor::{
     publish_visible_row as write_row_and_indexes_visible,
     remove_visible_row as delete_row_and_indexes,
@@ -1916,6 +1916,81 @@ fn return_row(
     Ok(())
 }
 
+/// The rows a single-table UPDATE or DELETE writes, read from the cut the
+/// statement started at. Each row is taken once and its predicate evaluated
+/// once: applying a row never evaluates a volatile predicate again.
+#[allow(clippy::too_many_arguments)]
+fn select_candidates(
+    txn: &mut Transaction,
+    env: &WriteEnv<'_>,
+    table: &std::sync::Arc<TableDef>,
+    partitions: &[trixdb_core::PartitionMeta],
+    path: &AccessPath,
+    frozen: Option<&FrozenReadView>,
+    subqueries: &mut Option<Box<dyn DmlSubqueryEval + '_>>,
+    exprs: &WriteExprs,
+    limit: Option<u64>,
+) -> Result<Vec<trixdb_executor::LocatedRow>, DbError> {
+    let predicate = exprs.predicate.as_ref();
+    let mut rows = {
+        let own_view;
+        let view = match frozen {
+            Some(frozen) => frozen,
+            None => {
+                own_view = FrozenReadView::capture(txn);
+                &own_view
+            }
+        };
+        env.lock_scan(view, table, partitions, path)?;
+        // The scan applies a predicate that needs nothing but the row.
+        let filter = predicate.filter(|_| subqueries.is_none());
+        scan_table_rows(
+            view,
+            table,
+            partitions,
+            path,
+            RowRead::all(&env.cancel).filter(filter),
+        )?
+    };
+    // One key range of a table meets each row once; a secondary index or a
+    // union of ranges may not.
+    if rows.len() > 1 && !matches!(path, AccessPath::Full) {
+        let mut seen = std::collections::HashSet::with_capacity(rows.len());
+        rows.retain(|row| seen.insert((row.partition, row.key.clone())));
+    }
+    if subqueries.is_some() || !exprs.selection_predicates.is_empty() {
+        let mut kept = Vec::with_capacity(rows.len());
+        for mut located in rows {
+            let row = Row::new(std::mem::take(&mut located.values));
+            let passed = match (predicate, &mut *subqueries) {
+                (Some(predicate), Some(eval)) => {
+                    eval.eval(txn, predicate, &row)?.truthy() == Some(true)
+                }
+                _ => true,
+            };
+            if passed && passes_selection_predicates(&exprs.selection_predicates, &row)? {
+                located.values = row.values;
+                kept.push(located);
+            }
+        }
+        rows = kept;
+    }
+    if exprs.order_keys.is_empty() && limit.is_none() {
+        return Ok(rows);
+    }
+    order_and_limit(
+        rows,
+        |located| Row::new(located.values.clone()),
+        |expr, row| match &mut *subqueries {
+            Some(eval) => eval.eval(txn, expr, row),
+            None => expr.eval(row),
+        },
+        None,
+        &exprs.order_keys,
+        limit,
+    )
+}
+
 pub fn update_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
@@ -1958,10 +2033,8 @@ pub fn update_tracked(
     let WriteExprs {
         assignments,
         predicate,
-        order_keys,
         returning,
         returning_names,
-        selection_predicates,
         row_checks,
         ..
     } = &*exprs;
@@ -1987,69 +2060,22 @@ pub fn update_tracked(
         None => None,
         Some(frozen) => env.subqueries(txn, &program.captures, frozen, config, inputs)?,
     };
-    // Candidate selection from the statement-start frozen overlay. Each
-    // identity is selected once; the predicate is evaluated once per scanned
-    // row, never again while applying the already selected candidate.
-    let mut candidates = Vec::new();
-    let mut seen_identities = std::collections::HashSet::new();
-    {
-        let own_view;
-        let view: &FrozenReadView = match &frozen {
-            Some(frozen) => frozen,
-            None => {
-                own_view = FrozenReadView::capture(txn);
-                &own_view
-            }
-        };
-        env.lock_scan(view, &table, &partitions, &access.path)?;
-        let scanned = scan_table_rows(
-            view,
-            &table,
-            &partitions,
-            &access.path,
-            None,
-            None,
-            &env.cancel,
-        )?;
-        // A singleton cannot repeat its identity. Keep deduplication for
-        // multi-row scans, including secondary-index and partition walks.
-        let deduplicate = scanned.len() > 1;
-        for located in scanned {
-            if deduplicate && !seen_identities.insert((located.partition, located.key.clone())) {
-                continue;
-            }
-            let original = Row::new(located.values.clone());
-            if let Some(predicate) = predicate {
-                let passed = match &mut subq_eval {
-                    Some(eval) => eval.eval(txn, predicate, &original)?,
-                    None => predicate.eval(&original)?,
-                };
-                if passed.truthy() != Some(true) {
-                    continue;
-                }
-            }
-            if !passes_selection_predicates(selection_predicates, &original)? {
-                continue;
-            }
-            candidates.push(located);
-        }
-    }
-    let rows = if order_keys.is_empty() && row_limit.is_none() {
-        candidates
-    } else {
-        order_and_limit(
-            candidates,
-            |located| Row::new(located.values.clone()),
-            |expr, row| match &mut subq_eval {
-                Some(eval) => eval.eval(txn, expr, row),
-                None => expr.eval(row),
-            },
-            None,
-            order_keys,
-            row_limit,
-        )?
-    };
+    let rows = select_candidates(
+        txn,
+        env,
+        &table,
+        &partitions,
+        &access.path,
+        frozen.as_deref(),
+        &mut subq_eval,
+        &exprs,
+        row_limit,
+    )?;
     writer.before_statement(txn, TriggerEvent::Update, &changed)?;
+    // Oracle evaluates every assignment against the old row; MySQL evaluates
+    // them left to right, each seeing the ones before it.
+    let sequential = config.semantics().sequential_assignment;
+    let assigned: Vec<BoundExpr> = assignments.iter().map(|(_, expr)| expr.clone()).collect();
     let mut matched = 0u64;
     let mut changed_rows = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
@@ -2068,37 +2094,27 @@ pub fn update_tracked(
         else {
             continue;
         };
-        let original = Row::new(old_values.clone());
-        let mut new_values = old_values.clone();
-        let mut eval_row = original.clone();
-        let exprs: Vec<trixdb_ir::expr::BoundExpr> =
-            assignments.iter().map(|(_, expr)| expr.clone()).collect();
+        let original = Row::new(old_values);
+        let mut updated = original.clone();
         let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
             storage,
             catalog,
-            &exprs,
+            &assigned,
             sequence_currval,
         )?;
-        for ((column_idx, _), expr) in assignments.iter().zip(&materialized) {
-            // Oracle evaluates all assignments against the old row (parallel
-            // semantics); MySQL single-table UPDATE is left-to-right.
-            let source = if config.semantics().sequential_assignment {
-                &eval_row
-            } else {
-                &original
-            };
+        for (column_idx, expr) in changed.iter().zip(&*materialized) {
+            let source = if sequential { &updated } else { &original };
             let value = match &mut subq_eval {
                 Some(eval) => eval.eval(txn, expr, source)?,
                 None => expr.eval(source)?,
             };
             let data_type = &table.columns[*column_idx].data_type;
             let value = localize(value, data_type, config.time_zone_minutes())?;
-            let coerced = coerce_column(value, &table.columns[*column_idx], env.mysql())?;
-            new_values[*column_idx] = coerced.clone();
-            if config.semantics().sequential_assignment {
-                eval_row.values[*column_idx] = coerced;
-            }
+            updated.values[*column_idx] =
+                coerce_column(value, &table.columns[*column_idx], env.mysql())?;
         }
+        let old_values = original.values;
+        let mut new_values = updated.values;
         if new_values != old_values
             && let Some(mysql) = env.mysql()
         {
@@ -2207,10 +2223,8 @@ pub fn delete_tracked(
     let exprs = program.instantiate(&frame)?;
     let WriteExprs {
         predicate,
-        order_keys,
         returning,
         returning_names,
-        selection_predicates,
         ..
     } = &*exprs;
     let has_subqueries = program.captures.is_some();
@@ -2227,57 +2241,17 @@ pub fn delete_tracked(
         None => None,
         Some(frozen) => env.subqueries(txn, &program.captures, frozen, config, inputs)?,
     };
-    // Candidate selection from the statement-start frozen overlay, once per
-    // identity and once per predicate evaluation; applying never re-evaluates
-    // a volatile predicate.
-    let mut candidates = Vec::new();
-    let mut seen_identities = std::collections::HashSet::new();
-    {
-        let own_view;
-        let view: &FrozenReadView = match &frozen {
-            Some(frozen) => frozen,
-            None => {
-                own_view = FrozenReadView::capture(txn);
-                &own_view
-            }
-        };
-        env.lock_scan(view, &table, &partitions, &access.path)?;
-        let scanned = scan_table_rows(view, &table, &partitions, &access.path, None, None, cancel)?;
-        for located in scanned {
-            if !seen_identities.insert((located.partition, located.key.clone())) {
-                continue;
-            }
-            let row = Row::new(located.values.clone());
-            if let Some(predicate) = predicate {
-                let passed = match &mut subq_eval {
-                    Some(eval) => eval.eval(txn, predicate, &row)?,
-                    None => predicate.eval(&row)?,
-                };
-                if passed.truthy() != Some(true) {
-                    continue;
-                }
-            }
-            if !passes_selection_predicates(selection_predicates, &row)? {
-                continue;
-            }
-            candidates.push(located);
-        }
-    }
-    let rows = if order_keys.is_empty() && row_limit.is_none() {
-        candidates
-    } else {
-        order_and_limit(
-            candidates,
-            |located| Row::new(located.values.clone()),
-            |expr, row| match &mut subq_eval {
-                Some(eval) => eval.eval(txn, expr, row),
-                None => expr.eval(row),
-            },
-            None,
-            order_keys,
-            row_limit,
-        )?
-    };
+    let rows = select_candidates(
+        txn,
+        env,
+        &table,
+        &partitions,
+        &access.path,
+        frozen.as_deref(),
+        &mut subq_eval,
+        &exprs,
+        row_limit,
+    )?;
     if let Some(names) = returning_names {
         env.describe_returning_bound(names, returning);
     }
@@ -2471,7 +2445,7 @@ fn update_join_tracked(
                 &exprs,
                 sequence_currval,
             )?;
-            for ((column_idx, _), expr) in assignments.iter().zip(&materialized) {
+            for ((column_idx, _), expr) in assignments.iter().zip(&*materialized) {
                 let value = match &mut subq_eval {
                     Some(eval) => eval.eval(txn, expr, &eval_row)?,
                     None => expr.eval(&eval_row)?,
@@ -3076,9 +3050,13 @@ pub fn merge_tracked(
             let mut found: Vec<trixdb_executor::LocatedRow> = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for path in paths {
-                for row in
-                    scan_table_rows(&frozen, &table, &partitions, path, None, None, &env.cancel)?
-                {
+                for row in scan_table_rows(
+                    &frozen,
+                    &table,
+                    &partitions,
+                    path,
+                    RowRead::all(&env.cancel),
+                )? {
                     if seen.insert((row.partition, row.key.clone())) {
                         found.push(row);
                     }
@@ -3094,9 +3072,7 @@ pub fn merge_tracked(
             &table,
             &partitions,
             &AccessPath::Full,
-            None,
-            None,
-            &env.cancel,
+            RowRead::all(&env.cancel),
         )?,
     };
 
@@ -3205,7 +3181,7 @@ pub fn merge_tracked(
                             &exprs,
                             sequence_currval,
                         )?;
-                        for ((col_idx, _), expr) in assignments.iter().zip(&materialized) {
+                        for ((col_idx, _), expr) in assignments.iter().zip(&*materialized) {
                             let val = evaluate(txn, &mut subq_eval, expr, &combined_row)?;
                             let val = localize(
                                 val,

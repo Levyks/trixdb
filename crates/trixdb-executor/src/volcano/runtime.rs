@@ -29,7 +29,9 @@ impl FxHasher {
 impl std::hash::Hasher for FxHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.hash
+        // The product leaves the best bits at the top, and a table indexes by
+        // the bottom ones.
+        self.hash.rotate_left(26)
     }
 
     #[inline]
@@ -382,24 +384,6 @@ impl KeyDomain {
             _ => Ok(std::borrow::Cow::Borrowed(value)),
         }
     }
-
-    /// [`Self::coerce`] into a slot that persists across rows: text and
-    /// collation keys reuse the slot's allocation, so keying a row that joins
-    /// an existing group allocates nothing.
-    pub fn coerce_into(self, value: &Value, slot: &mut Value) -> Result<(), DbError> {
-        match (self, value, slot) {
-            (Self::Text(collation), Value::Varchar(text), Value::Bytes(key)) => {
-                key.clear();
-                collation.group_key_into(text, key);
-            }
-            (Self::Opaque, Value::Varchar(text), Value::Varchar(key)) => {
-                key.clear();
-                key.push_str(text);
-            }
-            (_, _, slot) => *slot = self.coerce(value)?,
-        }
-        Ok(())
-    }
 }
 
 /// Per-position comparison domains plus the key operations built on them.
@@ -417,45 +401,6 @@ pub fn coerce_key_row(values: &[Value], domains: &[KeyDomain]) -> Result<Vec<Val
         .zip(domains)
         .map(|(value, domain)| domain.coerce(value))
         .collect()
-}
-
-/// [`coerce_key_row`] into slots that persist across rows (see
-/// [`KeyDomain::coerce_into`]).
-pub fn coerce_key_row_into(
-    values: &[Value],
-    domains: &[KeyDomain],
-    out: &mut Vec<Value>,
-) -> Result<(), DbError> {
-    out.resize(values.len().min(domains.len()), Value::Null);
-    for ((value, domain), slot) in values.iter().zip(domains).zip(out.iter_mut()) {
-        domain.coerce_into(value, slot)?;
-    }
-    Ok(())
-}
-
-pub fn hash_key_position(value: &Value, domain: KeyDomain, hasher: &mut impl std::hash::Hasher) {
-    use std::hash::Hash;
-    if value.is_null() {
-        0u8.hash(hasher);
-        return;
-    }
-    // Numeric positions use the transitive comparison domain; every other
-    // position compares and hashes the coerced value itself.
-    match domain {
-        KeyDomain::Numeric(domain) => Domain::from_numeric_comparison(domain).hash_grouped(value),
-        _ => trixdb_core::numeric::opaque_key_hash(value),
-    }
-    .hash(hasher);
-}
-
-pub fn hash_key_row(values: &[Value], domains: &[KeyDomain]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = FxHasher::default();
-    values.len().hash(&mut hasher);
-    for (value, domain) in values.iter().zip(domains) {
-        hash_key_position(value, *domain, &mut hasher);
-    }
-    hasher.finish()
 }
 
 pub fn key_position_eq(a: &Value, b: &Value, domain: KeyDomain) -> bool {

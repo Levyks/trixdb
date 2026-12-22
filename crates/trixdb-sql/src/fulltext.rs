@@ -90,9 +90,7 @@ impl FulltextSource for SqlFulltextSource {
             &definition,
             &partitions,
             &AccessPath::Full,
-            Some(&needed),
-            None,
-            &self.cancel,
+            trixdb_executor::RowRead::all(&self.cancel).columns(&needed),
         )?;
         let documents: Vec<Vec<Value>> = rows
             .into_iter()

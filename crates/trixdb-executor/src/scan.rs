@@ -8,17 +8,18 @@ use trixdb_core::{DataType, DbError, PartitionId, PartitionMeta, Value};
 use trixdb_ir::CompareOp;
 use trixdb_ir::access::{AccessPath, KeyBound};
 use trixdb_ir::controls::PlanInstrumentation;
-use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
-use trixdb_rowstore::encode::{decode_scanned_row, decode_scanned_row_into};
+use trixdb_ir::expr::BoundExpr;
+use trixdb_rowstore::encode::decode_scanned_row_into;
 use trixdb_rowstore::keyutil::{index_key_pk_suffix_slice, row_key_for_pk_suffix};
 use trixdb_rowstore::partition_runtime::{
     TimestampComparison, bounds_from_comparisons, bounds_from_uuid_comparisons,
     prune_fixed_partitions, prune_sorted_timestamp_partitions,
 };
 use trixdb_storage::key_codec;
-use trixdb_storage::row_codec::{RawCol, RawRow};
+use trixdb_storage::row_codec::RawRow;
 use trixdb_storage::{FrozenReadView, Transaction};
 
+use crate::raw::{RawFilter, RawTruth};
 use crate::volcano::{Executor, READ_AHEAD_BYTES, RowBuf};
 
 #[derive(Debug, Clone)]
@@ -300,18 +301,54 @@ pub fn secondary_lock_interval(
     Ok(Some((start, end, unique_point)))
 }
 
-/// Read every row `path` selects in `partitions`, decoding only `needed_columns`
-/// (the row stays full width; `None` decodes everything). Rows are not
-/// filtered: a caller with a predicate applies it.
+/// What [`scan_table_rows`] keeps of the rows it reads.
+#[derive(Clone, Copy)]
+pub struct RowRead<'a> {
+    /// Columns to decode; the row stays full width. `None` decodes them all.
+    pub needed_columns: Option<&'a [bool]>,
+    /// Rows for which this is not true are left out, most of them without
+    /// being decoded.
+    pub filter: Option<&'a BoundExpr>,
+    pub instr: Option<&'a PlanInstrumentation>,
+    pub cancel: &'a trixdb_core::cancel::Cancel,
+}
+
+impl<'a> RowRead<'a> {
+    /// Every row, whole.
+    pub fn all(cancel: &'a trixdb_core::cancel::Cancel) -> Self {
+        Self {
+            needed_columns: None,
+            filter: None,
+            instr: None,
+            cancel,
+        }
+    }
+
+    pub fn columns(mut self, needed: &'a [bool]) -> Self {
+        self.needed_columns = Some(needed);
+        self
+    }
+
+    pub fn filter(mut self, filter: Option<&'a BoundExpr>) -> Self {
+        self.filter = filter;
+        self
+    }
+}
+
+/// Read the rows `path` selects in `partitions`.
 pub fn scan_table_rows(
     view: &FrozenReadView,
     table: &TableDef,
     partitions: &[PartitionMeta],
     path: &AccessPath,
-    needed_columns: Option<&[bool]>,
-    instr: Option<&PlanInstrumentation>,
-    cancel: &trixdb_core::cancel::Cancel,
+    read: RowRead<'_>,
 ) -> Result<Vec<LocatedRow>, DbError> {
+    let RowRead {
+        needed_columns,
+        instr,
+        cancel,
+        ..
+    } = read;
     if needed_columns.is_some_and(|needed| needed.len() != table.columns.len()) {
         return Err(DbError::Internal(format!(
             "projection mask width does not match table {}",
@@ -326,7 +363,19 @@ pub fn scan_table_rows(
         needed_columns
     };
     let access = encode_access(table, path)?;
-    let mut out = Vec::new();
+    let mut out = RowSink {
+        needed: needed_columns,
+        instr,
+        filter: read.filter.map(|filter| {
+            ScanFilter::new(
+                filter.clone(),
+                table.columns.len(),
+                needed_columns,
+                cancel.clone(),
+            )
+        }),
+        rows: Vec::new(),
+    };
     let mut examined = 0u64;
     for partition in partitions {
         // Cancellation is polled per partition batch and per scanned row in
@@ -335,24 +384,19 @@ pub fn scan_table_rows(
         if examined.is_multiple_of(256) {
             cancel.check()?;
         }
-        let read = ScanRead {
-            needed_columns,
-            instr,
-            cancel,
-        };
         match &access {
             KeyAccess::Point { key } => {
                 if let Some(instr) = instr {
                     instr.stats.count(&instr.stats.point_scans, 1);
                 }
-                point_row(view, partition.id, key, read, &mut out)?;
+                point_row(view, partition.id, key, &mut out)?;
             }
             KeyAccess::Points { keys } => {
                 if let Some(instr) = instr {
                     instr.stats.count(&instr.stats.point_scans, 1);
                 }
                 for key in keys {
-                    point_row(view, partition.id, key, read, &mut out)?;
+                    point_row(view, partition.id, key, &mut out)?;
                 }
             }
             KeyAccess::RowRange { start, end } => {
@@ -363,14 +407,14 @@ pub fn scan_table_rows(
                         instr.stats.count(&instr.stats.index_scans, 1);
                     }
                 }
-                scan_row_range(view, partition.id, start, end, read, &mut out)?;
+                scan_row_range(view, partition.id, start, end, cancel, &mut out)?;
             }
             KeyAccess::RowRanges { ranges } => {
                 for (start, end) in ranges {
                     if let Some(instr) = instr {
                         instr.stats.count(&instr.stats.index_scans, 1);
                     }
-                    scan_row_range(view, partition.id, start, end, read, &mut out)?;
+                    scan_row_range(view, partition.id, start, end, cancel, &mut out)?;
                 }
             }
             KeyAccess::IndexRange {
@@ -380,11 +424,40 @@ pub fn scan_table_rows(
                     instr.stats.count(&instr.stats.index_scans, 1);
                 }
                 let range = (start.as_slice(), end.as_slice());
-                scan_index_range(view, table, partition.id, index, range, read, &mut out)?;
+                scan_index_range(view, table, partition.id, index, range, cancel, &mut out)?;
             }
         }
     }
-    Ok(out)
+    Ok(out.rows)
+}
+
+/// The rows [`scan_table_rows`] has kept.
+struct RowSink<'a> {
+    needed: Option<&'a [bool]>,
+    instr: Option<&'a PlanInstrumentation>,
+    filter: Option<ScanFilter>,
+    rows: Vec<LocatedRow>,
+}
+
+impl RowSink<'_> {
+    /// Keep the stored row unless the filter rejects it.
+    fn push(&mut self, partition: PartitionId, key: &[u8], bytes: &[u8]) -> Result<(), DbError> {
+        let mut values = Vec::new();
+        if decode_accepted(
+            self.filter.as_mut(),
+            bytes,
+            self.needed,
+            self.instr,
+            &mut values,
+        )? {
+            self.rows.push(LocatedRow {
+                partition,
+                key: key.to_vec(),
+                values,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// The row stored at `key`, if any.
@@ -392,33 +465,42 @@ fn point_row(
     view: &FrozenReadView,
     partition: PartitionId,
     key: &[u8],
-    read: ScanRead<'_>,
-    out: &mut Vec<LocatedRow>,
+    out: &mut RowSink<'_>,
 ) -> Result<(), DbError> {
-    let mut decoded: Option<Vec<Value>> = None;
-    let found = view.get_with(partition, key, &mut |bytes| {
-        decoded = Some(decode_scanned_row(bytes, read.needed_columns, read.instr)?);
-        Ok(())
-    })?;
-    if found && let Some(values) = decoded {
-        if let Some(instr) = read.instr {
-            instr.examined(1);
-        }
-        out.push(LocatedRow {
-            partition,
-            key: key.to_vec(),
-            values,
-        });
+    let found = view.get_with(partition, key, &mut |bytes| out.push(partition, key, bytes))?;
+    if found && let Some(instr) = out.instr {
+        instr.examined(1);
     }
     Ok(())
 }
 
-/// Decode/instrumentation context shared by scan loops.
-#[derive(Clone, Copy)]
-struct ScanRead<'a> {
-    needed_columns: Option<&'a [bool]>,
-    instr: Option<&'a PlanInstrumentation>,
-    cancel: &'a trixdb_core::cancel::Cancel,
+/// Visit the entries of a key range in order, polling cancellation, and
+/// return how many there were.
+fn visit_range(
+    view: &FrozenReadView,
+    partition: PartitionId,
+    range: (&[u8], &[u8]),
+    cancel: &trixdb_core::cancel::Cancel,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), DbError>,
+) -> Result<u64, DbError> {
+    let mut examined = 0u64;
+    let mut failed = None;
+    view.scan_visit(partition, range.0, range.1, &mut |key, value| {
+        examined += 1;
+        let step = if examined.is_multiple_of(256) {
+            cancel.check().and_then(|()| visit(key, value))
+        } else {
+            visit(key, value)
+        };
+        Ok(match step {
+            Ok(()) => trixdb_storage::Visit::Continue,
+            Err(error) => {
+                failed = Some(error);
+                trixdb_storage::Visit::Stop
+            }
+        })
+    })?;
+    failed.map_or(Ok(examined), Err)
 }
 
 fn scan_row_range(
@@ -426,22 +508,13 @@ fn scan_row_range(
     partition: PartitionId,
     start: &[u8],
     end: &[u8],
-    read: ScanRead<'_>,
-    out: &mut Vec<LocatedRow>,
+    cancel: &trixdb_core::cancel::Cancel,
+    out: &mut RowSink<'_>,
 ) -> Result<(), DbError> {
-    let mut examined = 0u64;
-    for (key, bytes) in view.scan(partition, start, end)? {
-        examined += 1;
-        if examined.is_multiple_of(256) {
-            read.cancel.check()?;
-        }
-        out.push(LocatedRow {
-            partition,
-            key,
-            values: decode_scanned_row(&bytes, read.needed_columns, read.instr)?,
-        });
-    }
-    if let Some(instr) = read.instr {
+    let examined = visit_range(view, partition, (start, end), cancel, |key, bytes| {
+        out.push(partition, key, bytes)
+    })?;
+    if let Some(instr) = out.instr {
         instr.examined(examined);
     }
     Ok(())
@@ -453,78 +526,47 @@ fn scan_index_range(
     partition: PartitionId,
     index: &IndexDef,
     range: (&[u8], &[u8]),
-    read: ScanRead<'_>,
-    out: &mut Vec<LocatedRow>,
+    cancel: &trixdb_core::cancel::Cancel,
+    out: &mut RowSink<'_>,
 ) -> Result<(), DbError> {
     let index_columns = index_column_types(table, index);
-    // Covering reconstruction in the eager path exactly as in the streaming
-    // scan (J1): when every needed column decodes from the index key the
-    // base-row probe disappears — this path materializes join outer sides,
-    // where the probe-per-entry cost dominated the whole join.
-    let covering = analyze_covering(table, index, &index_columns, read.needed_columns, None);
+    // When every needed column decodes from the index key the base-row probe
+    // disappears. This path materializes join outer sides, where one probe
+    // per entry dominates the whole join.
+    let covering = analyze_covering(table, index, &index_columns, out.needed, None);
     let column_count = table.columns.len();
     let table_id = table.id;
     let index_id = index.id;
-    let needed = read.needed_columns;
-    let instr = read.instr;
-    let cancel = read.cancel;
-    let mut examined = 0u64;
-    let mut walk_error: Option<DbError> = None;
-    let mut visitor = |key: &[u8], _value: &[u8]| {
-        if walk_error.is_some() {
-            return Ok(trixdb_storage::Visit::Stop);
+    let instr = out.instr;
+    let examined = visit_range(view, partition, range, cancel, |key, _| {
+        // Mutations locate and delete rows by the row key, so it is rebuilt
+        // even when the index covers the read.
+        let suffix = index_key_pk_suffix_slice(key, table_id, index_id, &index_columns)?;
+        let row_key = row_key_for_pk_suffix(table_id, suffix);
+        let Some(layout) = &covering else {
+            return view
+                .get_with(partition, &row_key, &mut |bytes| {
+                    out.push(partition, &row_key, bytes)
+                })
+                .map(drop);
+        };
+        let mut values =
+            LazyScan::decode_covering_row_impl(layout, column_count, out.needed, instr, key)?;
+        let kept = match &mut out.filter {
+            Some(filter) => filter.accepts_values(&mut values)?,
+            None => true,
+        };
+        if kept {
+            out.rows.push(LocatedRow {
+                partition,
+                key: row_key,
+                values,
+            });
         }
-        let outcome = (|| -> Result<(), DbError> {
-            examined += 1;
-            if examined.is_multiple_of(256) {
-                cancel.check()?;
-            }
-            if let Some(layout) = &covering {
-                let values =
-                    LazyScan::decode_covering_row_impl(layout, column_count, needed, instr, key)?;
-                // Mutation consumers (UPDATE/DELETE) locate rows through
-                // this scan and delete by `key`, so the row key must always
-                // be reconstructed. Deriving it is byte slicing plus a
-                // prefix concatenation — the covering win is avoiding the
-                // base-row fetch, which is unaffected.
-                let suffix = index_key_pk_suffix_slice(key, table_id, index_id, &index_columns)?;
-                out.push(LocatedRow {
-                    partition,
-                    key: row_key_for_pk_suffix(table_id, suffix),
-                    values,
-                });
-                return Ok(());
-            }
-            let suffix = index_key_pk_suffix_slice(key, table_id, index_id, &index_columns)?;
-            let row_key = row_key_for_pk_suffix(table_id, suffix);
-            let mut decoded: Option<Vec<Value>> = None;
-            view.get_with(partition, &row_key, &mut |bytes| {
-                decoded = Some(decode_scanned_row(bytes, needed, instr)?);
-                Ok(())
-            })?;
-            if let Some(values) = decoded {
-                out.push(LocatedRow {
-                    partition,
-                    key: row_key,
-                    values,
-                });
-            }
-            Ok(())
-        })();
-        match outcome {
-            Ok(()) => Ok(trixdb_storage::Visit::Continue),
-            Err(error) => {
-                walk_error = Some(error);
-                Ok(trixdb_storage::Visit::Stop)
-            }
-        }
-    };
-    view.scan_visit(partition, range.0, range.1, &mut visitor)?;
+        Ok(())
+    })?;
     if let Some(instr) = instr {
         instr.examined(examined);
-    }
-    if let Some(error) = walk_error {
-        return Err(error);
     }
     Ok(())
 }
@@ -834,217 +876,11 @@ impl RawChunk {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum RawSlicePred {
-    AlwaysFalse,
-    IsNull {
-        col: usize,
-        negated: bool,
-    },
-    Int64 {
-        col: usize,
-        op: CompareOp,
-        rhs: i64,
-    },
-    Timestamp {
-        col: usize,
-        op: CompareOp,
-        rhs: i64,
-    },
-    Varchar {
-        col: usize,
-        op: CompareOp,
-        rhs: String,
-    },
-    Bool {
-        col: usize,
-        op: CompareOp,
-        rhs: bool,
-    },
-    Float64 {
-        col: usize,
-        op: CompareOp,
-        rhs: f64,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RawEvalResult {
-    Accept,
-    Reject,
-    Fallback,
-}
-
-fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
-    fn flip_op(op: &trixdb_ir::BinaryOp) -> Option<CompareOp> {
-        op.comparison().map(CompareOp::flip)
-    }
-    fn norm_op(op: &trixdb_ir::BinaryOp) -> Option<CompareOp> {
-        op.comparison()
-    }
-    fn push_cmp(
-        col: usize,
-        ty: &DataType,
-        op: CompareOp,
-        val: &Value,
-        out: &mut Vec<RawSlicePred>,
-    ) -> bool {
-        match (ty, val) {
-            (_, Value::Null) => {
-                out.push(RawSlicePred::AlwaysFalse);
-                true
-            }
-            (DataType::Int64, Value::Int64(rhs)) => {
-                out.push(RawSlicePred::Int64 { col, op, rhs: *rhs });
-                true
-            }
-            (DataType::Timestamp { .. } | DataType::Date, Value::Timestamp(rhs)) => {
-                out.push(RawSlicePred::Timestamp { col, op, rhs: *rhs });
-                true
-            }
-            (DataType::Varchar { .. } | DataType::Text(_), Value::Varchar(rhs)) => {
-                out.push(RawSlicePred::Varchar {
-                    col,
-                    op,
-                    rhs: rhs.clone(),
-                });
-                true
-            }
-            (DataType::Bool, Value::Bool(rhs)) => {
-                out.push(RawSlicePred::Bool { col, op, rhs: *rhs });
-                true
-            }
-            (DataType::Float64, Value::Float64(rhs)) if rhs.is_finite() => {
-                out.push(RawSlicePred::Float64 { col, op, rhs: *rhs });
-                true
-            }
-            _ => false,
-        }
-    }
-    fn collect(e: ExprRef<'_>, out: &mut Vec<RawSlicePred>) -> bool {
-        match e.node() {
-            ExprKind::Binary {
-                left,
-                op: trixdb_ir::BinaryOp::And,
-                right,
-            } => collect(left, out) && collect(right, out),
-            ExprKind::IsNull { expr, negated } => {
-                if let ExprKind::Column { index, .. } = expr.node() {
-                    out.push(RawSlicePred::IsNull {
-                        col: *index,
-                        negated: *negated,
-                    });
-                    true
-                } else {
-                    false
-                }
-            }
-            ExprKind::Binary { left, op, right } => match (left.node(), right.node()) {
-                (
-                    ExprKind::Column {
-                        index, data_type, ..
-                    },
-                    ExprKind::Literal(val),
-                ) => {
-                    let Some(raw_op) = norm_op(op) else {
-                        return false;
-                    };
-                    push_cmp(*index, data_type, raw_op, val, out)
-                }
-                (
-                    ExprKind::Literal(val),
-                    ExprKind::Column {
-                        index, data_type, ..
-                    },
-                ) => {
-                    let Some(raw_op) = flip_op(op) else {
-                        return false;
-                    };
-                    push_cmp(*index, data_type, raw_op, val, out)
-                }
-                _ => false,
-            },
-            ExprKind::Between {
-                expr,
-                negated: false,
-                low,
-                high,
-            } => {
-                if let (
-                    ExprKind::Column {
-                        index, data_type, ..
-                    },
-                    ExprKind::Literal(lo),
-                    ExprKind::Literal(hi),
-                ) = (expr.node(), low.node(), high.node())
-                {
-                    push_cmp(*index, data_type, CompareOp::GtEq, lo, out)
-                        && push_cmp(*index, data_type, CompareOp::LtEq, hi, out)
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        }
-    }
-    let mut out = Vec::new();
-    if collect(expr.as_ref(), &mut out) && !out.is_empty() {
-        Some(out)
-    } else {
-        None
-    }
-}
-
-#[inline]
-pub(crate) fn eval_raw_preds(
-    raw: &RawRow<'_>,
-    preds: &[RawSlicePred],
-) -> Result<RawEvalResult, DbError> {
-    for pred in preds {
-        let passed = match pred {
-            RawSlicePred::AlwaysFalse => false,
-            RawSlicePred::IsNull { col, negated } => raw.col_is_null(*col)? != *negated,
-            RawSlicePred::Int64 { col, op, rhs } => match raw.col_i64(*col)? {
-                RawCol::Null => false,
-                RawCol::Value(v) => op.holds(v.cmp(rhs)),
-                RawCol::Fallback => return Ok(RawEvalResult::Fallback),
-            },
-            RawSlicePred::Timestamp { col, op, rhs } => match raw.col_timestamp(*col)? {
-                RawCol::Null => false,
-                RawCol::Value(v) => op.holds(v.cmp(rhs)),
-                RawCol::Fallback => return Ok(RawEvalResult::Fallback),
-            },
-            RawSlicePred::Varchar { col, op, rhs } => match raw.col_str(*col)? {
-                RawCol::Null => false,
-                RawCol::Value(v) => op.holds(v.cmp(rhs.as_str())),
-                RawCol::Fallback => return Ok(RawEvalResult::Fallback),
-            },
-            RawSlicePred::Bool { col, op, rhs } => match raw.col_bool(*col)? {
-                RawCol::Null => false,
-                RawCol::Value(v) => op.holds(v.cmp(rhs)),
-                RawCol::Fallback => return Ok(RawEvalResult::Fallback),
-            },
-            RawSlicePred::Float64 { col, op, rhs } => match raw.col_f64(*col)? {
-                RawCol::Null => false,
-                RawCol::Value(v) => match v.partial_cmp(rhs) {
-                    Some(ord) => op.holds(ord),
-                    None => return Ok(RawEvalResult::Fallback),
-                },
-                RawCol::Fallback => return Ok(RawEvalResult::Fallback),
-            },
-        };
-        if !passed {
-            return Ok(RawEvalResult::Reject);
-        }
-    }
-    Ok(RawEvalResult::Accept)
-}
-
 /// A predicate the scan applies while reading: rows it rejects are decoded
 /// only as far as the columns the predicate reads, into a reused buffer.
 struct ScanFilter {
     predicate: BoundExpr,
-    raw_preds: Option<Vec<RawSlicePred>>,
+    raw: Option<RawFilter>,
     mask: Vec<bool>,
     /// Whether the columns in `mask` are every column the query needs, so an
     /// accepted row needs no second decode.
@@ -1075,10 +911,10 @@ impl ScanFilter {
                 .zip(&mask)
                 .all(|(needed, have)| !needed || *have)
         });
-        let raw_preds = compile_raw_preds(&predicate);
+        let raw = RawFilter::compile(&predicate);
         Self {
             predicate,
-            raw_preds,
+            raw,
             mask,
             complete,
             cancel,
@@ -1123,16 +959,16 @@ fn decode_accepted(
         }
         filter.poll()?;
         let raw_row = RawRow::parse(bytes)?;
-        if let Some(raw_preds) = &filter.raw_preds {
-            match eval_raw_preds(&raw_row, raw_preds)? {
-                RawEvalResult::Reject => {
+        if let Some(raw) = &filter.raw {
+            match raw.test(&raw_row)? {
+                RawTruth::NotTrue => {
                     trixdb_core::stage::count(trixdb_core::stage::Counter::RawPredicateFailed, 1);
                     if let Some(instr) = instr {
                         instr.stats.count(&instr.stats.projected_row_decodes, 1);
                     }
                     return Ok(false);
                 }
-                RawEvalResult::Accept => {
+                RawTruth::True => {
                     trixdb_core::stage::count(trixdb_core::stage::Counter::RawPredicatePassed, 1);
                     if let Some(instr) = instr {
                         if needed.is_some() {
@@ -1156,7 +992,7 @@ fn decode_accepted(
                     }
                     return Ok(true);
                 }
-                RawEvalResult::Fallback => {}
+                RawTruth::Undecided => {}
             }
         }
         raw_row.decode_into(Some(&filter.mask), &mut filter.scratch.values)?;

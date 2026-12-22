@@ -14,6 +14,7 @@ mod index_range;
 mod inl;
 pub mod operators;
 mod physical;
+mod raw;
 mod scan;
 pub mod seqproj;
 pub mod spill;
@@ -26,8 +27,9 @@ pub use physical::{
     BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalPlan, PhysicalQuery,
     PhysicalScanSpec, PlannedQuery, build_query_executor,
 };
+pub use raw::{RawTruth, compare_raw, compares_raw};
 pub use scan::{
-    LazyScan, LocatedRow, RawEvalResult, ScanExec, UniqueKey, UniqueProbe, partitions_for_scan,
+    LazyScan, LocatedRow, RowRead, ScanExec, UniqueKey, UniqueProbe, partitions_for_scan,
     scan_table_rows, secondary_lock_interval,
 };
 

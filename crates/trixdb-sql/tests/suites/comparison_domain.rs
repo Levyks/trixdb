@@ -408,32 +408,36 @@ fn cmp_sort_is_a_total_order() {
 }
 
 #[test]
-fn numeric_domain_equal_values_share_hashes() {
+fn numeric_domain_equal_values_are_one_key() {
     use std::str::FromStr;
     use trixdb_core::Decimal;
-    use trixdb_core::numeric::{NumericDomain, coerce_numeric, domain_value_eq, domain_value_hash};
+    use trixdb_core::numeric::{NumericDomain, coerce_numeric, domain_value_eq};
+    use trixdb_executor::volcano::{KeyDomain, KeyTable};
     let corpus = algebra_corpus();
     for domain in [
         NumericDomain::Int,
         NumericDomain::Decimal,
         NumericDomain::Float,
     ] {
-        // For every pair that coerces successfully and compares equal inside
-        // the domain, the domain hash must agree.
         let coerced: Vec<Value> = corpus
             .iter()
             .filter_map(|v| coerce_numeric(v, domain).ok())
             .filter(|v| !v.is_null())
             .collect();
+        // Two values are one key exactly when the domain has them equal.
         for a in &coerced {
             for b in &coerced {
-                if domain_value_eq(a, b, domain) {
-                    assert_eq!(
-                        domain_value_hash(a, domain),
-                        domain_value_hash(b, domain),
-                        "equal values must share a hash in {domain:?}: {a:?} vs {b:?}"
-                    );
+                let mut keys = KeyTable::new(vec![KeyDomain::Numeric(domain)]);
+                for value in [a, b] {
+                    keys.start();
+                    keys.push(value).unwrap();
+                    keys.insert().unwrap();
                 }
+                assert_eq!(
+                    keys.len() == 1,
+                    domain_value_eq(a, b, domain),
+                    "{domain:?}: {a:?} vs {b:?}"
+                );
             }
         }
         // Domain equality is reflexive and symmetric on the corpus.

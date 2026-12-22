@@ -26,7 +26,7 @@ use trixdb_storage::{
 
 use crate::catalog::{CatalogState, ForeignKeyDef, TableDef};
 use trixdb_core::cancel::Cancel;
-use trixdb_executor::{LocatedRow, partitions_for_scan, scan_table_rows};
+use trixdb_executor::{LocatedRow, RowRead, partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::AccessPath;
 use trixdb_ir::expr::BoundExpr;
 
@@ -469,9 +469,7 @@ pub fn orphaned_rows(
         child,
         &partitions,
         &AccessPath::Full,
-        None,
-        None,
-        cancel,
+        RowRead::all(cancel),
     )?;
     let mut matches = Vec::new();
     for row in located {

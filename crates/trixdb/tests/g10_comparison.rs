@@ -27,7 +27,7 @@ fn key(domain: &Domain, value: &Value) -> Vec<u8> {
 }
 
 #[test]
-fn every_admitted_domain_agrees_across_comparison_order_hash_and_keys() {
+fn every_admitted_domain_agrees_across_comparison_order_and_keys() {
     let number = |text: &str| Value::Decimal(text.parse().unwrap());
     let cases: Vec<(Domain, Vec<Value>)> = vec![
         (
@@ -108,9 +108,6 @@ fn every_admitted_domain_agrees_across_comparison_order_hash_and_keys() {
                     domain.eq_grouped(a, b),
                     "{domain:?} {a:?} {b:?}"
                 );
-                if ordering.is_eq() {
-                    assert_eq!(domain.hash_grouped(a), domain.hash_grouped(b));
-                }
             }
             assert_eq!(domain.compare_sql(a, &Value::Null).unwrap(), None);
         }

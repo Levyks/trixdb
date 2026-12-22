@@ -1133,33 +1133,6 @@ impl Domain {
         }
     }
 
-    /// Hash one already-coerced grouping or join key.
-    ///
-    /// Values that compare equal under the key policy share this hash.
-    /// Collisions are rechecked with [`Self::eq_grouped`]. NULL is its own
-    /// bucket so grouping can coalesce NULL keys.
-    pub fn hash_grouped(&self, value: &Value) -> u64 {
-        use std::hash::{Hash, Hasher};
-        if value.is_null() {
-            return 0;
-        }
-        if let Some(numeric) = self.comparison_numeric() {
-            if let Ok(canonical) = crate::numeric::coerce_numeric(value, numeric) {
-                return crate::numeric::domain_value_hash(&canonical, numeric);
-            }
-            return crate::numeric::opaque_key_hash(value);
-        }
-        if let Self::Text { collation, .. } = self
-            && let Value::Varchar(text) = value
-        {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            12u8.hash(&mut hasher);
-            collation.group_key(text).hash(&mut hasher);
-            return hasher.finish();
-        }
-        crate::numeric::opaque_key_hash(value)
-    }
-
     /// Equality of two already-coerced grouping or join keys in this domain.
     pub fn eq_grouped(&self, left: &Value, right: &Value) -> bool {
         match (left.is_null(), right.is_null()) {
@@ -1622,7 +1595,7 @@ mod domain_tests {
     }
 
     #[test]
-    fn collation_defines_equality_hash_and_order_together() {
+    fn collation_defines_equality_key_and_order_together() {
         let domain = Domain::Text {
             limit: None,
             unit: LengthUnit::Characters,
@@ -1633,7 +1606,6 @@ mod domain_tests {
         let b = Value::Varchar("alpha   ".into());
         assert_eq!(domain.compare_sql(&a, &b).unwrap(), Some(Ordering::Equal));
         assert!(domain.eq_grouped(&a, &b));
-        assert_eq!(domain.hash_grouped(&a), domain.hash_grouped(&b));
         assert_eq!(domain.cmp_sort(&a, &b, true), Ordering::Equal);
         assert_eq!(
             domain.canonical_key(&a).unwrap(),

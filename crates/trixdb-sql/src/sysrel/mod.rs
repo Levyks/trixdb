@@ -9,7 +9,6 @@ use crate::dialect::BindConfigExt as _;
 use std::sync::Arc;
 use trixdb_syntax::visit;
 
-use trixdb_syntax::ast::Expr;
 use trixdb_catalog::{
     CatalogState, CheckDef, ObjectRef, ProgramUnitDef, RelationCursor, RelationHost,
     RelationRequest, RelationSubject, TableDef, TriggerSummary, ViewDef, VirtualRelation,
@@ -17,6 +16,7 @@ use trixdb_catalog::{
 };
 use trixdb_core::{ColumnMeta, DbError, PartitionMeta, Row};
 use trixdb_storage::Transaction;
+use trixdb_syntax::ast::Expr;
 
 use crate::dialect::BindConfig;
 use crate::parser::normalize_ident;
@@ -188,9 +188,7 @@ impl RelationHost for Host<'_, '_> {
             table,
             &partitions,
             &trixdb_ir::access::AccessPath::Full,
-            Some(&needed),
-            None,
-            &self.ctx.cancel,
+            trixdb_executor::RowRead::all(&self.ctx.cancel).columns(&needed),
         )?;
         Ok(Some(rows.len() as u64))
     }

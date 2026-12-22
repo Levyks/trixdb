@@ -14,7 +14,6 @@
 //! structured error rather than silently producing wrong answers.
 
 use std::cmp::Ordering;
-use std::hash::{Hash, Hasher};
 
 use crate::{DataType, DbError, Decimal, NumberError, Value};
 
@@ -176,32 +175,6 @@ pub fn float_domain_cmp(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b).unwrap_or(Ordering::Equal)
 }
 
-/// Hash one already-coerced value for a grouping/join key position. Values
-/// equal inside the domain hash identically; distinct values may collide
-/// freely because bucket occupants are always re-checked with
-/// `domain_value_eq`.
-pub fn domain_value_hash(value: &Value, domain: NumericDomain) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    match (value, domain) {
-        (Value::Int64(v), NumericDomain::Int) => {
-            1u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        (Value::Decimal(v), NumericDomain::Decimal) => {
-            // Input is normalized at coercion time; hash mantissa+scale of
-            // the canonical form.
-            2u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        (Value::Float64(v), NumericDomain::Float) => {
-            3u8.hash(&mut hasher);
-            finite_hash_bits(*v).hash(&mut hasher);
-        }
-        _ => unreachable!("domain_value_hash requires a coerced numeric value"),
-    }
-    hasher.finish()
-}
-
 /// Equality inside one domain for already-coerced values.
 pub fn domain_value_eq(a: &Value, b: &Value, domain: NumericDomain) -> bool {
     match domain {
@@ -245,76 +218,6 @@ pub fn coerce_key_value(value: Value, domain: Option<NumericDomain>) -> Result<V
         Some(domain) => coerce_numeric(&value, domain),
         None => Ok(value),
     }
-}
-
-/// Representation-tagged hash for non-numeric key values (and NULL markers).
-/// Numeric values outside a domain are hashed by their own representation,
-/// which is exact and transitive — used only for keys whose static type is
-/// not statically numeric.
-pub fn opaque_key_hash(value: &Value) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    match value {
-        Value::Null => {
-            0u8.hash(&mut hasher);
-        }
-        Value::Bool(v) => {
-            1u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        Value::Int64(v) => {
-            2u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        // Outside a numeric domain there is no cross-type promotion, so hash
-        // the exact representation: decimals normalized, floats with the
-        // signed zeros collapsed to keep hash consistent with equality.
-        Value::Decimal(v) => {
-            3u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        Value::Float64(v) => {
-            4u8.hash(&mut hasher);
-            if v.is_finite() {
-                finite_hash_bits(*v).hash(&mut hasher);
-            } else {
-                v.to_bits().hash(&mut hasher);
-            }
-        }
-        Value::Varchar(v) => {
-            5u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        Value::Timestamp(v) => {
-            6u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        Value::Uuid(v) => {
-            12u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        Value::Bytes(v) => {
-            7u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        // Grouping and DISTINCT see the instant, not the offset.
-        Value::TimestampTz { utc_micros, .. } => {
-            8u8.hash(&mut hasher);
-            utc_micros.hash(&mut hasher);
-        }
-        Value::Time(v) => {
-            9u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        Value::IntervalYm(v) => {
-            10u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        Value::IntervalDs(v) => {
-            11u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-    }
-    hasher.finish()
 }
 
 /// Representation equality for non-domain (opaque) key values: same-family
@@ -392,14 +295,10 @@ mod tests {
     }
 
     #[test]
-    fn signed_zero_shares_hash_and_equality() {
+    fn signed_zeros_are_equal() {
         let pos = coerce_numeric(&Value::Float64(0.0), NumericDomain::Float).unwrap();
         let neg = coerce_numeric(&Value::Float64(-0.0), NumericDomain::Float).unwrap();
         assert!(domain_value_eq(&pos, &neg, NumericDomain::Float));
-        assert_eq!(
-            domain_value_hash(&pos, NumericDomain::Float),
-            domain_value_hash(&neg, NumericDomain::Float)
-        );
     }
 
     #[test]
@@ -421,10 +320,6 @@ mod tests {
         let a = coerce_numeric(&Value::Int64(1 << 53), NumericDomain::Int).unwrap();
         let b = coerce_numeric(&Value::Int64((1 << 53) + 1), NumericDomain::Int).unwrap();
         assert!(!domain_value_eq(&a, &b, NumericDomain::Int));
-        assert_ne!(
-            domain_value_hash(&a, NumericDomain::Int),
-            domain_value_hash(&b, NumericDomain::Int)
-        );
     }
 
     #[test]

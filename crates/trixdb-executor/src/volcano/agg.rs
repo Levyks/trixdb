@@ -6,20 +6,17 @@ use std::sync::Arc;
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
 use super::{
-    Executor, FxHashMap, FxHasher, KeyDomain, OperatorLimits, RowBuf, VolcanoExpr, coerce_key_row,
-    compare_keys_for_sort, estimate_row_bytes, hash_key_position, hash_key_row, key_position_eq,
-    key_rows_equal, sort_domain,
+    Executor, KeyDomain, KeyTable, OperatorLimits, RowBuf, VolcanoExpr, coerce_key_row,
+    compare_keys_for_sort, estimate_row_bytes, key_rows_equal, sort_domain,
 };
-use crate::operators::{
-    SpillMerge, SpillRun, SpillRunWriter, compact_spill_runs, compare_rows_for_sort,
-};
+use crate::operators::{SpillMerge, SpillRun, SpillRunWriter, compact_spill_runs, sort_rows};
 use crate::spill::SpillScope;
 use trixdb_ir::expr::{BoundExpr, SortKey};
 use trixdb_ir::mysql::{Accumulator, AggregateKind};
 use trixdb_ir::spec::{AggregateFunc, AggregateSpec, OrderedAggregate};
 
-/// A grouping-set group: set index, group key, first row and its accumulators.
-type Group<E> = (usize, Vec<Value>, Row, Vec<AggState<E>>);
+/// A grouping-set group: set index, first row and its accumulators.
+type Group<E> = (usize, Row, Vec<AggState<E>>);
 
 pub struct HashAggregateExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
@@ -249,233 +246,37 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             )
         };
 
-        let mut groups: Vec<(Vec<Value>, Row, Vec<AggState<E>>)> = Vec::new();
-        // Single exact-integer / exact-string key specializations: typed map
-        // plus a separate NULL slot, no per-row key vector, coercion or Value
-        // hashing on hot GROUP BY paths (P3.2 / Goal 3).
-        let single_int_key = self.group_exprs.len() == 1 && self.key_domains[0] == KeyDomain::INT;
-        let single_str_key = !single_int_key
-            && self.group_exprs.len() == 1
-            && self.key_domains[0] == KeyDomain::Opaque
-            && matches!(self.group_exprs[0].expr_type(), DataType::Varchar { .. });
-        let single_key_col = if single_int_key || single_str_key {
-            self.group_exprs[0].column_index()
-        } else {
-            None
-        };
-        let mut int_map: FxHashMap<i64, usize> = FxHashMap::default();
-        let mut str_map: FxHashMap<String, usize> = FxHashMap::default();
-        let mut null_group: Option<usize> = None;
-        let mut hash_table: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+        let mut groups: Vec<(Row, Vec<AggState<E>>)> = Vec::new();
+        let mut keys = KeyTable::new(self.key_domains.clone());
         let mut row_count = 0usize;
         let group_exprs = &self.group_exprs;
-        let key_domains = &self.key_domains;
         let aggregates = &self.aggregates;
         let limits = &mut self.limits;
-        let mut key_scratch: Vec<Value> = Vec::with_capacity(group_exprs.len());
-        // Per-group retention accounting (E5): rows streaming into existing
-        // groups cost only a cancellation poll; memory charges happen exactly
-        // when a new group's key + representative row + state vector is
-        // retained. `charge_group` centralizes the estimate so every group
-        // creation site below stays consistent.
-        let charge_group = |limits: &mut OperatorLimits,
-                            key: &[Value],
-                            representative: &Row,
-                            state_count: usize|
-         -> Result<(), DbError> {
-            let key_bytes = key
-                .iter()
-                .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
-                .sum::<u64>();
-            limits.charge_workspace(
-                key_bytes + estimate_row_bytes(representative) + (state_count as u64) * 128,
-                "hash aggregate",
-            )
-        };
+        // Rows joining a group they have met cost only a cancellation poll;
+        // memory is charged when a new group's key, representative row and
+        // accumulators are retained.
         input.drain(&mut |row| {
             row_count += 1;
             limits.poll_cancel(row_count as u64)?;
-            let index = if single_int_key {
-                let int_key = if let Some(col_idx) = single_key_col {
-                    match &row.values[col_idx] {
-                        Value::Int64(key) => Some(*key),
-                        Value::Bool(key) => Some(i64::from(*key)),
-                        Value::Null => None,
-                        other => {
-                            return Err(DbError::TypeMismatch(format!(
-                                "comparison domain integer input got {other:?}"
-                            )));
-                        }
-                    }
-                } else {
-                    match group_exprs[0].eval_row(row)? {
-                        Value::Int64(key) => Some(key),
-                        Value::Bool(key) => Some(i64::from(key)),
-                        Value::Null => None,
-                        other => {
-                            return Err(DbError::TypeMismatch(format!(
-                                "comparison domain integer input got {other:?}"
-                            )));
-                        }
-                    }
-                };
-                match int_key {
-                    Some(key) => match int_map.get(&key) {
-                        Some(index) => *index,
-                        None => {
-                            let index = groups.len();
-                            let representative = mask_row(row);
-                            charge_group(
-                                limits,
-                                &[Value::Int64(key)],
-                                &representative,
-                                aggregates.len(),
-                            )?;
-                            groups.push((
-                                vec![Value::Int64(key)],
-                                representative,
-                                aggregates.iter().map(AggState::<E>::new).collect(),
-                            ));
-                            int_map.insert(key, index);
-                            index
-                        }
-                    },
-                    None => match null_group {
-                        Some(index) => index,
-                        None => {
-                            let index = groups.len();
-                            let representative = mask_row(row);
-                            charge_group(
-                                limits,
-                                &[Value::Null],
-                                &representative,
-                                aggregates.len(),
-                            )?;
-                            groups.push((
-                                vec![Value::Null],
-                                representative,
-                                aggregates.iter().map(AggState::<E>::new).collect(),
-                            ));
-                            null_group = Some(index);
-                            index
-                        }
-                    },
-                }
-            } else if single_str_key {
-                let eval_holder;
-                let value_ref = if let Some(col_idx) = single_key_col {
-                    &row.values[col_idx]
-                } else {
-                    eval_holder = group_exprs[0].eval_row(row)?;
-                    &eval_holder
-                };
-                match value_ref {
-                    Value::Varchar(s) => match str_map.get(s.as_str()) {
-                        Some(index) => *index,
-                        None => {
-                            let index = groups.len();
-                            let representative = mask_row(row);
-                            let owned_key = Value::Varchar(s.clone());
-                            charge_group(
-                                limits,
-                                std::slice::from_ref(&owned_key),
-                                &representative,
-                                aggregates.len(),
-                            )?;
-                            groups.push((
-                                vec![owned_key],
-                                representative,
-                                aggregates.iter().map(AggState::<E>::new).collect(),
-                            ));
-                            str_map.insert(s.clone(), index);
-                            index
-                        }
-                    },
-                    Value::Null => match null_group {
-                        Some(index) => index,
-                        None => {
-                            let index = groups.len();
-                            let representative = mask_row(row);
-                            charge_group(
-                                limits,
-                                &[Value::Null],
-                                &representative,
-                                aggregates.len(),
-                            )?;
-                            groups.push((
-                                vec![Value::Null],
-                                representative,
-                                aggregates.iter().map(AggState::<E>::new).collect(),
-                            ));
-                            null_group = Some(index);
-                            index
-                        }
-                    },
-                    other => {
-                        let key = vec![other.clone()];
-                        let hash = hash_key_row(&key, key_domains);
-                        let group_index = hash_table.get(&hash).and_then(|candidates| {
-                            candidates.iter().copied().find(|index| {
-                                groups.get(*index).is_some_and(|(existing, _, _)| {
-                                    key_rows_equal(existing, &key, key_domains)
-                                })
-                            })
-                        });
-                        match group_index {
-                            Some(index) => index,
-                            None => {
-                                let index = groups.len();
-                                let representative = mask_row(row);
-                                charge_group(limits, &key, &representative, aggregates.len())?;
-                                groups.push((
-                                    key,
-                                    representative,
-                                    aggregates.iter().map(AggState::<E>::new).collect(),
-                                ));
-                                hash_table.entry(hash).or_default().push(index);
-                                index
-                            }
-                        }
-                    }
-                }
-            } else {
-                // The row's key is coerced into scratch slots that keep their
-                // allocations; only a new group copies it.
-                key_scratch.resize(group_exprs.len(), Value::Null);
-                for ((expression, domain), slot) in group_exprs
-                    .iter()
-                    .zip(key_domains)
-                    .zip(key_scratch.iter_mut())
-                {
-                    let value = expression.eval_borrow(row)?;
-                    domain.coerce_into(&value, slot)?;
-                }
-                let key = &key_scratch;
-                let hash = hash_key_row(key, key_domains);
-                let group_index = hash_table.get(&hash).and_then(|candidates| {
-                    candidates.iter().copied().find(|index| {
-                        groups.get(*index).is_some_and(|(existing, _, _)| {
-                            key_rows_equal(existing, key, key_domains)
-                        })
-                    })
-                });
-                match group_index {
-                    Some(index) => index,
-                    None => {
-                        let index = groups.len();
-                        let representative = mask_row(row);
-                        charge_group(limits, key, &representative, aggregates.len())?;
-                        groups.push((
-                            key.clone(),
-                            representative,
-                            aggregates.iter().map(AggState::<E>::new).collect(),
-                        ));
-                        hash_table.entry(hash).or_default().push(index);
-                        index
-                    }
-                }
-            };
-            let (_, _, states) = &mut groups[index];
+            keys.start();
+            for expression in group_exprs {
+                keys.push(&*expression.eval_borrow(row)?)?;
+            }
+            let (index, new) = keys.insert()?;
+            if new {
+                let representative = mask_row(row);
+                limits.charge_workspace(
+                    keys.key_cost()
+                        + estimate_row_bytes(&representative)
+                        + (aggregates.len() as u64) * 128,
+                    "hash aggregate",
+                )?;
+                groups.push((
+                    representative,
+                    aggregates.iter().map(AggState::<E>::new).collect(),
+                ));
+            }
+            let (_, states) = &mut groups[index];
             for (state, spec) in states.iter_mut().zip(aggregates) {
                 state.update(spec, row)?;
             }
@@ -487,14 +288,13 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             // an empty input. COUNT(*) is zero and all other aggregates NULL.
             let base = Row::new(vec![Value::Null; self.input_width]);
             groups.push((
-                Vec::new(),
                 base,
                 self.aggregates.iter().map(AggState::<E>::new).collect(),
             ));
         }
         let _ = row_count;
 
-        for (_, base_row, states) in groups {
+        for (base_row, states) in groups {
             let aggregate_values = states
                 .iter()
                 .map(AggState::<E>::finish)
@@ -532,10 +332,13 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
         let masks = grouping_masks(sets, self.group_exprs.len())?;
         let mut groups: Vec<Group<E>> = Vec::new();
         {
-            let mut hash_tables: Vec<FxHashMap<u64, Vec<usize>>> =
-                (0..masks.len()).map(|_| FxHashMap::default()).collect();
+            // Groups of different sets are different keys.
+            let mut keys = KeyTable::new(
+                std::iter::once(KeyDomain::INT)
+                    .chain(self.key_domains.iter().copied())
+                    .collect(),
+            );
             let group_exprs = &self.group_exprs;
-            let key_domains = &self.key_domains;
             let aggregates = &self.aggregates;
             let limits = &mut self.limits;
             let mut row_count = 0usize;
@@ -547,46 +350,27 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                     raw.push(expr.eval_row(row)?);
                 }
                 for (set_id, active) in masks.iter().enumerate() {
-                    let mut key_values = Vec::with_capacity(group_exprs.len());
+                    keys.start();
+                    keys.push(&Value::Int64(set_id as i64))?;
                     for (value, active) in raw.iter().zip(active) {
-                        key_values.push(if *active { value.clone() } else { Value::Null });
+                        keys.push(if *active { value } else { &Value::Null })?;
                     }
-                    let key = coerce_key_row(&key_values, key_domains)?;
-                    let hash = hash_key_row(&key, key_domains);
-                    let table = &mut hash_tables[set_id];
-                    let existing = table.get(&hash).and_then(|candidates| {
-                        candidates.iter().copied().find(|index| {
-                            groups.get(*index).is_some_and(|(_, existing_key, _, _)| {
-                                key_rows_equal(existing_key, &key, key_domains)
-                            })
-                        })
-                    });
-                    let index = match existing {
-                        Some(index) => index,
-                        None => {
-                            let index = groups.len();
-                            let representative = row.clone();
-                            let key_bytes = key
-                                .iter()
-                                .map(|value| estimate_row_bytes(&Row::new(vec![value.clone()])))
-                                .sum::<u64>();
-                            limits.charge_workspace(
-                                key_bytes
-                                    + estimate_row_bytes(&representative)
-                                    + (aggregates.len() as u64) * 128,
-                                "hash aggregate",
-                            )?;
-                            groups.push((
-                                set_id,
-                                key,
-                                representative,
-                                aggregates.iter().map(AggState::<E>::new).collect(),
-                            ));
-                            table.entry(hash).or_default().push(index);
-                            index
-                        }
-                    };
-                    let (_, _, _, states) = &mut groups[index];
+                    let (index, new) = keys.insert()?;
+                    if new {
+                        let representative = row.clone();
+                        limits.charge_workspace(
+                            keys.key_cost()
+                                + estimate_row_bytes(&representative)
+                                + (aggregates.len() as u64) * 128,
+                            "hash aggregate",
+                        )?;
+                        groups.push((
+                            set_id,
+                            representative,
+                            aggregates.iter().map(AggState::<E>::new).collect(),
+                        ));
+                    }
+                    let (_, _, states) = &mut groups[index];
                     for (state, spec) in states.iter_mut().zip(aggregates) {
                         state.update(spec, row)?;
                     }
@@ -598,7 +382,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
         // Emit full detail groups before their super-aggregates. A later
         // ORDER BY is stable, so equal sorting keys keep this order.
         groups.sort_by_key(|group| group.0);
-        for (set_id, _key, base_row, states) in groups {
+        for (set_id, base_row, states) in groups {
             let aggregate_values = states
                 .iter()
                 .map(AggState::<E>::finish)
@@ -752,7 +536,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             }
         }
         if !spilled {
-            sort_group_rows(&mut rows, &keys, &domains)?;
+            sort_rows(&mut rows, &keys, &domains)?;
             self.spill_memory = rows;
             self.spill_memory_pos = 0;
         } else {
@@ -997,24 +781,6 @@ fn grouping_eval_row<E: VolcanoExpr>(
     Ok(Row::new(values))
 }
 
-fn sort_group_rows(
-    rows: &mut [Row],
-    keys: &[SortKey],
-    domains: &[Option<Domain>],
-) -> Result<(), DbError> {
-    let mut error = None;
-    rows.sort_by(|left, right| {
-        if error.is_some() {
-            return std::cmp::Ordering::Equal;
-        }
-        compare_rows_for_sort(left, right, keys, domains).unwrap_or_else(|err| {
-            error = Some(err);
-            std::cmp::Ordering::Equal
-        })
-    });
-    error.map_or(Ok(()), Err)
-}
-
 fn flush_group_rows(
     scope: &Arc<SpillScope>,
     rows: &mut Vec<Row>,
@@ -1026,7 +792,7 @@ fn flush_group_rows(
     if rows.is_empty() {
         return Ok(());
     }
-    sort_group_rows(rows, keys, domains)?;
+    sort_rows(rows, keys, domains)?;
     let mut writer = SpillRunWriter::new(Arc::clone(scope));
     for row in rows.iter() {
         limits.cancel.check()?;
@@ -1087,13 +853,8 @@ pub struct AggState<E: VolcanoExpr> {
     /// path computes it. Invariant: at most one of `sum_int`/`sum` is
     /// active (`sum` non-null implies `sum_int` is None).
     sum_int: Option<i64>,
-    distinct_seen: Vec<Value>,
-    /// Hash buckets over `distinct_seen` indices (P3.2): membership probes
-    /// recheck equality only inside one bucket instead of scanning every
-    /// seen value, so DISTINCT aggregation is no longer quadratic in the
-    /// distinct count. Equality semantics are exactly the linear scan's —
-    /// the bucket is a lookup hint, never the decision.
-    distinct_buckets: FxHashMap<u64, Vec<usize>>,
+    /// The inputs `DISTINCT` has met.
+    distinct: Option<Box<KeyTable>>,
     /// Order-sensitive aggregates keep their non-null inputs, each with its
     /// `WITHIN GROUP` key values.
     ordered: Option<Box<OrderedState<E>>>,
@@ -1279,8 +1040,11 @@ impl<E: VolcanoExpr> AggState<E> {
             },
             input_column,
             sum_int: None,
-            distinct_seen: Vec::new(),
-            distinct_buckets: FxHashMap::default(),
+            distinct: spec
+                .arg
+                .as_ref()
+                .filter(|_| spec.distinct)
+                .map(|arg| Box::new(KeyTable::new(vec![KeyDomain::of(&arg.expr_type())]))),
             ordered: spec.ordered.as_deref().map(|ordered| {
                 Box::new(OrderedState::<E> {
                     spec: ordered.clone(),
@@ -1305,25 +1069,13 @@ impl<E: VolcanoExpr> AggState<E> {
             (_, Some(arg)) => arg.eval_row(row)?,
             (_, None) => Value::Int64(1),
         };
-        if spec.distinct && spec.arg.is_some() {
-            let domain = spec
-                .arg
-                .as_ref()
-                .map_or(KeyDomain::Opaque, |arg| KeyDomain::of(&arg.expr_type()));
-            let identity = domain.coerce(&value)?;
-            use std::hash::Hasher;
-            let mut hasher = FxHasher::default();
-            hash_key_position(&identity, domain, &mut hasher);
-            let hash = hasher.finish();
-            let bucket = self.distinct_buckets.entry(hash).or_default();
-            if bucket
-                .iter()
-                .any(|index| key_position_eq(&self.distinct_seen[*index], &identity, domain))
-            {
+        if let Some(distinct) = self.distinct.as_mut() {
+            distinct.start();
+            distinct.push(&value)?;
+            let (_, new) = distinct.insert()?;
+            if !new {
                 return Ok(());
             }
-            bucket.push(self.distinct_seen.len());
-            self.distinct_seen.push(identity);
         }
         match self.func {
             AggregateFunc::Keep { .. } => {}

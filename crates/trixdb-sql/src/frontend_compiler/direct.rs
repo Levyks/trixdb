@@ -11,7 +11,8 @@ use std::sync::Arc;
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 use trixdb_executor::operators::{Executor, compare_keys_for_sort};
 use trixdb_executor::{
-    IndexWalk, RangeBinding, RawEvalResult, partitions_for_scan, scan_table_rows,
+    IndexWalk, RangeBinding, RawTruth, RowRead, compare_raw, compares_raw, partitions_for_scan,
+    scan_table_rows,
 };
 use trixdb_ir::access::RangeProgram;
 use trixdb_ir::expr::{AggregateFunc, BoundExpr, ExprKind, ExprRef};
@@ -956,9 +957,12 @@ pub(crate) fn execute_with_outer(
         &plan.table,
         &partition_list,
         &choose_access(&plan.table, predicate.as_ref(), false),
-        Some(needed),
-        instr,
-        cancel,
+        RowRead {
+            needed_columns: Some(needed),
+            filter: None,
+            instr,
+            cancel,
+        },
     )?;
     // The residual filter may only be skipped when the chosen access enforces
     // the predicate exactly.
@@ -1221,7 +1225,7 @@ fn eval_conjunct_raw(
     cmp: &Conjunct,
     binds: &[Value],
     config: &dyn BindConfig,
-) -> Result<RawEvalResult, DbError> {
+) -> Result<RawTruth, DbError> {
     let (col_idx, col_ty, domain, declared, raw_op, other) = match (&cmp.left, &cmp.right) {
         (
             Operand::Column {
@@ -1248,67 +1252,23 @@ fn eval_conjunct_raw(
             cmp.op.flip(),
             other,
         ),
-        _ => return Ok(RawEvalResult::Fallback),
+        _ => return Ok(RawTruth::Undecided),
     };
     if matches!(other, Operand::Column { .. } | Operand::OuterCol { .. }) {
-        return Ok(RawEvalResult::Fallback);
+        return Ok(RawTruth::Undecided);
     }
     let rhs = align_declared(domain, declared, eval_operand(other, None, binds, config)?);
     if rhs.is_null() {
-        return Ok(RawEvalResult::Reject);
+        return Ok(RawTruth::NotTrue);
     }
-    match (col_ty, rhs.as_ref()) {
-        (DataType::Int64, Value::Int64(r)) => match raw.col_i64(col_idx)? {
-            RawCol::Null => Ok(RawEvalResult::Reject),
-            RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r)) {
-                RawEvalResult::Accept
-            } else {
-                RawEvalResult::Reject
-            }),
-            RawCol::Fallback => Ok(RawEvalResult::Fallback),
-        },
-        (DataType::Timestamp { .. } | DataType::Date, Value::Timestamp(r)) => {
-            match raw.col_timestamp(col_idx)? {
-                RawCol::Null => Ok(RawEvalResult::Reject),
-                RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r)) {
-                    RawEvalResult::Accept
-                } else {
-                    RawEvalResult::Reject
-                }),
-                RawCol::Fallback => Ok(RawEvalResult::Fallback),
-            }
-        }
-        (DataType::Varchar { .. } | DataType::Text(_), Value::Varchar(r)) => {
-            match raw.col_str(col_idx)? {
-                RawCol::Null => Ok(RawEvalResult::Reject),
-                RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r.as_str())) {
-                    RawEvalResult::Accept
-                } else {
-                    RawEvalResult::Reject
-                }),
-                RawCol::Fallback => Ok(RawEvalResult::Fallback),
-            }
-        }
-        (DataType::Bool, Value::Bool(r)) => match raw.col_bool(col_idx)? {
-            RawCol::Null => Ok(RawEvalResult::Reject),
-            RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r)) {
-                RawEvalResult::Accept
-            } else {
-                RawEvalResult::Reject
-            }),
-            RawCol::Fallback => Ok(RawEvalResult::Fallback),
-        },
-        (DataType::Float64, Value::Float64(r)) if r.is_finite() => match raw.col_f64(col_idx)? {
-            RawCol::Null => Ok(RawEvalResult::Reject),
-            RawCol::Value(v) => Ok(match v.partial_cmp(r) {
-                Some(ord) if raw_op.holds(ord) => RawEvalResult::Accept,
-                Some(_) => RawEvalResult::Reject,
-                None => RawEvalResult::Fallback,
-            }),
-            RawCol::Fallback => Ok(RawEvalResult::Fallback),
-        },
-        _ => Ok(RawEvalResult::Fallback),
+    if !compares_raw(col_ty, &rhs) {
+        return Ok(RawTruth::Undecided);
     }
+    Ok(match compare_raw(raw, col_idx, &rhs)? {
+        RawCol::Value(ordering) if raw_op.holds(ordering) => RawTruth::True,
+        RawCol::Value(_) | RawCol::Null => RawTruth::NotTrue,
+        RawCol::Fallback => RawTruth::Undecided,
+    })
 }
 
 #[inline]
@@ -1327,14 +1287,14 @@ fn eval_residual_and_decode(
         let mut fallback = false;
         for &pred_idx in residual_indices {
             match eval_conjunct_raw(&raw_row, &plan.predicate[pred_idx], binds, config)? {
-                RawEvalResult::Reject => {
+                RawTruth::NotTrue => {
                     if let Some(instr) = instr {
                         instr.stats.count(&instr.stats.projected_row_decodes, 1);
                     }
                     return Ok(false);
                 }
-                RawEvalResult::Accept => {}
-                RawEvalResult::Fallback => {
+                RawTruth::True => {}
+                RawTruth::Undecided => {
                     fallback = true;
                     break;
                 }

@@ -9,7 +9,7 @@ use trixdb_catalog::{
 use trixdb_compiler_port::schema::{CreateIndex, IndexKey};
 use trixdb_core::cancel::Cancel;
 use trixdb_core::{ConstraintState, DbError, Row, Value};
-use trixdb_executor::{rewrite_visible_payload, scan_table_rows};
+use trixdb_executor::{RowRead, rewrite_visible_payload, scan_table_rows};
 use trixdb_ir::access::AccessPath;
 use trixdb_rowstore::keyutil::{
     encode_guard_owner, unique_index_guard_key, unique_index_guard_range,
@@ -175,9 +175,7 @@ pub(super) fn build_index(
         table,
         &partitions,
         &AccessPath::Full,
-        None,
-        None,
-        cancel,
+        RowRead::all(cancel),
     )?;
     let desc: Vec<bool> = index.columns.iter().map(|column| column.desc).collect();
     let mut seen: HashSet<Vec<u8>> = HashSet::new();

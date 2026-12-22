@@ -5,56 +5,43 @@ use std::sync::Arc;
 
 use trixdb_core::{ColumnMeta, DbError, Decimal, Domain, Row, Value};
 
+use super::sort_rows;
 use crate::spill::{SpillFile, SpillReader, SpillScope, SpillWriter, encoded_record_size};
 use crate::volcano::{
-    Executor, FxHashMap, KeyDomain, OperatorLimits, RowBuf, coerce_key_row, coerce_key_row_into,
-    compare_keys_for_sort, estimate_row_bytes, hash_key_row, key_domains_for_types, key_rows_equal,
-    sort_domain,
+    Executor, KeyDomain, KeyTable, OperatorLimits, RowBuf, coerce_key_row, compare_keys_for_sort,
+    estimate_row_bytes, key_domains_for_types, key_rows_equal, sort_domain,
 };
+use trixdb_ir::expr::SortKey;
 use trixdb_ir::spec::{FetchCount, FetchWindow};
 
 /// The distinct rows seen so far, compared as `DISTINCT` compares them.
 pub struct DistinctRows {
-    keys: Vec<Vec<Value>>,
-    buckets: FxHashMap<u64, Vec<usize>>,
-    domains: Vec<KeyDomain>,
+    keys: KeyTable,
 }
 
 impl DistinctRows {
     pub fn new(columns: &[ColumnMeta]) -> Self {
         Self {
-            keys: Vec::new(),
-            buckets: FxHashMap::default(),
-            domains: key_domains_for_types(columns.iter().map(|column| &column.data_type)),
+            keys: KeyTable::new(key_domains_for_types(
+                columns.iter().map(|column| &column.data_type),
+            )),
         }
     }
 
     /// Whether `row` is new.
     pub fn insert(&mut self, row: &[Value]) -> Result<bool, DbError> {
-        let key = coerce_key_row(row, &self.domains)?;
-        let bucket = self
-            .buckets
-            .entry(hash_key_row(&key, &self.domains))
-            .or_default();
-        if bucket
-            .iter()
-            .any(|index| key_rows_equal(&self.keys[*index], &key, &self.domains))
-        {
-            return Ok(false);
+        self.keys.start();
+        for value in row {
+            self.keys.push(value)?;
         }
-        bucket.push(self.keys.len());
-        self.keys.push(key);
-        Ok(true)
+        Ok(self.keys.insert()?.1)
     }
 }
 
 pub struct DistinctExec {
     input: Option<Box<dyn Executor>>,
     schema: Vec<ColumnMeta>,
-    seen_keys: Vec<Vec<Value>>,
-    /// The current row's coerced key, kept across rows.
-    key_scratch: Vec<Value>,
-    seen_buckets: FxHashMap<u64, Vec<usize>>,
+    seen: KeyTable,
     key_domains: Vec<KeyDomain>,
     distinct_width: Option<usize>,
     limits: OperatorLimits,
@@ -75,9 +62,7 @@ impl DistinctExec {
         Self {
             input: Some(input),
             schema,
-            seen_keys: Vec::new(),
-            key_scratch: Vec::new(),
-            seen_buckets: FxHashMap::default(),
+            seen: KeyTable::new(key_domains.clone()),
             key_domains,
             distinct_width: None,
             limits: OperatorLimits::default(),
@@ -98,9 +83,7 @@ impl DistinctExec {
         Self {
             input: Some(input),
             schema,
-            seen_keys: Vec::new(),
-            key_scratch: Vec::new(),
-            seen_buckets: FxHashMap::default(),
+            seen: KeyTable::new(key_domains.clone()),
             key_domains,
             distinct_width: Some(width),
             limits: OperatorLimits::default(),
@@ -187,26 +170,9 @@ impl DistinctExec {
             }
             let width = self.distinct_width.unwrap_or(self.schema.len());
             for row in rows {
-                let domains = &self.key_domains[..width];
-                let key = coerce_key_row(&row.values[..width], domains)?;
-                let hash = hash_key_row(&key, domains);
-                let duplicate = self.seen_buckets.get(&hash).is_some_and(|bucket| {
-                    bucket
-                        .iter()
-                        .any(|&idx| key_rows_equal(&self.seen_keys[idx], &key, domains))
-                });
-                if duplicate {
+                if !self.is_new(&row.values[..width], estimate_row_bytes(&row))? {
                     continue;
                 }
-                let retained = estimate_row_bytes(&row)
-                    + key
-                        .iter()
-                        .map(|value| estimate_row_bytes(&Row::new(vec![value.clone()])))
-                        .sum::<u64>();
-                self.limits.charge_workspace(retained, "distinct")?;
-                let idx = self.seen_keys.len();
-                self.seen_keys.push(key);
-                self.seen_buckets.entry(hash).or_default().push(idx);
                 self.pending.push_back(row);
             }
             return Ok(());
@@ -236,6 +202,21 @@ impl DistinctExec {
         self.spill_last = None;
         self.spill_merge = Some(SpillMerge::new(runs, self.schema.len())?);
         Ok(())
+    }
+
+    /// Whether no row with this key came before. A new one is charged with
+    /// its row; a repeated one costs only the lookup.
+    fn is_new(&mut self, key: &[Value], row_bytes: u64) -> Result<bool, DbError> {
+        self.seen.start();
+        for value in key {
+            self.seen.push(value)?;
+        }
+        let (_, new) = self.seen.insert()?;
+        if new {
+            self.limits
+                .charge_workspace(row_bytes + self.seen.key_cost(), "distinct")?;
+        }
+        Ok(new)
     }
 }
 
@@ -293,25 +274,7 @@ impl Executor for DistinctExec {
             // retained. Duplicate rows cost nothing but the probe.
             self.limits.poll_cancel(self.examined)?;
             let width = self.distinct_width.unwrap_or(out.values().len());
-            let domains = &self.key_domains[..width];
-            coerce_key_row_into(&out.values()[..width], domains, &mut self.key_scratch)?;
-            let key = &self.key_scratch;
-            let hash = hash_key_row(key, domains);
-            let duplicate = self.seen_buckets.get(&hash).is_some_and(|bucket| {
-                bucket
-                    .iter()
-                    .any(|&idx| key_rows_equal(&self.seen_keys[idx], key, domains))
-            });
-            if !duplicate {
-                let retained = estimate_row_bytes(out.as_row())
-                    + key
-                        .iter()
-                        .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
-                        .sum::<u64>();
-                self.limits.charge_workspace(retained, "distinct")?;
-                let idx = self.seen_keys.len();
-                self.seen_keys.push(key.clone());
-                self.seen_buckets.entry(hash).or_default().push(idx);
+            if self.is_new(&out.values()[..width], estimate_row_bytes(out.as_row()))? {
                 return Ok(true);
             }
         }
@@ -332,10 +295,10 @@ pub enum SetOpKind {
 
 /// Binary set operation. Without `ALL` duplicates collapse on both sides before
 /// membership is tested; with it each right row answers for one left row. NULL keys compare equal to NULL keys (the same
-/// key-equality rules as DISTINCT, shared through `coerce_key_row` /
-/// `key_rows_equal`). The right side is materialized once as a key set; the
-/// left streams with dedupe tracking — memory is bounded by the distinct
-/// keys of both sides, charged to the operator budget.
+/// key-equality rules as DISTINCT). The right side is read once into the table
+/// of keys; the left streams and adds the keys it meets to the same table, so
+/// memory is bounded by the distinct keys of both sides, charged to the
+/// operator budget.
 pub struct SetOpExec {
     kind: SetOpKind,
     /// Rows count as often as they occur.
@@ -343,13 +306,11 @@ pub struct SetOpExec {
     left: Option<Box<dyn Executor>>,
     right: Option<Box<dyn Executor>>,
     schema: Vec<ColumnMeta>,
-    right_keys: Vec<Vec<Value>>,
-    /// How many right rows with each key no left row has met yet.
+    keys: KeyTable,
+    /// By key number, how many right rows no left row has met yet.
     right_left_over: Vec<u64>,
-    right_buckets: FxHashMap<u64, Vec<usize>>,
-    seen_left: Vec<Vec<Value>>,
-    left_buckets: FxHashMap<u64, Vec<usize>>,
-    key_domains: Vec<KeyDomain>,
+    /// By key number, whether a left row had it.
+    seen_left: Vec<bool>,
     right_done: bool,
     limits: OperatorLimits,
     examined: u64,
@@ -363,19 +324,16 @@ impl SetOpExec {
         right: Box<dyn Executor>,
         schema: Vec<ColumnMeta>,
     ) -> Self {
-        let key_domains = key_domains_for_types(schema.iter().map(|c| &c.data_type));
+        let keys = KeyTable::new(key_domains_for_types(schema.iter().map(|c| &c.data_type)));
         Self {
             kind,
             all,
             left: Some(left),
             right: Some(right),
             schema,
-            right_keys: Vec::new(),
+            keys,
             right_left_over: Vec::new(),
-            right_buckets: FxHashMap::default(),
             seen_left: Vec::new(),
-            left_buckets: FxHashMap::default(),
-            key_domains,
             right_done: false,
             limits: OperatorLimits::default(),
             examined: 0,
@@ -387,13 +345,20 @@ impl SetOpExec {
         self
     }
 
-    fn right_position(&self, hash: u64, key: &[Value]) -> Option<usize> {
-        self.right_buckets.get(&hash).and_then(|bucket| {
-            bucket
-                .iter()
-                .copied()
-                .find(|index| key_rows_equal(&self.right_keys[*index], key, &self.key_domains))
-        })
+    /// The number of the row's key, adding it when it is new.
+    fn number(&mut self, row: &[Value]) -> Result<usize, DbError> {
+        self.keys.start();
+        for value in row {
+            self.keys.push(value)?;
+        }
+        let (key, new) = self.keys.insert()?;
+        if new {
+            self.limits
+                .charge_workspace(self.keys.key_cost(), "set operation")?;
+            self.right_left_over.push(0);
+            self.seen_left.push(false);
+        }
+        Ok(key)
     }
 
     fn drain_right(&mut self) -> Result<(), DbError> {
@@ -404,22 +369,8 @@ impl SetOpExec {
         while right.next_into(&mut right_buf)? {
             self.examined += 1;
             self.limits.poll_cancel(self.examined)?;
-            let key = coerce_key_row(right_buf.values(), &self.key_domains)?;
-            let hash = hash_key_row(&key, &self.key_domains);
-            let known = self.right_position(hash, &key);
-            if let Some(index) = known {
-                self.right_left_over[index] += 1;
-            } else {
-                let retained: u64 = key
-                    .iter()
-                    .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
-                    .sum();
-                self.limits.charge_workspace(retained, "set operation")?;
-                let idx = self.right_keys.len();
-                self.right_keys.push(key);
-                self.right_left_over.push(1);
-                self.right_buckets.entry(hash).or_default().push(idx);
-            }
+            let key = self.number(right_buf.values())?;
+            self.right_left_over[key] += 1;
         }
         self.right_done = true;
         Ok(())
@@ -449,54 +400,22 @@ impl SetOpExec {
         while left.next_into(out)? {
             self.examined += 1;
             self.limits.poll_cancel(self.examined)?;
-            let key = coerce_key_row(out.values(), &self.key_domains)?;
-            let hash = hash_key_row(&key, &self.key_domains);
+            let key = self.number(out.values())?;
+            let on_right = self.right_left_over[key] > 0;
             if self.all {
-                let matched = self
-                    .right_position(hash, &key)
-                    .filter(|index| self.right_left_over[*index] > 0);
-                if let Some(index) = matched {
-                    self.right_left_over[index] -= 1;
+                if on_right {
+                    self.right_left_over[key] -= 1;
                 }
-                if matched.is_some() == matches!(self.kind, SetOpKind::Intersect) {
-                    return Ok(true);
-                }
+            } else if std::mem::replace(&mut self.seen_left[key], true) {
                 continue;
             }
-            if self.left_buckets.get(&hash).is_some_and(|bucket| {
-                bucket
-                    .iter()
-                    .any(|&idx| key_rows_equal(&self.seen_left[idx], &key, &self.key_domains))
-            }) {
-                continue;
-            }
-            let member = self.right_position(hash, &key).is_some();
-            let emit = match self.kind {
-                SetOpKind::Intersect => member,
-                SetOpKind::Except => !member,
-            };
-            if emit {
-                let retained: u64 = key
-                    .iter()
-                    .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
-                    .sum();
-                self.limits.charge_workspace(retained, "set operation")?;
-                let idx = self.seen_left.len();
-                self.seen_left.push(key);
-                self.left_buckets.entry(hash).or_default().push(idx);
+            if on_right == matches!(self.kind, SetOpKind::Intersect) {
                 return Ok(true);
             }
-            // Non-emitted rows still count as seen for dedupe: Oracle's
-            // distinct semantics are about the key, not the emission.
-            let idx = self.seen_left.len();
-            self.seen_left.push(key);
-            self.left_buckets.entry(hash).or_default().push(idx);
         }
         Ok(false)
     }
 }
-
-use trixdb_ir::expr::SortKey;
 
 pub struct SortExec {
     window: Option<FetchWindow>,
@@ -551,21 +470,6 @@ impl SortExec {
         self
     }
 
-    /// Stable sort, so rows with equal keys keep their arrival order.
-    fn sort_rows(&self, rows: &mut [Row]) -> Result<(), DbError> {
-        let mut error = None;
-        rows.sort_by(|a, b| {
-            if error.is_some() {
-                return std::cmp::Ordering::Equal;
-            }
-            compare_rows_for_sort(a, b, &self.keys, &self.domains).unwrap_or_else(|err| {
-                error = Some(err);
-                std::cmp::Ordering::Equal
-            })
-        });
-        error.map_or(Ok(()), Err)
-    }
-
     /// Bounded top-N: buffer up to twice `top` rows, then sort and drop the
     /// tail. Once a full `top` is held, a row not strictly before the last of
     /// them can never be emitted and is not even copied.
@@ -593,7 +497,7 @@ impl SortExec {
                 *buf.values_mut() = values;
             }
             if rows.len() >= batch {
-                self.sort_rows(&mut rows)?;
+                sort_rows(&mut rows, &self.keys, &self.domains)?;
                 for dropped in rows.drain(top..) {
                     self.limits.release_workspace(estimate_row_bytes(&dropped));
                     spare.push(dropped.values);
@@ -601,7 +505,7 @@ impl SortExec {
                 bounded = true;
             }
         }
-        self.sort_rows(&mut rows)?;
+        sort_rows(&mut rows, &self.keys, &self.domains)?;
         rows.truncate(top);
         self.rows = rows.into();
         self.initialized = true;
@@ -679,7 +583,7 @@ impl SortExec {
             rows.push(buf.take_row());
         }
         if !input_sorted {
-            self.sort_rows(&mut rows)?;
+            sort_rows(&mut rows, &self.keys, &self.domains)?;
         }
         if let Some(window) = self.window {
             self.apply_window(&mut rows, window)?;
@@ -698,7 +602,7 @@ impl SortExec {
         if rows.is_empty() {
             return Ok(());
         }
-        self.sort_rows(rows)?;
+        sort_rows(rows, &self.keys, &self.domains)?;
         let mut writer = SpillRunWriter::new(Arc::clone(scope));
         for row in rows.iter() {
             self.limits.cancel.check()?;
@@ -753,7 +657,7 @@ impl SortExec {
         }
         if !spilled {
             if !rows.is_empty() {
-                self.sort_rows(&mut rows)?;
+                sort_rows(&mut rows, &self.keys, &self.domains)?;
                 if let Some(window) = self.window {
                     self.apply_window(&mut rows, window)?;
                 } else if let Some(top) = self.top {
@@ -1130,24 +1034,6 @@ impl SpillOutputLimit {
     }
 }
 
-fn sort_distinct_rows(
-    rows: &mut [Row],
-    keys: &[SortKey],
-    domains: &[Option<Domain>],
-) -> Result<(), DbError> {
-    let mut error = None;
-    rows.sort_by(|left, right| {
-        if error.is_some() {
-            return std::cmp::Ordering::Equal;
-        }
-        compare_rows_for_sort(left, right, keys, domains).unwrap_or_else(|err| {
-            error = Some(err);
-            std::cmp::Ordering::Equal
-        })
-    });
-    error.map_or(Ok(()), Err)
-}
-
 fn flush_distinct_rows(
     scope: &Arc<SpillScope>,
     rows: &mut Vec<Row>,
@@ -1159,7 +1045,7 @@ fn flush_distinct_rows(
     if rows.is_empty() {
         return Ok(());
     }
-    sort_distinct_rows(rows, keys, domains)?;
+    sort_rows(rows, keys, domains)?;
     let mut writer = SpillRunWriter::new(Arc::clone(scope));
     for row in rows.iter() {
         limits.cancel.check()?;

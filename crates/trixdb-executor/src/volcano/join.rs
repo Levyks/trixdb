@@ -10,8 +10,8 @@ use trixdb_ir::spec::JoinType;
 use trixdb_storage::profile::{Phase, timed};
 
 use super::{
-    Executor, FxHashMap, InlAccess, KeyDomain, OperatorLimits, RowBuf, RowProbe, UniqueLookup,
-    VolcanoExpr, VolcanoShape, coerce_key_row, estimate_row_bytes, hash_key_row,
+    Executor, FxHashMap, InlAccess, KeyDomain, KeyTable, OperatorLimits, RowBuf, RowProbe,
+    UniqueLookup, VolcanoExpr, VolcanoShape, coerce_key_row, estimate_row_bytes,
     key_domains_for_types, key_position_eq, key_rows_equal,
 };
 use crate::operators::{SpillRun, SpillRunReader, SpillRunWriter};
@@ -340,6 +340,8 @@ pub struct IndexedNestedLoopExec<E: VolcanoExpr> {
     active_scan: Option<Box<dyn RowProbe>>,
     active_positions: Vec<usize>,
     active_coerced: Vec<Value>,
+    /// The distinct keys of the current chunk.
+    chunk_keys: KeyTable,
     /// The probed row being joined, decoded in place; `has_right` says
     /// whether it holds one.
     right: Row,
@@ -378,6 +380,7 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             left_keys,
             right_keys,
             residual,
+            chunk_keys: KeyTable::new(key_domains.clone()),
             key_domains,
             schema,
             limits: OperatorLimits::default(),
@@ -472,91 +475,34 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             self.matched.clear();
             self.matched.resize(self.chunk_rows.len(), false);
             self.unmatched_next = 0;
-            // Coerced key forms per group, parallel to the insertion order
-            // — grouping compares in domain space, never raw bytes.
             let grouping = trixdb_storage::profile::start();
             let mut ordered: Vec<(Vec<Value>, Vec<Value>, Vec<usize>)> = Vec::new();
-            // Single exact-integer key specialization (same shape as the
-            // grouped aggregate): a typed map replaces per-row key vectors,
-            // coercion passes and Value hashing — grouping cost collapses to
-            // one integer lookup per outer row.
-            let single_int_key = self.left_keys.len() == 1 && self.key_domains[0] == KeyDomain::INT;
-            if single_int_key {
-                let key_index = self.left_keys[0];
-                let mut int_map: FxHashMap<i64, usize> = FxHashMap::default();
-                for (position, row) in self.chunk_rows.iter().enumerate() {
-                    let key = match &row.values[key_index] {
-                        Value::Int64(key) => *key,
-                        Value::Null => continue,
-                        other => {
-                            return Err(DbError::TypeMismatch(format!(
-                                "comparison domain integer input got {other:?}"
-                            )));
-                        }
-                    };
-                    match int_map.get(&key) {
-                        Some(group_index) => ordered[*group_index].2.push(position),
-                        None => {
-                            int_map.insert(key, ordered.len());
-                            let (mut key_values, mut coerced, mut positions) =
-                                self.group_pool.pop().unwrap_or_default();
-                            key_values.clear();
-                            key_values.push(Value::Int64(key));
-                            coerced.clear();
-                            coerced.push(Value::Int64(key));
-                            positions.clear();
-                            positions.push(position);
-                            ordered.push((key_values, coerced, positions));
-                        }
-                    }
+            self.chunk_keys.clear();
+            for (position, row) in self.chunk_rows.iter().enumerate() {
+                self.chunk_keys.start();
+                for index in &self.left_keys {
+                    self.chunk_keys.push(&row.values[*index])?;
                 }
-            } else {
-                // Groups sharing a hash are chained through `next` from the
-                // table's head, so a new group allocates no bucket of its own.
-                let mut hash_table: FxHashMap<u64, usize> = FxHashMap::default();
-                let mut next: Vec<Option<usize>> = Vec::new();
+                if self.chunk_keys.has_null() {
+                    continue;
+                }
+                let (group, new) = self.chunk_keys.insert()?;
+                if !new {
+                    ordered[group].2.push(position);
+                    continue;
+                }
                 let (mut key_values, mut coerced, mut positions) =
                     self.group_pool.pop().unwrap_or_default();
-                for (position, row) in self.chunk_rows.iter().enumerate() {
-                    key_values.clear();
-                    key_values.extend(
-                        self.left_keys
-                            .iter()
-                            .map(|index| row.values[*index].clone()),
-                    );
-                    if key_values.iter().any(|value| value.is_null()) {
-                        continue;
-                    }
-                    super::runtime::coerce_key_row_into(
-                        &key_values,
-                        &self.key_domains,
-                        &mut coerced,
-                    )?;
-                    let hash = hash_key_row(&coerced, &self.key_domains);
-                    let head = hash_table.get(&hash).copied();
-                    let mut existing = None;
-                    let mut candidate = head;
-                    while let Some(group_index) = candidate {
-                        if key_rows_equal(&coerced, &ordered[group_index].1, &self.key_domains) {
-                            existing = Some(group_index);
-                            break;
-                        }
-                        candidate = next[group_index];
-                    }
-                    match existing {
-                        Some(group_index) => ordered[group_index].2.push(position),
-                        None => {
-                            hash_table.insert(hash, ordered.len());
-                            next.push(head);
-                            positions.clear();
-                            positions.push(position);
-                            ordered.push((key_values, coerced, positions));
-                            (key_values, coerced, positions) =
-                                self.group_pool.pop().unwrap_or_default();
-                        }
-                    }
+                key_values.clear();
+                coerced.clear();
+                for (index, domain) in self.left_keys.iter().zip(&self.key_domains) {
+                    let value = &row.values[*index];
+                    key_values.push(value.clone());
+                    coerced.push(domain.coerce(value)?);
                 }
-                self.group_pool.push((key_values, coerced, positions));
+                positions.clear();
+                positions.push(position);
+                ordered.push((key_values, coerced, positions));
             }
             trixdb_storage::profile::record(Phase::Grouping, grouping);
             self.groups = ordered.into();
@@ -992,35 +938,11 @@ struct BucketSpan {
     tail: u32,
 }
 
-enum JoinHashIndex {
-    Int(FxHashMap<i64, BucketSpan>),
-    Str(FxHashMap<String, BucketSpan>),
-    Generic(FxHashMap<u64, BucketSpan>),
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SplitTruth {
     Bool(bool),
     Null,
     Fallback,
-}
-
-#[inline]
-fn push_bucket(
-    span_opt: Option<&mut BucketSpan>,
-    next: &mut [u32],
-    row_u32: u32,
-) -> Option<BucketSpan> {
-    if let Some(span) = span_opt {
-        next[span.tail as usize] = row_u32;
-        span.tail = row_u32;
-        None
-    } else {
-        Some(BucketSpan {
-            head: row_u32,
-            tail: row_u32,
-        })
-    }
 }
 
 fn split_col_or_lit<'e: 'a, 'a, S: VolcanoShape<'e>>(
@@ -1141,22 +1063,21 @@ impl Executor for SpillRowsExec {
     }
 }
 
+/// The spill partition of a row. The table a partition is joined through
+/// indexes by the low bits of the same hash, so partitions use the high ones.
 fn partition_index(
     values: &[Value],
-    keys: &[usize],
-    domains: &[KeyDomain],
+    columns: &[usize],
+    keys: &mut KeyTable,
     partitions: usize,
 ) -> Result<usize, DbError> {
-    let mut key_values = Vec::with_capacity(keys.len());
-    for &index in keys {
-        let value = values.get(index).cloned().ok_or_else(|| {
+    keys.start();
+    for &index in columns {
+        keys.push(values.get(index).ok_or_else(|| {
             DbError::Internal(format!("join partition key column {index} out of bounds"))
-        })?;
-        key_values.push(value);
+        })?)?;
     }
-    let coerced = coerce_key_row(&key_values, domains)?;
-    let hash = hash_key_row(&coerced, domains);
-    Ok((hash as usize) % partitions.max(1))
+    Ok((keys.hash() >> 32) as usize % partitions.max(1))
 }
 
 enum SpilledPartition<E: VolcanoExpr> {
@@ -1452,8 +1373,10 @@ pub struct HashJoinExec<E: VolcanoExpr> {
     right: Option<Box<dyn Executor>>,
     right_rows: Vec<Row>,
     next_build_row: Vec<u32>,
-    hash_index: JoinHashIndex,
-    exact_bucket_match: bool,
+    /// The distinct keys of the build side, and by key number the chain of
+    /// rows through `next_build_row`.
+    keys: KeyTable,
+    buckets: Vec<BucketSpan>,
     probe_cursor: u32,
     current_left_present: bool,
     left_scratch: RowBuf,
@@ -1462,8 +1385,6 @@ pub struct HashJoinExec<E: VolcanoExpr> {
     left_keys: Vec<usize>,
     right_keys: Vec<usize>,
     key_domains: Vec<KeyDomain>,
-    right_keys_coerced: Vec<Option<Vec<Value>>>,
-    probe_key_values: Option<Vec<Value>>,
     residual: Option<E>,
     join_type: JoinType,
     schema: Vec<ColumnMeta>,
@@ -1515,31 +1436,13 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
             .chain(right.schema())
             .cloned()
             .collect();
-        let hash_index = if left_keys.len() == 1 && key_domains[0] == KeyDomain::INT {
-            JoinHashIndex::Int(FxHashMap::default())
-        } else if left_keys.len() == 1
-            && key_domains[0] == KeyDomain::Opaque
-            && matches!(
-                left.schema()[left_keys[0]].data_type,
-                DataType::Varchar { .. }
-            )
-            && matches!(
-                right.schema()[right_keys[0]].data_type,
-                DataType::Varchar { .. }
-            )
-        {
-            JoinHashIndex::Str(FxHashMap::default())
-        } else {
-            JoinHashIndex::Generic(FxHashMap::default())
-        };
-        let exact_bucket_match = !matches!(hash_index, JoinHashIndex::Generic(_));
         Self {
             left: Some(left),
             right: Some(right),
             right_rows: Vec::new(),
             next_build_row: Vec::new(),
-            hash_index,
-            exact_bucket_match,
+            keys: KeyTable::new(key_domains.clone()),
+            buckets: Vec::new(),
             probe_cursor: EMPTY_BUCKET,
             current_left_present: false,
             left_scratch: RowBuf::with_capacity(left_width),
@@ -1548,8 +1451,6 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
             left_keys,
             right_keys,
             key_domains,
-            right_keys_coerced: Vec::new(),
-            probe_key_values: None,
             residual,
             join_type,
             schema,
@@ -1593,13 +1494,9 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
                 let charged: u64 = seed.iter().map(estimate_row_bytes).sum();
                 self.limits.release_workspace(charged);
                 self.next_build_row.clear();
-                self.right_keys_coerced.clear();
                 self.matched_right.clear();
-                self.hash_index = match &self.hash_index {
-                    JoinHashIndex::Int(_) => JoinHashIndex::Int(FxHashMap::default()),
-                    JoinHashIndex::Str(_) => JoinHashIndex::Str(FxHashMap::default()),
-                    JoinHashIndex::Generic(_) => JoinHashIndex::Generic(FxHashMap::default()),
-                };
+                self.keys.clear();
+                self.buckets.clear();
                 let overflow_row = buf.take_row();
                 return self.initialize_spilled_join(right, overflow_row, seed);
             }
@@ -1611,57 +1508,21 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
                 DbError::ResourceExceeded("hash join build side exceeds u32 index limit".into())
             })?;
             self.next_build_row.push(EMPTY_BUCKET);
-            match &mut self.hash_index {
-                JoinHashIndex::Int(int_map) => {
-                    let col = self.right_keys[0];
-                    match &buf.values()[col] {
-                        Value::Int64(k) => {
-                            if let Some(span) =
-                                push_bucket(int_map.get_mut(k), &mut self.next_build_row, row_u32)
-                            {
-                                int_map.insert(*k, span);
-                            }
-                        }
-                        Value::Null => {}
-                        other => {
-                            return Err(DbError::TypeMismatch(format!(
-                                "comparison domain integer input got {other:?}"
-                            )));
-                        }
-                    }
-                }
-                JoinHashIndex::Str(str_map) => {
-                    let col = self.right_keys[0];
-                    if let Value::Varchar(s) = &buf.values()[col]
-                        && let Some(span) = push_bucket(
-                            str_map.get_mut(s.as_str()),
-                            &mut self.next_build_row,
-                            row_u32,
-                        )
-                    {
-                        str_map.insert(s.clone(), span);
-                    }
-                }
-                JoinHashIndex::Generic(hash_table) => {
-                    let key_values = self
-                        .right_keys
-                        .iter()
-                        .map(|index| buf.values()[*index].clone())
-                        .collect::<Vec<_>>();
-                    let coerced = coerce_key_row(&key_values, &self.key_domains)?;
-                    let has_null_key = coerced.iter().any(Value::is_null);
-                    if !has_null_key {
-                        let hash = hash_key_row(&coerced, &self.key_domains);
-                        if let Some(span) = push_bucket(
-                            hash_table.get_mut(&hash),
-                            &mut self.next_build_row,
-                            row_u32,
-                        ) {
-                            hash_table.insert(hash, span);
-                        }
-                    }
-                    self.right_keys_coerced
-                        .push((!has_null_key).then_some(coerced));
+            self.keys.start();
+            for index in &self.right_keys {
+                self.keys.push(&buf.values()[*index])?;
+            }
+            if !self.keys.has_null() {
+                let (key, new) = self.keys.insert()?;
+                if new {
+                    self.buckets.push(BucketSpan {
+                        head: row_u32,
+                        tail: row_u32,
+                    });
+                } else {
+                    let span = &mut self.buckets[key];
+                    self.next_build_row[span.tail as usize] = row_u32;
+                    span.tail = row_u32;
                 }
             }
             self.right_rows.push(buf.take_row());
@@ -1729,7 +1590,7 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
         while let Some(row) = reader.next_row()? {
             self.limits.cancel.check()?;
             let partition =
-                partition_index(&row.values, &self.right_keys, &self.key_domains, partitions)?;
+                partition_index(&row.values, &self.right_keys, &mut self.keys, partitions)?;
             right_estimated[partition] =
                 right_estimated[partition].saturating_add(estimate_row_bytes(&row));
             right_writers[partition].push(&row)?;
@@ -1755,7 +1616,7 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
             self.limits.poll_cancel(self.examined)?;
             let row = left_buf.take_row();
             let partition =
-                partition_index(&row.values, &self.left_keys, &self.key_domains, partitions)?;
+                partition_index(&row.values, &self.left_keys, &mut self.keys, partitions)?;
             left_writers[partition].push(&row)?;
         }
         let mut left_runs = Vec::with_capacity(partitions);
@@ -1875,89 +1736,21 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
         Row::new(values)
     }
 
-    fn key_matches_with(
-        exact_bucket_match: bool,
-        probe_key_values: Option<&[Value]>,
-        right_keys_coerced: &[Option<Vec<Value>>],
-        key_domains: &[KeyDomain],
-        right_index: usize,
-    ) -> bool {
-        if exact_bucket_match {
-            return true;
-        }
-        let Some(probe) = probe_key_values else {
-            return false;
-        };
-        let Some(Some(build)) = right_keys_coerced.get(right_index) else {
-            return false;
-        };
-        key_rows_equal(probe, build, key_domains)
-    }
-
-    fn key_matches(&self, right_index: usize) -> bool {
-        Self::key_matches_with(
-            self.exact_bucket_match,
-            self.probe_key_values.as_deref(),
-            &self.right_keys_coerced,
-            &self.key_domains,
-            right_index,
-        )
-    }
-
+    /// The first build row with the key of `left`, or [`EMPTY_BUCKET`].
     fn probe_row(
-        hash_index: &JoinHashIndex,
+        keys: &mut KeyTable,
+        buckets: &[BucketSpan],
         left_keys: &[usize],
-        key_domains: &[KeyDomain],
         left: &[Value],
-        probe_key_values: &mut Option<Vec<Value>>,
     ) -> Result<u32, DbError> {
-        *probe_key_values = None;
-        match hash_index {
-            JoinHashIndex::Int(int_map) => {
-                let col = left_keys[0];
-                match &left[col] {
-                    Value::Int64(k) => Ok(int_map.get(k).map_or(EMPTY_BUCKET, |s| s.head)),
-                    Value::Null => Ok(EMPTY_BUCKET),
-                    other => Err(DbError::TypeMismatch(format!(
-                        "comparison domain integer input got {other:?}"
-                    ))),
-                }
-            }
-            JoinHashIndex::Str(str_map) => {
-                let col = left_keys[0];
-                Ok(if let Value::Varchar(s) = &left[col] {
-                    str_map
-                        .get(s.as_str())
-                        .map_or(EMPTY_BUCKET, |span| span.head)
-                } else {
-                    EMPTY_BUCKET
-                })
-            }
-            JoinHashIndex::Generic(hash_table) => {
-                let key_values = left_keys
-                    .iter()
-                    .map(|index| left[*index].clone())
-                    .collect::<Vec<_>>();
-                let coerced = coerce_key_row(&key_values, key_domains)?;
-                if coerced.iter().any(Value::is_null) {
-                    return Ok(EMPTY_BUCKET);
-                }
-                let hash = hash_key_row(&coerced, key_domains);
-                *probe_key_values = Some(coerced);
-                Ok(hash_table.get(&hash).map_or(EMPTY_BUCKET, |s| s.head))
-            }
+        keys.start();
+        for index in left_keys {
+            keys.push(&left[*index])?;
         }
-    }
-
-    fn load_probe_candidates(&mut self) -> Result<(), DbError> {
-        self.probe_cursor = Self::probe_row(
-            &self.hash_index,
-            &self.left_keys,
-            &self.key_domains,
-            self.left_scratch.values(),
-            &mut self.probe_key_values,
-        )?;
-        Ok(())
+        if keys.has_null() {
+            return Ok(EMPTY_BUCKET);
+        }
+        Ok(keys.find().map_or(EMPTY_BUCKET, |key| buckets[key].head))
     }
 }
 
@@ -1987,7 +1780,12 @@ impl<E: VolcanoExpr> Executor for HashJoinExec<E> {
                     .next_into(&mut self.left_scratch)?
                 {
                     self.current_left_present = true;
-                    self.load_probe_candidates()?;
+                    self.probe_cursor = Self::probe_row(
+                        &mut self.keys,
+                        &self.buckets,
+                        &self.left_keys,
+                        self.left_scratch.values(),
+                    )?;
                 } else {
                     if matches!(self.join_type, JoinType::Right | JoinType::Full) {
                         if self.emitted_unmatched_right {
@@ -2022,9 +1820,6 @@ impl<E: VolcanoExpr> Executor for HashJoinExec<E> {
             let right_index = self.probe_cursor as usize;
             self.probe_cursor = self.next_build_row[right_index];
             let right = &self.right_rows[right_index];
-            if !self.key_matches(right_index) {
-                continue;
-            }
             match &self.residual {
                 None => {
                     Self::combine_into(self.left_scratch.as_row(), right, out.values_mut());
@@ -2080,46 +1875,28 @@ impl<E: VolcanoExpr> Executor for HashJoinExec<E> {
             }
             return Ok(());
         }
-        let hash_index = &self.hash_index;
+        let keys = &mut self.keys;
+        let buckets = &self.buckets;
         let left_keys = &self.left_keys;
-        let key_domains = &self.key_domains;
         let right_rows = &self.right_rows;
         let next_build_row = &self.next_build_row;
-        let right_keys_coerced = &self.right_keys_coerced;
-        let exact_bucket_match = self.exact_bucket_match;
         let residual = &self.residual;
         let join_type = self.join_type;
         let left_width = self.left_width;
         let right_width = self.right_width;
         let matched_right = &mut self.matched_right;
-        let mut probe_key_values: Option<Vec<Value>> = None;
         let mut out = RowBuf::with_capacity(self.schema.len());
 
         self.left
             .as_mut()
             .expect("hash join left active")
             .drain(&mut |left_row| {
-                let mut cursor = Self::probe_row(
-                    hash_index,
-                    left_keys,
-                    key_domains,
-                    &left_row.values,
-                    &mut probe_key_values,
-                )?;
+                let mut cursor = Self::probe_row(keys, buckets, left_keys, &left_row.values)?;
                 let mut left_matched = false;
                 let mut left_loaded = false;
                 while cursor != EMPTY_BUCKET {
                     let right_index = cursor as usize;
                     cursor = next_build_row[right_index];
-                    if !Self::key_matches_with(
-                        exact_bucket_match,
-                        probe_key_values.as_deref(),
-                        right_keys_coerced,
-                        key_domains,
-                        right_index,
-                    ) {
-                        continue;
-                    }
                     let right = &right_rows[right_index];
                     let accept = match residual {
                         None => true,
