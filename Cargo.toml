@@ -17,6 +17,8 @@ members = [
     "crates/trixdb",
     "crates/trixdb-difftest",
 ]
+# Its own tests and their dependencies stay upstream.
+exclude = ["vendor/redb"]
 
 [workspace.package]
 version = "0.1.8"
@@ -48,7 +50,7 @@ chrono-tz = "=0.10.4"
 pbkdf2 = "0.12"
 postcard = { version = "1", features = ["alloc"] }
 rand = "0.8"
-redb = "2"
+redb = { path = "vendor/redb", version = "2.6.4" }
 serde = { version = "1", features = ["derive"] }
 md-5 = "0.10"
 num-bigint = "0.4"

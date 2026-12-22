@@ -1,0 +1,24 @@
+[package]
+name = "redb"
+version = "2.6.4"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Christopher Berner <me@cberner.com>"]
+description = "Rust Embedded DataBase, with TrixDB's leaf split and file growth (see PATCHES.md)"
+homepage = "https://www.redb.org"
+repository = "https://github.com/cberner/redb"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+cache_metrics = []
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.104"
+
+[lints.rust]
+unexpected_cfgs = { level = "allow" }
+mismatched_lifetime_syntaxes = "allow"
