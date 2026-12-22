@@ -4,7 +4,7 @@ The Maven coordinates are `com.levyks:trixdb-jdbc` and its transitive
 `com.levyks:trixdb-native` dependency. The parent POM is also required.
 Use JDK 25 for the complete reactor including Micronaut 5 and Flyway 12.11.
 The JDBC, native and Flyway modules still target Java 17.
-The current version is `0.1.8-SNAPSHOT`. Select a release version before
+The current version is `0.2.0-SNAPSHOT`. Select a release version before
 publishing and update the parent references and consumer version together.
 The release profile attaches source and Javadoc JARs. It does not sign or
 publish artifacts.
@@ -32,25 +32,27 @@ The collection script verifies the JNI resource hashes and copies the POMs,
 main JARs, source JARs and Javadocs into the specified empty directory.
 The resulting files are local release inputs for a later publication process.
 
-For a Windows x64-only local build, use the explicit staging option below.
-This bundle is restricted to Windows x64 and must not be published as the
-universal release. Build the matching JNI DLL with the `listeners` feature
-first. The local Maven repository can be supplied to consumers with
+For a local build of one platform, name it with `--only` when staging and
+collecting. Such a bundle must not be published as the universal release. It
+also holds `trixdb-<version>-<rid>.jar`, the driver, bindings and library in one
+file. Build the matching JNI library with the `listeners` feature first. The
+local Maven repository can be supplied to consumers with
 `-Dmaven.repo.local=<repository>`.
 
 ```powershell
-python -B scripts/stage-release-native.py --windows-x64-only C:/path/to/artifacts
+python -B scripts/stage-release-native.py --only win-x64 C:/path/to/artifacts
 python -B scripts/stage-maven-version.py 0.1.1 C:/path/to/new-release-tree
 # Run from new-release-tree/bindings/java
 mvn -B -Dmaven.test.skip=true -Dmaven.repo.local=C:/path/to/local-repository `
   -Dtrixdb.native.resources=C:/path/to/new-release-tree/bindings/java/trixdb-native/target/release-native `
   -pl trixdb-micronaut -am install
-python -B scripts/collect-maven-release.py --windows-x64-only C:/path/to/jars
+python -B scripts/collect-maven-release.py --only win-x64 C:/path/to/jars
 ```
 
-The input DLL belongs at `native/win-x64/trixdb_ffi_jni.dll` beneath the
-artifact root. See [Java network listeners](LISTENERS.md) for usage and
-security considerations. The local build skips test execution and creates
+The input library belongs at `native/<rid>/` beneath the artifact root, here
+`native/win-x64/trixdb_ffi_jni.dll`. See
+[Java network listeners](LISTENERS.md) for usage and security
+considerations. The local build skips test execution and creates
 unsigned artifacts only.
 
 To build a fixed release version without changing development POMs, create

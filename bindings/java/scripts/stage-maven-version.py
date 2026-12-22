@@ -11,7 +11,7 @@ import shutil
 
 
 MODULES = ("trixdb-native", "trixdb-jdbc", "trixdb-flyway", "trixdb-micronaut")
-DEV_VERSION = "0.1.8-SNAPSHOT"
+DEV_VERSION = "0.2.0-SNAPSHOT"
 
 
 def main():
@@ -19,8 +19,8 @@ def main():
     parser.add_argument("version")
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
-        raise ValueError("Expected a three-part release version")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?", args.version):
+        raise ValueError("Expected a release version such as 0.2.0 or 0.2.0-rc.1")
     if args.destination.exists():
         raise FileExistsError(args.destination)
     source = Path(__file__).resolve().parent.parent

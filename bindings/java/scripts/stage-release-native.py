@@ -36,12 +36,12 @@ def machine(path, kind):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifact_root", type=Path)
-    parser.add_argument("--windows-x64-only", action="store_true",
-                        help="Stage a local Windows x64 bundle, not a universal release")
+    parser.add_argument("--only", choices=PLATFORMS, metavar="RID",
+                        help="Stage one platform for a local bundle, not a universal release")
     args = parser.parse_args()
     destination = Path(__file__).resolve().parent.parent / "trixdb-native/target/release-native"
     inputs = []
-    platforms = {"win-x64": PLATFORMS["win-x64"]} if args.windows_x64_only else PLATFORMS
+    platforms = {args.only: PLATFORMS[args.only]} if args.only else PLATFORMS
     if destination.exists() and any(destination.iterdir()):
         raise FileExistsError(f"Stage into an empty directory: {destination}")
     for rid, (directory, name, kind, expected) in platforms.items():
