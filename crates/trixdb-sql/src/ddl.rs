@@ -552,6 +552,14 @@ impl Lowering<'_> {
         for constraint in &create.constraints {
             specs.push(self.frontend.lower_constraint(constraint)?);
         }
+        let options = self.frontend.table_options(&create.options)?;
+        // The sequence behind the generated column starts at the first key. Zero
+        // asks for the default, as MySQL reads it.
+        if let Some(first) = options.next_key.filter(|first| *first > 0) {
+            for identity in columns.iter_mut().filter_map(|column| column.identity.as_mut()) {
+                identity.sequence.start = first;
+            }
+        }
         let session_temporary = create.temporary == Some(Temporary::Session);
         let temporary = create.temporary.map(|temporary| match temporary {
             Temporary::Session | Temporary::Global(OnCommit::PreserveRows) => {
@@ -573,7 +581,7 @@ impl Lowering<'_> {
                 .collect::<Result<_, _>>()?,
             partitioning: partitioning.cloned(),
             source: self.table_source(create)?,
-            options: self.frontend.table_options(&create.options)?,
+            options,
         })
     }
 

@@ -843,3 +843,24 @@ fn oracle_clauses_take_effect() {
     );
     assert!(refused.is_err(), "{refused:?}");
 }
+
+#[test]
+fn mysql_table_options_take_effect() {
+    let create = "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a INT) ENGINE = InnoDB \
+                  DEFAULT CHARSET = utf8mb4, AUTO_INCREMENT = 7";
+    let insert = "INSERT INTO t (a) VALUES (1)";
+    let read = "SELECT id FROM t ORDER BY id";
+    assert_eq!(
+        run(SessionConfig::mysql(), &[create, insert, read]).as_deref(),
+        Ok("7")
+    );
+    let restart = "ALTER TABLE t AUTO_INCREMENT = 50";
+    assert_eq!(
+        run(
+            SessionConfig::mysql(),
+            &[create, insert, restart, insert, read]
+        )
+        .as_deref(),
+        Ok("7/50")
+    );
+}
