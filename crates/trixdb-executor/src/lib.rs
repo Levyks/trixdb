@@ -205,20 +205,7 @@ pub fn rewrite_visible_payload(
 }
 
 /// Publish one row and its secondary indexes under the committed catalog cut.
-/// INSERT, UPDATE, MERGE, upsert and cascade writes all go through here.
 pub fn publish_visible_row(
-    txn: &mut Transaction,
-    catalog: &CatalogState,
-    table: &TableDef,
-    partition: trixdb_core::PartitionId,
-    row: &[Value],
-) -> Result<(), DbError> {
-    trixdb_rowstore::mutate::write_row_and_indexes_visible(txn, catalog, table, partition, row)
-}
-
-/// Same publication as [`publish_visible_row`], reusing the caller's key scratch.
-/// The prepared-batch fast path uses this so it does not keep a private writer.
-pub fn publish_visible_row_with_scratch(
     txn: &mut Transaction,
     catalog: &CatalogState,
     table: &TableDef,
@@ -226,8 +213,27 @@ pub fn publish_visible_row_with_scratch(
     row: &[Value],
     scratch: &mut trixdb_rowstore::encode::WriteScratch,
 ) -> Result<(), DbError> {
-    trixdb_rowstore::mutate::write_row_and_indexes_visible_with_scratch(
-        txn, catalog, table, partition, row, scratch,
+    trixdb_rowstore::encode_row_key_scratch(table, row, scratch)?;
+    publish_keyed_row(txn, catalog, table, partition, row, scratch)
+}
+
+/// Same publication as [`publish_visible_row`] of a row whose key
+/// `encode_row_key_scratch` left in `scratch`.
+pub fn publish_keyed_row(
+    txn: &mut Transaction,
+    catalog: &CatalogState,
+    table: &TableDef,
+    partition: trixdb_core::PartitionId,
+    row: &[Value],
+    scratch: &mut trixdb_rowstore::encode::WriteScratch,
+) -> Result<(), DbError> {
+    trixdb_rowstore::mutate::write_keyed_row_and_indexes(
+        txn,
+        Some(catalog),
+        table,
+        partition,
+        row,
+        scratch,
     )
 }
 

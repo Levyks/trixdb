@@ -483,16 +483,7 @@ impl OrderedKv for InMemoryKv {
             let Some(tree) = guard.get_mut(partition) else {
                 continue;
             };
-            for (key, op) in ops {
-                match op {
-                    WriteOp::Put(value) => {
-                        tree.insert(key, value);
-                    }
-                    WriteOp::Delete => {
-                        tree.remove(key);
-                    }
-                }
-            }
+            tree.apply(ops);
         }
         Ok(())
     }

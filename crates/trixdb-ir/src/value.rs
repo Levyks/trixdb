@@ -94,6 +94,15 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
         },
         DataType::Decimal { precision, scale } => {
             let decimal = match value {
+                Value::Int64(v)
+                    if trixdb_core::numeric::whole_number_fits(
+                        v,
+                        *precision,
+                        scale.map(i16::from),
+                    ) =>
+                {
+                    return Ok(value);
+                }
                 Value::Int64(v) => Decimal::from(v),
                 Value::Decimal(v) => v,
                 Value::Float64(v) => Decimal::try_from(v).map_err(|_| {
@@ -681,5 +690,57 @@ pub fn negate_numeric(value: &Value) -> Result<Value, DbError> {
         other => Err(DbError::TypeMismatch(format!(
             "cannot negate non-numeric value {other:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whole numbers stored without decimal arithmetic come out as they would
+    /// with it, which a decimal of the same value goes through.
+    #[test]
+    fn whole_numbers_coerce_as_their_decimals_do() {
+        let mut numbers = vec![0, i64::MAX, i64::MIN];
+        for exponent in 0..19 {
+            let power = 10i64.pow(exponent);
+            numbers.extend([power - 1, power, power + 1, 1 - power, -power, -power - 1]);
+        }
+        let precisions = [
+            None,
+            Some(1),
+            Some(2),
+            Some(5),
+            Some(18),
+            Some(19),
+            Some(38),
+        ];
+        let scales = [None, Some(-3), Some(0), Some(2), Some(20)];
+        for precision in precisions {
+            for scale in scales {
+                let target = DataType::Decimal { precision, scale };
+                let domain = trixdb_core::Domain::decimal(precision, scale.map(i16::from));
+                for &number in &numbers {
+                    let context = format!("{number} as {target:?}");
+                    let whole = coerce_value(Value::Int64(number), &target);
+                    let decimal = coerce_value(Value::Decimal(Decimal::from(number)), &target);
+                    match (whole, decimal) {
+                        (Ok(whole), Ok(decimal)) => assert_eq!(whole, decimal, "{context}"),
+                        (whole, decimal) => {
+                            assert_eq!(whole.is_err(), decimal.is_err(), "{context}");
+                        }
+                    }
+                    if let Ok(domain) = &domain {
+                        assert_eq!(
+                            domain.enforce("n", Value::Int64(number)).is_err(),
+                            domain
+                                .enforce("n", Value::Decimal(Decimal::from(number)))
+                                .is_err(),
+                            "{context}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

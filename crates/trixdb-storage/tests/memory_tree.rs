@@ -568,3 +568,70 @@ fn keys_alike_in_their_first_bytes_stay_in_order() {
         assert_eq!(tree.len(), oracle.len());
     }
 }
+
+/// Batches of every shape, sorted or not, against an ordered map. Versions
+/// taken before a batch keep what they held.
+#[test]
+fn applied_batches_match_the_oracle_and_leave_older_versions_alone() {
+    use trixdb_storage::WriteOp;
+    for seed in 1..40u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let mut tree = Tree::new();
+        let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut older: Vec<(Tree, BTreeMap<Vec<u8>, Vec<u8>>)> = Vec::new();
+        for batch in 0..40u64 {
+            let keys = [200, 5_000, 1_000_000][next(3) as usize];
+            let deletes = [0, 10, 50, 95][next(4) as usize];
+            let (start, step) = (next(keys), [0, 1, 1, 3][next(4) as usize]);
+            let mut ops: Vec<(Vec<u8>, WriteOp)> = (0..next(900))
+                .map(|at| {
+                    let number = if step == 0 {
+                        next(keys)
+                    } else {
+                        start + at * step
+                    };
+                    // Long shared starts, so that heads alone do not decide.
+                    let key = format!("{:03}/a shared part/{number:07}", number % 3);
+                    let op = if next(100) < deletes {
+                        WriteOp::Delete
+                    } else {
+                        WriteOp::Put(vec![batch as u8; next(20) as usize])
+                    };
+                    (key.into_bytes(), op)
+                })
+                .collect();
+            if next(4) > 0 {
+                ops.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            if next(3) == 0 {
+                older.push((tree.clone(), oracle.clone()));
+            }
+            tree.apply(&ops);
+            for (key, op) in ops {
+                match op {
+                    WriteOp::Put(value) => oracle.insert(key, value),
+                    WriteOp::Delete => oracle.remove(&key),
+                };
+            }
+            tree.check_invariants().unwrap();
+            assert_eq!(tree.len(), oracle.len(), "seed {seed} batch {batch}");
+        }
+        older.push((tree, oracle));
+        for (tree, oracle) in older {
+            let mut expected = oracle.iter();
+            tree.visit_range(b"", b"\xff", &mut |key, value| {
+                let (k, v) = expected.next().expect("no more than the oracle");
+                assert_eq!((key, value), (&k[..], &v[..]), "seed {seed}");
+                Ok::<_, std::convert::Infallible>(true)
+            })
+            .unwrap();
+            assert!(expected.next().is_none(), "seed {seed}");
+        }
+    }
+}

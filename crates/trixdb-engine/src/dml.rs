@@ -284,56 +284,30 @@ pub fn insert_row_effects_parts(
     snapshot_seq: u64,
     retry_flag: Option<&std::sync::atomic::AtomicBool>,
     constraints: &mut crate::constraints::Statement<'_>,
-    scratch: Option<&mut crate::rowstore::WriteScratch>,
+    scratch: &mut crate::rowstore::WriteScratch,
 ) -> Result<trixdb_core::PartitionId, DbError> {
     let partition = find_or_create_partition(txn, storage, catalog, live_catalog, table, row)?;
+    // A missing key is reported after what the row breaks otherwise.
+    let keyed = crate::rowstore::encode_row_key_scratch(table, row, scratch);
     if read_committed
+        && keyed.is_ok()
         && catalog.temporary_scope(table.id).is_none()
         && !table.primary_key.is_empty()
-        && let Some(row_key) = row_key_of(table, row)?
     {
         acquire_dml_row_lock(
             txn,
             storage,
             partition,
-            &row_key,
+            &scratch.key_buf,
             None,
             snapshot_seq,
             retry_flag,
         )?;
     }
     constraints.row_written(row)?;
-    match scratch {
-        Some(scratch) => trixdb_executor::publish_visible_row_with_scratch(
-            txn, catalog, table, partition, row, scratch,
-        )?,
-        None => write_row_and_indexes_visible(txn, catalog, table, partition, row)?,
-    }
+    keyed?;
+    trixdb_executor::publish_keyed_row(txn, catalog, table, partition, row, scratch)?;
     Ok(partition)
-}
-
-/// The row key of `row`, or `None` when a key column is null. A single
-/// column key is canonicalized in place, without collecting the key values.
-fn row_key_of(table: &TableDef, row: &[Value]) -> Result<Option<Vec<u8>>, DbError> {
-    if let [index] = table.primary_key.as_slice() {
-        let value = &row[*index];
-        if value.is_null() {
-            return Ok(None);
-        }
-        let canonical = table.columns[*index].domain.canonical_key(value)?;
-        return Ok(Some(key_codec::row_key(
-            table.id,
-            std::slice::from_ref(&canonical),
-        )));
-    }
-    let pk_vals = table.pk_values(row);
-    if pk_vals.iter().any(Value::is_null) {
-        return Ok(None);
-    }
-    Ok(Some(key_codec::row_key(
-        table.id,
-        &table.canonical_pk(&pk_vals)?,
-    )))
 }
 
 /// Shared delete row effects: physical row/index removal and foreign-key
@@ -368,6 +342,7 @@ fn update_row_effects(
     secondary: Option<&[&trixdb_catalog::IndexDef]>,
     constraints: &mut crate::constraints::Statement<'_>,
     deferred: Option<&mut Vec<DeferredImage>>,
+    scratch: &mut crate::rowstore::WriteScratch,
 ) -> Result<(), DbError> {
     validate_not_null(table, new_values)?;
     // Resolve movement before deleting or deferring the old image. The table's
@@ -425,37 +400,47 @@ fn update_row_effects(
         new_values,
     )?;
     delete_row_and_indexes(txn, table, partition, key.to_vec(), old_values)?;
-    write_row_and_indexes_visible(txn, env.catalog, table, target_partition, new_values)?;
+    write_row_and_indexes_visible(
+        txn,
+        env.catalog,
+        table,
+        target_partition,
+        new_values,
+        scratch,
+    )?;
     Ok(())
 }
 
 /// Dependency columns whose change invalidates base-key, partition, secondary
 /// index or unique-guard entries beyond the base payload.
-fn update_dependency_columns(table: &TableDef) -> std::collections::HashSet<usize> {
-    let mut dependencies = std::collections::HashSet::new();
-    dependencies.extend(table.primary_key.iter().copied());
+fn update_dependency_columns(table: &TableDef) -> Vec<usize> {
+    let mut dependencies = table.primary_key.clone();
     if let Some(spec) = &table.partition {
         dependencies.extend(spec.key_columns());
     }
     for index in table.physical_indexes() {
-        for column in &index.columns {
-            dependencies.insert(column.column_idx);
-        }
+        dependencies.extend(index.columns.iter().map(|column| column.column_idx));
     }
-    dependencies
+    distinct(dependencies)
+}
+
+fn distinct(mut columns: Vec<usize>) -> Vec<usize> {
+    columns.sort_unstable();
+    columns.dedup();
+    columns
 }
 
 /// Columns that can change row identity, routing, or uniqueness. A change to
 /// any of these retains the full replacement path and its guard validation.
-fn protected_update_columns(table: &TableDef) -> std::collections::HashSet<usize> {
-    let mut columns: std::collections::HashSet<_> = table.primary_key.iter().copied().collect();
+fn protected_update_columns(table: &TableDef) -> Vec<usize> {
+    let mut columns = table.primary_key.clone();
     if let Some(spec) = &table.partition {
         columns.extend(spec.key_columns());
     }
     for index in table.physical_indexes().filter(|index| index.unique) {
         columns.extend(index.columns.iter().map(|column| column.column_idx));
     }
-    columns
+    distinct(columns)
 }
 
 /// Compare stored representations, including the sign of floating-point zero.
@@ -486,6 +471,8 @@ pub struct TableWriter<'a> {
     deferred: Option<Vec<DeferredImage>>,
     /// A foreign key action makes the changes.
     cascaded: bool,
+    /// Keys and rows are encoded here, kept from row to row.
+    scratch: crate::rowstore::WriteScratch,
 }
 
 /// What writing one table takes that binding produces, reusable while the
@@ -496,8 +483,8 @@ pub struct CompiledTarget {
     constraints: std::sync::Arc<crate::constraints::TableConstraints>,
     virtuals: std::sync::Arc<VirtualColumns>,
     /// Columns whose assignment rules out an in-place payload rewrite.
-    dependencies: std::sync::Arc<std::collections::HashSet<usize>>,
-    protected: std::sync::Arc<std::collections::HashSet<usize>>,
+    dependencies: std::sync::Arc<[usize]>,
+    protected: std::sync::Arc<[usize]>,
     nonunique_indexes: std::sync::Arc<Vec<usize>>,
 }
 
@@ -515,8 +502,8 @@ impl CompiledTarget {
             virtuals: std::sync::Arc::new(VirtualColumns::compile(
                 catalog, &table, output, compiler,
             )?),
-            dependencies: std::sync::Arc::new(update_dependency_columns(&table)),
-            protected: std::sync::Arc::new(protected_update_columns(&table)),
+            dependencies: update_dependency_columns(&table).into(),
+            protected: protected_update_columns(&table).into(),
             nonunique_indexes: std::sync::Arc::new(
                 table
                     .indexes
@@ -564,6 +551,7 @@ impl<'a> TableWriter<'a> {
             target,
             deferred: None,
             cascaded: false,
+            scratch: Default::default(),
         })
     }
 
@@ -591,7 +579,14 @@ impl<'a> TableWriter<'a> {
                 &self.table,
                 &values,
             )?;
-            write_row_and_indexes_visible(txn, env.catalog, &self.table, partition, &values)?;
+            write_row_and_indexes_visible(
+                txn,
+                env.catalog,
+                &self.table,
+                partition,
+                &values,
+                &mut self.scratch,
+            )?;
         }
         env.clear_row();
         Ok(())
@@ -684,7 +679,7 @@ impl<'a> TableWriter<'a> {
             env.snapshot_seq,
             env.retry_flag,
             &mut self.constraints,
-            None,
+            &mut self.scratch,
         )?;
         if let Some(triggers) = &self.triggers {
             let mut image = row.to_vec();
@@ -833,6 +828,7 @@ impl<'a> TableWriter<'a> {
             secondary.as_deref(),
             &mut self.constraints,
             self.deferred.as_mut(),
+            &mut self.scratch,
         )?;
         if let Some(triggers) = &self.triggers {
             let mut image = new.clone();
@@ -1145,11 +1141,7 @@ pub fn acquire_dml_row_lock(
     retry_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), DbError> {
     let wait = trixdb_storage::LockWait::Wait(txn.lock_wait());
-    txn.lock_key(
-        (partition, std::sync::Arc::from(key)),
-        trixdb_storage::LockMode::Exclusive,
-        wait,
-    )?;
+    txn.lock_keys(&[(partition, std::sync::Arc::from(key))], wait)?;
     if storage.current_seq() <= snapshot_seq {
         return Ok(());
     }
@@ -1952,9 +1944,9 @@ fn select_candidates(
             RowRead::all(&env.cancel).filter(filter),
         )?
     };
-    // One key range of a table meets each row once; a secondary index or a
-    // union of ranges may not.
-    if rows.len() > 1 && !matches!(path, AccessPath::Full) {
+    // Ranges of row keys are disjoint and meet each row once; a secondary
+    // index may not.
+    if rows.len() > 1 && !path.yields_row_order() {
         let mut seen = std::collections::HashSet::with_capacity(rows.len());
         rows.retain(|row| seen.insert((row.partition, row.key.clone())));
     }

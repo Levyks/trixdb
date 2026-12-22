@@ -50,6 +50,7 @@ pub type ConflictKey = (PartitionId, Arc<[u8]>);
 /// Tables of keys on the write path. The hasher is seeded per process, so
 /// keys a client chooses cannot be made to collide.
 type KeyMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+type KeySet = HashSet<ConflictKey, foldhash::fast::RandomState>;
 
 /// A [`ConflictKey`] looked up by the parts of one, without owning the key.
 trait KeyParts {
@@ -91,8 +92,7 @@ impl Eq for dyn KeyParts + '_ {}
 /// Undo records of one savepoint frame: by partition and key, the write
 /// buffer's entry before the frame first wrote the key. Keys are shared, so
 /// the statement's new keys reach the lock table without a copy.
-pub type UndoLog =
-    HashMap<PartitionId, HashMap<Arc<[u8]>, Option<WriteOp>, foldhash::fast::RandomState>>;
+pub type UndoLog = KeyMap<PartitionId, KeyMap<Arc<[u8]>, Option<WriteOp>>>;
 
 /// Who created one savepoint frame. User frames are visible to SQL
 /// SAVEPOINT/ROLLBACK TO/RELEASE by name; statement frames are private to the
@@ -156,7 +156,7 @@ impl Savepoint {
     fn user(name: String, conflict_len: usize, lock_log_len: usize) -> Self {
         Self {
             kind: SavepointKind::User(name),
-            undo: HashMap::new(),
+            undo: UndoLog::default(),
             conflict_len,
             lock_log_len,
         }
@@ -165,7 +165,7 @@ impl Savepoint {
     fn statement(conflict_len: usize, lock_log_len: usize) -> Self {
         Self {
             kind: SavepointKind::Statement,
-            undo: HashMap::new(),
+            undo: UndoLog::default(),
             conflict_len,
             lock_log_len,
         }
@@ -430,7 +430,7 @@ struct LockTableState {
     committing: Vec<(TxnId, Arc<Vec<PartitionWrites>>)>,
     /// What each transaction holds, each lock once, in the order taken.
     held_by_txn: KeyMap<TxnId, Vec<ConflictKey>>,
-    waiting_for: HashMap<TxnId, HashSet<TxnId>>,
+    waiting_for: KeyMap<TxnId, HashSet<TxnId>>,
     /// Number of live explicit exclusive relation-lock holds, so plain reads
     /// can skip the lock-table check on the hot path when none exist.
     exclusive_relations: usize,
@@ -477,21 +477,22 @@ impl LockTableState {
     }
 
     /// Release the lock on `key` that `txn_id` holds.
-    fn drop_hold(&mut self, txn_id: TxnId, key: &ConflictKey) {
-        if let Some(range) = self.ranges.get_mut(key) {
+    fn drop_hold(&mut self, txn_id: TxnId, key: ConflictKey) {
+        if let Some(range) = self.ranges.get_mut(&key) {
             if range.holders.release(txn_id) {
-                self.ranges.remove(key);
+                self.ranges.remove(&key);
             }
             return;
         }
-        let Some(holders) = self.keys.get_mut(key) else {
+        let relation = locked_relation(&key).is_some();
+        let std::collections::hash_map::Entry::Occupied(mut held) = self.keys.entry(key) else {
             return;
         };
-        let was_exclusive = holders.mode(txn_id) == Some(LockMode::Exclusive);
-        if holders.release(txn_id) {
-            self.keys.remove(key);
+        let was_exclusive = held.get().mode(txn_id) == Some(LockMode::Exclusive);
+        if held.get_mut().release(txn_id) {
+            held.remove();
         }
-        if was_exclusive && locked_relation(key).is_some() {
+        if was_exclusive && relation {
             self.exclusive_relations = self.exclusive_relations.saturating_sub(1);
         }
     }
@@ -618,11 +619,10 @@ impl LockTableState {
         out
     }
 
-    /// Whether `txn_id` can take `key` exclusively without looking further: no
-    /// transaction holds it and none that is committing writes it.
+    /// Whether `txn_id` can take `key`, a lock nobody holds, without looking
+    /// further: no interval covers it and nobody committing writes it.
     fn is_free(&self, txn_id: TxnId, key: &ConflictKey) -> bool {
-        !self.keys.contains_key(key)
-            && self.ranges_over(key.0, &key.1).next().is_none()
+        self.ranges_over(key.0, &key.1).next().is_none()
             && self
                 .committing_in(txn_id, key.0, |ops| {
                     ops.binary_search_by(|(written, _)| written[..].cmp(&key.1))
@@ -656,7 +656,8 @@ impl LockTable {
     }
 
     /// Take exclusively every key nothing stands in the way of, telling
-    /// `taken`, and return the others.
+    /// `taken`, and return the others. A key `txn_id` holds exclusively
+    /// already is in neither.
     fn acquire_free<'k>(
         &self,
         txn_id: TxnId,
@@ -665,9 +666,15 @@ impl LockTable {
     ) -> Vec<&'k ConflictKey> {
         let mut state = self.state();
         let mut contended = Vec::new();
+        state.keys.reserve(keys.len());
         for key in keys {
+            let held = state.keys.get(key);
+            if held.is_some_and(|held| held.mode(txn_id) == Some(LockMode::Exclusive)) {
+                continue;
+            }
             // Signals take no lock, and exclusive relation locks are counted.
-            if key.0 == SIGNAL_PUBLISH
+            if held.is_some()
+                || key.0 == SIGNAL_PUBLISH
                 || locked_relation(key).is_some()
                 || !state.is_free(txn_id, key)
             {
@@ -915,7 +922,7 @@ impl LockTable {
                 }
             }
             None => {
-                guard.drop_hold(txn_id, key);
+                guard.drop_hold(txn_id, key.clone());
                 // Locks are undone latest first.
                 if let Some(held) = guard.held_by_txn.get_mut(&txn_id) {
                     if let Some(at) = held.iter().rposition(|held| held == key) {
@@ -945,8 +952,16 @@ impl LockTable {
             }
             return;
         };
+        // Without other holders every lock goes. Emptying the table costs its
+        // capacity, so not for a few locks in one that once held many.
+        if guard.held_by_txn.is_empty() && held.len() >= guard.keys.capacity() / 8 {
+            held.clear();
+            guard.keys.clear();
+            guard.ranges.clear();
+            guard.exclusive_relations = 0;
+        }
         for key in held.drain(..) {
-            guard.drop_hold(txn_id, &key);
+            guard.drop_hold(txn_id, key);
         }
         if guard.spare_held.len() < LOCK_SPARES && held.capacity() <= SPARE_HELD_KEYS {
             guard.spare_held.push(held);
@@ -1056,7 +1071,7 @@ pub const LOGICAL_LOCK: PartitionId = PartitionId::MAX - 1;
 
 fn key_has_conflict(
     committed_writers: &KeyMap<ConflictKey, u64>,
-    batch_written: &HashSet<ConflictKey>,
+    batch_written: &KeySet,
     snapshot_seq: u64,
     key: &dyn KeyParts,
 ) -> bool {
@@ -1280,7 +1295,7 @@ impl CoordinatorState {
         // Only physical writes belong in this set. Lock-only validation keys
         // must not poison later independent writers, while a lock key is still
         // checked against writes that were serialized before it in this batch.
-        let mut batch_written: HashSet<ConflictKey> = HashSet::new();
+        let mut batch_written = KeySet::default();
         let validation_span = stage::enter(Stage::Validation);
 
         for (req, txn_id) in batch.drain(..) {
@@ -2174,7 +2189,7 @@ impl Storage {
                 },
                 branch_base: None,
                 branch_dirty: false,
-                spare_undo: UndoLog::new(),
+                spare_undo: UndoLog::default(),
                 submit: match &self.inner.strategy {
                     CommitStrategy::Group { commit_tx, .. } => {
                         CommitSubmit::Group(commit_tx.clone())
@@ -2443,7 +2458,7 @@ impl Transaction {
             },
             branch_base: Some(Arc::clone(&self.ctx.write_buf)),
             branch_dirty: false,
-            spare_undo: UndoLog::new(),
+            spare_undo: UndoLog::default(),
             submit: self.submit.clone(),
             lease: None,
             lock_table: self.lock_table.clone(),
@@ -2932,10 +2947,9 @@ impl Transaction {
         } else {
             self.ctx.savepoints.last_mut().and_then(|frame| {
                 let keys = frame.undo.entry(partition).or_default();
-                if keys.contains_key(key.as_slice()) {
-                    None
-                } else {
-                    Some((keys, Arc::<[u8]>::from(key.as_slice())))
+                match keys.entry(Arc::from(key.as_slice())) {
+                    std::collections::hash_map::Entry::Occupied(_) => None,
+                    std::collections::hash_map::Entry::Vacant(first) => Some(first),
                 }
             })
         };
@@ -2944,8 +2958,8 @@ impl Transaction {
             .entry(partition)
             .or_default()
             .insert(key, op);
-        if let Some((keys, key)) = undo {
-            keys.insert(key, prior);
+        if let Some(first) = undo {
+            first.insert(prior);
         }
     }
 

@@ -23,6 +23,8 @@ type VisitFn<'a, E> = dyn FnMut(&[u8], &[u8]) -> Result<(), E> + 'a;
 use std::sync::Arc;
 use trixdb_core::DbError;
 
+use crate::kv::WriteOp;
+
 pub type Bytes = Arc<[u8]>;
 
 /// How keys compare without the memory they are stored in: their first bytes,
@@ -46,8 +48,9 @@ impl Head {
     }
 }
 
-/// A key looked for in the tree.
-#[derive(Clone, Copy)]
+/// A key looked for in the tree. Heads order as their keys do, so comparing
+/// them first gives the order of the keys.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Sought<'a> {
     head: Head,
     key: &'a [u8],
@@ -183,6 +186,15 @@ struct Leaf {
 
 /// Keys in a row that make an insertion an ordered load.
 const ORDERED_RUN: u32 = 8;
+
+impl Leaf {
+    /// Note that a new key goes in at `position`.
+    fn note_new(&mut self, position: usize) {
+        let follows = position > 0 && position as u32 == self.latest + 1;
+        self.ordered = if follows { self.ordered + 1 } else { 0 };
+        self.latest = position as u32;
+    }
+}
 
 impl std::ops::Deref for Leaf {
     type Target = Vec<Entry>;
@@ -377,6 +389,31 @@ impl Tree {
                 _ => break,
             };
             self.root = next;
+        }
+    }
+
+    /// Apply writes in turn. Those in key order that fall into one leaf share
+    /// one descent to it, so a commit's sorted writes cost little more than
+    /// the leaves they change.
+    pub fn apply(&mut self, mut writes: &[(Vec<u8>, WriteOp)]) {
+        while let [(key, op), rest @ ..] = writes {
+            // A missing key must not copy the path to it.
+            if matches!(op, WriteOp::Delete) && self.get(key).is_none() {
+                writes = rest;
+                continue;
+            }
+            let (written, grown) = write_leaf_run(&mut self.root, writes, None);
+            self.len = self.len.wrapping_add_signed(grown);
+            if written > 0 {
+                writes = &writes[written..];
+                continue;
+            }
+            // The leaf has to split, or to borrow from or merge with another.
+            match op {
+                WriteOp::Put(value) => self.insert(key, value),
+                WriteOp::Delete => self.remove(key),
+            }
+            writes = rest;
         }
     }
 
@@ -663,9 +700,7 @@ fn insert_recursive(node: &mut Arc<Node>, entry: Entry) -> (Option<Child>, bool)
                 entries[position] = entry;
                 return (None, false);
             }
-            let follows = position > 0 && position as u32 == entries.latest + 1;
-            entries.ordered = if follows { entries.ordered + 1 } else { 0 };
-            entries.latest = position as u32;
+            entries.note_new(position);
             if entries.len() < LEAF_CAPACITY {
                 entries.insert(position, entry);
                 return (None, true);
@@ -721,6 +756,87 @@ fn insert_recursive(node: &mut Arc<Node>, entry: Entry) -> (Option<Child>, bool)
             };
             let right = children.split_off(at);
             (Child::new(Arc::new(Node::Branch(right))), inserted)
+        }
+    }
+}
+
+/// Write the first of `writes`, and those after it that ascend, into the leaf
+/// it belongs to, up to one for another leaf or one that would change more than
+/// the leaf. Returns how many were written and how many entries that added.
+///
+/// `bound` is the greatest key that may go below `node`; any may at the right
+/// edge of the tree.
+fn write_leaf_run(
+    node: &mut Arc<Node>,
+    writes: &[(Vec<u8>, WriteOp)],
+    bound: Option<Sought<'_>>,
+) -> (usize, isize) {
+    match unique(node) {
+        Node::Leaf(entries) => {
+            let before = entries.len();
+            let mut written = 0;
+            // Everything up to here sorts before the next write.
+            let mut from = 0;
+            let mut previous: Option<Sought<'_>> = None;
+            for (key, op) in writes {
+                let sought = Sought::new(key);
+                // Merged commits need not ascend: a lesser key may belong to
+                // an earlier leaf.
+                if bound.is_some_and(|bound| bound < sought)
+                    || previous.is_some_and(|previous| previous >= sought)
+                {
+                    break;
+                }
+                previous = Some(sought);
+                let position = match entries.get(from) {
+                    Some(next) if next.is_before(sought) => {
+                        from + entries[from..].partition_point(|probe| probe.is_before(sought))
+                    }
+                    _ => from,
+                };
+                let present = entries.get(position).is_some_and(|at| at.key() == key);
+                match op {
+                    WriteOp::Put(value) if present => {
+                        entries[position] = Entry::new(key, value);
+                        from = position + 1;
+                    }
+                    WriteOp::Put(value) => {
+                        if entries.len() >= LEAF_CAPACITY {
+                            break;
+                        }
+                        entries.note_new(position);
+                        entries.insert(position, Entry::new(key, value));
+                        from = position + 1;
+                    }
+                    WriteOp::Delete => {
+                        if present {
+                            if entries.len() <= LEAF_CAPACITY / 2 {
+                                break;
+                            }
+                            entries.remove(position);
+                        }
+                        from = position;
+                    }
+                }
+                written += 1;
+            }
+            (written, entries.len() as isize - before as isize)
+        }
+        Node::Branch(children) => {
+            let index = child_index(children, Sought::new(&writes[0].0));
+            let last = index + 1 == children.len();
+            let child = &mut children[index];
+            let bound = if last {
+                bound
+            } else {
+                Some(child.high.sought())
+            };
+            let (written, grown) = write_leaf_run(&mut child.ptr, writes, bound);
+            if written > 0 {
+                child.count = child.count.wrapping_add_signed(grown);
+                refresh_high(child);
+            }
+            (written, grown)
         }
     }
 }

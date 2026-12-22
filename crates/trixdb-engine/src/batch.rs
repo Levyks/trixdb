@@ -480,7 +480,7 @@ impl Session {
                     0,
                     None,
                     &mut constraints,
-                    Some(&mut scratch),
+                    &mut scratch,
                 )?;
                 // Each row of an array insert is its own statement.
                 constraints.verify_written(txn)?;

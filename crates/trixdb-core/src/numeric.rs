@@ -254,6 +254,18 @@ pub fn number_value(decimal: crate::Decimal) -> crate::Value {
     }
 }
 
+/// Whether a whole number is certain to be stored unchanged in
+/// `NUMBER(precision, scale)`. `false` leaves the answer to decimal arithmetic.
+pub fn whole_number_fits(number: i64, precision: Option<u8>, scale: Option<i16>) -> bool {
+    let scale = scale.unwrap_or(0);
+    let Some(precision) = precision else {
+        return scale >= 0;
+    };
+    // Digits left of the point. Every i64 has at most 19.
+    let digits = i16::from(precision) - scale;
+    scale >= 0 && (digits >= 19 || digits > 0 && number.unsigned_abs() < 10u64.pow(digits as u32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

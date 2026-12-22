@@ -131,26 +131,16 @@ fn create_interval_partition_committed(
     Ok(partition)
 }
 
+/// Write one row without a catalog, for tables without partitions.
 pub fn write_row_and_indexes(
     txn: &mut Transaction,
     table: &TableDef,
     partition: PartitionId,
     row: &[Value],
 ) -> Result<(), DbError> {
-    write_row_and_indexes_impl(txn, None, table, partition, row)
-}
-
-/// Write a row using committed-current partition metadata for constraint
-/// enforcement. DML uses this variant; the catalog-free wrapper remains for
-/// low-level planner smoke tests and unpartitioned manual construction.
-pub fn write_row_and_indexes_visible(
-    txn: &mut Transaction,
-    catalog: &trixdb_catalog::CatalogState,
-    table: &TableDef,
-    partition: PartitionId,
-    row: &[Value],
-) -> Result<(), DbError> {
-    write_row_and_indexes_impl(txn, Some(catalog), table, partition, row)
+    let mut scratch = super::WriteScratch::default();
+    super::encode_row_key_scratch(table, row, &mut scratch)?;
+    write_keyed_row_and_indexes(txn, None, table, partition, row, &mut scratch)
 }
 
 /// Validate one guard claim before writing (K3.3). The guard key is read
@@ -252,18 +242,8 @@ fn validate_guard_claim(
     Ok(())
 }
 
-pub fn write_row_and_indexes_visible_with_scratch(
-    txn: &mut Transaction,
-    catalog: &trixdb_catalog::CatalogState,
-    table: &TableDef,
-    partition: PartitionId,
-    row: &[Value],
-    scratch: &mut super::WriteScratch,
-) -> Result<(), DbError> {
-    write_row_and_indexes_scratch_impl(txn, Some(catalog), table, partition, row, scratch)
-}
-
-fn write_row_and_indexes_scratch_impl(
+/// Write `row`, whose key [`super::encode_row_key_scratch`] left in `scratch`.
+pub fn write_keyed_row_and_indexes(
     txn: &mut Transaction,
     catalog: Option<&trixdb_catalog::CatalogState>,
     table: &TableDef,
@@ -272,7 +252,6 @@ fn write_row_and_indexes_scratch_impl(
     scratch: &mut super::WriteScratch,
 ) -> Result<(), DbError> {
     txn.intend_write(table.id)?;
-    super::encode_row_key_scratch(table, row, scratch)?;
     if txn.contains_key(partition, &scratch.key_buf)? {
         return Err(unique_violation(table, None, row));
     }
@@ -329,56 +308,6 @@ fn write_row_and_indexes_scratch_impl(
             &mut scratch.key_buf,
         );
         txn.put(partition, scratch.key_buf.to_vec(), Vec::new());
-    }
-    Ok(())
-}
-
-fn write_row_and_indexes_impl(
-    txn: &mut Transaction,
-    catalog: Option<&trixdb_catalog::CatalogState>,
-    table: &TableDef,
-    partition: PartitionId,
-    row: &[Value],
-) -> Result<(), DbError> {
-    txn.intend_write(table.id)?;
-    let (row_key, index_keys) = row_and_index_keys(table, row)?;
-    if txn.contains_key(partition, &row_key)? {
-        return Err(unique_violation(table, None, row));
-    }
-    let pk_guard = insert_primary_key_guard(table, row)?;
-    let unique_guards = unique_index_guards(table, row)?;
-    let owner_value = if pk_guard.is_some() || !unique_guards.is_empty() {
-        Some(crate::keyutil::encode_guard_owner(
-            partition,
-            0,
-            &row_key[key_codec::row_prefix_len(table.id)..],
-        ))
-    } else {
-        None
-    };
-    if let Some(guard_key) = &pk_guard {
-        validate_guard_claim(txn, catalog, table, guard_key, || {
-            unique_violation(table, None, row)
-        })?;
-    }
-    for (guard_key, index) in &unique_guards {
-        validate_guard_claim(txn, catalog, table, guard_key, || {
-            unique_violation(table, Some(index), row)
-        })?;
-    }
-    enforce_unique_indexes_impl(txn, catalog, table, partition, row, None)?;
-    let encoded_row = row_codec::encode_row(row)?;
-    if let Some(owner_value) = owner_value {
-        if let Some(guard_key) = pk_guard {
-            txn.put(0, guard_key, owner_value.clone());
-        }
-        for (guard_key, _) in &unique_guards {
-            txn.put(0, guard_key.clone(), owner_value.clone());
-        }
-    }
-    txn.put(partition, row_key, encoded_row);
-    for (index_key, _) in index_keys {
-        txn.put(partition, index_key, Vec::new());
     }
     Ok(())
 }

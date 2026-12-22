@@ -1724,6 +1724,7 @@ fn load_rows(
         env.compiler,
     )?;
     let mysql = env.mysql();
+    let mut scratch = crate::rowstore::WriteScratch::default();
     for (index, source) in rows.into_iter().enumerate() {
         if index % 256 == 0 {
             env.cancel.check()?;
@@ -1757,7 +1758,7 @@ fn load_rows(
             None => 0,
         };
         constraints.row_written(&row)?;
-        publish_visible_row(txn, env.catalog, table, partition, &row)?;
+        publish_visible_row(txn, env.catalog, table, partition, &row, &mut scratch)?;
     }
     constraints.verify_written(txn)
 }

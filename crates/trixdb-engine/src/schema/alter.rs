@@ -947,8 +947,16 @@ impl Alteration<'_> {
     }
 
     fn write_rows(&self, txn: &mut Transaction, rows: Vec<RawRow>) -> Result<(), DbError> {
+        let mut scratch = crate::rowstore::WriteScratch::default();
         for (partition, _, values) in rows {
-            publish_visible_row(txn, self.env.catalog, &self.table, partition, &values)?;
+            publish_visible_row(
+                txn,
+                self.env.catalog,
+                &self.table,
+                partition,
+                &values,
+                &mut scratch,
+            )?;
         }
         Ok(())
     }

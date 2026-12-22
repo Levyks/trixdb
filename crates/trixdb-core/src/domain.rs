@@ -679,8 +679,9 @@ impl Domain {
                 Ok(value)
             }
             (Self::Decimal { precision, scale }, Value::Int64(v)) => {
-                let number = Decimal::from(*v);
-                self.validate_decimal(column, *precision, *scale, number)?;
+                if !crate::numeric::whole_number_fits(*v, *precision, *scale) {
+                    self.validate_decimal(column, *precision, *scale, Decimal::from(*v))?;
+                }
                 Ok(value)
             }
             (Self::Decimal { precision, scale }, Value::Decimal(number)) => {
