@@ -406,31 +406,6 @@ pub fn value_query(expression: &Expr, modes: SqlModes) -> Result<Statement, DbEr
     Ok(statement)
 }
 
-/// Whether `name` matches the `LIKE` pattern of a `SHOW` statement, without
-/// regard to case.
-pub fn like_matches(pattern: &str, name: &str) -> bool {
-    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
-    let name: Vec<char> = name.to_lowercase().chars().collect();
-    let (mut p, mut n) = (0, 0);
-    let mut retry: Option<(usize, usize)> = None;
-    while n < name.len() {
-        if pattern.get(p) == Some(&'%') {
-            retry = Some((p, n));
-            p += 1;
-        } else if pattern.get(p).is_some_and(|c| *c == '_' || *c == name[n]) {
-            p += 1;
-            n += 1;
-        } else if let Some((star, from)) = retry {
-            p = star + 1;
-            n = from + 1;
-            retry = Some((star, from + 1));
-        } else {
-            return false;
-        }
-    }
-    pattern[p..].iter().all(|c| *c == '%')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,8 +435,6 @@ mod tests {
             command("SHOW VARIABLES LIKE 'a%'"),
             Some(SessionCommand::Stands(_))
         ));
-        assert!(like_matches("a%_c", "Abbc"));
-        assert!(!like_matches("a_", "a"));
     }
 
     #[test]

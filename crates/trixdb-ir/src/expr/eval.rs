@@ -217,7 +217,13 @@ impl<'a> ExprRef<'a> {
                 match (value.as_ref(), pattern.as_ref()) {
                     (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
                     (Value::Varchar(value), Value::Varchar(pattern)) => {
-                        let matched = like_match(value, pattern, *case_insensitive, *escape_char);
+                        let matched = if *case_insensitive {
+                            crate::like::like_by(value, pattern, *escape_char, |a, b| {
+                                a.eq_ignore_ascii_case(&b)
+                            })
+                        } else {
+                            crate::like::like(value, pattern, *escape_char)
+                        };
                         Ok(Value::Bool(if *negated { !matched } else { matched }))
                     }
                     _ => Err(DbError::TypeMismatch(
@@ -538,57 +544,6 @@ pub fn eval_binary(left: &Value, op: &BinaryOp, right: &Value) -> Result<Value, 
             Ok(Value::Varchar(format!("{a}{b}")))
         }
     }
-}
-
-fn like_match(
-    value: &str,
-    pattern: &str,
-    case_insensitive: bool,
-    escape_char: Option<char>,
-) -> bool {
-    fn inner(value: &[char], pattern: &[char], ci: bool, escape_char: Option<char>) -> bool {
-        if pattern.is_empty() {
-            return value.is_empty();
-        }
-
-        let mut literal = pattern[0];
-        let mut consumed = 1;
-        let mut escaped = false;
-        if Some(literal) == escape_char {
-            escaped = true;
-            if pattern.len() > 1 {
-                literal = pattern[1];
-                consumed = 2;
-            }
-        }
-
-        if !escaped && literal == '%' {
-            for skip in 0..=value.len() {
-                if inner(&value[skip..], &pattern[consumed..], ci, escape_char) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if !escaped && literal == '_' {
-            return !value.is_empty() && inner(&value[1..], &pattern[consumed..], ci, escape_char);
-        }
-        if value.is_empty() {
-            return false;
-        }
-        let eq = if ci {
-            literal.eq_ignore_ascii_case(&value[0])
-        } else {
-            literal == value[0]
-        };
-        eq && inner(&value[1..], &pattern[consumed..], ci, escape_char)
-    }
-    inner(
-        &value.chars().collect::<Vec<_>>(),
-        &pattern.chars().collect::<Vec<_>>(),
-        case_insensitive,
-        escape_char,
-    )
 }
 
 /// Return direct child expressions in deterministic evaluation order. This is

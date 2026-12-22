@@ -1632,7 +1632,9 @@ impl VirtualRelation for IsRelation {
 pub fn relation(parts: &[String]) -> Option<Box<dyn VirtualRelation>> {
     let name = crate::dialect::mysql::relations::resolve_virtual_relation(parts)?;
     if let Some(units) = crate::dialect::mysql::stored::dictionary::Units::named(name) {
-        return Some(Box::new(crate::dialect::mysql::stored::dictionary::UnitRelation(units)));
+        return Some(Box::new(
+            crate::dialect::mysql::stored::dictionary::UnitRelation(units),
+        ));
     }
     let table = relation_for_name(name)?;
     Some(Box::new(IsRelation { table }))
@@ -1641,24 +1643,6 @@ pub fn relation(parts: &[String]) -> Option<Box<dyn VirtualRelation>> {
 // ---------------------------------------------------------------------------
 // SHOW statements â€” MySQL meta-grammar executed over canonical catalog state
 // ---------------------------------------------------------------------------
-
-/// SQL LIKE matcher for the SHOW filters: `%` any run, `_` one character,
-/// everything else literal. Case-insensitive per MySQL SHOW semantics.
-fn like_matches(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.to_uppercase().chars().collect();
-    let text: Vec<char> = text.to_uppercase().chars().collect();
-    fn inner(p: &[char], t: &[char]) -> bool {
-        match (p.first(), t.first()) {
-            (Some('%'), _) => inner(&p[1..], t) || (!t.is_empty() && inner(p, &t[1..])),
-            (Some('_'), Some(_)) => inner(&p[1..], &t[1..]),
-            (Some(pc), Some(tc)) => pc == tc && inner(&p[1..], &t[1..]),
-            (None, None) => true,
-            (None, Some(_)) => false,
-            (Some(_), None) => false,
-        }
-    }
-    inner(&pattern, &text)
-}
 
 fn show_filter(show: &Show) -> Option<ShowFilter> {
     show.filter.as_ref().map(ShowFilter::written)
@@ -1727,7 +1711,7 @@ impl ShowFilter {
                     Some(Value::Varchar(text)) => text.as_str(),
                     _ => "",
                 };
-                Ok(like_matches(pattern, text))
+                Ok(trixdb_ir::like::like_name(text, pattern))
             }
             Self::Where(expr) => eval_show_expr(expr, columns, row),
         }
@@ -1813,7 +1797,9 @@ fn eval_show_expr(
             let text = show_value(expr, columns, row)?;
             let pattern = show_value(pattern, columns, row)?;
             let matched = match (text, pattern) {
-                (Value::Varchar(text), Value::Varchar(pattern)) => like_matches(&pattern, &text),
+                (Value::Varchar(text), Value::Varchar(pattern)) => {
+                    trixdb_ir::like::like_name(&text, &pattern)
+                }
                 _ => false,
             };
             matched != *negated
@@ -2093,7 +2079,9 @@ pub fn execute_show(
         ShowKind::CreateView => Err(unsupported_show("only SHOW CREATE TABLE")),
         ShowKind::CreateTable => {
             let Some(obj_name) = &show.object else {
-                return Err(DbError::Syntax("SHOW CREATE TABLE requires a table name".into()));
+                return Err(DbError::Syntax(
+                    "SHOW CREATE TABLE requires a table name".into(),
+                ));
             };
             let (table_schema, table_key) = show_table_key(obj_name, session_schema);
             let table = catalog

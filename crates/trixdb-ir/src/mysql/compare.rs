@@ -333,59 +333,7 @@ pub fn like(text: &str, pattern: &str, escape: Option<char>, collation: Collatio
                 .all(|(a, b)| collation.same_character(*a as char, b as char))
         });
     }
-    like_general(text, pattern, escape, collation)
-}
-
-fn like_general(text: &str, pattern: &str, escape: Option<char>, collation: CollationId) -> bool {
-    #[derive(Clone, Copy)]
-    enum Item {
-        One(char),
-        AnyOne,
-        AnyRun,
-    }
-    let mut items = Vec::new();
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        items.push(match c {
-            c if Some(c) == escape => match chars.next() {
-                Some(next) => Item::One(next),
-                // An escape at the end stands for itself.
-                None => Item::One(c),
-            },
-            '%' => Item::AnyRun,
-            '_' => Item::AnyOne,
-            c => Item::One(c),
-        });
-    }
-    let text: Vec<char> = text.chars().collect();
-    let (mut t, mut p) = (0, 0);
-    let mut retry: Option<(usize, usize)> = None;
-    while t < text.len() {
-        match items.get(p) {
-            Some(Item::AnyRun) => {
-                retry = Some((p, t));
-                p += 1;
-                continue;
-            }
-            Some(Item::AnyOne) => {
-                (t, p) = (t + 1, p + 1);
-                continue;
-            }
-            Some(Item::One(c)) if collation.same_character(*c, text[t]) => {
-                (t, p) = (t + 1, p + 1);
-                continue;
-            }
-            _ => {}
-        }
-        match retry {
-            Some((star, from)) => {
-                retry = Some((star, from + 1));
-                (p, t) = (star + 1, from + 1);
-            }
-            None => return false,
-        }
-    }
-    items[p..].iter().all(|item| matches!(item, Item::AnyRun))
+    crate::like::like_by(text, pattern, escape, |a, b| collation.same_character(a, b))
 }
 
 #[cfg(test)]
@@ -411,7 +359,8 @@ mod tests {
                     for escape in [None, Some('\\'), Some('%'), Some('_'), Some('a')] {
                         assert_eq!(
                             like(text, pattern, escape, collation),
-                            like_general(text, pattern, escape, collation),
+                            crate::like::like_by(text, pattern, escape, |a, b| collation
+                                .same_character(a, b)),
                             "{text:?} {pattern:?} {escape:?} {}",
                             collation.name()
                         );

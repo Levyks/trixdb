@@ -41,12 +41,12 @@ pub use staged::{execute_block_with_host, try_dbms_metadata_get_ddl};
 mod staged {
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+    use trixdb_core::{ColumnMeta, DbError, Decimal, Row, Value};
     use trixdb_syntax::ast::{
         Expr as AstExpr, FunctionArg, FunctionArguments, Ident, SelectItem, SetExpr,
         Statement as AstStatement, TableFactor, Value as AstValue,
     };
     use trixdb_syntax::{Dialect as Syntax, Parser as SqlParser, Tk, Token};
-    use trixdb_core::{ColumnMeta, DbError, Decimal, Row, Value};
 
     use super::{
         HostCursor, PlsqlOutBind, ProceduralHost, TriggerEvent, TriggerHeader, TriggerTiming,
@@ -696,7 +696,11 @@ mod staged {
             {
                 DbError::InvalidObject(format!("{message} in definition {label}"))
             }
-            other => crate::dialect::oracle::raise::in_definition(other, &label, MAX_DEFINITION_CAUSE_CHAIN),
+            other => crate::dialect::oracle::raise::in_definition(
+                other,
+                &label,
+                MAX_DEFINITION_CAUSE_CHAIN,
+            ),
         }
     }
 
@@ -4809,7 +4813,8 @@ mod staged {
                         let init_val = self.init_declared_var(type_spec, default.as_ref())?;
                         if *not_null && is_runtime_val_null(&init_val) {
                             return Err(ExecSignal::RuntimeErr(ActiveException {
-                                error: crate::dialect::oracle::raise::plsql_null_assigned_to_not_null(),
+                                error:
+                                    crate::dialect::oracle::raise::plsql_null_assigned_to_not_null(),
                                 user_exc_id: None,
                             }));
                         }
@@ -5040,7 +5045,9 @@ mod staged {
                 && matches!(key, CollectionKey::Int(n) if n > coll.values.len() as i64 + 1)
             {
                 return Err(ExecSignal::RuntimeErr(ActiveException {
-                    error: crate::dialect::oracle::raise::plsql_value_error(": VARRAY subscript beyond count"),
+                    error: crate::dialect::oracle::raise::plsql_value_error(
+                        ": VARRAY subscript beyond count",
+                    ),
                     user_exc_id: None,
                 }));
             }
@@ -5400,13 +5407,18 @@ mod staged {
                     let code_num = value_to_plsql_i64(&code_val)?;
                     if !(-20999..=-20000).contains(&code_num) {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: crate::dialect::oracle::raise::application_error_out_of_range(code_num),
+                            error: crate::dialect::oracle::raise::application_error_out_of_range(
+                                code_num,
+                            ),
                             user_exc_id: None,
                         }));
                     }
                     let msg = value_to_plain_string(&msg_val).unwrap_or_default();
                     Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::application_error(code_num.unsigned_abs() as u32, msg),
+                        error: crate::dialect::oracle::raise::application_error(
+                            code_num.unsigned_abs() as u32,
+                            msg,
+                        ),
                         user_exc_id: None,
                     }))
                 }
@@ -6126,9 +6138,10 @@ mod staged {
                 let item = format!("{qualifier}.\"_ROWID\" AS \"__PLSQL_ROWID\"");
                 // A bare `*` cannot be followed by another item.
                 let starred = matches!(select.projection.first(), Some(SelectItem::Wildcard));
-                let has_wildcard = select.projection.iter().any(|p| {
-                    matches!(p, SelectItem::QualifiedWildcard(_) | SelectItem::Wildcard)
-                });
+                let has_wildcard = select
+                    .projection
+                    .iter()
+                    .any(|p| matches!(p, SelectItem::QualifiedWildcard(_) | SelectItem::Wildcard));
                 let visible_len = if has_wildcard || starred {
                     let (w_schema, _) = self
                         .host
@@ -6560,7 +6573,9 @@ mod staged {
             let dyn_sql_val = self.eval_expr(sql_expr)?;
             let dyn_sql = value_to_plain_string(&dyn_sql_val).ok_or_else(|| {
                 ExecSignal::RuntimeErr(ActiveException {
-                    error: crate::dialect::oracle::raise::plsql_null_dynamic_sql("EXECUTE IMMEDIATE string"),
+                    error: crate::dialect::oracle::raise::plsql_null_dynamic_sql(
+                        "EXECUTE IMMEDIATE string",
+                    ),
                     user_exc_id: None,
                 })
             })?;
@@ -6632,9 +6647,9 @@ mod staged {
                 "ZERO_DIVIDE" => DbError::DivisionByZero,
                 "VALUE_ERROR" => crate::dialect::oracle::raise::plsql_value_error(""),
                 "INVALID_NUMBER" => crate::dialect::oracle::raise::invalid_number_exception(),
-                "CURSOR_ALREADY_OPEN" => {
-                    crate::dialect::oracle::raise::cursor_already_open("PL/SQL: cursor already open")
-                }
+                "CURSOR_ALREADY_OPEN" => crate::dialect::oracle::raise::cursor_already_open(
+                    "PL/SQL: cursor already open",
+                ),
                 "INVALID_CURSOR" => crate::dialect::oracle::raise::invalid_cursor("invalid cursor"),
                 "CASE_NOT_FOUND" => crate::dialect::oracle::raise::case_not_found(),
                 other => {
@@ -6796,7 +6811,9 @@ mod staged {
                                     DbError::DropTargetMissing { name, .. } => {
                                         let (schema, object) =
                                             name.split_once('.').unwrap_or(("", &name));
-                                        crate::dialect::oracle::raise::materialized_view_missing(schema, object)
+                                        crate::dialect::oracle::raise::materialized_view_missing(
+                                            schema, object,
+                                        )
                                     }
                                     other => other,
                                 })
@@ -7076,11 +7093,13 @@ mod staged {
                 return Ok(None);
             };
             if sub.is_function != want_value {
-                return Err(ExecSignal::CompileErr(crate::dialect::oracle::raise::pls_error(format!(
-                    "PLS-00221: '{}' is not a {}",
-                    sub.name,
-                    if want_value { "function" } else { "procedure" }
-                ))));
+                return Err(ExecSignal::CompileErr(
+                    crate::dialect::oracle::raise::pls_error(format!(
+                        "PLS-00221: '{}' is not a {}",
+                        sub.name,
+                        if want_value { "function" } else { "procedure" }
+                    )),
+                ));
             }
             if self.call_depth >= 64 {
                 return Err(ExecSignal::CompileErr(
@@ -7130,10 +7149,12 @@ mod staged {
                         }
                         Some(PlsqlExpr::Bind(label)) => StagedTarget::Bind(label.clone()),
                         _ => {
-                            return Err(ExecSignal::CompileErr(crate::dialect::oracle::raise::pls_error(format!(
-                                "PLS-00363: expression is not a valid target for the OUT parameter `{}`",
-                                param.name
-                            ))));
+                            return Err(ExecSignal::CompileErr(
+                                crate::dialect::oracle::raise::pls_error(format!(
+                                    "PLS-00363: expression is not a valid target for the OUT parameter `{}`",
+                                    param.name
+                                )),
+                            ));
                         }
                     };
                     copy_back.push((param.name.clone(), target));
@@ -7443,7 +7464,7 @@ mod staged {
                         .as_ref()
                         .and_then(value_to_plain_string)
                         .and_then(|s| s.chars().next());
-                    let matched = oracle_like_match(&text, &pat, esc_ch);
+                    let matched = trixdb_ir::like::like(&text, &pat, esc_ch);
                     Ok(Value::Bool(if *negated { !matched } else { matched }))
                 }
                 PlsqlExpr::Case {
@@ -7525,7 +7546,9 @@ mod staged {
                 }
                 if !c.is_open {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor}`")),
+                        error: crate::dialect::oracle::raise::invalid_cursor(format!(
+                            "invalid cursor `{cursor}`"
+                        )),
                         user_exc_id: None,
                     }));
                 }
@@ -7547,7 +7570,9 @@ mod staged {
                 }
                 let Some(rc) = opt_rc.as_ref() else {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::invalid_cursor(format!("invalid cursor `{cursor}`")),
+                        error: crate::dialect::oracle::raise::invalid_cursor(format!(
+                            "invalid cursor `{cursor}`"
+                        )),
                         user_exc_id: None,
                     }));
                 };
@@ -8238,8 +8263,7 @@ mod staged {
                             ))));
                             return std::ops::ControlFlow::<()>::Continue(());
                         }
-                        let inner =
-                            &sql[tokens[open].end as usize..tokens[close].start as usize];
+                        let inner = &sql[tokens[open].end as usize..tokens[close].start as usize];
                         let index = match StagedParser::new(inner)
                             .and_then(|mut parser| parser.parse_expr())
                         {
@@ -8623,7 +8647,9 @@ mod staged {
                 }
             }
             other => Err(ExecSignal::RuntimeErr(ActiveException {
-                error: crate::dialect::oracle::raise::plsql_value_error(format!(" (got {other:?})")),
+                error: crate::dialect::oracle::raise::plsql_value_error(format!(
+                    " (got {other:?})"
+                )),
                 user_exc_id: None,
             })),
         }
@@ -8640,7 +8666,9 @@ mod staged {
                 })
                 .ok_or_else(|| {
                     ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::plsql_value_error(": integer overflow"),
+                        error: crate::dialect::oracle::raise::plsql_value_error(
+                            ": integer overflow",
+                        ),
                         user_exc_id: None,
                     })
                 }),
@@ -8891,48 +8919,6 @@ mod staged {
             )),
             other => Some(format!("{other:?}")),
         }
-    }
-
-    fn oracle_like_match(text: &str, pattern: &str, escape: Option<char>) -> bool {
-        let t: Vec<char> = text.chars().collect();
-        let mut p_tokens: Vec<(bool, Option<char>)> = Vec::new(); // (is_wildcard_percent, single_char_or_none_for_underscore)
-        let mut chars = pattern.chars();
-        while let Some(c) = chars.next() {
-            if Some(c) == escape {
-                if let Some(next) = chars.next() {
-                    p_tokens.push((false, Some(next)));
-                } else {
-                    p_tokens.push((false, Some(c)));
-                }
-            } else if c == '%' {
-                if !matches!(p_tokens.last(), Some((true, None))) {
-                    p_tokens.push((true, None));
-                }
-            } else if c == '_' {
-                p_tokens.push((false, None));
-            } else {
-                p_tokens.push((false, Some(c)));
-            }
-        }
-        let mut dp = vec![false; p_tokens.len() + 1];
-        dp[0] = true;
-        for j in 0..p_tokens.len() {
-            if p_tokens[j].0 {
-                dp[j + 1] = dp[j];
-            }
-        }
-        for &tc in &t {
-            let mut next = vec![false; p_tokens.len() + 1];
-            for j in 0..p_tokens.len() {
-                if p_tokens[j].0 {
-                    next[j + 1] = next[j] || dp[j + 1];
-                } else if p_tokens[j].1.is_none() || p_tokens[j].1 == Some(tc) {
-                    next[j + 1] = dp[j];
-                }
-            }
-            dp = next;
-        }
-        dp[p_tokens.len()]
     }
 
     // ------------------------------------------------------------------------
