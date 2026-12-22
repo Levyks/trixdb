@@ -10,12 +10,10 @@ use trixdb_core::{Decimal, Value};
 use super::convert::{self, Int, double_text};
 use super::temporal::{Fields, Kind};
 use super::{Class, Env, Ty, error};
+use crate::json_text::{self, Document, Malformed, quote};
 use trixdb_core::DbError;
 
 type Result<T> = std::result::Result<T, DbError>;
-
-/// The deepest nesting of a document.
-const MAX_DEPTH: usize = 100;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
@@ -34,252 +32,51 @@ pub enum Json {
     Object(Vec<(String, Json)>),
 }
 
-/// Why and where a text is no document.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Malformed {
-    pub reason: &'static str,
-    pub at: usize,
-}
+impl Document for Json {
+    const MAX_DEPTH: usize = 100;
+    const MAX_NESTING: usize = 100;
 
-struct Parser<'a> {
-    text: &'a str,
-    at: usize,
-}
-
-impl Parser<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.text.as_bytes().get(self.at).copied()
+    fn null() -> Self {
+        Self::Null
     }
 
-    fn space(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.at += 1;
-        }
+    fn bool(value: bool) -> Self {
+        Self::Bool(value)
     }
 
-    fn fail<T>(&self, reason: &'static str) -> std::result::Result<T, Malformed> {
-        Err(Malformed {
-            reason,
-            at: self.at,
-        })
+    fn string(text: String) -> Self {
+        Self::Str(text)
     }
 
-    fn value(&mut self, depth: usize) -> std::result::Result<Json, Malformed> {
-        if depth > MAX_DEPTH {
-            return self.fail("The JSON document exceeds the maximum depth.");
-        }
-        self.space();
-        match self.peek() {
-            None => self.fail("The document is empty."),
-            Some(b'{') => {
-                self.at += 1;
-                let mut members = Vec::new();
-                self.space();
-                if self.peek() == Some(b'}') {
-                    self.at += 1;
-                    return Ok(Json::Object(members));
-                }
-                loop {
-                    self.space();
-                    if self.peek() != Some(b'"') {
-                        return self.fail("Missing a name for object member.");
-                    }
-                    let name = self.string()?;
-                    self.space();
-                    if self.peek() != Some(b':') {
-                        return self.fail("Missing a colon after a name of object member.");
-                    }
-                    self.at += 1;
-                    let value = self.value(depth + 1)?;
-                    members.push((name, value));
-                    self.space();
-                    match self.peek() {
-                        Some(b',') => self.at += 1,
-                        Some(b'}') => {
-                            self.at += 1;
-                            return Ok(Json::object(members));
-                        }
-                        _ => {
-                            return self.fail("Missing a comma or '}' after an object member.");
-                        }
-                    }
-                }
-            }
-            Some(b'[') => {
-                self.at += 1;
-                let mut items = Vec::new();
-                self.space();
-                if self.peek() == Some(b']') {
-                    self.at += 1;
-                    return Ok(Json::Array(items));
-                }
-                loop {
-                    items.push(self.value(depth + 1)?);
-                    self.space();
-                    match self.peek() {
-                        Some(b',') => self.at += 1,
-                        Some(b']') => {
-                            self.at += 1;
-                            return Ok(Json::Array(items));
-                        }
-                        _ => {
-                            return self.fail("Missing a comma or ']' after an array element.");
-                        }
-                    }
-                }
-            }
-            Some(b'"') => self.string().map(Json::Str),
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            _ => {
-                for (word, value) in [
-                    ("true", Json::Bool(true)),
-                    ("false", Json::Bool(false)),
-                    ("null", Json::Null),
-                ] {
-                    if self.text[self.at..].starts_with(word) {
-                        self.at += word.len();
-                        return Ok(value);
-                    }
-                }
-                self.fail("Invalid value.")
-            }
-        }
+    fn array(items: Vec<Self>) -> Self {
+        Self::Array(items)
     }
 
-    fn string(&mut self) -> std::result::Result<String, Malformed> {
-        self.at += 1;
-        let mut out = String::new();
-        loop {
-            let rest = &self.text[self.at..];
-            let Some(stop) = rest.find(['"', '\\']) else {
-                return self.fail("Missing a closing quotation mark in string.");
-            };
-            let plain = &rest[..stop];
-            if let Some(control) = plain.bytes().position(|b| b < 0x20) {
-                self.at += control;
-                return self.fail("Invalid encoding in string.");
-            }
-            out.push_str(plain);
-            self.at += stop + 1;
-            if rest.as_bytes()[stop] == b'"' {
-                return Ok(out);
-            }
-            let escape = self.peek();
-            self.at += 1;
-            out.push(match escape {
-                Some(b'"') => '"',
-                Some(b'\\') => '\\',
-                Some(b'/') => '/',
-                Some(b'b') => '\u{8}',
-                Some(b'f') => '\u{c}',
-                Some(b'n') => '\n',
-                Some(b'r') => '\r',
-                Some(b't') => '\t',
-                Some(b'u') => self.unicode()?,
-                _ => {
-                    self.at -= 1;
-                    return self.fail("Invalid escape character in string.");
-                }
-            });
-        }
+    fn object(members: Vec<(String, Self)>) -> Self {
+        Self::object(members)
     }
 
-    fn unicode(&mut self) -> std::result::Result<char, Malformed> {
-        let unit = |parser: &mut Self| -> std::result::Result<u32, Malformed> {
-            let digits = parser.text.get(parser.at..parser.at + 4);
-            match digits.and_then(|digits| u32::from_str_radix(digits, 16).ok()) {
-                Some(unit) => {
-                    parser.at += 4;
-                    Ok(unit)
-                }
-                None => parser.fail("Incorrect hex digit after \\u escape in string."),
-            }
-        };
-        let first = unit(self)?;
-        let code = if (0xD800..0xDC00).contains(&first) {
-            if !self.text[self.at..].starts_with("\\u") {
-                return self.fail("The surrogate pair in string is invalid.");
-            }
-            self.at += 2;
-            let second = unit(self)?;
-            if !(0xDC00..0xE000).contains(&second) {
-                return self.fail("The surrogate pair in string is invalid.");
-            }
-            0x1_0000 + ((first - 0xD800) << 10) + (second - 0xDC00)
-        } else {
-            first
-        };
-        match char::from_u32(code) {
-            Some(c) => Ok(c),
-            None => self.fail("The surrogate pair in string is invalid."),
-        }
-    }
-
-    fn number(&mut self) -> std::result::Result<Json, Malformed> {
-        let start = self.at;
-        let bytes = self.text.as_bytes();
-        let digits = |parser: &mut Self| {
-            let from = parser.at;
-            while parser.peek().is_some_and(|b| b.is_ascii_digit()) {
-                parser.at += 1;
-            }
-            parser.at - from
-        };
-        if self.peek() == Some(b'-') {
-            self.at += 1;
-        }
-        if self.peek() == Some(b'0') {
-            self.at += 1;
-        } else if digits(self) == 0 {
-            return self.fail("Invalid value.");
-        }
-        let mut whole = true;
-        if self.peek() == Some(b'.') {
-            whole = false;
-            self.at += 1;
-            if digits(self) == 0 {
-                return self.fail("Miss fraction part in number.");
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            whole = false;
-            self.at += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.at += 1;
-            }
-            if digits(self) == 0 {
-                return self.fail("Miss exponent in number.");
-            }
-        }
-        let _ = bytes;
-        let text = &self.text[start..self.at];
-        if whole {
+    fn number(text: &str) -> std::result::Result<Self, &'static str> {
+        if !text.contains(['.', 'e', 'E']) {
             if let Ok(value) = text.parse::<i64>() {
-                return Ok(Json::Int(value));
+                return Ok(Self::Int(value));
             }
             if let Ok(value) = text.parse::<u64>() {
-                return Ok(Json::UInt(value));
+                return Ok(Self::UInt(value));
             }
         }
         let value: f64 = text.parse().unwrap_or(f64::INFINITY);
         if value.is_infinite() {
-            self.at = start;
-            return self.fail("Number too big to be stored in double.");
+            return Err("Number too big to be stored in double.");
         }
-        Ok(Json::Double(value))
+        Ok(Self::Double(value))
     }
 }
 
 impl Json {
     /// Read a document written by a client.
     pub fn read(text: &str) -> std::result::Result<Self, Malformed> {
-        let mut parser = Parser { text, at: 0 };
-        let value = parser.value(1)?;
-        parser.space();
-        if parser.at < text.len() {
-            return parser.fail("The document root must not be followed by other values.");
-        }
-        Ok(value)
+        json_text::read(text)
     }
 
     /// Read a document this engine wrote. A number that is not the shortest
@@ -772,28 +569,6 @@ fn json_double(value: f64) -> String {
     }
 }
 
-/// `text` as a JSON string literal.
-pub fn quote(text: &str, out: &mut String) {
-    use std::fmt::Write;
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 /// The printed form of a stored document.
 pub fn json_text(stored: &str) -> String {
     stored.to_string()
@@ -879,9 +654,9 @@ impl Path {
                             at += 1;
                         }
                         Some(b'"') => {
-                            let mut parser = Parser { text, at };
-                            let name = parser.string().map_err(|e| fail(e.at))?;
-                            at = parser.at;
+                            let name;
+                            (name, at) =
+                                json_text::read_string(text, at).map_err(|e| fail(e.at))?;
                             legs.push(Leg::Member(name));
                         }
                         _ => {

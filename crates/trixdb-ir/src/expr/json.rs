@@ -1,10 +1,11 @@
-//! SQL JSON functions over JSON text: Oracle `JSON_VALUE`, `JSON_QUERY` and
-//! `JSON_EXISTS`, MySQL `JSON_EXTRACT`, `JSON_UNQUOTE`, `->` and `->>`.
+//! Oracle's functions over JSON text: `JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`
+//! and the constructors `JSON_OBJECT` and `JSON_ARRAY`.
 //!
 //! Paths are `$` followed by `.name`, `."quoted name"`, `.*`, `[n]` or `[*]`.
 
-use serde_json::Value as Json;
 use trixdb_core::{DbError, FunctionFault, Row, Value};
+
+use crate::json_text::{Json, quote, read};
 
 use super::{ExprKind, ExprList, ExprRef, ScalarFunc};
 
@@ -19,10 +20,6 @@ pub enum JsonFunc {
     Object,
     /// (spec, item, ...): an Oracle `JSON_ARRAY` constructor.
     Array,
-    /// (doc, path, ...): the matches as JSON text.
-    Extract,
-    Unquote,
-    Valid,
 }
 
 /// Marks the first argument of a lowered JSON constructor call, which carries
@@ -40,8 +37,10 @@ fn is_json_constructor(expr: ExprRef<'_>) -> bool {
     }
 }
 
-fn quoted_json_string(text: &str) -> Result<String, DbError> {
-    serde_json::to_string(text).map_err(|_| DbError::Function(FunctionFault::JsonSyntax))
+fn quoted_json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    quote(text, &mut out);
+    out
 }
 
 /// SQL/JSON generation writes dates and timestamps in ISO form, unlike the
@@ -62,22 +61,19 @@ fn json_value_text(value: &Value, raw_json: bool) -> Result<String, DbError> {
         Value::Int64(number) => number.to_string(),
         Value::Decimal(number) => {
             let text = number.to_string();
-            serde_json::from_str::<Json>(&text)
-                .ok()
-                .filter(Json::is_number)
-                .ok_or(DbError::Function(FunctionFault::JsonSyntax))?;
-            text
+            match read(&text) {
+                Ok(Json::Number(_)) => text,
+                _ => return Err(DbError::Function(FunctionFault::JsonSyntax)),
+            }
         }
         Value::Float64(number) => {
             if !number.is_finite() {
                 return Err(DbError::Function(FunctionFault::JsonSyntax));
             }
-            serde_json::Number::from_f64(*number)
-                .ok_or(DbError::Function(FunctionFault::JsonSyntax))?
-                .to_string()
+            zmij::Buffer::new().format_finite(*number).to_string()
         }
-        Value::Varchar(text) => quoted_json_string(text)?,
-        Value::Timestamp(micros) => quoted_json_string(&iso_timestamp(*micros)?)?,
+        Value::Varchar(text) => quoted_json_string(text),
+        Value::Timestamp(micros) => quoted_json_string(&iso_timestamp(*micros)?),
         Value::TimestampTz {
             utc_micros,
             offset_minutes,
@@ -87,7 +83,7 @@ fn json_value_text(value: &Value, raw_json: bool) -> Result<String, DbError> {
             let sign = if *offset_minutes < 0 { '-' } else { '+' };
             let minutes = offset_minutes.unsigned_abs();
             text.push_str(&format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60));
-            quoted_json_string(&text)?
+            quoted_json_string(&text)
         }
         _ => {
             return Err(DbError::TypeMismatch(
@@ -128,8 +124,7 @@ fn eval_constructor(
                 continue;
             }
             let rendered = json_value_text(&value, is_json_constructor(value_expr))?;
-            let key = serde_json::to_string(&key)
-                .map_err(|_| DbError::Function(FunctionFault::JsonSyntax))?;
+            let key = quoted_json_string(&key);
             parts.push(format!("{key}:{rendered}"));
             at += 2;
         }
@@ -368,10 +363,10 @@ impl<'t> CondParser<'t> {
             "true" => Json::Bool(true),
             "false" => Json::Bool(false),
             "null" => Json::Null,
-            _ => serde_json::from_str::<Json>(word)
-                .ok()
-                .filter(Json::is_number)
-                .ok_or_else(|| invalid_path(self.path))?,
+            _ => match read(word) {
+                Ok(number @ Json::Number(_)) => number,
+                _ => return Err(invalid_path(self.path)),
+            },
         };
         self.rest = &trimmed[end..];
         Ok(Operand::Lit(lit))
@@ -399,10 +394,15 @@ fn holds(cond: &Cond, node: &Json) -> bool {
     }
 }
 
+/// The number as a double, unless it is beyond one.
+pub(crate) fn double(number: &str) -> Option<f64> {
+    number.parse().ok().filter(|value: &f64| value.is_finite())
+}
+
 fn compare_json(left: &Json, op: CmpOp, right: &Json) -> bool {
     use std::cmp::Ordering;
     let ordering = match (left, right) {
-        (Json::Number(a), Json::Number(b)) => a.as_f64().partial_cmp(&b.as_f64()),
+        (Json::Number(a), Json::Number(b)) => double(a).partial_cmp(&double(b)),
         (Json::String(a), Json::String(b)) => Some(a.cmp(b)),
         (Json::Bool(a), Json::Bool(b)) => Some(a.cmp(b)),
         (Json::Null, Json::Null) => Some(Ordering::Equal),
@@ -465,48 +465,9 @@ pub(crate) fn select_path<'a>(doc: &'a Json, path: &JsonPath) -> Vec<&'a Json> {
 /// Parse and re-render a document in compact form, keeping member order and
 /// number digits.
 pub(crate) fn canonical(text: &str) -> Result<String, DbError> {
-    serde_json::from_str::<Json>(text)
+    read::<Json>(text)
         .map(|doc| doc.to_string())
         .map_err(|_| DbError::Function(FunctionFault::JsonSyntax))
-}
-
-/// MySQL renders a space after every `:` and `,`.
-fn spaced(doc: &Json, out: &mut String) {
-    match doc {
-        Json::Object(map) => {
-            out.push('{');
-            for (i, (name, value)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&Json::from(name.as_str()).to_string());
-                out.push_str(": ");
-                spaced(value, out);
-            }
-            out.push('}');
-        }
-        Json::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                spaced(item, out);
-            }
-            out.push(']');
-        }
-        other => out.push_str(&other.to_string()),
-    }
-}
-
-fn unquote(text: &str) -> String {
-    if text.len() >= 2
-        && text.starts_with('"')
-        && let Ok(Json::String(plain)) = serde_json::from_str::<Json>(text)
-    {
-        return plain;
-    }
-    text.to_string()
 }
 
 /// `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` with their clauses: the third
@@ -567,7 +528,7 @@ fn eval_spec(
         }
     }
     let steps = parse_path(&texts[1])?;
-    let Ok(doc) = serde_json::from_str::<Json>(&texts[0]) else {
+    let Ok(doc) = read::<Json>(&texts[0]) else {
         return fail(
             on_error,
             default_error,
@@ -655,32 +616,16 @@ pub(super) fn eval(
         }
     }
     let text = |s: String| Value::Varchar(s);
-    if func == JsonFunc::Unquote {
-        return Ok(text(unquote(&values[0])));
-    }
-    let doc = serde_json::from_str::<Json>(&values[0]);
-    if func == JsonFunc::Valid {
-        return Ok(Value::Int64(i64::from(doc.is_ok())));
-    }
-    let doc = match doc {
-        Ok(doc) => doc,
+    let Ok(doc) = read::<Json>(&values[0]) else {
         // Oracle's default is NULL ON ERROR (FALSE ON ERROR for EXISTS).
-        Err(_) => match func {
-            JsonFunc::Exists => return Ok(Value::Bool(false)),
-            JsonFunc::Extract => {
-                return Err(DbError::TypeMismatch("invalid JSON text".into()));
-            }
-            _ => return Ok(Value::Null),
-        },
+        return Ok(match func {
+            JsonFunc::Exists => Value::Bool(false),
+            _ => Value::Null,
+        });
     };
     let mut matches = Vec::new();
-    let mut wildcard = false;
     for path in &values[1..] {
-        let steps = parse_path(path)?;
-        wildcard |= steps
-            .iter()
-            .any(|s| matches!(s, Step::AnyMember | Step::AnyElement));
-        matches.extend(select(&doc, &steps));
+        matches.extend(select(&doc, &parse_path(path)?));
     }
     Ok(match func {
         JsonFunc::Exists => Value::Bool(!matches.is_empty()),
@@ -697,23 +642,7 @@ pub(super) fn eval(
             [node @ (Json::Number(_) | Json::Bool(_))] => text(node.to_string()),
             _ => Value::Null,
         },
-        JsonFunc::Extract => {
-            if matches.is_empty() {
-                Value::Null
-            } else {
-                let mut out = String::new();
-                if values.len() == 2 && !wildcard {
-                    spaced(matches[0], &mut out);
-                } else {
-                    spaced(
-                        &Json::Array(matches.into_iter().cloned().collect()),
-                        &mut out,
-                    );
-                }
-                text(out)
-            }
-        }
-        JsonFunc::Object | JsonFunc::Array | JsonFunc::Unquote | JsonFunc::Valid => {
+        JsonFunc::Object | JsonFunc::Array => {
             unreachable!("handled above")
         }
     })

@@ -10,10 +10,10 @@
 //! of one execution; they are compiled once when the function opens, not once
 //! per row. Evaluation is synchronous and needs no storage state.
 
-use serde_json::Value as Json;
 use trixdb_core::{DataType, DbError, FunctionFault, Row, Value};
 
-use crate::expr::json::{JsonPath, compile_path, select_path};
+use crate::expr::json::{JsonPath, compile_path, double, select_path};
+use crate::json_text::{Json, read};
 use crate::value::{coerce_value, value_to_display_string};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -175,8 +175,8 @@ fn eval_json_table(
     let Some(document) = text_arg(args, function.document_arg) else {
         return Ok(Vec::new());
     };
-    let document: Json = serde_json::from_str(&document)
-        .map_err(|_| DbError::Function(FunctionFault::JsonSyntax))?;
+    let document: Json =
+        read(&document).map_err(|_| DbError::Function(FunctionFault::JsonSyntax))?;
     let row_path = compile_path(&function.path)?;
     let columns = compile_columns(&function.columns)?;
     let width = compiled_columns_width(&columns);
@@ -284,17 +284,12 @@ fn scalar_json_value(json: &Json) -> Option<Value> {
         Json::Null => Some(Value::Null),
         Json::String(text) => Some(Value::Varchar(text.clone())),
         Json::Number(number) => {
-            if let Some(number) = number.as_i64() {
+            if let Ok(number) = number.parse() {
                 Some(Value::Int64(number))
-            } else if let Some(number) = number
-                .as_u64()
-                .and_then(|number| i64::try_from(number).ok())
-            {
-                Some(Value::Int64(number))
-            } else if let Ok(number) = number.to_string().parse::<trixdb_core::Number>() {
+            } else if let Ok(number) = number.parse::<trixdb_core::Number>() {
                 Some(Value::Decimal(number))
             } else {
-                number.as_f64().map(Value::Float64)
+                double(number).map(Value::Float64)
             }
         }
         Json::Bool(flag) => Some(Value::Bool(*flag)),

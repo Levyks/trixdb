@@ -6,8 +6,9 @@ use trixdb_core::{CollationId, DbError, Value};
 
 use super::eval::Args;
 use super::func::Func;
-use super::json::{Index, Json, Leg, Path, invalid_document, quote};
+use super::json::{Index, Json, Leg, Path, invalid_document};
 use super::{Class, Env, Level, Ty, compare, error, store};
+use crate::json_text::quote;
 
 type Result<T> = std::result::Result<T, DbError>;
 

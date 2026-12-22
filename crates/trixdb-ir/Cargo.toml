@@ -25,5 +25,8 @@ sha1.workspace = true
 sha2.workspace = true
 # Transcendental functions to the last digit of a NUMBER.
 num-bigint.workspace = true
-serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+# JSON documents. serde_json would need its `preserve_order` and
+# `arbitrary_precision`, which cargo turns on for the whole application.
+indexmap = "2"
+zmij = "1"
 

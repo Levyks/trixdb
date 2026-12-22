@@ -56,7 +56,6 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
         }
         ScalarFunc::Json(func) => match func {
             JsonFunc::Exists => DataType::Bool,
-            JsonFunc::Valid => DataType::Int64,
             JsonFunc::Object | JsonFunc::Array => DataType::Varchar { max_len: None },
             _ => DataType::Varchar {
                 max_len: Some(4000),

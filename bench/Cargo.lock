@@ -3394,8 +3394,6 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
- "foldhash 0.2.0",
- "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -4241,14 +4239,15 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "flate2",
+ "indexmap",
  "md-5 0.11.0",
  "num-bigint 0.5.1",
  "regex",
  "serde",
- "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.3",
  "trixdb-core",
+ "zmij",
 ]
 
 [[package]]

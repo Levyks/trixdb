@@ -12,6 +12,7 @@ pub mod controls;
 pub mod dialect;
 pub mod expr;
 pub mod json_spec;
+mod json_text;
 pub mod like;
 pub mod mysql;
 pub mod scope;
