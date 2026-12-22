@@ -18,5 +18,5 @@ pub use expr::{InlAccess, RowProbe, UniqueLookup, VolcanoExpr, VolcanoShape};
 pub use join::*;
 pub use keys::KeyTable;
 pub use runtime::*;
-pub use semi::SemiJoinExec;
+pub use semi::{OuterIndex, SemiJoinExec};
 pub use window::WindowExec;

@@ -10,7 +10,7 @@ pub use trixdb_catalog::{
     COMMON_VALUES, ColumnStats, HISTOGRAM_BUCKETS, HistogramBucket, SAMPLE_BYTES, SAMPLE_ROWS,
     StatisticsStore, TableStats,
 };
-use trixdb_core::{DbError, Value};
+use trixdb_core::{DataType, DbError, Value};
 
 /// Deterministic SplitMix64 step used for reservoir selection.
 fn splitmix64(state: &mut u64) -> u64 {
@@ -53,14 +53,15 @@ impl Reservoir {
         }
     }
 
-    fn consider(&mut self, values: Vec<Value>, bytes: u64) {
+    /// Count a row, and read its `values` if the sample takes it.
+    fn consider(&mut self, bytes: u64, values: impl FnOnce() -> Vec<Value>) {
         self.rows = self.rows.saturating_add(1);
         let cost = bytes.saturating_add(32);
         if self.retained.len() < SAMPLE_ROWS
             && self.retained_bytes.saturating_add(cost) <= SAMPLE_BYTES
         {
             self.retained.push(SampledRow {
-                values,
+                values: values(),
                 bytes: cost,
             });
             self.retained_bytes = self.retained_bytes.saturating_add(cost);
@@ -77,7 +78,7 @@ impl Reservoir {
             if next_bytes <= SAMPLE_BYTES {
                 self.retained_bytes = next_bytes;
                 self.retained[index] = SampledRow {
-                    values,
+                    values: values(),
                     bytes: cost,
                 };
             }
@@ -120,22 +121,42 @@ fn build_histogram(
     buckets
 }
 
-/// Scan a table in the transaction's view and summarise the leading column of
-/// its primary key and of every index. Row count and byte total are exact;
-/// column distributions use a deterministic bounded reservoir sample.
+/// Longest key whose column keeps statistics: they stay in memory, and a
+/// column of long values is compared by content, not looked up.
+const LONGEST_KEY: usize = 128;
+
+/// Whether predicates compare values of this type in key order.
+fn is_compared(data_type: &DataType) -> bool {
+    !matches!(
+        data_type,
+        DataType::Blob | DataType::Text(_) | DataType::Json | DataType::Geometry { .. }
+    )
+}
+
+/// Distinct values among `rows` rows of which `sampled` were read, holding
+/// `distinct` values and `once` of them a single time: the estimator of Haas
+/// and Stokes, exact for a column of all different or of a few repeated values.
+fn estimate_distinct(rows: u64, sampled: u64, distinct: u64, once: u64) -> u64 {
+    if sampled >= rows || sampled == 0 {
+        return distinct;
+    }
+    let (rows_, sampled, seen, once) = (rows as f64, sampled as f64, distinct as f64, once as f64);
+    let estimate = sampled * seen / (sampled - once + once * sampled / rows_);
+    (estimate.round() as u64).clamp(distinct, rows)
+}
+
+/// Scan a table in the transaction's view and summarise its columns. Row count
+/// and byte total are exact; column distributions use a deterministic bounded
+/// reservoir sample.
 pub fn gather(
     txn: &trixdb_storage::Transaction,
     catalog: &trixdb_catalog::CatalogState,
     table: &Arc<TableDef>,
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<TableStats, DbError> {
-    let mut wanted: Vec<usize> = table
-        .physical_indexes()
-        .filter_map(|index| index.columns.first().map(|column| column.column_idx))
-        .chain(table.primary_key.first().copied())
+    let wanted: Vec<usize> = (0..table.columns.len())
+        .filter(|column| is_compared(&table.columns[*column].data_type))
         .collect();
-    wanted.sort_unstable();
-    wanted.dedup();
     let mut needed = vec![false; table.columns.len()];
     for column in &wanted {
         needed[*column] = true;
@@ -163,13 +184,12 @@ pub fn gather(
         if reservoir.rows >= 256 && reservoir.rows.is_multiple_of(256) {
             cancel.check()?;
         }
-        if !wanted.is_empty() {
-            let values = wanted
+        reservoir.consider(row_bytes, || {
+            wanted
                 .iter()
                 .map(|column| row.values.get(*column).cloned().unwrap_or(Value::Null))
-                .collect();
-            reservoir.consider(values, row_bytes);
-        }
+                .collect()
+        });
         Ok(())
     })?;
 
@@ -191,7 +211,7 @@ pub fn gather(
     let columns = wanted
         .into_iter()
         .enumerate()
-        .map(|(position, column)| {
+        .filter_map(|(position, column)| {
             let mut nulls = 0u64;
             let mut counts: HashMap<Vec<u8>, u64> = HashMap::new();
             for sampled in &reservoir.retained {
@@ -206,11 +226,22 @@ pub fn gather(
                 *counts.entry(key).or_insert(0) += 1;
             }
             let entries: BTreeMap<Vec<u8>, u64> = counts.into_iter().collect();
-            let distinct = entries.len() as u64;
+            if entries.keys().any(|key| key.len() > LONGEST_KEY) {
+                return None;
+            }
+            let once = entries.values().filter(|count| **count == 1).count() as u64;
+            let distinct = estimate_distinct(
+                rows.saturating_sub(scale(nulls)),
+                sampled_rows - nulls,
+                entries.len() as u64,
+                once,
+            );
             let scaled_nulls = scale(nulls);
             let average = rows.saturating_sub(scaled_nulls) / distinct.max(1);
             let mut common: Vec<(Vec<u8>, u64)> = entries
                 .iter()
+                // One sighting in a sample says nothing about frequency.
+                .filter(|(_, count)| exact || **count > 1)
                 .map(|(key, count)| (key.clone(), scale(*count)))
                 .filter(|(_, count)| *count > average)
                 .collect();
@@ -225,7 +256,7 @@ pub fn gather(
                 max: entries.keys().next_back().cloned(),
                 histogram,
             };
-            (column, stats)
+            Some((column, stats))
         })
         .collect();
     Ok(TableStats {
@@ -254,6 +285,18 @@ mod tests {
         assert_eq!(column.equality_rows(1000, Some(&Value::Int64(0))), 900);
         assert_eq!(column.equality_rows(1000, Some(&Value::Int64(7))), 1);
         assert_eq!(column.equality_rows(1000, None), 9);
+    }
+
+    #[test]
+    fn distinct_values_are_scaled_from_the_sample() {
+        // All different, a few repeated, and everything read.
+        assert_eq!(estimate_distinct(200_000, 4096, 4096, 4096), 200_000);
+        assert_eq!(estimate_distinct(200_000, 4096, 5, 0), 5);
+        assert_eq!(estimate_distinct(100, 100, 40, 30), 40);
+        // 10,000 values twenty times each: 4096 draws find about 3360 values,
+        // 2720 of them once.
+        let estimate = estimate_distinct(200_000, 4096, 3360, 2720);
+        assert!((8_000..=12_000).contains(&estimate), "{estimate}");
     }
 
     #[test]
@@ -305,8 +348,8 @@ mod tests {
         let mut second = Reservoir::new(42);
         for row in 0..10_000u64 {
             let values = vec![Value::Int64(row as i64)];
-            first.consider(values.clone(), 96);
-            second.consider(values, 96);
+            first.consider(96, || values.clone());
+            second.consider(96, || values);
         }
         assert_eq!(first.rows, 10_000);
         assert_eq!(first.retained.len(), SAMPLE_ROWS);

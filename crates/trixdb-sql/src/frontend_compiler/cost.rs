@@ -6,7 +6,7 @@ use super::compiled::{Node, ScanNode};
 use crate::catalog::TableDef;
 use trixdb_compiler_port::Frame;
 use trixdb_ir::BinaryOp;
-use trixdb_ir::expr::{ExprKind, ExprRef};
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 
 /// Assumed bytes per hashed row, for the memory budget test.
 const HASH_ROW_BYTES: u64 = 256;
@@ -33,7 +33,7 @@ pub(super) fn estimate_outer(
     }
 }
 
-fn table_stats(
+pub(super) fn table_stats(
     table_id: u32,
     table_version: u64,
     ctx: &ReadContext<'_, '_>,
@@ -173,17 +173,14 @@ fn collect_predicate_bounds(
     }
 }
 
-fn estimate_scan(
-    scan: &ScanNode,
-    ctx: &ReadContext<'_, '_>,
-    frame: &Frame<'_>,
-) -> Option<OuterEstimate> {
-    let stats = table_stats(scan.table.id, scan.table.definition_version, ctx)?;
+/// Rows of a table the values in `predicate` leave.
+pub(super) fn estimate_predicate(
+    stats: &trixdb_catalog::TableStats,
+    predicate: Option<&BoundExpr>,
+) -> u64 {
     let mut rows = stats.rows;
-    // A value that cannot be filled in fails the scan itself; no estimate here.
-    let predicate = frame.option(&scan.predicate).ok()?;
     let mut bounds = std::collections::BTreeMap::new();
-    if let Some(predicate) = &predicate {
+    if let Some(predicate) = predicate {
         collect_predicate_bounds(predicate.as_ref(), &mut bounds);
     }
     for (column_index, column_bounds) in bounds {
@@ -206,6 +203,18 @@ fn estimate_scan(
         };
         rows = rows.min(estimate);
     }
+    rows
+}
+
+fn estimate_scan(
+    scan: &ScanNode,
+    ctx: &ReadContext<'_, '_>,
+    frame: &Frame<'_>,
+) -> Option<OuterEstimate> {
+    let stats = table_stats(scan.table.id, scan.table.definition_version, ctx)?;
+    // A value that cannot be filled in fails the scan itself; no estimate here.
+    let predicate = frame.option(&scan.predicate).ok()?;
+    let rows = estimate_predicate(&stats, predicate.as_ref());
     Some(OuterEstimate {
         rows,
         table_id: scan.table.id,
@@ -277,5 +286,11 @@ pub(super) fn prefer_hash(
     };
     let keys = distinct(&inner_stats, inner_key).max(distinct(&outer_stats, outer_key));
     let matches = u128::from(outer.rows) * u128::from(inner_stats.rows) / u128::from(keys.max(1));
-    trixdb_executor::join_cost::hash_is_cheaper(outer.rows, inner_stats.rows, matches, fanout)
+    trixdb_executor::join_cost::hash_is_cheaper(
+        trixdb_executor::join_cost::Probe::of(inner, inner_key),
+        outer.rows,
+        inner_stats.rows,
+        matches,
+        fanout,
+    )
 }

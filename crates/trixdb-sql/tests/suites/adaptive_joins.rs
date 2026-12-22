@@ -106,10 +106,10 @@ fn check(engine: &Engine) {
             u64::from(switches),
             "{sql}"
         );
-        // Outer rows come out in their own order either way.
+        // Switching keeps the outer rows in their own order.
         let plain = rows(&mut session, sql);
         assert_eq!(plain.len(), expected.len(), "{sql}");
-        assert!(plain.is_sorted_by_key(|row| match row[0] {
+        assert!(!switches || plain.is_sorted_by_key(|row| match row[0] {
             Value::Int64(id) => id,
             ref other => panic!("{other:?}"),
         }));

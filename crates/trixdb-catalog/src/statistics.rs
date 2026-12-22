@@ -25,9 +25,10 @@ pub struct HistogramBucket {
     pub distinct: u64,
 }
 
-/// Statistics of one indexed leading column.
+/// Statistics of one column.
 #[derive(Debug, Clone, Default)]
 pub struct ColumnStats {
+    /// Distinct values of the whole table, estimated when it was sampled.
     pub distinct: u64,
     pub nulls: u64,
     pub common: Vec<(Vec<u8>, u64)>,

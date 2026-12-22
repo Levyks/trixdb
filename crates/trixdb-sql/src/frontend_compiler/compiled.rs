@@ -1092,6 +1092,7 @@ fn open_scan(
         }
     } else {
         PhysicalPlan::Scan(PhysicalScanSpec {
+            narrowed: None,
             table: Arc::clone(&scan.table),
             partitions,
             path,
@@ -1154,7 +1155,7 @@ fn open_selection(
                 Some(program) => program.lower(ctx, frame)?.plan,
                 None => {
                     let logical = super::bind::bind_query(&plan.query, ctx, &plan.usage)?;
-                    let logical = trixdb_planner::simplify::optimize_logical(logical);
+                    let logical = super::optimize(logical, ctx);
                     let compiled = super::access_path::compile_query(&logical, ctx)?;
                     open_query(&compiled, ctx, frame)?.plan
                 }
@@ -1272,6 +1273,7 @@ fn open_join(
                 ));
             }
             let right = PhysicalPlan::Scan(PhysicalScanSpec {
+                narrowed: None,
                 table: Arc::clone(&spec.right),
                 partitions,
                 path: AccessPath::IndexRange {
@@ -1626,7 +1628,7 @@ fn push_into_joins(
 
 /// Whether evaluating a predicate on rows the join would have discarded can
 /// never raise: comparisons of same-typed columns and literals only.
-fn cannot_fail(expr: ExprRef<'_>) -> bool {
+pub(super) fn cannot_fail(expr: ExprRef<'_>) -> bool {
     fn text_operand(expr: ExprRef<'_>) -> bool {
         let expr = expr.typed_bind().unwrap_or(expr);
         if !matches!(
@@ -1719,6 +1721,14 @@ fn push_conjunct(
     };
     match plan {
         PhysicalPlan::Filter { input, .. } => push_conjunct(input, conjunct, ctx),
+        // Joins that run in another order than written.
+        PhysicalPlan::Project { input, exprs, .. } => {
+            let Some(conjunct) = through_columns(conjunct, exprs) else {
+                return false;
+            };
+            push_into_input(input, conjunct, ctx);
+            true
+        }
         PhysicalPlan::LookupJoin {
             left,
             table,
@@ -1776,6 +1786,22 @@ fn push_conjunct(
         }
         _ => false,
     }
+}
+
+/// `expr` over the input of a projection, if it reads columns that are only
+/// passed on.
+fn through_columns(expr: ExprRef<'_>, exprs: &[BoundExpr]) -> Option<BoundExpr> {
+    if let ExprKind::Column { index, .. } = expr.node() {
+        return exprs
+            .get(*index)
+            .filter(|from| matches!(from.node(), ExprKind::Column { .. }))
+            .cloned();
+    }
+    trixdb_ir::expr::map_bound_children(expr, |child| {
+        through_columns(child, exprs)
+            .ok_or_else(|| DbError::Internal("predicate reads a computed column".into()))
+    })
+    .ok()
 }
 
 /// Filter a join input by `conjunct`, as far down as it can go.

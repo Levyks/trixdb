@@ -6,11 +6,11 @@
 
 use std::sync::Arc;
 
+use crate::frontend::CatalogScope;
+use crate::frontend::expr_utils::lookup_types_exactly_compatible;
 use trixdb_core::numeric::NumericDomain;
 use trixdb_core::{DataType, DbError, Domain};
 use trixdb_executor::UniqueKey;
-use crate::frontend::CatalogScope;
-use crate::frontend::expr_utils::lookup_types_exactly_compatible;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, SortKey};
@@ -263,6 +263,7 @@ fn compile_node(
             output_schema,
             right_candidate,
             propagate_enforced,
+            in_order: _,
         } => {
             let right_candidate = right_candidate.as_ref().map(|candidate| {
                 let mut candidate = candidate.clone();
@@ -481,6 +482,37 @@ fn compile_node(
                     carry_input_for_order: *carry_input_for_order,
                 },
                 scan_ordering: child.scan_ordering,
+            }
+        }
+        LogicalPlan::Permute {
+            input,
+            columns,
+            output_schema,
+        } => {
+            let types = input.output_schema();
+            let exprs = columns
+                .iter()
+                .map(|column| {
+                    let from = &types[*column];
+                    BoundExpr::column(*column, from.data_type.clone(), from.name.clone())
+                })
+                .collect();
+            let child = compile_node(input, ctx, false)?;
+            Lowered {
+                node: Node::Project {
+                    input: Box::new(child.node),
+                    exprs,
+                    subqueries: None,
+                    schema: output_schema.clone(),
+                    carry_input_for_order: false,
+                },
+                scan_ordering: child.scan_ordering.and_then(|(ordering, desc)| {
+                    let ordering = ordering
+                        .iter()
+                        .map(|from| columns.iter().position(|column| column == from))
+                        .collect::<Option<_>>()?;
+                    Some((ordering, desc))
+                }),
             }
         }
         LogicalPlan::Window {
@@ -834,26 +866,6 @@ fn ordered_lookup_access(table: &TableDef, column_idx: usize) -> bool {
         })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JoinColumnSide {
-    Left(usize),
-    Right(usize),
-}
-
-fn join_column_side(expr: ExprRef<'_>, left_width: usize) -> Option<(JoinColumnSide, &DataType)> {
-    let ExprKind::Column {
-        index, data_type, ..
-    } = expr.node()
-    else {
-        return None;
-    };
-    if *index < left_width {
-        Some((JoinColumnSide::Left(*index), data_type))
-    } else {
-        Some((JoinColumnSide::Right(*index - left_width), data_type))
-    }
-}
-
 pub(super) fn hash_join_types_compatible(left: &DataType, right: &DataType) -> bool {
     fn numeric(data_type: &DataType) -> bool {
         matches!(
@@ -890,6 +902,48 @@ pub(super) fn hash_join_types_compatible(left: &DataType, right: &DataType) -> b
     )
 }
 
+/// The two columns an equality compares, when equal keys are equal values.
+pub(super) fn key_equality(expr: ExprRef<'_>) -> Option<(usize, usize)> {
+    // MySQL text equality carries the chosen collation in the operator.
+    // A key probe or hash is valid only when both column keys use that
+    // exact collation. Other comparison modes remain residual predicates.
+    let operands = match expr.node() {
+        ExprKind::Binary { left, op: BinaryOp::Eq, right } => Some((left, right)),
+        ExprKind::Scalar {
+            func: trixdb_ir::expr::ScalarFunc::MySql(call),
+            args,
+        } if args.len() == 2 => {
+            match call.func {
+                trixdb_ir::mysql::Func::Compare(
+                    trixdb_ir::CompareOp::Eq,
+                    trixdb_ir::mysql::CompareMode::Text(collation),
+                ) if [args.at(0), args.at(1)].iter().all(|arg|
+                    matches!(arg.data_type(), DataType::Collated { collation: c, .. } if c == collation)
+                ) => Some((args.at(0), args.at(1))),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let (left, right) = operands?;
+    let (
+        ExprKind::Column {
+            index: left,
+            data_type: left_type,
+            ..
+        },
+        ExprKind::Column {
+            index: right,
+            data_type: right_type,
+            ..
+        },
+    ) = (left.node(), right.node())
+    else {
+        return None;
+    };
+    hash_join_types_compatible(left_type, right_type).then_some((*left, *right))
+}
+
 fn extract_hash_join(
     predicate: &BoundExpr,
     left_width: usize,
@@ -901,45 +955,13 @@ fn extract_hash_join(
     let mut residual = None;
 
     for conjunct in conjuncts {
-        // MySQL text equality carries the chosen collation in the operator.
-        // A key probe or hash is valid only when both column keys use that
-        // exact collation. Other comparison modes remain residual predicates.
-        let operands = match conjunct.node() {
-            ExprKind::Binary { left, op: BinaryOp::Eq, right } => Some((left, right)),
-            ExprKind::Scalar {
-                func: trixdb_ir::expr::ScalarFunc::MySql(call),
-                args,
-            } if args.len() == 2 => {
-                match call.func {
-                    trixdb_ir::mysql::Func::Compare(
-                        trixdb_ir::CompareOp::Eq,
-                        trixdb_ir::mysql::CompareMode::Text(collation),
-                    ) if [args.at(0), args.at(1)].iter().all(|arg|
-                        matches!(arg.data_type(), DataType::Collated { collation: c, .. } if c == collation)
-                    ) => Some((args.at(0), args.at(1))),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let key = if let Some((left, right)) = operands {
-            match (
-                join_column_side(left, left_width),
-                join_column_side(right, left_width),
-            ) {
-                (
-                    Some((JoinColumnSide::Left(left), left_type)),
-                    Some((JoinColumnSide::Right(right), right_type)),
-                ) if hash_join_types_compatible(left_type, right_type) => Some((left, right)),
-                (
-                    Some((JoinColumnSide::Right(right), right_type)),
-                    Some((JoinColumnSide::Left(left), left_type)),
-                ) if hash_join_types_compatible(left_type, right_type) => Some((left, right)),
+        let key = key_equality(conjunct).and_then(|(one, other)| {
+            match (one < left_width, other < left_width) {
+                (true, false) => Some((one, other - left_width)),
+                (false, true) => Some((other, one - left_width)),
                 _ => None,
             }
-        } else {
-            None
-        };
+        });
         if let Some((left, right)) = key {
             left_keys.push(left);
             right_keys.push(right);

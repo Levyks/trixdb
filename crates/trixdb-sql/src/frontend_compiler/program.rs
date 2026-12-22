@@ -12,7 +12,6 @@ use trixdb_compiler_port::Frame;
 use trixdb_core::{ColumnMeta, DbError, Value};
 use trixdb_executor::PlannedQuery;
 use trixdb_planner::access::{AccessTemplate, BoundAccess};
-use trixdb_planner::simplify;
 use trixdb_syntax::ast::{Query, TableWithJoins};
 
 use crate::catalog::TableDef;
@@ -68,7 +67,7 @@ impl QueryProgram {
         let logical = bind::bind_query_template(query, ctx, usage)?;
         Ok(logical.map(|logical| Self {
             catalog_generation: ctx.catalog.generation(),
-            logical: simplify::optimize_logical(logical),
+            logical: super::optimize(logical, ctx),
             compiled: Mutex::new(None),
         }))
     }
@@ -84,7 +83,7 @@ impl QueryProgram {
         let logical = bind::bind_write_source(from, selection, ctx, usage, true)?;
         Ok(logical.map(|logical| Self {
             catalog_generation: ctx.catalog.generation(),
-            logical: simplify::optimize_logical(logical),
+            logical: super::optimize(logical, ctx),
             compiled: Mutex::new(None),
         }))
     }

@@ -106,6 +106,7 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
             output_schema,
             mut right_candidate,
             propagate_enforced,
+            in_order,
         } => {
             if let Some(cand) = &mut right_candidate {
                 cand.constraint_on = cand.constraint_on.take().map(fold_constants);
@@ -124,6 +125,7 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
                 output_schema,
                 right_candidate,
                 propagate_enforced,
+                in_order,
             }
         }
         LogicalPlan::Selection {
@@ -210,6 +212,15 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
             subqueries,
             physical_schema,
             carry_input_for_order,
+        },
+        LogicalPlan::Permute {
+            input,
+            columns,
+            output_schema,
+        } => LogicalPlan::Permute {
+            input: Box::new(optimize_node(*input)),
+            columns,
+            output_schema,
         },
         LogicalPlan::Window {
             input,

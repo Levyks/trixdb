@@ -233,6 +233,14 @@ pub enum LogicalPlan<P: PlanPayload> {
         /// True when a left-scan enforcement fact can satisfy the right side's
         /// post-join filter elimination (only inner/cross joins propagate left).
         propagate_enforced: bool,
+        /// `STRAIGHT_JOIN`: the left input is read first.
+        in_order: bool,
+    },
+    /// The columns of `input`, each at its place in `columns`.
+    Permute {
+        input: Box<LogicalPlan<P>>,
+        columns: Vec<usize>,
+        output_schema: Vec<ColumnMeta>,
     },
     /// Logical selection above a relation before physical scan enforcement stripping.
     Selection {
@@ -302,6 +310,7 @@ impl<P: PlanPayload> LogicalPlan<P> {
             | Self::ConnectBy { output_schema, .. }
             | Self::Join { output_schema, .. }
             | Self::Distinct { output_schema, .. }
+            | Self::Permute { output_schema, .. }
             | Self::Window { output_schema, .. }
             | Self::WorkingTable { output_schema, .. }
             | Self::Lateral { output_schema, .. }

@@ -5,6 +5,18 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
 use super::{Executor, KeyDomain, KeyTable, OperatorLimits, RowBuf, VolcanoExpr};
 
+/// The outer table of a semi-join, when an index finds its rows by the values
+/// of one probe.
+pub trait OuterIndex: Send {
+    /// How many values are cheaper to look up than reading every outer row;
+    /// `None` when none are.
+    fn lookups_worth(&self) -> Result<Option<usize>, DbError>;
+
+    /// Leave the outer input with the rows holding one of `values`, or as it
+    /// is when those are too many. Called before its first row is read.
+    fn narrow(self: Box<Self>, values: Vec<Value>) -> Result<(), DbError>;
+}
+
 /// Hash semi-join (or anti-join) for `EXISTS` / `IN` subqueries whose only
 /// correlation is column equality: the inner side is read once into a set of
 /// encoded keys instead of being re-queried for every outer row.
@@ -28,9 +40,30 @@ pub struct SemiJoinExec<E: VolcanoExpr> {
     eager: u64,
     keys: KeyTable,
     built: bool,
+    /// With the position of its probe.
+    outer: Option<(usize, Box<dyn OuterIndex>)>,
     set_has_null: bool,
     limits: OperatorLimits,
     examined: u64,
+}
+
+/// The inner values of one probe, until there are more than `most`.
+struct Wanted {
+    position: usize,
+    most: usize,
+    values: Option<Vec<Value>>,
+}
+
+impl Wanted {
+    fn add(&mut self, value: &Value) {
+        if let Some(values) = &mut self.values {
+            if values.len() < self.most {
+                values.push(value.clone());
+            } else {
+                self.values = None;
+            }
+        }
+    }
 }
 
 /// Whether values of the domain compare as exact numbers.
@@ -78,6 +111,7 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
             eager,
             keys: KeyTable::new(domains),
             built: false,
+            outer: None,
             set_has_null: false,
             limits: OperatorLimits::default(),
             examined: 0,
@@ -89,9 +123,35 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
         self
     }
 
-    /// Read the inner side. Leaves `built` unset when it does not fit the
-    /// budget.
-    fn build(&mut self) -> Result<(), DbError> {
+    pub fn with_outer_index(mut self, outer: Option<(usize, Box<dyn OuterIndex>)>) -> Self {
+        self.outer = outer;
+        self
+    }
+
+    /// Before any outer row: read the inner side, and if its keys are few,
+    /// only the outer rows they match.
+    fn drive(&mut self) -> Result<(), DbError> {
+        let Some((position, outer)) = self.outer.take() else {
+            return Ok(());
+        };
+        let Some(most) = outer.lookups_worth()? else {
+            return Ok(());
+        };
+        let mut wanted = Wanted {
+            position,
+            most,
+            values: Some(Vec::new()),
+        };
+        self.build(Some(&mut wanted))?;
+        match wanted.values {
+            Some(values) if self.built => outer.narrow(values),
+            _ => Ok(()),
+        }
+    }
+
+    /// Read the inner side, keeping the values in `wanted` apart. Leaves
+    /// `built` unset when it does not fit the budget.
+    fn build(&mut self, mut wanted: Option<&mut Wanted>) -> Result<(), DbError> {
         let Some(mut inner) = self.inner.take() else {
             return Ok(());
         };
@@ -119,6 +179,9 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
             }
             if self.keys.has_null() || !self.keys.insert()?.1 {
                 continue;
+            }
+            if let Some(wanted) = &mut wanted {
+                wanted.add(&row.values()[wanted.position]);
             }
             let bytes = self.keys.key_cost();
             if self.limits.charge_workspace(bytes, "semi-join").is_err() {
@@ -178,13 +241,16 @@ impl<E: VolcanoExpr> Executor for SemiJoinExec<E> {
     }
 
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        if self.outer.is_some() {
+            self.drive()?;
+        }
         while self.input.next_into(out)? {
             self.examined += 1;
             if self.examined.is_multiple_of(256) {
                 self.limits.cancel.check()?;
             }
             if !self.built && self.inner.is_some() && self.examined > self.eager {
-                self.build()?;
+                self.build(None)?;
             }
             let accepted = if self.built {
                 self.probe(out.as_row())?

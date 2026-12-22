@@ -25,12 +25,52 @@ use trixdb_core::DbError;
 
 pub type Bytes = Arc<[u8]>;
 
+/// How keys compare without the memory they are stored in: their first bytes,
+/// padded with zeros, as big-endian integers. Keys of equal heads still have
+/// to be compared whole.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Head(u64, u32);
+
+impl Head {
+    const BYTES: usize = 12;
+
+    fn of(key: &[u8]) -> Self {
+        let mut head = [0; Self::BYTES];
+        let len = key.len().min(Self::BYTES);
+        head[..len].copy_from_slice(&key[..len]);
+        let [a, b, c, d, e, f, g, h, rest @ ..] = head;
+        Self(
+            u64::from_be_bytes([a, b, c, d, e, f, g, h]),
+            u32::from_be_bytes(rest),
+        )
+    }
+}
+
+/// A key looked for in the tree.
+#[derive(Clone, Copy)]
+struct Sought<'a> {
+    head: Head,
+    key: &'a [u8],
+}
+
+impl<'a> Sought<'a> {
+    fn new(key: &'a [u8]) -> Self {
+        Self {
+            head: Head::of(key),
+            key,
+        }
+    }
+}
+
 /// One stored pair: the key's bytes followed by the value's, in one shared
-/// allocation, so storing a pair allocates once.
+/// allocation, so storing a pair allocates once. The head of the key is kept
+/// beside the pointer: a search then reads the nodes it descends through and
+/// hardly any of the pairs, each of which would be a cache miss.
 #[derive(Clone)]
 pub struct Entry {
     bytes: Arc<[u8]>,
-    key_len: usize,
+    head: Head,
+    key_len: u32,
 }
 
 impl Entry {
@@ -39,16 +79,34 @@ impl Entry {
         let bytes: Arc<[u8]> = key.iter().chain(value).copied().collect();
         Self {
             bytes,
-            key_len: key.len(),
+            head: Head::of(key),
+            key_len: u32::try_from(key.len()).expect("a key is shorter than 4 GiB"),
         }
     }
 
+    fn sought(&self) -> Sought<'_> {
+        Sought {
+            head: self.head,
+            key: self.key(),
+        }
+    }
+
+    fn cmp_key(&self, sought: Sought<'_>) -> std::cmp::Ordering {
+        self.head
+            .cmp(&sought.head)
+            .then_with(|| self.key().cmp(sought.key))
+    }
+
+    fn is_before(&self, sought: Sought<'_>) -> bool {
+        self.cmp_key(sought).is_lt()
+    }
+
     pub fn key(&self) -> &[u8] {
-        &self.bytes[..self.key_len]
+        &self.bytes[..self.key_len as usize]
     }
 
     pub fn value(&self) -> &[u8] {
-        &self.bytes[self.key_len..]
+        &self.bytes[self.key_len as usize..]
     }
 }
 
@@ -226,15 +284,15 @@ impl Tree {
     ) -> Result<u64, DbError> {
         fn count_node(
             node: &Node,
-            start: &[u8],
-            end: &[u8],
+            start: Sought<'_>,
+            end: Sought<'_>,
             cancel: &trixdb_core::cancel::Cancel,
         ) -> Result<u64, DbError> {
             match node {
                 Node::Leaf(entries) => {
                     cancel.check()?;
-                    let from = entries.partition_point(|entry| entry.key() < start);
-                    let to = entries.partition_point(|entry| entry.key() < end);
+                    let from = entries.partition_point(|entry| entry.is_before(start));
+                    let to = entries.partition_point(|entry| entry.is_before(end));
                     Ok((to - from) as u64)
                 }
                 Node::Branch(children) => {
@@ -243,7 +301,7 @@ impl Tree {
                     let first = child_index(children, start);
                     let mut count = 0;
                     for (at, child) in children[first..].iter().enumerate() {
-                        let ends = child.high.key() >= end;
+                        let ends = !child.high.is_before(end);
                         count += if at == 0 || ends {
                             count_node(&child.ptr, start, end, cancel)?
                         } else {
@@ -261,18 +319,19 @@ impl Tree {
             cancel.check()?;
             return Ok(0);
         }
-        count_node(&self.root, start, end, cancel)
+        count_node(&self.root, Sought::new(start), Sought::new(end), cancel)
     }
 
     /// Point lookup. Descends to the first child with `high >= key` at every
     /// level and binary-searches the leaf.
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        let key = Sought::new(key);
         let mut node = &self.root;
         loop {
             match &**node {
                 Node::Leaf(entries) => {
                     return entries
-                        .binary_search_by(|probe| probe.key().cmp(key))
+                        .binary_search_by(|probe| probe.cmp_key(key))
                         .ok()
                         .map(|index| entries[index].value());
                 }
@@ -308,7 +367,7 @@ impl Tree {
         if self.get(key).is_none() {
             return;
         }
-        remove_recursive(&mut self.root, key);
+        remove_recursive(&mut self.root, Sought::new(key));
         self.len -= 1;
         // Collapse single-child branch roots until the root is a leaf or a
         // branch with at least two children.
@@ -334,21 +393,27 @@ impl Tree {
         /// `Ok(false)` once the range ended or `visit` stopped.
         fn walk<E>(
             node: &Node,
-            start: Option<&[u8]>,
-            end: &[u8],
+            start: Option<Sought<'_>>,
+            end: Sought<'_>,
             visit: &mut RangeVisitor<'_, E>,
         ) -> Result<bool, E> {
             match node {
                 Node::Leaf(entries) => {
                     let from = start.map_or(0, |start| {
-                        entries.partition_point(|probe| probe.key() < start)
+                        entries.partition_point(|probe| probe.is_before(start))
                     });
-                    for entry in &entries[from..] {
-                        if entry.key() >= end || !visit(entry.key(), entry.value())? {
+                    let inside = entries.last().is_some_and(|last| last.is_before(end));
+                    let to = if inside {
+                        entries.len()
+                    } else {
+                        entries.partition_point(|probe| probe.is_before(end))
+                    };
+                    for entry in entries.get(from..to).unwrap_or_default() {
+                        if !visit(entry.key(), entry.value())? {
                             return Ok(false);
                         }
                     }
-                    Ok(true)
+                    Ok(inside)
                 }
                 Node::Branch(children) => {
                     let first = start.map_or(0, |start| child_index(children, start));
@@ -365,7 +430,13 @@ impl Tree {
         if start >= end {
             return Ok(());
         }
-        walk(&self.root, Some(start), end, visit).map(|_| ())
+        walk(
+            &self.root,
+            Some(Sought::new(start)),
+            Sought::new(end),
+            visit,
+        )
+        .map(|_| ())
     }
 
     /// Iterate the half-open range `[start, end)` in key order. An empty or
@@ -381,13 +452,14 @@ impl Tree {
                 done: true,
             };
         }
+        let start = Sought::new(start);
         let mut frames = Vec::new();
         let mut node = self.root.clone();
         let leaf_index;
         loop {
             match &*node {
                 Node::Leaf(entries) => {
-                    leaf_index = entries.partition_point(|probe| probe.key() < start);
+                    leaf_index = entries.partition_point(|probe| probe.is_before(start));
                     break;
                 }
                 Node::Branch(children) => {
@@ -425,6 +497,7 @@ impl Tree {
                 done: true,
             };
         }
+        let end = Sought::new(end);
         let mut frames = Vec::new();
         let mut node = self.root.clone();
         let leaf_index;
@@ -433,7 +506,7 @@ impl Tree {
                 Node::Leaf(entries) => {
                     // Entries strictly below `end` are candidates; iteration
                     // begins at the greatest of them.
-                    leaf_index = entries.partition_point(|probe| probe.key() < end);
+                    leaf_index = entries.partition_point(|probe| probe.is_before(end));
                     break;
                 }
                 Node::Branch(children) => {
@@ -574,8 +647,8 @@ fn count_entries(node: &Node, count: &mut usize) {
 
 /// First child whose `high >= key`; insertion past the maximum uses the last
 /// child so the leaf split logic decides placement.
-fn child_index(children: &[Child], key: &[u8]) -> usize {
-    let index = children.partition_point(|child| child.high.key() < key);
+fn child_index(children: &[Child], key: Sought<'_>) -> usize {
+    let index = children.partition_point(|child| child.high.is_before(key));
     index.min(children.len() - 1)
 }
 
@@ -585,7 +658,7 @@ fn insert_recursive(node: &mut Arc<Node>, entry: Entry) -> (Option<Child>, bool)
     // below can never perturb a historical version.
     match unique(node) {
         Node::Leaf(entries) => {
-            let position = entries.partition_point(|probe| probe.key() < entry.key());
+            let position = entries.partition_point(|probe| probe.is_before(entry.sought()));
             if position < entries.len() && entries[position].key() == entry.key() {
                 entries[position] = entry;
                 return (None, false);
@@ -621,11 +694,11 @@ fn insert_recursive(node: &mut Arc<Node>, entry: Entry) -> (Option<Child>, bool)
             (Child::new(Arc::new(Node::Leaf(right))), true)
         }
         Node::Branch(children) => {
-            let index = child_index(children, entry.key());
+            let index = child_index(children, entry.sought());
             let child = &mut children[index];
             // Only the descended child's maximum can change, and only for a
             // key at or past it.
-            let edge = child.high.key() <= entry.key();
+            let edge = child.high.cmp_key(entry.sought()).is_le();
             let (split, inserted) = insert_recursive(&mut child.ptr, entry);
             child.count += usize::from(inserted);
             if edge || split.is_some() {
@@ -654,10 +727,10 @@ fn insert_recursive(node: &mut Arc<Node>, entry: Entry) -> (Option<Child>, bool)
 
 /// Remove a key known to be present below `node`, rebalancing on the way up.
 /// Like insertion, only nodes shared with another tree version are copied.
-fn remove_recursive(node: &mut Arc<Node>, key: &[u8]) {
+fn remove_recursive(node: &mut Arc<Node>, key: Sought<'_>) {
     match unique(node) {
         Node::Leaf(entries) => {
-            let position = entries.partition_point(|probe| probe.key() < key);
+            let position = entries.partition_point(|probe| probe.is_before(key));
             entries.remove(position);
         }
         Node::Branch(children) => {

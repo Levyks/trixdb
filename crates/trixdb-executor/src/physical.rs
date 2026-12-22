@@ -14,7 +14,8 @@ use trixdb_ir::expr::{AggregateSpec, BoundExpr, ExprKind, ExprRef, SortKey, map_
 use trixdb_ir::spec::{JoinType, SetOperator};
 use trixdb_storage::FrozenReadView;
 
-use crate::join_cost::{HashSwitch, whole_table};
+use crate::join_cost::{HashSwitch, Probe, whole_table};
+use crate::narrowed::KeyedOuter;
 use crate::operators::{
     CoerceExec, ConcatExec, ConnectByExec, DistinctExec, Executor, FilterExec, HashAggregateExec,
     HashJoinExec, IndexedNestedLoopExec, JoinExec, LimitExec, LockRowsExec, LookupJoinExec,
@@ -91,6 +92,8 @@ pub struct PhysicalScanSpec {
     pub schema: std::sync::Arc<[ColumnMeta]>,
     /// The part of the filtering above the scan that the scan itself applies.
     pub filter: Option<BoundExpr>,
+    /// Where a semi-join above leaves the keys it wants, over a full path.
+    pub narrowed: Option<crate::Narrowed>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -343,7 +346,9 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
             if let Some(filter) = spec.filter {
                 scan.push_filter(filter, ctx.cancel.clone());
             }
-            Box::new(ScanExec::new(scan, spec.schema, ctx.cancel.clone()))
+            Box::new(
+                ScanExec::new(scan, spec.schema, ctx.cancel.clone()).narrowed_by(spec.narrowed),
+            )
         }
         PhysicalPlan::Source(exec) => exec,
         PhysicalPlan::Filter {
@@ -371,12 +376,25 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
             eager,
             ..
         } => {
+            let mut input = input;
+            let outer = if negated {
+                None
+            } else {
+                KeyedOuter::find(
+                    &mut input,
+                    &probes,
+                    ctx.frozen,
+                    ctx.instr.as_ref(),
+                    &ctx.cancel,
+                )
+            };
             let child = build_node(*input, ctx)?;
             let inner = build_node(*inner, ctx)?;
             Box::new(
                 SemiJoinExec::new(
                     child, inner, probes, types, negated, needle, fallback, eager,
                 )
+                .with_outer_index(outer.map(|(probe, outer)| (probe, Box::new(outer) as _)))
                 .with_limits(limits()),
             )
         }
@@ -455,6 +473,7 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
                     if right_keys.contains(column_idx)
             );
             let switch = HashSwitch {
+                probe: Probe::of(&table, right_keys[0]),
                 frozen: Arc::clone(ctx.frozen),
                 table: Arc::clone(&table),
                 fanout: if keyed_partition {
@@ -518,6 +537,7 @@ fn build_node(plan: PhysicalPlan, ctx: &BuildContext<'_>) -> Result<Box<dyn Exec
                     UniqueKey::Index(index) => index.columns.iter().map(|c| c.column_idx).collect(),
                 };
                 let switch = HashSwitch {
+                    probe: Probe::Unique,
                     frozen: Arc::clone(ctx.frozen),
                     table: Arc::clone(&table),
                     partitions: vec![PartitionMeta {

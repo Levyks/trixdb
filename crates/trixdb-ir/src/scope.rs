@@ -146,6 +146,25 @@ impl Scope {
         self
     }
 
+    /// The scope of the inputs whose columns are at `range`.
+    pub fn columns_in(&self, range: std::ops::Range<usize>) -> Self {
+        Self {
+            fulltext_indexes: self
+                .fulltext_indexes
+                .iter()
+                .filter(|index| index.columns.iter().all(|column| range.contains(column)))
+                .cloned()
+                .map(|mut index| {
+                    for column in &mut index.columns {
+                        *column -= range.start;
+                    }
+                    index
+                })
+                .collect(),
+            columns: self.columns[range].to_vec(),
+        }
+    }
+
     pub fn merge(&self, other: &Self) -> Self {
         let offset = self.columns.len();
         let mut columns = self.columns.clone();

@@ -516,3 +516,55 @@ fn counted_ranges_match_the_entries() {
         }
     }
 }
+
+/// Keys that agree on the bytes a node keeps beside its pointers, or differ
+/// from them only in length and zeros.
+#[test]
+fn keys_alike_in_their_first_bytes_stay_in_order() {
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    for len in 0..20 {
+        for fill in [0u8, 1, 255] {
+            keys.push(vec![fill; len]);
+            for last in [0u8, 1, 255] {
+                let mut key = vec![fill; len];
+                key.push(last);
+                keys.push(key);
+            }
+        }
+    }
+    // Insert far from in order.
+    let mut state = 7usize;
+    for at in (1..keys.len()).rev() {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        keys.swap(at, (state >> 8) % (at + 1));
+    }
+    let mut tree = Tree::new();
+    let mut oracle = std::collections::BTreeMap::new();
+    for (value, key) in keys.iter().enumerate() {
+        tree.insert(key, value.to_le_bytes());
+        oracle.insert(key.clone(), value.to_le_bytes().to_vec());
+    }
+    tree.check_invariants().unwrap();
+    assert_eq!(tree.len(), oracle.len());
+    for (key, value) in &oracle {
+        assert_eq!(tree.get(key), Some(value.as_slice()), "{key:?}");
+        let end = vec![255; 12];
+        if *key < end {
+            let expected: Vec<_> = oracle
+                .range(key.clone()..end.clone())
+                .map(|(key, _)| key.clone())
+                .collect();
+            let got: Vec<_> = tree
+                .scan(key, &end)
+                .map(|entry| entry.key().to_vec())
+                .collect();
+            assert_eq!(got, expected, "{key:?}");
+        }
+    }
+    for key in keys.iter().step_by(2) {
+        tree.remove(key);
+        oracle.remove(key);
+        tree.check_invariants().unwrap();
+        assert_eq!(tree.len(), oracle.len());
+    }
+}

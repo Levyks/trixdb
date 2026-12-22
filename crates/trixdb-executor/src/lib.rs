@@ -13,6 +13,7 @@ use trixdb_storage::Transaction;
 mod index_range;
 mod inl;
 pub mod join_cost;
+mod narrowed;
 pub mod operators;
 mod physical;
 mod raw;
@@ -23,6 +24,7 @@ pub mod statistics;
 pub mod volcano;
 
 pub use inl::ScanInlAccess;
+pub use narrowed::Narrowed;
 pub use operators::{lock_ranges_for_path, lock_scan_ranges};
 pub use physical::{
     BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalPlan, PhysicalQuery,

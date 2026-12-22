@@ -105,6 +105,7 @@ pub fn partitions_for_scan(
 }
 
 /// An [`AccessPath`] encoded into the key bytes of one table.
+#[derive(Clone)]
 pub(crate) enum KeyAccess {
     Point {
         key: Vec<u8>,
@@ -2380,6 +2381,7 @@ pub struct ScanExec {
     schema: std::sync::Arc<[trixdb_core::ColumnMeta]>,
     cancel: trixdb_core::cancel::Cancel,
     examined: u64,
+    narrowed: Option<crate::Narrowed>,
 }
 
 impl ScanExec {
@@ -2393,6 +2395,20 @@ impl ScanExec {
             schema: schema.into(),
             cancel,
             examined: 0,
+            narrowed: None,
+        }
+    }
+
+    /// Read the keys left in `narrowed` by the time the first row is asked
+    /// for, if any are.
+    pub(crate) fn narrowed_by(mut self, narrowed: Option<crate::Narrowed>) -> Self {
+        self.narrowed = narrowed;
+        self
+    }
+
+    fn settle(&mut self) {
+        if let Some(access) = self.narrowed.take().and_then(crate::Narrowed::take) {
+            self.scan.access = access;
         }
     }
 }
@@ -2403,6 +2419,7 @@ impl Executor for ScanExec {
     }
 
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        self.settle();
         // Cancellation is polled at least every 256 examined rows, counting
         // every consumed input row — including ones a parent filter will
         // drop, since the scan itself does the examining here.
@@ -2414,6 +2431,7 @@ impl Executor for ScanExec {
     }
 
     fn skip_rows(&mut self, count: u64) -> Result<Option<u64>, DbError> {
+        self.settle();
         if self.scan.has_filter() || !matches!(self.scan.access, KeyAccess::RowRange { .. }) {
             return Ok(None);
         }
@@ -2438,6 +2456,7 @@ impl Executor for ScanExec {
         &mut self,
         sink: &mut dyn FnMut(&mut trixdb_core::Row) -> Result<(), DbError>,
     ) -> Result<(), DbError> {
+        self.settle();
         // Scratch-reusing push walk (P3.2): one row buffer for the whole
         // scan — no per-row allocation, no chunked intermediate copies, no
         // per-row virtual dispatch layers. Cancellation counting is
@@ -2462,6 +2481,7 @@ impl Executor for ScanExec {
     /// never reach this operator as residuals — the planner keeps those in
     /// a filter above, which does not forward the count.
     fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
+        self.settle();
         if self.scan.has_filter() {
             return Ok(None);
         }

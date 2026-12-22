@@ -16,20 +16,60 @@ use crate::operators::{Executor, HashJoinExec, OperatorLimits, ScanExec};
 use crate::physical::{PhysicalPlan, PhysicalScanSpec};
 use crate::volcano::{HashAlternative, PROBED_BEFORE_ASKING, ProbedJoin};
 
-/// Relative costs, calibrated on the join probe (`examples/join_lab.rs`): one
-/// index probe per outer row, one row reached through it, one inner row read
-/// into a hash table, and one lookup in that table.
-const PROBE: u128 = 10;
-const MATCH: u128 = 6;
-const BUILD: u128 = 7;
-const LOOKUP: u128 = 1;
+/// Relative costs of what a join does, about 15 ns each on the machine they
+/// were measured on. A row a scan reads:
+pub const SCAN: u64 = 3;
+/// A row put in a hash table, and one looked up in it.
+pub const BUILD: u64 = 14;
+pub const LOOKUP: u64 = 4;
+
+/// How an indexed join finds the inner rows of one outer row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// One row by a unique key.
+    Unique,
+    /// Neighbours in the primary key.
+    PrimaryRange,
+    /// Entries of an index, each leading to a row elsewhere.
+    Index,
+}
+
+impl Probe {
+    /// The probe that equality with `column` of `table` makes.
+    pub fn of(table: &TableDef, column: usize) -> Self {
+        if table.primary_key.first() == Some(&column) {
+            Self::PrimaryRange
+        } else {
+            Self::Index
+        }
+    }
+
+    /// Cost of a probe, whatever it finds.
+    pub const fn cost(self) -> u64 {
+        match self {
+            Self::Unique => 23,
+            Self::PrimaryRange | Self::Index => 55,
+        }
+    }
+
+    /// Cost of each row found.
+    pub const fn per_match(self) -> u64 {
+        match self {
+            Self::Unique => 0,
+            Self::PrimaryRange => 5,
+            Self::Index => 35,
+        }
+    }
+}
 
 /// Whether hashing `inner` rows is expected to beat `outer` probes of `fanout`
 /// partitions each, finding `matches` rows, by at least a fifth.
-pub fn hash_is_cheaper(outer: u64, inner: u64, matches: u128, fanout: usize) -> bool {
-    let probe = u128::from(outer) * PROBE * fanout as u128 + matches * MATCH;
-    let hash = u128::from(inner) * BUILD + u128::from(outer) * LOOKUP;
-    probe * 5 > hash * 6
+pub fn hash_is_cheaper(probe: Probe, outer: u64, inner: u64, matches: u128, fanout: usize) -> bool {
+    let probed = u128::from(outer) * u128::from(probe.cost()) * fanout as u128
+        + matches * u128::from(probe.per_match());
+    let hashed =
+        u128::from(inner) * u128::from(SCAN + BUILD) + u128::from(outer) * u128::from(LOOKUP);
+    probed * 5 > hashed * 6
 }
 
 /// What a join that probes its inner table can turn into. The number of outer
@@ -41,6 +81,7 @@ pub(crate) struct HashSwitch {
     pub(crate) frozen: Arc<FrozenReadView>,
     pub(crate) table: Arc<TableDef>,
     pub(crate) partitions: Vec<PartitionMeta>,
+    pub(crate) probe: Probe,
     /// Probes one outer row makes.
     pub(crate) fanout: usize,
     pub(crate) needed_columns: Option<Vec<bool>>,
@@ -61,6 +102,7 @@ pub(crate) fn whole_table(plan: &PhysicalPlan) -> Option<(u32, Vec<PartitionMeta
             partitions,
             path: AccessPath::Full,
             filter: None,
+            narrowed: None,
             ..
         }) => Some((table.id, partitions.clone())),
         _ => None,
@@ -119,9 +161,10 @@ impl HashAlternative<BoundExpr> for HashSwitch {
         if outer <= PROBED_BEFORE_ASKING {
             return Ok(false);
         }
-        Ok(self
-            .hashable_rows()?
-            .is_some_and(|inner| hash_is_cheaper(outer, inner, 0, self.fanout)))
+        // A whole table joined along a key finds about every inner row once.
+        Ok(self.hashable_rows()?.is_some_and(|inner| {
+            hash_is_cheaper(self.probe, outer, inner, u128::from(inner), self.fanout)
+        }))
     }
 
     fn probes_worth(&self) -> Result<Option<u64>, DbError> {
@@ -129,8 +172,8 @@ impl HashAlternative<BoundExpr> for HashSwitch {
             return Ok(Some(0));
         }
         Ok(self.hashable_rows()?.map(|inner| {
-            u64::try_from(u128::from(inner) * BUILD / (PROBE * self.fanout.max(1) as u128))
-                .unwrap_or(u64::MAX)
+            let probe = self.probe.cost() * self.fanout.max(1) as u64 + self.probe.per_match();
+            inner.saturating_mul(SCAN + BUILD) / probe
         }))
     }
 
@@ -186,15 +229,29 @@ impl HashAlternative<BoundExpr> for HashSwitch {
 
 #[cfg(test)]
 mod tests {
-    use super::hash_is_cheaper;
+    use super::{Probe, hash_is_cheaper};
 
     #[test]
     fn hash_wins_only_when_the_outer_side_is_large_for_the_inner() {
-        assert!(!hash_is_cheaper(50, 500, 5, 1));
-        assert!(!hash_is_cheaper(50, 50_000, 500, 1));
-        assert!(hash_is_cheaper(5_000, 500, 500, 1));
-        assert!(hash_is_cheaper(5_000, 5_000, 5_000, 1));
-        assert!(!hash_is_cheaper(5_000, 50_000, 50_000, 1));
-        assert!(hash_is_cheaper(5_000, 50_000, 50_000, 10));
+        assert!(!hash_is_cheaper(Probe::Index, 50, 500, 5, 1));
+        assert!(!hash_is_cheaper(Probe::Index, 50, 50_000, 500, 1));
+        assert!(hash_is_cheaper(Probe::Index, 5_000, 500, 500, 1));
+        assert!(hash_is_cheaper(Probe::Index, 5_000, 5_000, 5_000, 1));
+        assert!(!hash_is_cheaper(
+            Probe::PrimaryRange,
+            5_000,
+            50_000,
+            50_000,
+            1
+        ));
+        assert!(hash_is_cheaper(
+            Probe::PrimaryRange,
+            5_000,
+            50_000,
+            50_000,
+            10
+        ));
+        assert!(!hash_is_cheaper(Probe::Unique, 5_000, 50_000, 5_000, 1));
+        assert!(hash_is_cheaper(Probe::Unique, 50_000, 10_000, 50_000, 1));
     }
 }

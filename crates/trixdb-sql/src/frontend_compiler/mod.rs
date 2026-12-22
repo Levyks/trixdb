@@ -6,6 +6,7 @@
 //!   and AST-to-`LogicalPlan` lowering (zero storage or executor coupling).
 //! * `trixdb_planner::logical` / `simplify`: the parser-free logical tree and
 //!   its algebraic rewrites.
+//! * `join_order`: The order inner joins run in, from the sizes of their inputs.
 //! * `access_path`: Physical decisions (`LogicalPlan -> CompiledQuery`), made
 //!   once per program over parameter slots: access paths
 //!   (`trixdb_planner::access`), join algorithm selection and sort elimination.
@@ -20,6 +21,7 @@ pub(crate) mod compiled;
 mod cost;
 pub(crate) mod direct;
 pub(crate) mod dml;
+mod join_order;
 pub(crate) mod program;
 mod recursive;
 pub(crate) mod rewrite;
@@ -31,17 +33,17 @@ use std::collections::HashSet;
 use std::ops::ControlFlow;
 use trixdb_syntax::visit;
 
-use trixdb_syntax::ast::{Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr};
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_storage::Transaction;
+use trixdb_syntax::ast::{Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr};
 
 use crate::dialect::BindConfig;
+use crate::frontend::CatalogScope;
 use trixdb_executor::operators::collect;
 use trixdb_executor::{
     BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalQuery, PlannedQuery,
     build_query_executor,
 };
-use crate::frontend::CatalogScope;
 use trixdb_planner::logical::{self, PlanPayload};
 
 pub(crate) use program::{QueryProgram, outer_values};
@@ -437,8 +439,15 @@ pub(crate) fn plan_query_with_column_usage<'t>(
     column_usage: &QueryColumnUsage,
 ) -> Result<PlannedQuery, DbError> {
     let logical = bind::bind_query(query, ctx, column_usage)?;
-    let optimized = trixdb_planner::simplify::optimize_logical(logical);
+    let optimized = optimize(logical, ctx);
     plan_logical(&optimized, ctx)
+}
+
+/// The algebraic rewrites of a bound query, then the order of its joins.
+fn optimize(logical: LogicalQuery, ctx: &ReadContext<'_, '_>) -> LogicalQuery {
+    let mut query = trixdb_planner::simplify::optimize_logical(logical);
+    join_order::order_joins(&mut query, ctx);
+    query
 }
 
 /// Compile and open a query no program is kept for.
@@ -483,7 +492,7 @@ pub(crate) fn plan_write_source(
 ) -> Result<MaybeDeferredRows, DbError> {
     let logical = bind::bind_write_source(from, selection, ctx, usage, false)?
         .ok_or_else(|| DbError::Internal("uncacheable path hit in query bind".into()))?;
-    let optimized = trixdb_planner::simplify::optimize_logical(logical);
+    let optimized = optimize(logical, ctx);
     let compiled = access_path::compile_query(&optimized, ctx)?;
     let physical = compiled::open_query(&compiled, ctx, &program::frame_of(ctx))?;
     let planned = build_operators(physical, ctx)?;
@@ -497,7 +506,7 @@ pub(crate) fn describe_uncompiled(
     ctx: &ReadContext<'_, '_>,
     usage: &QueryColumnUsage,
 ) -> Result<(Vec<ColumnMeta>, bool), DbError> {
-    let logical = trixdb_planner::simplify::optimize_logical(bind::bind_query(query, ctx, usage)?);
+    let logical = optimize(bind::bind_query(query, ctx, usage)?, ctx);
     let compiled = access_path::compile_query(&logical, ctx)?;
     let frame = program::frame_of(ctx).describing();
     Ok(described(compiled::open_query(&compiled, ctx, &frame)?))
@@ -539,7 +548,10 @@ fn projects_wildcard(query: &Query) -> bool {
     fn body(expr: &SetExpr) -> bool {
         match expr {
             SetExpr::Select(select) => select.projection.iter().any(|item| {
-                matches!(item, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_))
+                matches!(
+                    item,
+                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+                )
             }),
             SetExpr::Query(query) => projects_wildcard(query),
             SetExpr::SetOperation { left, right, .. } => body(left) || body(right),
