@@ -4,7 +4,7 @@ Build one embedded OLTP engine for applications using MySQL 8.4 or Oracle 11g an
 
 ## Current position
 
-**0.2.0 is being released.** Its native libraries are built for Linux x64 only. Composite range selection and partitioned
+**0.2.0 is on crates.io.** The Maven and NuGet packages are not released, and their native libraries are built for Linux x64 only. Composite range selection and partitioned
 join probes use bound values and available statistics. Safe calendar and
 case-folded predicates can reach scans, materialized membership uses bounded
 indexes, and bounded MySQL text folding accelerates repeated search patterns.
@@ -59,7 +59,7 @@ Freeze the candidate. Execute [qualification](QUALIFICATION.md) across platforms
 
 ## Wire dependency
 
-Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `a8e8eea325ef0b87feec63f2c532728532861089`, including for embedded Cargo builds. CI checks these pins. This tnswire revision combines cached cursor prefetch with temporary LOB, LONG and output bind support. The matching registry dependency is tnswire 0.1.9, which is not published yet. Preserve unrelated sibling work.
+Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `a8e8eea325ef0b87feec63f2c532728532861089`, including for embedded Cargo builds. CI checks these pins. This tnswire revision combines cached cursor prefetch with temporary LOB, LONG and output bind support. The matching registry dependency is tnswire 0.1.9. Preserve unrelated sibling work.
 
 ## Correctness
 
