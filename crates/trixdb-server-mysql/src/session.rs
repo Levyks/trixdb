@@ -1443,6 +1443,46 @@ impl TrixdbShim {
             }
         }
     }
+
+    /// Return the connection to a new session's state, except for its number,
+    /// user and current database. Like MySQL, that is the server's character
+    /// set and not the one the client named in its handshake.
+    async fn on_reset<W: AsyncWrite + Send + Unpin>(
+        &mut self,
+        writer: InitWriter<'_, W>,
+    ) -> io::Result<()> {
+        self.prepared.clear();
+        self.prepared_bytes = 0;
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                let (kind, text) = wire_error(&error, trixdb_core::Phase::Execute);
+                return writer.error(kind, &text).await;
+            }
+        };
+        let mut claim = self.claims.begin();
+        let token = claim.token();
+        let limiter = self.limiter.clone();
+        let accounting = Arc::clone(&self.accounting);
+        let reset = run_worker(&limiter, &accounting, &token, session, move |s| {
+            s.reset_connection()?;
+            Ok(s.session_status())
+        })
+        .await;
+        claim.finish();
+        match reset {
+            Ok(status) => {
+                self.last_status = status;
+                writer
+                    .ok_with(ok_response(status, None, self.found_rows))
+                    .await
+            }
+            Err(fault) => {
+                let (kind, text) = wire_fault(&fault);
+                writer.error(kind, &text).await
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1990,7 +2030,13 @@ impl TrixdbShim {
                         .await?;
                     }
                 }
-                Command::ResetConnection | Command::Unsupported(_) => {
+                Command::ResetConnection => {
+                    for (_, mut state) in statements.drain() {
+                        budget.clear(&mut state);
+                    }
+                    self.on_reset(wire.init()).await?;
+                }
+                Command::Unsupported(_) => {
                     wire.error(ErrorKind::ER_UNKNOWN_COM_ERROR.into(), b"Unknown command")
                         .await?;
                 }

@@ -189,3 +189,95 @@ async fn ok_packets_carry_warnings_and_matched_or_changed_rows() {
 }
 
 use trixdb_sql::EngineExt as _;
+
+/// `COM_RESET_CONNECTION`, which a pool sends between two users of one
+/// connection, against what MySQL 8.4 keeps and forgets.
+#[tokio::test]
+async fn a_reset_connection_forgets_all_but_its_id_user_and_database() {
+    let engine = provisioned_engine();
+    let handle = serve(engine, "127.0.0.1:0", MysqlOptions::default())
+        .await
+        .unwrap();
+    let port = handle.local_addr().port();
+    let mut conn = connect(port, accounts::DEVELOPER_PASSWORD).await.unwrap();
+    let mut other = connect(port, accounts::DEVELOPER_PASSWORD).await.unwrap();
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, n INT)",
+        "CREATE TABLE locked (id INT PRIMARY KEY)",
+        "INSERT INTO t (n) VALUES (1)",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    const STATE: &str = "SELECT CONNECTION_ID(), CURRENT_USER(), DATABASE(), \
+        @@character_set_client, @@collation_connection";
+    type State = (u64, String, Option<String>, String, String);
+    let opened: State = conn.query_first(STATE).await.unwrap().unwrap();
+    let statement = conn.prep("SELECT n FROM t WHERE id = ?").await.unwrap();
+    for sql in [
+        "SET NAMES latin1",
+        "SET @mine = 5",
+        "SET SESSION sql_mode = ''",
+        "SET SESSION time_zone = '+03:00'",
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "CREATE TEMPORARY TABLE scratch (id INT)",
+        "SELECT GET_LOCK('held', 0)",
+        "SET autocommit = 0",
+        "INSERT INTO t (n) VALUES (2)",
+    ] {
+        conn.query_drop(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+
+    assert!(conn.reset().await.unwrap());
+
+    let state: State = conn.query_first(STATE).await.unwrap().unwrap();
+    let (id, user, database, ..) = opened;
+    let server = ("utf8mb4".into(), "utf8mb4_0900_ai_ci".into());
+    assert_eq!(state, (id, user, database, server.0, server.1));
+    let session: (Option<i64>, u64, i64, String, String) = conn
+        .query_first(
+            "SELECT @mine, LAST_INSERT_ID(), @@autocommit, @@time_zone, @@transaction_isolation",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session,
+        (None, 0, 1, "SYSTEM".into(), "REPEATABLE-READ".into())
+    );
+    let modes: Option<String> = conn.query_first("SELECT @@sql_mode").await.unwrap();
+    assert!(modes.unwrap().contains("STRICT_TRANS_TABLES"));
+    let temporary = conn.query_drop("SELECT * FROM scratch").await.unwrap_err();
+    assert!(temporary.to_string().contains("1146"), "{temporary}");
+    let forgotten = conn.exec_drop(&statement, (1,)).await.unwrap_err();
+    assert!(forgotten.to_string().contains("1243"), "{forgotten}");
+    // The transaction was rolled back, and nobody waits for its locks.
+    let free: Option<i64> = other
+        .query_first("SELECT GET_LOCK('held', 0)")
+        .await
+        .unwrap();
+    assert_eq!(free, Some(1));
+    other
+        .query_drop("INSERT INTO t (id, n) VALUES (2, 9)")
+        .await
+        .unwrap();
+    let rows: Vec<(i64, i64)> = conn.query("SELECT id, n FROM t ORDER BY id").await.unwrap();
+    assert_eq!(rows, [(1, 1), (2, 9)]);
+
+    // Table locks go as well.
+    conn.query_drop("LOCK TABLES locked WRITE").await.unwrap();
+    assert!(conn.reset().await.unwrap());
+    other
+        .query_drop("INSERT INTO locked VALUES (1)")
+        .await
+        .unwrap();
+    // What is prepared afterwards works.
+    let again: Option<i64> = conn
+        .exec_first("SELECT n FROM t WHERE id = ?", (2,))
+        .await
+        .unwrap();
+    assert_eq!(again, Some(9));
+    drop((conn, other));
+    handle.stop().await;
+}

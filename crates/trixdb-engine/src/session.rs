@@ -1547,6 +1547,17 @@ impl Session {
         self.named.clear();
         Ok(())
     }
+
+    /// [`Self::reset`] for a client that stays connected, as MySQL's
+    /// `COM_RESET_CONNECTION` does: its current schema remains.
+    pub fn reset_connection(&mut self) -> Result<(), DbError> {
+        let schema = self.core.language.schema.clone();
+        let selected = self.core.language.schema_selected;
+        self.reset()?;
+        self.core.language.schema = schema;
+        self.core.language.schema_selected = selected;
+        Ok(())
+    }
 }
 
 /// What the stages of execution share.
