@@ -37,20 +37,6 @@ fn fold(text: &str, upper: bool) -> String {
         .collect()
 }
 
-#[cfg(test)]
-mod fold_tests {
-    use super::fold;
-
-    #[test]
-    fn ascii_folding_matches_character_folding() {
-        let ascii: String = (0..=127).map(char::from).collect();
-        assert_eq!(fold(&ascii, false), ascii.to_lowercase());
-        assert_eq!(fold(&ascii, true), ascii.to_uppercase());
-        assert_eq!(fold("İßÉ", false), "ißé");
-        assert_eq!(fold("İßÉ", true), "İßÉ");
-    }
-}
-
 enum Folded {
     Upper(std::char::ToUppercase),
     Lower(std::char::ToLowercase),
@@ -815,5 +801,19 @@ fn charset_of(ty: &Ty) -> CharsetId {
         ty.charset()
     } else {
         CharsetId::BINARY
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::fold;
+
+    #[test]
+    fn ascii_folding_matches_character_folding() {
+        let ascii: String = (0..=127).map(char::from).collect();
+        assert_eq!(fold(&ascii, false), ascii.to_lowercase());
+        assert_eq!(fold(&ascii, true), ascii.to_uppercase());
+        assert_eq!(fold("İßÉ", false), "ißé");
+        assert_eq!(fold("İßÉ", true), "İßÉ");
     }
 }

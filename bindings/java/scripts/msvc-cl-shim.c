@@ -1,5 +1,5 @@
 /*
- * Local MSVC cl.exe shim for BoltFFI 0.32.1 JVM packaging.
+ * Local MSVC cl.exe shim for BoltFFI 0.33.1 JVM packaging.
  *
  * BoltFFI links the Rust staticlib with /WHOLEARCHIVE:<staticlib>. When the
  * staticlib contains duplicate raw-dylib import objects from Rust std and

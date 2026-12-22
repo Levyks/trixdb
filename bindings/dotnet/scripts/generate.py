@@ -1,4 +1,4 @@
-"""Generate C# bindings, correcting BoltFFI 0.32.1's Release name collision."""
+"""Generate C# bindings, correcting BoltFFI 0.33.1's Release name collision."""
 from pathlib import Path
 import subprocess
 import sys

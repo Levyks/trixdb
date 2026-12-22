@@ -7,7 +7,7 @@
 //! - Password hashing for 11g and 12c verifiers
 
 use aes::cipher::KeyIvInit;
-use cbc::cipher::{block_padding::NoPadding, BlockDecryptMut, BlockEncryptMut};
+use cbc::cipher::{block_padding::NoPadding, BlockModeDecrypt, BlockModeEncrypt};
 use md5::Md5;
 use pbkdf2::pbkdf2_hmac;
 use sha1::Sha1;
@@ -71,9 +71,9 @@ fn encrypt_cbc_256_internal(key: &[u8], plaintext: &[u8], use_pkcs7: bool) -> Re
     }
     let total_len = buffer.len();
 
-    let cipher = Aes256CbcEnc::new(key.into(), &ZERO_IV.into());
+    let cipher = Aes256CbcEnc::new_from_slices(key, &ZERO_IV).expect("AES-256 key length");
     let ciphertext = cipher
-        .encrypt_padded_mut::<NoPadding>(&mut buffer, total_len)
+        .encrypt_padded::<NoPadding>(&mut buffer, total_len)
         .map_err(|e| Error::Protocol(format!("AES encryption failed: {}", e)))?;
 
     Ok(ciphertext.to_vec())
@@ -95,10 +95,10 @@ pub fn decrypt_cbc_256(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
         )));
     }
 
-    let cipher = Aes256CbcDec::new(key.into(), &ZERO_IV.into());
+    let cipher = Aes256CbcDec::new_from_slices(key, &ZERO_IV).expect("AES-256 key length");
     let mut buffer = ciphertext.to_vec();
     let plaintext = cipher
-        .decrypt_padded_mut::<NoPadding>(&mut buffer)
+        .decrypt_padded::<NoPadding>(&mut buffer)
         .map_err(|e| Error::Protocol(format!("AES decryption failed: {}", e)))?;
 
     Ok(plaintext.to_vec())
@@ -120,9 +120,9 @@ pub fn encrypt_cbc_192(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     buffer.extend(std::iter::repeat(padding_len as u8).take(padding_len));
     let msg_len = plaintext.len();
 
-    let cipher = Aes192CbcEnc::new(key.into(), &ZERO_IV.into());
+    let cipher = Aes192CbcEnc::new_from_slices(key, &ZERO_IV).expect("AES-192 key length");
     let ciphertext = cipher
-        .encrypt_padded_mut::<NoPadding>(&mut buffer, msg_len + padding_len)
+        .encrypt_padded::<NoPadding>(&mut buffer, msg_len + padding_len)
         .map_err(|e| Error::Protocol(format!("AES encryption failed: {}", e)))?;
 
     Ok(ciphertext.to_vec())
@@ -144,10 +144,10 @@ pub fn decrypt_cbc_192(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
         )));
     }
 
-    let cipher = Aes192CbcDec::new(key.into(), &ZERO_IV.into());
+    let cipher = Aes192CbcDec::new_from_slices(key, &ZERO_IV).expect("AES-192 key length");
     let mut buffer = ciphertext.to_vec();
     let plaintext = cipher
-        .decrypt_padded_mut::<NoPadding>(&mut buffer)
+        .decrypt_padded::<NoPadding>(&mut buffer)
         .map_err(|e| Error::Protocol(format!("AES decryption failed: {}", e)))?;
 
     Ok(plaintext.to_vec())
@@ -290,17 +290,15 @@ pub fn generate_11g_combo_key(session_key_part_a: &[u8], session_key_part_b: &[u
 
 /// Generate a random salt for password encryption
 pub fn generate_salt() -> [u8; 16] {
-    use rand::RngCore;
     let mut salt = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt);
+    rand::fill(&mut salt);
     salt
 }
 
 /// Generate random session key part for client
 pub fn generate_session_key_part(length: usize) -> Vec<u8> {
-    use rand::RngCore;
     let mut key = vec![0u8; length];
-    rand::thread_rng().fill_bytes(&mut key);
+    rand::fill(&mut key);
     key
 }
 

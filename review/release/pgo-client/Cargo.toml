@@ -11,7 +11,7 @@ publish = false
 [workspace]
 
 [dependencies]
-libloading = "0.8"
-mysql_async = { version = "0.36", default-features = false, features = ["default-rustls"] }
+libloading = "0.9"
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
 oracle-rs = "0.1"
 tokio = { version = "1", features = ["rt", "macros"] }

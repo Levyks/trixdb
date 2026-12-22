@@ -9,7 +9,7 @@ publishing and update the parent references and consumer version together.
 The release profile attaches source and Javadoc JARs. It does not sign or
 publish artifacts.
 
-Generate Java bindings with the pinned BoltFFI 0.32.1 generator as described
+Generate Java bindings with the pinned BoltFFI 0.33.1 generator as described
 in `BINDINGS.md`. Build matching ABI-3 JNI libraries for Windows x86 and
 x64 and Linux x64 and arm64. The native build output must use the same
 source revision as the generated bindings. Stage the four libraries from

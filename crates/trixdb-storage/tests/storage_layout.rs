@@ -4,6 +4,7 @@
 
 #![cfg(feature = "redb")]
 
+use redb::{ReadableDatabase as _, ReadableTable as _};
 #[cfg(feature = "grouped-layouts")]
 use trixdb_storage::GroupedRedbKv;
 use trixdb_storage::key_codec::meta_partition_key;

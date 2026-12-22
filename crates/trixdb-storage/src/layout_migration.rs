@@ -25,7 +25,7 @@ use super::kv::{
     FORMAT_MARKER_KEY, KvSnapshot, LEGACY_FORMAT_MARKER_VALUE, OrderedKv, RedbDurability, RedbKv,
     StorageLayout, WriteOp, is_storage_private_key,
 };
-use super::redb_file::read_existing_kv_values_offline;
+use super::redb_file::read_existing_kv_values;
 #[cfg(feature = "grouped-layouts")]
 use super::single_file::GroupedRedbKv;
 use super::single_file::SingleFileRedbKv;
@@ -119,16 +119,15 @@ fn storage_error(error: impl std::fmt::Display) -> DbError {
 /// anything and return its recorded layout. A missing or empty root yields
 /// `None`; mixed, unknown or malformed entries are refused rather than guessed.
 pub fn detect_persistent_layout(root: impl AsRef<Path>) -> Result<Option<StorageLayout>, DbError> {
-    detect_persistent_layout_impl(root.as_ref(), MarkerCheck::Offline)
+    detect_persistent_layout_impl(root.as_ref(), MarkerCheck::Now)
 }
 
 /// How the marker of a store is checked while its layout is detected.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MarkerCheck {
-    /// Here, through a private copy of the file.
-    Offline,
-    /// By the open that follows, before it can write to the file. Reading a
-    /// marker opens and syncs the whole file, so opening does it once.
+    /// Here, without writing to the file.
+    Now,
+    /// By the open that follows, before it can write to the file.
     ByOpen,
 }
 
@@ -212,8 +211,7 @@ fn detect_persistent_layout_impl(
     if has_grouped {
         #[cfg(feature = "grouped-layouts")]
         {
-            let layout =
-                super::single_file::detect_grouped_layout(root, check == MarkerCheck::Offline)?;
+            let layout = super::single_file::detect_grouped_layout(root)?;
             validate_store_shape(root, layout)?;
             return Ok(Some(layout));
         }
@@ -235,7 +233,7 @@ fn detect_persistent_layout_impl(
 /// `meta.redb` without mutating the store.
 fn read_fpp_marker_layout(root: &Path) -> Result<StorageLayout, DbError> {
     let path = root.join("meta.redb");
-    let [marker] = read_existing_kv_values_offline(
+    let [marker] = read_existing_kv_values(
         &path,
         "file-per-partition metadata file",
         [&FORMAT_MARKER_KEY],

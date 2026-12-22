@@ -35,6 +35,20 @@ namespace TrixDB.Native
         }
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FfiSpan
+    {
+        internal nint ptr;
+        internal nuint len;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FfiWriteback
+    {
+        internal FfiSpan input;
+        internal FfiBuf output;
+    }
+
     internal sealed class WireReader
     {
         private readonly nint pointer;
@@ -139,17 +153,18 @@ namespace TrixDB.Native
             return value;
         }
 
-        internal T[] ReadRawArray<T>() where T : unmanaged
+        internal unsafe T[] ReadRawArray<T>() where T : unmanaged
         {
             int byteCount = length - position;
             if (byteCount == 0) return global::System.Array.Empty<T>();
             int elementSize = global::System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
             if (byteCount % elementSize != 0)
                 throw new global::System.InvalidOperationException("corrupt direct vector: partial element");
-            byte[] bytes = new byte[byteCount];
-            Marshal.Copy(pointer + position, bytes, 0, byteCount);
+            T[] values = new T[byteCount / elementSize];
+            new global::System.ReadOnlySpan<byte>((void*)(pointer + position), byteCount)
+                .CopyTo(MemoryMarshal.AsBytes(global::System.MemoryExtensions.AsSpan(values)));
             position += byteCount;
-            return global::System.Runtime.InteropServices.MemoryMarshal.Cast<byte, T>(bytes).ToArray();
+            return values;
         }
 
         internal bool[] ReadRawBoolArray()
@@ -394,6 +409,45 @@ namespace TrixDB.Native
         public BoltException(string message) : base(message) { }
     }
     [StructLayout(LayoutKind.Sequential)]
+    internal struct FfiFallible<T> where T : unmanaged
+    {
+        internal byte outcome;
+        internal T success;
+        internal FfiBuf error;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FfiFallibleVoid
+    {
+        internal byte outcome;
+        internal FfiBuf error;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FfiOption<T> where T : unmanaged
+    {
+        internal byte isSome;
+        internal T value;
+
+        public static implicit operator FfiOption<T>(T? optional) =>
+            optional.HasValue ? new FfiOption<T> { isSome = 1, value = optional.Value } : default;
+
+        public static implicit operator T?(FfiOption<T> option) =>
+            option.isSome != 0 ? option.value : null;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FfiOptionBool
+    {
+        internal byte isSome;
+        internal byte value;
+
+        public static implicit operator FfiOptionBool(bool? optional) =>
+            optional.HasValue ? new FfiOptionBool { isSome = 1, value = (byte)(optional.Value ? 1 : 0) } : default;
+
+        public static implicit operator bool?(FfiOptionBool option) =>
+            option.isSome != 0 ? option.value != 0 : null;
+    }
+    [StructLayout(LayoutKind.Sequential)]
     internal struct FfiStatus
     {
         internal int code;
@@ -417,19 +471,24 @@ namespace TrixDB.Native
                 pathWriter.WriteString(path);
             }
             byte[] pathBytes = pathWriter.ToArray();
-            FfiBuf boltffiErrorBuffer = NativeMethods.NativeOpenFile(pathBytes, (nuint)pathBytes.Length, out ulong boltffiHandle);
-            if (boltffiErrorBuffer.ptr != 0)
+            var boltffiFallible = NativeMethods.NativeOpenFile(pathBytes);
+            if (boltffiFallible.outcome != 0)
             {
                 try
                 {
-                    WireReader boltffiErrorReader = new WireReader(boltffiErrorBuffer);
+                    if (boltffiFallible.outcome != 1)
+                    {
+                        throw new global::System.InvalidOperationException("BoltFFI rejected the call arguments");
+                    }
+                    WireReader boltffiErrorReader = new WireReader(boltffiFallible.error);
                     throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
                 }
                 finally
                 {
-                    NativeMethods.FreeBuf(boltffiErrorBuffer);
+                    NativeMethods.FreeBuf(boltffiFallible.error);
                 }
             }
+            ulong boltffiHandle = boltffiFallible.success;
             return boltffiHandle == 0 ? throw new global::System.InvalidOperationException("BoltFFI returned a null TrixDatabase handle") : new TrixDatabase(boltffiHandle);
         }
 
@@ -440,37 +499,47 @@ namespace TrixDB.Native
                 pathWriter.WriteString(path);
             }
             byte[] pathBytes = pathWriter.ToArray();
-            FfiBuf boltffiErrorBuffer = NativeMethods.NativeOpenFileWithDurability(pathBytes, (nuint)pathBytes.Length, immediateDurability, out ulong boltffiHandle);
-            if (boltffiErrorBuffer.ptr != 0)
+            var boltffiFallible = NativeMethods.NativeOpenFileWithDurability(pathBytes, immediateDurability);
+            if (boltffiFallible.outcome != 0)
             {
                 try
                 {
-                    WireReader boltffiErrorReader = new WireReader(boltffiErrorBuffer);
+                    if (boltffiFallible.outcome != 1)
+                    {
+                        throw new global::System.InvalidOperationException("BoltFFI rejected the call arguments");
+                    }
+                    WireReader boltffiErrorReader = new WireReader(boltffiFallible.error);
                     throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
                 }
                 finally
                 {
-                    NativeMethods.FreeBuf(boltffiErrorBuffer);
+                    NativeMethods.FreeBuf(boltffiFallible.error);
                 }
             }
+            ulong boltffiHandle = boltffiFallible.success;
             return boltffiHandle == 0 ? throw new global::System.InvalidOperationException("BoltFFI returned a null TrixDatabase handle") : new TrixDatabase(boltffiHandle);
         }
 
         public static TrixDatabase OpenInMemory()
         {
-            FfiBuf boltffiErrorBuffer = NativeMethods.NativeOpenInMemory(out ulong boltffiHandle);
-            if (boltffiErrorBuffer.ptr != 0)
+            var boltffiFallible = NativeMethods.NativeOpenInMemory();
+            if (boltffiFallible.outcome != 0)
             {
                 try
                 {
-                    WireReader boltffiErrorReader = new WireReader(boltffiErrorBuffer);
+                    if (boltffiFallible.outcome != 1)
+                    {
+                        throw new global::System.InvalidOperationException("BoltFFI rejected the call arguments");
+                    }
+                    WireReader boltffiErrorReader = new WireReader(boltffiFallible.error);
                     throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
                 }
                 finally
                 {
-                    NativeMethods.FreeBuf(boltffiErrorBuffer);
+                    NativeMethods.FreeBuf(boltffiFallible.error);
                 }
             }
+            ulong boltffiHandle = boltffiFallible.success;
             return boltffiHandle == 0 ? throw new global::System.InvalidOperationException("BoltFFI returned a null TrixDatabase handle") : new TrixDatabase(boltffiHandle);
         }
 
@@ -498,158 +567,328 @@ namespace TrixDB.Native
         internal const string LibName = "trixdb_ffi";
 
         [DllImport(LibName, EntryPoint = "boltffi_init_class_10trixdb_ffi12TrixDatabase20open_with_durability", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixDatabaseOpenWithDurability([In] byte[] pathBytes, nuint pathLength, [MarshalAs(UnmanagedType.I1)] bool immediateDurability, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixDatabaseOpenWithDurability(FfiSpan pathSpan, [MarshalAs(UnmanagedType.I1)] bool immediateDurability);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixDatabaseOpenWithDurability(byte[] buffer0, bool argument1)
+        {
+            fixed (byte* pointer0 = buffer0)
+            {
+                return NativeTrixDatabaseOpenWithDurability(new FfiSpan { ptr = (nint)pointer0, len = (nuint)buffer0.Length }, argument1);
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_init_class_10trixdb_ffi12TrixDatabase4open", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixDatabaseOpen([In] byte[] pathBytes, nuint pathLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixDatabaseOpen(FfiSpan pathSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixDatabaseOpen(byte[] buffer0)
+        {
+            fixed (byte* pointer0 = buffer0)
+            {
+                return NativeTrixDatabaseOpen(new FfiSpan { ptr = (nint)pointer0, len = (nuint)buffer0.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_init_class_10trixdb_ffi12TrixDatabase9in_memory", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixDatabaseInMemory(out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixDatabaseInMemory();
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi10TrixCursor11release_lob", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixCursorReleaseLob(ulong receiver, ulong id);
+        internal static extern FfiFallibleVoid NativeTrixCursorReleaseLob(ulong receiver, ulong id);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi10TrixCursor12fetch_packed", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixCursorFetchPacked(ulong receiver, uint maxRows, ulong maxBytes, [In] byte[] inlineBytesBytes, nuint inlineBytesLength, out FfiBuf boltffiResultBuffer);
+        internal static extern FfiFallible<FfiBuf> NativeTrixCursorFetchPacked(ulong receiver, uint maxRows, ulong maxBytes, FfiOption<uint> inlineBytes);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi10TrixCursor13close_checked", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixCursorCloseChecked(ulong receiver);
+        internal static extern FfiFallibleVoid NativeTrixCursorCloseChecked(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi10TrixCursor5fetch", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixCursorFetch(ulong receiver, uint maxRows, ulong maxBytes, out FfiBuf boltffiResultBuffer);
+        internal static extern FfiFallible<FfiBuf> NativeTrixCursorFetch(ulong receiver, uint maxRows, ulong maxBytes);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi10TrixCursor7columns", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         internal static extern FfiBuf NativeTrixCursorColumns(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi10TrixCursor8read_lob", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixCursorReadLob(ulong receiver, ulong id, ulong offset, uint maxBytes, out FfiBuf boltffiResultBuffer);
+        internal static extern FfiFallible<FfiBuf> NativeTrixCursorReadLob(ulong receiver, ulong id, ulong offset, uint maxBytes);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession10autocommit", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionAutocommit(ulong receiver, [MarshalAs(UnmanagedType.I1)] out bool boltffiResult);
+        internal static extern FfiFallible<byte> NativeTrixSessionAutocommit(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession13cancel_handle", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         internal static extern ulong NativeTrixSessionCancelHandle(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession13set_read_only", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionSetReadOnly(ulong receiver, [MarshalAs(UnmanagedType.I1)] bool readOnly);
+        internal static extern FfiFallibleVoid NativeTrixSessionSetReadOnly(ulong receiver, [MarshalAs(UnmanagedType.I1)] bool readOnly);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession14in_transaction", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionInTransaction(ulong receiver, [MarshalAs(UnmanagedType.I1)] out bool boltffiResult);
+        internal static extern FfiFallible<byte> NativeTrixSessionInTransaction(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession14query_prepared", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionQueryPrepared(ulong receiver, ulong stmt, [In] byte[] paramsBytes, nuint paramsLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixSessionQueryPrepared(ulong receiver, ulong stmt, FfiSpan paramsSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixSessionQueryPrepared(ulong argument0, ulong argument1, byte[] buffer2)
+        {
+            fixed (byte* pointer2 = buffer2)
+            {
+                return NativeTrixSessionQueryPrepared(argument0, argument1, new FfiSpan { ptr = (nint)pointer2, len = (nuint)buffer2.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession14set_autocommit", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionSetAutocommit(ulong receiver, [MarshalAs(UnmanagedType.I1)] bool enabled);
+        internal static extern FfiFallibleVoid NativeTrixSessionSetAutocommit(ulong receiver, [MarshalAs(UnmanagedType.I1)] bool enabled);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession16execute_prepared", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionExecutePrepared(ulong receiver, ulong stmt, [In] byte[] paramsBytes, nuint paramsLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixSessionExecutePrepared(ulong receiver, ulong stmt, FfiSpan paramsSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixSessionExecutePrepared(ulong argument0, ulong argument1, byte[] buffer2)
+        {
+            fixed (byte* pointer2 = buffer2)
+            {
+                return NativeTrixSessionExecutePrepared(argument0, argument1, new FfiSpan { ptr = (nint)pointer2, len = (nuint)buffer2.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession17query_with_cancel", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionQueryWithCancel(ulong receiver, ulong token, [In] byte[] sqlBytes, nuint sqlLength, [In] byte[] paramsBytes, nuint paramsLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixSessionQueryWithCancel(ulong receiver, ulong token, FfiSpan sqlSpan, FfiSpan paramsSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixSessionQueryWithCancel(ulong argument0, ulong argument1, byte[] buffer2, byte[] buffer3)
+        {
+            fixed (byte* pointer2 = buffer2)
+            fixed (byte* pointer3 = buffer3)
+            {
+                return NativeTrixSessionQueryWithCancel(argument0, argument1, new FfiSpan { ptr = (nint)pointer2, len = (nuint)buffer2.Length }, new FfiSpan { ptr = (nint)pointer3, len = (nuint)buffer3.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession17release_savepoint", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionReleaseSavepoint(ulong receiver, [In] byte[] nameBytes, nuint nameLength);
+        internal static extern FfiFallibleVoid NativeTrixSessionReleaseSavepoint(ulong receiver, FfiSpan nameSpan);
+
+        internal static unsafe FfiFallibleVoid NativeTrixSessionReleaseSavepoint(ulong argument0, byte[] buffer1)
+        {
+            fixed (byte* pointer1 = buffer1)
+            {
+                return NativeTrixSessionReleaseSavepoint(argument0, new FfiSpan { ptr = (nint)pointer1, len = (nuint)buffer1.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession19execute_with_cancel", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionExecuteWithCancel(ulong receiver, ulong token, [In] byte[] sqlBytes, nuint sqlLength, [In] byte[] paramsBytes, nuint paramsLength, [In] byte[] keysBytes, nuint keysLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixSessionExecuteWithCancel(ulong receiver, ulong token, FfiSpan sqlSpan, FfiSpan paramsSpan, FfiSpan keysSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixSessionExecuteWithCancel(ulong argument0, ulong argument1, byte[] buffer2, byte[] buffer3, byte[] buffer4)
+        {
+            fixed (byte* pointer2 = buffer2)
+            fixed (byte* pointer3 = buffer3)
+            fixed (byte* pointer4 = buffer4)
+            {
+                return NativeTrixSessionExecuteWithCancel(argument0, argument1, new FfiSpan { ptr = (nint)pointer2, len = (nuint)buffer2.Length }, new FfiSpan { ptr = (nint)pointer3, len = (nuint)buffer3.Length }, new FfiSpan { ptr = (nint)pointer4, len = (nuint)buffer4.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession21rollback_to_savepoint", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionRollbackToSavepoint(ulong receiver, [In] byte[] nameBytes, nuint nameLength);
+        internal static extern FfiFallibleVoid NativeTrixSessionRollbackToSavepoint(ulong receiver, FfiSpan nameSpan);
+
+        internal static unsafe FfiFallibleVoid NativeTrixSessionRollbackToSavepoint(ulong argument0, byte[] buffer1)
+        {
+            fixed (byte* pointer1 = buffer1)
+            {
+                return NativeTrixSessionRollbackToSavepoint(argument0, new FfiSpan { ptr = (nint)pointer1, len = (nuint)buffer1.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession22execute_batch_prepared", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionExecuteBatchPrepared(ulong receiver, ulong stmt, [In] byte[] rowsBytes, nuint rowsLength, [MarshalAs(UnmanagedType.I1)] bool atomic, uint chunkSize, out FfiBuf boltffiResultBuffer);
+        internal static extern FfiFallible<FfiBuf> NativeTrixSessionExecuteBatchPrepared(ulong receiver, ulong stmt, FfiSpan rowsSpan, [MarshalAs(UnmanagedType.I1)] bool atomic, uint chunkSize);
+
+        internal static unsafe FfiFallible<FfiBuf> NativeTrixSessionExecuteBatchPrepared(ulong argument0, ulong argument1, byte[] buffer2, bool argument3, uint argument4)
+        {
+            fixed (byte* pointer2 = buffer2)
+            {
+                return NativeTrixSessionExecuteBatchPrepared(argument0, argument1, new FfiSpan { ptr = (nint)pointer2, len = (nuint)buffer2.Length }, argument3, argument4);
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession26query_prepared_with_cancel", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionQueryPreparedWithCancel(ulong receiver, ulong token, ulong stmt, [In] byte[] paramsBytes, nuint paramsLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixSessionQueryPreparedWithCancel(ulong receiver, ulong token, ulong stmt, FfiSpan paramsSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixSessionQueryPreparedWithCancel(ulong argument0, ulong argument1, ulong argument2, byte[] buffer3)
+        {
+            fixed (byte* pointer3 = buffer3)
+            {
+                return NativeTrixSessionQueryPreparedWithCancel(argument0, argument1, argument2, new FfiSpan { ptr = (nint)pointer3, len = (nuint)buffer3.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession28execute_prepared_with_cancel", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionExecutePreparedWithCancel(ulong receiver, ulong token, ulong stmt, [In] byte[] paramsBytes, nuint paramsLength, [In] byte[] keysBytes, nuint keysLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixSessionExecutePreparedWithCancel(ulong receiver, ulong token, ulong stmt, FfiSpan paramsSpan, FfiSpan keysSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixSessionExecutePreparedWithCancel(ulong argument0, ulong argument1, ulong argument2, byte[] buffer3, byte[] buffer4)
+        {
+            fixed (byte* pointer3 = buffer3)
+            fixed (byte* pointer4 = buffer4)
+            {
+                return NativeTrixSessionExecutePreparedWithCancel(argument0, argument1, argument2, new FfiSpan { ptr = (nint)pointer3, len = (nuint)buffer3.Length }, new FfiSpan { ptr = (nint)pointer4, len = (nuint)buffer4.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession34execute_batch_prepared_with_cancel", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionExecuteBatchPreparedWithCancel(ulong receiver, ulong token, ulong stmt, [In] byte[] rowsBytes, nuint rowsLength, [MarshalAs(UnmanagedType.I1)] bool atomic, uint chunkSize, [In] byte[] keysBytes, nuint keysLength, out FfiBuf boltffiResultBuffer);
+        internal static extern FfiFallible<FfiBuf> NativeTrixSessionExecuteBatchPreparedWithCancel(ulong receiver, ulong token, ulong stmt, FfiSpan rowsSpan, [MarshalAs(UnmanagedType.I1)] bool atomic, uint chunkSize, FfiSpan keysSpan);
+
+        internal static unsafe FfiFallible<FfiBuf> NativeTrixSessionExecuteBatchPreparedWithCancel(ulong argument0, ulong argument1, ulong argument2, byte[] buffer3, bool argument4, uint argument5, byte[] buffer6)
+        {
+            fixed (byte* pointer3 = buffer3)
+            fixed (byte* pointer6 = buffer6)
+            {
+                return NativeTrixSessionExecuteBatchPreparedWithCancel(argument0, argument1, argument2, new FfiSpan { ptr = (nint)pointer3, len = (nuint)buffer3.Length }, argument4, argument5, new FfiSpan { ptr = (nint)pointer6, len = (nuint)buffer6.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession5query", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionQuery(ulong receiver, [In] byte[] sqlBytes, nuint sqlLength, [In] byte[] paramsBytes, nuint paramsLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixSessionQuery(ulong receiver, FfiSpan sqlSpan, FfiSpan paramsSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixSessionQuery(ulong argument0, byte[] buffer1, byte[] buffer2)
+        {
+            fixed (byte* pointer1 = buffer1)
+            fixed (byte* pointer2 = buffer2)
+            {
+                return NativeTrixSessionQuery(argument0, new FfiSpan { ptr = (nint)pointer1, len = (nuint)buffer1.Length }, new FfiSpan { ptr = (nint)pointer2, len = (nuint)buffer2.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession5reset", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionReset(ulong receiver);
+        internal static extern FfiFallibleVoid NativeTrixSessionReset(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession5state", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionState(ulong receiver, out FfiBuf boltffiResultBuffer);
+        internal static extern FfiFallible<FfiBuf> NativeTrixSessionState(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession6cancel", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         internal static extern FfiStatus NativeTrixSessionCancel(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession6commit", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionCommit(ulong receiver);
+        internal static extern FfiFallibleVoid NativeTrixSessionCommit(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession7execute", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionExecute(ulong receiver, [In] byte[] sqlBytes, nuint sqlLength, [In] byte[] paramsBytes, nuint paramsLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixSessionExecute(ulong receiver, FfiSpan sqlSpan, FfiSpan paramsSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixSessionExecute(ulong argument0, byte[] buffer1, byte[] buffer2)
+        {
+            fixed (byte* pointer1 = buffer1)
+            fixed (byte* pointer2 = buffer2)
+            {
+                return NativeTrixSessionExecute(argument0, new FfiSpan { ptr = (nint)pointer1, len = (nuint)buffer1.Length }, new FfiSpan { ptr = (nint)pointer2, len = (nuint)buffer2.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession7prepare", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionPrepare(ulong receiver, [In] byte[] sqlBytes, nuint sqlLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixSessionPrepare(ulong receiver, FfiSpan sqlSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixSessionPrepare(ulong argument0, byte[] buffer1)
+        {
+            fixed (byte* pointer1 = buffer1)
+            {
+                return NativeTrixSessionPrepare(argument0, new FfiSpan { ptr = (nint)pointer1, len = (nuint)buffer1.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession7release", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         internal static extern FfiStatus NativeTrixSessionInvalidate(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession8rollback", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionRollback(ulong receiver);
+        internal static extern FfiFallibleVoid NativeTrixSessionRollback(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi11TrixSession9savepoint", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixSessionSavepoint(ulong receiver, [In] byte[] nameBytes, nuint nameLength);
+        internal static extern FfiFallibleVoid NativeTrixSessionSavepoint(ulong receiver, FfiSpan nameSpan);
+
+        internal static unsafe FfiFallibleVoid NativeTrixSessionSavepoint(ulong argument0, byte[] buffer1)
+        {
+            fixed (byte* pointer1 = buffer1)
+            {
+                return NativeTrixSessionSavepoint(argument0, new FfiSpan { ptr = (nint)pointer1, len = (nuint)buffer1.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixDatabase11is_shutdown", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         [return: MarshalAs(UnmanagedType.I1)]
         internal static extern bool NativeTrixDatabaseIsShutdown(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixDatabase13close_checked", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixDatabaseCloseChecked(ulong receiver);
+        internal static extern FfiFallibleVoid NativeTrixDatabaseCloseChecked(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixDatabase15active_sessions", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         internal static extern ulong NativeTrixDatabaseActiveSessions(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixDatabase15memory_template", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixDatabaseMemoryTemplate(ulong receiver, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixDatabaseMemoryTemplate(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixDatabase22ensure_bootstrap_admin", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixDatabaseEnsureBootstrapAdmin(ulong receiver, [In] byte[] userBytes, nuint userLength, [In] byte[] passwordBytes, nuint passwordLength);
+        internal static extern FfiFallibleVoid NativeTrixDatabaseEnsureBootstrapAdmin(ulong receiver, FfiSpan userSpan, FfiSpan passwordSpan);
+
+        internal static unsafe FfiFallibleVoid NativeTrixDatabaseEnsureBootstrapAdmin(ulong argument0, byte[] buffer1, byte[] buffer2)
+        {
+            fixed (byte* pointer1 = buffer1)
+            fixed (byte* pointer2 = buffer2)
+            {
+                return NativeTrixDatabaseEnsureBootstrapAdmin(argument0, new FfiSpan { ptr = (nint)pointer1, len = (nuint)buffer1.Length }, new FfiSpan { ptr = (nint)pointer2, len = (nuint)buffer2.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixDatabase24authenticate_and_connect", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixDatabaseAuthenticateAndConnect(ulong receiver, [In] byte[] userBytes, nuint userLength, [In] byte[] passwordBytes, nuint passwordLength, [In] byte[] optionsBytes, nuint optionsLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixDatabaseAuthenticateAndConnect(ulong receiver, FfiSpan userSpan, FfiSpan passwordSpan, FfiSpan optionsSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixDatabaseAuthenticateAndConnect(ulong argument0, byte[] buffer1, byte[] buffer2, byte[] buffer3)
+        {
+            fixed (byte* pointer1 = buffer1)
+            fixed (byte* pointer2 = buffer2)
+            fixed (byte* pointer3 = buffer3)
+            {
+                return NativeTrixDatabaseAuthenticateAndConnect(argument0, new FfiSpan { ptr = (nint)pointer1, len = (nuint)buffer1.Length }, new FfiSpan { ptr = (nint)pointer2, len = (nuint)buffer2.Length }, new FfiSpan { ptr = (nint)pointer3, len = (nuint)buffer3.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixDatabase4sync", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixDatabaseSync(ulong receiver);
+        internal static extern FfiFallibleVoid NativeTrixDatabaseSync(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixDatabase5login", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixDatabaseLogin(ulong receiver, [In] byte[] optionsBytes, nuint optionsLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixDatabaseLogin(ulong receiver, FfiSpan optionsSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixDatabaseLogin(ulong argument0, byte[] buffer1)
+        {
+            fixed (byte* pointer1 = buffer1)
+            {
+                return NativeTrixDatabaseLogin(argument0, new FfiSpan { ptr = (nint)pointer1, len = (nuint)buffer1.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixDatabase7connect", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixDatabaseConnect(ulong receiver, [In] byte[] optionsBytes, nuint optionsLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixDatabaseConnect(ulong receiver, FfiSpan optionsSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeTrixDatabaseConnect(ulong argument0, byte[] buffer1)
+        {
+            fixed (byte* pointer1 = buffer1)
+            {
+                return NativeTrixDatabaseConnect(argument0, new FfiSpan { ptr = (nint)pointer1, len = (nuint)buffer1.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixDatabase8shutdown", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixDatabaseShutdown(ulong receiver);
+        internal static extern FfiFallibleVoid NativeTrixDatabaseShutdown(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixPrepared14retained_bytes", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixPreparedRetainedBytes(ulong receiver, out ulong boltffiResult);
+        internal static extern FfiFallible<ulong> NativeTrixPreparedRetainedBytes(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixPrepared7release", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         internal static extern FfiStatus NativeTrixPreparedInvalidate(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixPrepared8describe", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixPreparedDescribe(ulong receiver, out FfiBuf boltffiResultBuffer);
+        internal static extern FfiFallible<FfiBuf> NativeTrixPreparedDescribe(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixTemplate4fork", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixTemplateFork(ulong receiver, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixTemplateFork(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi12TrixTemplate7release", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         internal static extern FfiStatus NativeTrixTemplateInvalidate(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi13TrixExecution11take_cursor", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixExecutionTakeCursor(ulong receiver, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeTrixExecutionTakeCursor(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi13TrixExecution13close_checked", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeTrixExecutionCloseChecked(ulong receiver);
+        internal static extern FfiFallibleVoid NativeTrixExecutionCloseChecked(ulong receiver);
 
         [DllImport(LibName, EntryPoint = "boltffi_method_class_10trixdb_ffi13TrixExecution7summary", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         internal static extern FfiBuf NativeTrixExecutionSummary(ulong receiver);
@@ -703,13 +942,29 @@ namespace TrixDB.Native
         internal static extern ulong NativeNewCancelToken();
 
         [DllImport(LibName, EntryPoint = "boltffi_function_10trixdb_ffi9open_file", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeOpenFile([In] byte[] pathBytes, nuint pathLength, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeOpenFile(FfiSpan pathSpan);
+
+        internal static unsafe FfiFallible<ulong> NativeOpenFile(byte[] buffer0)
+        {
+            fixed (byte* pointer0 = buffer0)
+            {
+                return NativeOpenFile(new FfiSpan { ptr = (nint)pointer0, len = (nuint)buffer0.Length });
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_function_10trixdb_ffi25open_file_with_durability", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeOpenFileWithDurability([In] byte[] pathBytes, nuint pathLength, [MarshalAs(UnmanagedType.I1)] bool immediateDurability, out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeOpenFileWithDurability(FfiSpan pathSpan, [MarshalAs(UnmanagedType.I1)] bool immediateDurability);
+
+        internal static unsafe FfiFallible<ulong> NativeOpenFileWithDurability(byte[] buffer0, bool argument1)
+        {
+            fixed (byte* pointer0 = buffer0)
+            {
+                return NativeOpenFileWithDurability(new FfiSpan { ptr = (nint)pointer0, len = (nuint)buffer0.Length }, argument1);
+            }
+        }
 
         [DllImport(LibName, EntryPoint = "boltffi_function_10trixdb_ffi14open_in_memory", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiBuf NativeOpenInMemory(out ulong boltffiHandle);
+        internal static extern FfiFallible<ulong> NativeOpenInMemory();
 
         [DllImport(LibName, EntryPoint = "boltffi_function_10trixdb_ffi18trixdb_abi_version", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         internal static extern uint NativeTrixdbAbiVersion();

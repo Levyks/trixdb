@@ -8,12 +8,18 @@
 
 #![cfg(feature = "redb")]
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use redb::{Database, TableError};
+use redb::backends::FileBackend;
+use redb::{
+    Database, ReadOnlyDatabase, ReadOnlyTable, ReadableDatabase, ReadableTable as _,
+    ReadableTableMetadata as _, TableError,
+};
 use trixdb_core::DbError;
 
 use crate::kv::{KV_TABLE, PhysicalUsage};
@@ -21,7 +27,6 @@ use crate::kv::{KV_TABLE, PhysicalUsage};
 /// Inspect the shared redb KV tree through a read transaction. Tree page
 /// counts exclude free pages and redb's other internal trees.
 pub(crate) fn physical_usage(db: &Database, path: &Path) -> Result<PhysicalUsage, DbError> {
-    use redb::ReadableTableMetadata;
     let error = |e: &dyn std::fmt::Display| DbError::Storage(e.to_string());
     let read = db.begin_read().map_err(|e| error(&e))?;
     let table = read.open_table(KV_TABLE).map_err(|e| error(&e))?;
@@ -36,7 +41,76 @@ pub(crate) fn physical_usage(db: &Database, path: &Path) -> Result<PhysicalUsage
     })
 }
 
-/// `DatabaseHeader` size in redb 2.x (super header + two commit slots).
+/// Entries counted before a range is taken to be large.
+const COUNTED: u64 = 64 * 1024;
+/// Ranges remembered per file, in most uses one for each table.
+const REMEMBERED: usize = 1024;
+
+type Range = (Box<[u8]>, Box<[u8]>);
+
+/// About how many entries lie in the ranges the planner asks about, which are
+/// whole tables.
+///
+/// redb knows how many entries a file holds, but not a part of it. So a range
+/// is counted, up to a limit, and the count kept until the file has gained or
+/// lost enough entries to change it by an eighth. A range past the limit is
+/// given the size of the file, which it cannot exceed.
+#[derive(Default)]
+pub(crate) struct RangeSizes(Mutex<HashMap<Range, RangeSize>>);
+
+#[derive(Clone, Copy)]
+struct RangeSize {
+    counted: u64,
+    /// Entries in the file when the range was counted.
+    file: u64,
+}
+
+impl RangeSizes {
+    pub(crate) fn estimate(
+        &self,
+        table: &ReadOnlyTable<&'static [u8], &'static [u8]>,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<u64, DbError> {
+        if start >= end {
+            return Ok(0);
+        }
+        let file = table.len().map_err(storage_error)?;
+        let range = (Box::from(start), Box::from(end));
+        let known = self.lock().get(&range).copied();
+        let size = match known {
+            Some(size) if size.file.abs_diff(file) <= size.counted / 8 => size,
+            _ => {
+                let mut counted = 0;
+                for entry in table.range(start..end).map_err(storage_error)? {
+                    entry.map_err(storage_error)?;
+                    counted += 1;
+                    if counted > COUNTED {
+                        break;
+                    }
+                }
+                let size = RangeSize { counted, file };
+                let mut sizes = self.lock();
+                if sizes.len() >= REMEMBERED {
+                    sizes.clear();
+                }
+                sizes.insert(range, size);
+                size
+            }
+        };
+        Ok(if size.counted > COUNTED {
+            file
+        } else {
+            size.counted
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Range, RangeSize>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// `DatabaseHeader` size in redb 5.x (super header + two commit slots).
 const REDB_HEADER_SIZE: usize = 320;
 const REDB_MAGIC: [u8; 9] = [b'r', b'e', b'd', b'b', 0x1A, 0x0A, 0xA9, 0x0D, 0x0A];
 const GOD_BYTE_OFFSET: usize = 9;
@@ -49,7 +123,6 @@ const FULL_REGIONS_OFFSET: usize = 24;
 const TRAILING_PAGES_OFFSET: usize = 28;
 const SLOT0_OFFSET: usize = 64;
 const SLOT_SIZE: usize = 128;
-const FILE_FORMAT_V2: u8 = 2;
 const FILE_FORMAT_V3: u8 = 3;
 
 static NEXT_VALIDATION_COPY: AtomicU64 = AtomicU64::new(1);
@@ -118,7 +191,8 @@ pub(crate) fn validate_existing_redb_file(
     let max_data_pages = u64::from(u32_at(&header, REGION_MAX_DATA_PAGES_OFFSET));
     let full_regions = u64::from(u32_at(&header, FULL_REGIONS_OFFSET));
     let trailing_pages = u64::from(u32_at(&header, TRAILING_PAGES_OFFSET));
-    if page_size < 512 || !page_size.is_power_of_two() || header_pages == 0 || max_data_pages == 0 {
+    // Files redb makes now have no header in their regions.
+    if page_size < 512 || !page_size.is_power_of_two() || max_data_pages == 0 {
         return Err(DbError::Storage(format!(
             "{label} {} has an invalid redb header geometry",
             path.display()
@@ -153,7 +227,7 @@ pub(crate) fn validate_existing_redb_file(
     let primary = if god & PRIMARY_BIT != 0 { 1 } else { 0 };
     let primary_offset = SLOT0_OFFSET + primary * SLOT_SIZE;
     let version = header[primary_offset];
-    if version != FILE_FORMAT_V2 && version != FILE_FORMAT_V3 {
+    if version != FILE_FORMAT_V3 {
         return Err(DbError::Storage(format!(
             "{label} {} uses unsupported redb file format version {version}",
             path.display()
@@ -233,33 +307,35 @@ fn copy_for_validation(source: &Path, label: &str) -> Result<ValidationCopy, DbE
 
 /// Open an existing redb file after validating its header and `validate`
 /// (the TrixDB format marker/layout) **before** redb recovery can mutate the
-/// original path.
+/// original path. Opening and closing a `Database` writes to its file, so a
+/// clean file is validated through a read-only handle.
 ///
 /// A file that needs redb recovery is validated on a private copy first; if
 /// the marker/layout is invalid the original bytes are left untouched.
 pub(crate) fn open_validated_redb<T>(
     path: &Path,
     label: &str,
-    validate: impl Fn(&Database) -> Result<T, DbError>,
+    validate: impl Fn(&dyn ReadableDatabase) -> Result<T, DbError>,
 ) -> Result<(Database, T), DbError> {
-    let state = validate_existing_redb_file(path, label)?;
-    match state {
-        RedbFileState::Clean => {
-            let db = Database::open(path).map_err(storage_error)?;
-            let value = validate(&db)?;
-            Ok((db, value))
-        }
+    let value = with_unmodified(path, label, validate)?;
+    let db = Database::open(path).map_err(storage_error)?;
+    Ok((db, value))
+}
+
+/// Read an existing redb file without writing to it: a clean one through a
+/// read-only handle, and one that needs recovery through a private copy.
+fn with_unmodified<T>(
+    path: &Path,
+    label: &str,
+    read: impl FnOnce(&dyn ReadableDatabase) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    match validate_existing_redb_file(path, label)? {
+        RedbFileState::Clean => read(&ReadOnlyDatabase::open(path).map_err(storage_error)?),
         RedbFileState::NeedsRecovery => {
+            // Dropped after the database, so that its file can be removed.
             let copy = copy_for_validation(path, label)?;
-            {
-                let copy_db = Database::open(&copy.path).map_err(storage_error)?;
-                validate(&copy_db)?;
-                drop(copy_db);
-            }
-            drop(copy);
-            let db = Database::open(path).map_err(storage_error)?;
-            let value = validate(&db)?;
-            Ok((db, value))
+            let db = Database::open(&copy.path).map_err(storage_error)?;
+            read(&db)
         }
     }
 }
@@ -293,7 +369,7 @@ pub(crate) fn create_new_redb_file(path: &Path, label: &str) -> Result<Database,
             path.display()
         ))
     })?;
-    match Database::builder().create_file(file) {
+    match Database::builder().create_with_backend(FileBackend::new(file)) {
         Ok(db) => Ok(db),
         Err(error) => {
             // The path was exclusively created by us above; remove the empty
@@ -310,7 +386,7 @@ pub(crate) fn create_new_redb_file(path: &Path, label: &str) -> Result<Database,
 /// Read `key` from the `kv` table without creating the table. Returns `None`
 /// when the table or key does not exist.
 pub(crate) fn read_kv_value_if_present(
-    db: &Database,
+    db: &dyn ReadableDatabase,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>, DbError> {
     let read = db.begin_read().map_err(storage_error)?;
@@ -324,54 +400,18 @@ pub(crate) fn read_kv_value_if_present(
     }
 }
 
-/// Read a value from an existing redb file at `path` without ever mutating the
-/// original: clean files are read through `Database::open` (no recovery), and
-/// files that need redb recovery are inspected on a private copy only.
-#[cfg(feature = "grouped-layouts")]
-pub(crate) fn read_existing_kv_value(
-    path: &Path,
-    label: &str,
-    key: &[u8],
-) -> Result<Option<Vec<u8>>, DbError> {
-    match validate_existing_redb_file(path, label)? {
-        RedbFileState::Clean => {
-            let db = Database::open(path).map_err(storage_error)?;
-            let value = read_kv_value_if_present(&db, key)?;
-            drop(db);
-            Ok(value)
-        }
-        RedbFileState::NeedsRecovery => {
-            let copy = copy_for_validation(path, label)?;
-            let value = {
-                let db = Database::open(&copy.path).map_err(storage_error)?;
-                let value = read_kv_value_if_present(&db, key)?;
-                drop(db);
-                value
-            };
-            drop(copy);
-            Ok(value)
-        }
-    }
-}
-
-/// Offline read of a few keys that opens only a private copy of `path` read/write.
-/// The source path itself is opened read-only (or not opened at all), so a
-/// read-only or otherwise write-protected offline source can still be
-/// inspected and validated without any write handle on the source.
-pub(crate) fn read_existing_kv_values_offline<const N: usize>(
+/// Read a few keys of an existing redb file without writing to it, so that a
+/// write-protected file can still be inspected.
+pub(crate) fn read_existing_kv_values<const N: usize>(
     path: &Path,
     label: &str,
     keys: [&[u8]; N],
 ) -> Result<[Option<Vec<u8>>; N], DbError> {
-    validate_existing_redb_file(path, label)?;
-    let copy = copy_for_validation(path, label)?;
-    let mut values = [const { None }; N];
-    {
-        let db = Database::open(&copy.path).map_err(storage_error)?;
+    with_unmodified(path, label, |db| {
+        let mut values = [const { None }; N];
         for (value, key) in values.iter_mut().zip(keys) {
-            *value = read_kv_value_if_present(&db, key)?;
+            *value = read_kv_value_if_present(db, key)?;
         }
-    }
-    drop(copy);
-    Ok(values)
+        Ok(values)
+    })
 }

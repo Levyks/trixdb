@@ -59,6 +59,40 @@ typedef struct {
     uintptr_t len;
 } FfiSpan;
 
+static inline FfiSpan boltffi_span(const uint8_t *ptr, uintptr_t len) {
+    FfiSpan span;
+    span.ptr = ptr;
+    span.len = len;
+    return span;
+}
+
+typedef struct {
+    uint8_t *ptr;
+    uintptr_t len;
+} FfiSpanMut;
+
+static inline FfiSpanMut boltffi_span_mut(uint8_t *ptr, uintptr_t len) {
+    FfiSpanMut span;
+    span.ptr = ptr;
+    span.len = len;
+    return span;
+}
+
+typedef struct {
+    FfiSpan input;
+    FfiBuf_u8 output;
+} FfiWriteback;
+
+static inline FfiWriteback boltffi_writeback(const uint8_t *ptr, uintptr_t len) {
+    FfiWriteback writeback;
+    writeback.input = boltffi_span(ptr, len);
+    writeback.output.ptr = NULL;
+    writeback.output.len = 0;
+    writeback.output.cap = 0;
+    writeback.output.align = 0;
+    return writeback;
+}
+
 typedef const void *RustFutureHandle;
 typedef int8_t StreamPollResult;
 typedef int32_t WaitResult;
@@ -130,6 +164,7 @@ FfiBuf_u8 boltffi_buf_with_len(uintptr_t len);
 FfiBuf_u8 boltffi_callback_error(const uint8_t *message, uintptr_t length);
 FfiStatus boltffi_last_error_message(FfiString *out);
 void boltffi_clear_last_error(void);
+typedef struct { bool is_some; uint32_t value; } FfiOption_uint32_t;
 typedef int32_t ___BindKindTag;
 #define BIND_KIND_TAG_POSITIONAL ((___BindKindTag)0)
 #define BIND_KIND_TAG_NUMBERED ((___BindKindTag)1)
@@ -245,6 +280,25 @@ typedef int32_t ___TxnStateKind;
 #define TXN_STATE_KIND_COMMITTING ((___TxnStateKind)2)
 #define TXN_STATE_KIND_IN_DOUBT ((___TxnStateKind)3)
 #define TXN_STATE_KIND_INVALIDATED ((___TxnStateKind)4)
+typedef struct {
+    uint8_t outcome;
+    FfiBuf_u8 error;
+} FfiFallible_void;
+typedef struct {
+    uint8_t outcome;
+    bool success;
+    FfiBuf_u8 error;
+} FfiFallible_bool;
+typedef struct {
+    uint8_t outcome;
+    uint64_t success;
+    FfiBuf_u8 error;
+} FfiFallible_uint64_t;
+typedef struct {
+    uint8_t outcome;
+    FfiBuf_u8 success;
+    FfiBuf_u8 error;
+} FfiFallible_FfiBuf_u8;
 void boltffi_release_class_10trixdb_ffi16TrixCancelHandle(uint64_t handle);
 FfiStatus boltffi_method_class_10trixdb_ffi16TrixCancelHandle6cancel(uint64_t receiver);
 uint64_t boltffi_method_class_10trixdb_ffi16TrixCancelHandle10generation(uint64_t receiver);
@@ -253,66 +307,66 @@ FfiStatus boltffi_method_class_10trixdb_ffi15TrixCancelToken6cancel(uint64_t rec
 bool boltffi_method_class_10trixdb_ffi15TrixCancelToken12is_cancelled(uint64_t receiver);
 void boltffi_release_class_10trixdb_ffi10TrixCursor(uint64_t handle);
 FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor7columns(uint64_t receiver);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor12fetch_packed(uint64_t receiver, uint32_t max_rows, uint64_t max_bytes, const uint8_t *inline_bytes_ptr, uintptr_t inline_bytes_len, FfiBuf_u8 *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor8read_lob(uint64_t receiver, uint64_t id, uint64_t offset, uint32_t max_bytes, FfiBuf_u8 *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor11release_lob(uint64_t receiver, uint64_t id);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor5fetch(uint64_t receiver, uint32_t max_rows, uint64_t max_bytes, FfiBuf_u8 *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor13close_checked(uint64_t receiver);
+FfiFallible_FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor12fetch_packed(uint64_t receiver, uint32_t max_rows, uint64_t max_bytes, FfiOption_uint32_t inline_bytes);
+FfiFallible_FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor8read_lob(uint64_t receiver, uint64_t id, uint64_t offset, uint32_t max_bytes);
+FfiFallible_void boltffi_method_class_10trixdb_ffi10TrixCursor11release_lob(uint64_t receiver, uint64_t id);
+FfiFallible_FfiBuf_u8 boltffi_method_class_10trixdb_ffi10TrixCursor5fetch(uint64_t receiver, uint32_t max_rows, uint64_t max_bytes);
+FfiFallible_void boltffi_method_class_10trixdb_ffi10TrixCursor13close_checked(uint64_t receiver);
 void boltffi_release_class_10trixdb_ffi12TrixDatabase(uint64_t handle);
-FfiBuf_u8 boltffi_init_class_10trixdb_ffi12TrixDatabase9in_memory(uint64_t *return_out);
-FfiBuf_u8 boltffi_init_class_10trixdb_ffi12TrixDatabase4open(const uint8_t *path_ptr, uintptr_t path_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_init_class_10trixdb_ffi12TrixDatabase20open_with_durability(const uint8_t *path_ptr, uintptr_t path_len, bool immediate_durability, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi12TrixDatabase7connect(uint64_t receiver, const uint8_t *options_ptr, uintptr_t options_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi12TrixDatabase5login(uint64_t receiver, const uint8_t *options_ptr, uintptr_t options_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi12TrixDatabase24authenticate_and_connect(uint64_t receiver, const uint8_t *user_ptr, uintptr_t user_len, const uint8_t *password_ptr, uintptr_t password_len, const uint8_t *options_ptr, uintptr_t options_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi12TrixDatabase22ensure_bootstrap_admin(uint64_t receiver, const uint8_t *user_ptr, uintptr_t user_len, const uint8_t *password_ptr, uintptr_t password_len);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi12TrixDatabase15memory_template(uint64_t receiver, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi12TrixDatabase4sync(uint64_t receiver);
+FfiFallible_uint64_t boltffi_init_class_10trixdb_ffi12TrixDatabase9in_memory(void);
+FfiFallible_uint64_t boltffi_init_class_10trixdb_ffi12TrixDatabase4open(FfiSpan path);
+FfiFallible_uint64_t boltffi_init_class_10trixdb_ffi12TrixDatabase20open_with_durability(FfiSpan path, bool immediate_durability);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi12TrixDatabase7connect(uint64_t receiver, FfiSpan options);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi12TrixDatabase5login(uint64_t receiver, FfiSpan options);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi12TrixDatabase24authenticate_and_connect(uint64_t receiver, FfiSpan user, FfiSpan password, FfiSpan options);
+FfiFallible_void boltffi_method_class_10trixdb_ffi12TrixDatabase22ensure_bootstrap_admin(uint64_t receiver, FfiSpan user, FfiSpan password);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi12TrixDatabase15memory_template(uint64_t receiver);
+FfiFallible_void boltffi_method_class_10trixdb_ffi12TrixDatabase4sync(uint64_t receiver);
 uint64_t boltffi_method_class_10trixdb_ffi12TrixDatabase15active_sessions(uint64_t receiver);
 bool boltffi_method_class_10trixdb_ffi12TrixDatabase11is_shutdown(uint64_t receiver);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi12TrixDatabase13close_checked(uint64_t receiver);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi12TrixDatabase8shutdown(uint64_t receiver);
+FfiFallible_void boltffi_method_class_10trixdb_ffi12TrixDatabase13close_checked(uint64_t receiver);
+FfiFallible_void boltffi_method_class_10trixdb_ffi12TrixDatabase8shutdown(uint64_t receiver);
 void boltffi_release_class_10trixdb_ffi13TrixExecution(uint64_t handle);
 FfiBuf_u8 boltffi_method_class_10trixdb_ffi13TrixExecution7summary(uint64_t receiver);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi13TrixExecution11take_cursor(uint64_t receiver, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi13TrixExecution13close_checked(uint64_t receiver);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi13TrixExecution11take_cursor(uint64_t receiver);
+FfiFallible_void boltffi_method_class_10trixdb_ffi13TrixExecution13close_checked(uint64_t receiver);
 void boltffi_release_class_10trixdb_ffi12TrixPrepared(uint64_t handle);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi12TrixPrepared8describe(uint64_t receiver, FfiBuf_u8 *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi12TrixPrepared14retained_bytes(uint64_t receiver, uint64_t *return_out);
+FfiFallible_FfiBuf_u8 boltffi_method_class_10trixdb_ffi12TrixPrepared8describe(uint64_t receiver);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi12TrixPrepared14retained_bytes(uint64_t receiver);
 FfiStatus boltffi_method_class_10trixdb_ffi12TrixPrepared7release(uint64_t receiver);
 void boltffi_release_class_10trixdb_ffi11TrixSession(uint64_t handle);
 FfiStatus boltffi_method_class_10trixdb_ffi11TrixSession6cancel(uint64_t receiver);
 uint64_t boltffi_method_class_10trixdb_ffi11TrixSession13cancel_handle(uint64_t receiver);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession7prepare(uint64_t receiver, const uint8_t *sql_ptr, uintptr_t sql_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession7execute(uint64_t receiver, const uint8_t *sql_ptr, uintptr_t sql_len, const uint8_t *params_ptr, uintptr_t params_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession19execute_with_cancel(uint64_t receiver, uint64_t token, const uint8_t *sql_ptr, uintptr_t sql_len, const uint8_t *params_ptr, uintptr_t params_len, const uint8_t *keys_ptr, uintptr_t keys_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession5query(uint64_t receiver, const uint8_t *sql_ptr, uintptr_t sql_len, const uint8_t *params_ptr, uintptr_t params_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession17query_with_cancel(uint64_t receiver, uint64_t token, const uint8_t *sql_ptr, uintptr_t sql_len, const uint8_t *params_ptr, uintptr_t params_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession16execute_prepared(uint64_t receiver, uint64_t stmt, const uint8_t *params_ptr, uintptr_t params_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession28execute_prepared_with_cancel(uint64_t receiver, uint64_t token, uint64_t stmt, const uint8_t *params_ptr, uintptr_t params_len, const uint8_t *keys_ptr, uintptr_t keys_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession14query_prepared(uint64_t receiver, uint64_t stmt, const uint8_t *params_ptr, uintptr_t params_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession26query_prepared_with_cancel(uint64_t receiver, uint64_t token, uint64_t stmt, const uint8_t *params_ptr, uintptr_t params_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession22execute_batch_prepared(uint64_t receiver, uint64_t stmt, const uint8_t *rows_ptr, uintptr_t rows_len, bool atomic, uint32_t chunk_size, FfiBuf_u8 *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession34execute_batch_prepared_with_cancel(uint64_t receiver, uint64_t token, uint64_t stmt, const uint8_t *rows_ptr, uintptr_t rows_len, bool atomic, uint32_t chunk_size, const uint8_t *keys_ptr, uintptr_t keys_len, FfiBuf_u8 *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession6commit(uint64_t receiver);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession8rollback(uint64_t receiver);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession9savepoint(uint64_t receiver, const uint8_t *name_ptr, uintptr_t name_len);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession21rollback_to_savepoint(uint64_t receiver, const uint8_t *name_ptr, uintptr_t name_len);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession17release_savepoint(uint64_t receiver, const uint8_t *name_ptr, uintptr_t name_len);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession10autocommit(uint64_t receiver, bool *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession14set_autocommit(uint64_t receiver, bool enabled);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession13set_read_only(uint64_t receiver, bool read_only);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession14in_transaction(uint64_t receiver, bool *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession5state(uint64_t receiver, FfiBuf_u8 *return_out);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession5reset(uint64_t receiver);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi11TrixSession7prepare(uint64_t receiver, FfiSpan sql);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi11TrixSession7execute(uint64_t receiver, FfiSpan sql, FfiSpan params);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi11TrixSession19execute_with_cancel(uint64_t receiver, uint64_t token, FfiSpan sql, FfiSpan params, FfiSpan keys);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi11TrixSession5query(uint64_t receiver, FfiSpan sql, FfiSpan params);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi11TrixSession17query_with_cancel(uint64_t receiver, uint64_t token, FfiSpan sql, FfiSpan params);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi11TrixSession16execute_prepared(uint64_t receiver, uint64_t stmt, FfiSpan params);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi11TrixSession28execute_prepared_with_cancel(uint64_t receiver, uint64_t token, uint64_t stmt, FfiSpan params, FfiSpan keys);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi11TrixSession14query_prepared(uint64_t receiver, uint64_t stmt, FfiSpan params);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi11TrixSession26query_prepared_with_cancel(uint64_t receiver, uint64_t token, uint64_t stmt, FfiSpan params);
+FfiFallible_FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession22execute_batch_prepared(uint64_t receiver, uint64_t stmt, FfiSpan rows, bool atomic, uint32_t chunk_size);
+FfiFallible_FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession34execute_batch_prepared_with_cancel(uint64_t receiver, uint64_t token, uint64_t stmt, FfiSpan rows, bool atomic, uint32_t chunk_size, FfiSpan keys);
+FfiFallible_void boltffi_method_class_10trixdb_ffi11TrixSession6commit(uint64_t receiver);
+FfiFallible_void boltffi_method_class_10trixdb_ffi11TrixSession8rollback(uint64_t receiver);
+FfiFallible_void boltffi_method_class_10trixdb_ffi11TrixSession9savepoint(uint64_t receiver, FfiSpan name);
+FfiFallible_void boltffi_method_class_10trixdb_ffi11TrixSession21rollback_to_savepoint(uint64_t receiver, FfiSpan name);
+FfiFallible_void boltffi_method_class_10trixdb_ffi11TrixSession17release_savepoint(uint64_t receiver, FfiSpan name);
+FfiFallible_bool boltffi_method_class_10trixdb_ffi11TrixSession10autocommit(uint64_t receiver);
+FfiFallible_void boltffi_method_class_10trixdb_ffi11TrixSession14set_autocommit(uint64_t receiver, bool enabled);
+FfiFallible_void boltffi_method_class_10trixdb_ffi11TrixSession13set_read_only(uint64_t receiver, bool read_only);
+FfiFallible_bool boltffi_method_class_10trixdb_ffi11TrixSession14in_transaction(uint64_t receiver);
+FfiFallible_FfiBuf_u8 boltffi_method_class_10trixdb_ffi11TrixSession5state(uint64_t receiver);
+FfiFallible_void boltffi_method_class_10trixdb_ffi11TrixSession5reset(uint64_t receiver);
 FfiStatus boltffi_method_class_10trixdb_ffi11TrixSession7release(uint64_t receiver);
 void boltffi_release_class_10trixdb_ffi12TrixTemplate(uint64_t handle);
-FfiBuf_u8 boltffi_method_class_10trixdb_ffi12TrixTemplate4fork(uint64_t receiver, uint64_t *return_out);
+FfiFallible_uint64_t boltffi_method_class_10trixdb_ffi12TrixTemplate4fork(uint64_t receiver);
 FfiStatus boltffi_method_class_10trixdb_ffi12TrixTemplate7release(uint64_t receiver);
 uint64_t boltffi_function_10trixdb_ffi16new_cancel_token(void);
-FfiBuf_u8 boltffi_function_10trixdb_ffi9open_file(const uint8_t *path_ptr, uintptr_t path_len, uint64_t *return_out);
-FfiBuf_u8 boltffi_function_10trixdb_ffi25open_file_with_durability(const uint8_t *path_ptr, uintptr_t path_len, bool immediate_durability, uint64_t *return_out);
-FfiBuf_u8 boltffi_function_10trixdb_ffi14open_in_memory(uint64_t *return_out);
+FfiFallible_uint64_t boltffi_function_10trixdb_ffi9open_file(FfiSpan path);
+FfiFallible_uint64_t boltffi_function_10trixdb_ffi25open_file_with_durability(FfiSpan path, bool immediate_durability);
+FfiFallible_uint64_t boltffi_function_10trixdb_ffi14open_in_memory(void);
 uint32_t boltffi_function_10trixdb_ffi18trixdb_abi_version(void);
 FfiBuf_u8 boltffi_function_10trixdb_ffi21trixdb_engine_version(void);
 

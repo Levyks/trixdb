@@ -7,7 +7,6 @@
 use std::fmt;
 
 use pbkdf2::pbkdf2_hmac;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
@@ -45,8 +44,8 @@ impl PasswordVerifiers {
     pub fn derive(password: &Password) -> Self {
         let mut salt_11g = [0; 16];
         let mut salt_12c = [0; 16];
-        rand::thread_rng().fill_bytes(&mut salt_11g);
-        rand::thread_rng().fill_bytes(&mut salt_12c);
+        rand::fill(&mut salt_11g);
+        rand::fill(&mut salt_12c);
         let password = password.expose().as_bytes();
         let mut hash_11g = [0; 24];
         hash_11g[..20].copy_from_slice(

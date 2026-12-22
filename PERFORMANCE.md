@@ -134,8 +134,35 @@ of that. It is far ahead in bulk writes, where each TrixDB row keeps its version
 and undo, and in joins that keep few rows. TrixDB is ahead in grouping and
 windows. A durable commit of one row is one sync for all of them, about 1 ms here.
 
-The same data takes 63 MB on disk in the Oracle profile and 71 MB in the MySQL
-one, from 135 and 270 MB. SQLite takes 29 MB.
+These figures are from a patched `redb` 2.6, which the next section compares with
+the released `redb` 5 now in use.
+
+### Released redb 5 against the patched redb 2.6
+
+The same statements before and after every dependency was brought up to date and
+the vendored `redb` was dropped. Best of three alternated rounds, geometric mean
+of new time over old, neither build profiled.
+
+| Store | Oracle | MySQL |
+|---|---:|---:|
+| File, all statements | 0.90 | 0.90 |
+| File, reads | 0.90 | 0.91 |
+| File, writes | 0.86 | 0.87 |
+| Memory, all statements | 1.00 | 1.00 |
+
+| Closed file, MB | Patched redb 2.6 | redb 5 | SQLite |
+|---|---:|---:|---:|
+| Loaded, Oracle | 44.4 | 72.9 | 28.6 |
+| Loaded, MySQL | 44.4 | 74.3 | 28.6 |
+| After 100,000 updates, Oracle | 44.4 | 145.2 | |
+| After 100,000 updates, MySQL | 44.4 | 148.7 | |
+
+The patch left pages full when keys arrived in order anywhere in the file. The
+released crate does so only at the end of its table, and a store keeps all its
+tables and indexes in one, so an ordered load leaves most pages half full. Memory
+in use after loading a file also grew, from 76 to 123 MB (Oracle) and 106 to
+139 MB (MySQL). The profiled Windows x64 library went from 16,542,720 to
+16,778,752 bytes, and the unprofiled one from 18,199,552 to 18,489,856.
 
 ### Profile-guided release builds
 

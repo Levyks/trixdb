@@ -18,7 +18,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use redb::{Database, ReadOnlyTable, ReadTransaction};
+use redb::{Database, ReadOnlyTable, ReadTransaction, ReadableDatabase as _, ReadableTable as _};
 use serde::{Deserialize, Serialize};
 use trixdb_core::{DbError, PartitionId};
 
@@ -29,10 +29,8 @@ use super::kv::{
     FaultPoint, KV_TABLE, KvPair, KvSnapshot, KvVisitor, OrderedKv, PartitionWrites,
     RedbDurability, StorageLayout, Visit, Visitor, WriteOp,
 };
-#[cfg(feature = "grouped-layouts")]
-use super::redb_file::read_existing_kv_value;
 use super::redb_file::{
-    create_new_redb_file, open_validated_redb, read_existing_kv_values_offline,
+    RangeSizes, create_new_redb_file, open_validated_redb, read_existing_kv_values,
     read_kv_value_if_present,
 };
 
@@ -176,9 +174,14 @@ fn group_file_name(layout: StorageLayout, group: u64) -> String {
 struct GroupDb {
     path: PathBuf,
     db: Mutex<Option<Database>>,
+    sizes: RangeSizes,
 }
 
-fn validate_group_marker(db: &Database, path: &Path, layout: StorageLayout) -> Result<(), DbError> {
+fn validate_group_marker(
+    db: &dyn redb::ReadableDatabase,
+    path: &Path,
+    layout: StorageLayout,
+) -> Result<(), DbError> {
     let marker = read_kv_value_if_present(db, &GROUP_MARKER_KEY)?;
     let Some(bytes) = marker else {
         return Err(DbError::Storage(format!(
@@ -225,7 +228,7 @@ fn validate_group_marker(db: &Database, path: &Path, layout: StorageLayout) -> R
 /// Read the marker and layout id of one single/grouped store file without
 /// mutating it (recovery-required files are inspected on a private copy).
 pub(crate) fn read_layout_file_marker(path: &Path) -> Result<StorageLayout, DbError> {
-    let [marker, stored_layout] = read_existing_kv_values_offline(
+    let [marker, stored_layout] = read_existing_kv_values(
         path,
         "layout store file",
         [&GROUP_MARKER_KEY, &GROUP_LAYOUT_KEY],
@@ -271,6 +274,7 @@ impl GroupDb {
         Ok(Arc::new(Self {
             path,
             db: Mutex::new(Some(db)),
+            sizes: RangeSizes::default(),
         }))
     }
 
@@ -280,7 +284,9 @@ impl GroupDb {
         let db = create_new_redb_file(&path, "layout group file")?;
         {
             let mut write = db.begin_write().map_err(storage_error)?;
-            write.set_durability(redb::Durability::Immediate);
+            write
+                .set_durability(redb::Durability::Immediate)
+                .map_err(storage_error)?;
             {
                 let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
                 table
@@ -295,6 +301,7 @@ impl GroupDb {
         Ok(Arc::new(Self {
             path,
             db: Mutex::new(Some(db)),
+            sizes: RangeSizes::default(),
         }))
     }
 
@@ -316,7 +323,9 @@ impl GroupDb {
 
     fn flush(&self, durability: RedbDurability) -> Result<(), DbError> {
         let mut write = self.begin_write()?;
-        write.set_durability(durability.redb());
+        write
+            .set_durability(durability.redb())
+            .map_err(storage_error)?;
         {
             let _table = write.open_table(KV_TABLE).map_err(storage_error)?;
         }
@@ -336,13 +345,15 @@ type SnapshotTableCell = OnceLock<Result<ReadOnlyTable<&'static [u8], &'static [
 struct FileSnapshot {
     txn: ReadTransaction,
     table: SnapshotTableCell,
+    db: Arc<GroupDb>,
 }
 
 impl FileSnapshot {
-    fn new(txn: ReadTransaction) -> Self {
+    fn new(db: Arc<GroupDb>, txn: ReadTransaction) -> Self {
         Self {
             txn,
             table: OnceLock::new(),
+            db,
         }
     }
 
@@ -494,10 +505,10 @@ impl KvSnapshot for GroupedSnapshot {
             return Ok(Some(0));
         };
         let (start, end) = (data_key(partition, start), data_key(partition, end));
-        file.table()?
-            .estimate_range(start.as_slice(), end.as_slice())
+        file.db
+            .sizes
+            .estimate(file.table()?, &start, &end)
             .map(Some)
-            .map_err(storage_error)
     }
 
     fn count_range(
@@ -1202,7 +1213,9 @@ impl SingleFileRedbKv {
             .map_err(|error| DbError::Storage(format!("encode commit journal: {error}")))?;
         let meta = self.group(0)?;
         let mut write = meta.begin_write()?;
-        write.set_durability(redb::Durability::Immediate);
+        write
+            .set_durability(redb::Durability::Immediate)
+            .map_err(storage_error)?;
         {
             let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
             table
@@ -1215,7 +1228,9 @@ impl SingleFileRedbKv {
     fn clear_journal(&self) -> Result<(), DbError> {
         let meta = self.group(0)?;
         let mut write = meta.begin_write()?;
-        write.set_durability(redb::Durability::Immediate);
+        write
+            .set_durability(redb::Durability::Immediate)
+            .map_err(storage_error)?;
         {
             let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
             table.remove(&GROUP_WAL_KEY[..]).map_err(storage_error)?;
@@ -1243,6 +1258,7 @@ impl SingleFileRedbKv {
         *counts = Arc::new(counts.rollover(changes, dropped));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_group(
         &self,
         group: u64,
@@ -1254,7 +1270,7 @@ impl SingleFileRedbKv {
         mut changes: Option<&mut CountChanges>,
     ) -> Result<(), DbError> {
         let mut write = db.begin_write()?;
-        write.set_durability(durability);
+        write.set_durability(durability).map_err(storage_error)?;
         {
             let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
             for (partition, ops) in writes {
@@ -1360,7 +1376,7 @@ impl SingleFileRedbKv {
 /// Every root entry must be a checked grouped file and group zero must carry
 /// the exact grouped format marker and a supported grouped layout id.
 #[cfg(feature = "grouped-layouts")]
-pub(crate) fn detect_grouped_layout(root: &Path, offline: bool) -> Result<StorageLayout, DbError> {
+pub(crate) fn detect_grouped_layout(root: &Path) -> Result<StorageLayout, DbError> {
     let mut saw_zero = false;
     let mut saw_any = false;
     for entry in std::fs::read_dir(root).map_err(storage_error)? {
@@ -1406,12 +1422,8 @@ pub(crate) fn detect_grouped_layout(root: &Path, offline: bool) -> Result<Storag
     }
     let group_zero = root.join("group-0000000000000000.redb");
     let read = |key: &[u8]| {
-        if offline {
-            read_existing_kv_values_offline(&group_zero, "grouped layout group file", [key])
-                .map(|[value]| value)
-        } else {
-            read_existing_kv_value(&group_zero, "grouped layout group file", key)
-        }
+        read_existing_kv_values(&group_zero, "grouped layout group file", [key])
+            .map(|[value]| value)
     };
     let marker = read(&GROUP_MARKER_KEY)?;
     let Some(marker) = marker else {
@@ -1778,7 +1790,7 @@ impl OrderedKv for SingleFileRedbKv {
         let mut snapshots = BTreeMap::new();
         for (group, db) in groups {
             let txn = db.begin_read()?;
-            snapshots.insert(group, FileSnapshot::new(txn));
+            snapshots.insert(group, FileSnapshot::new(db, txn));
         }
         let counts = Arc::clone(&self.counts.read().unwrap_or_else(|e| e.into_inner()));
         Ok(Arc::new(GroupedSnapshot {
@@ -1992,7 +2004,9 @@ impl OrderedKv for SingleFileRedbKv {
         let group = group_of(self.divider, partition);
         let db = self.group_or_create(group)?;
         let mut write = db.begin_write()?;
-        write.set_durability(self.durability.redb());
+        write
+            .set_durability(self.durability.redb())
+            .map_err(storage_error)?;
         {
             let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
             let key = lifecycle_key(partition);
@@ -2031,7 +2045,9 @@ impl OrderedKv for SingleFileRedbKv {
         let group = group_of(self.divider, partition);
         let db = self.group(group)?;
         let mut write = db.begin_write()?;
-        write.set_durability(redb::Durability::Immediate);
+        write
+            .set_durability(redb::Durability::Immediate)
+            .map_err(storage_error)?;
         {
             let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
             let key = lifecycle_key(partition);
@@ -2141,7 +2157,7 @@ mod tests {
             kv.ensure_partition(1).unwrap();
             let meta = kv.group(0).unwrap();
             let mut write = meta.begin_write().unwrap();
-            write.set_durability(redb::Durability::Immediate);
+            write.set_durability(redb::Durability::Immediate).unwrap();
             {
                 let mut table = write.open_table(KV_TABLE).unwrap();
                 table

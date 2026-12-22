@@ -3,6 +3,7 @@
 
 #![cfg(feature = "redb")]
 
+use redb::{ReadableDatabase as _, ReadableTable as _};
 use trixdb_storage::FORMAT_MARKER_VALUE;
 use trixdb_storage::{OrderedKv, RedbKv, StorageLayout, WriteOp};
 
@@ -157,7 +158,6 @@ fn legacy_marker_only_store_still_opens_reads_and_keeps_marker() {
     let meta = dir.path().join("meta.redb");
     write_directly(&meta, &[0x1a], b"TRIXDB\x01");
     write_directly(&meta, &[0x10, 1], b"legacy-data");
-    let before = std::fs::read(&meta).unwrap();
     let kv = RedbKv::open(dir.path()).unwrap();
     assert_eq!(kv.layout(), StorageLayout::FilePerPartition);
     assert_eq!(
@@ -165,9 +165,11 @@ fn legacy_marker_only_store_still_opens_reads_and_keeps_marker() {
         Some(b"legacy-data".to_vec())
     );
     kv.close().unwrap();
+    let db = redb::ReadOnlyDatabase::open(&meta).unwrap();
+    let table = db.begin_read().unwrap().open_table(KV_TABLE).unwrap();
     assert_eq!(
-        std::fs::read(&meta).unwrap(),
-        before,
+        table.get(&[0x1a][..]).unwrap().unwrap().value(),
+        b"TRIXDB\x01",
         "reading a legacy marker-only store must preserve its marker bytes"
     );
 }

@@ -11,7 +11,7 @@
 
 [package]
 edition = "2021"
-rust-version = "1.70"
+rust-version = "1.85"
 name = "oracle-rs"
 version = "0.1.7"
 authors = ["Stian Grytøyr"]
@@ -55,7 +55,7 @@ name = "oracle_rs"
 path = "src/lib.rs"
 
 [dependencies.aes]
-version = "0.8"
+version = "0.9"
 
 [dependencies.async-trait]
 version = "0.1"
@@ -64,7 +64,7 @@ version = "0.1"
 version = "1"
 
 [dependencies.cbc]
-version = "0.1"
+version = "0.2"
 
 [dependencies.chrono]
 version = "0.4"
@@ -75,7 +75,7 @@ features = ["std", "now"]
 version = "0.4"
 
 [dependencies.hmac]
-version = "0.12"
+version = "0.13"
 
 [dependencies.hostname]
 version = "0.4"
@@ -84,20 +84,20 @@ version = "0.4"
 version = "2"
 
 [dependencies.md-5]
-version = "0.10"
+version = "0.11"
 
 [dependencies.pbkdf2]
-version = "0.12"
+version = "0.13"
 
 [dependencies.pkcs8]
-version = "0.10"
+version = "0.11"
 features = [
     "encryption",
     "pem",
 ]
 
 [dependencies.rand]
-version = "0.8"
+version = "0.10"
 
 [dependencies.rustls]
 version = "0.23"
@@ -121,13 +121,13 @@ features = ["derive"]
 version = "1"
 
 [dependencies.sha1]
-version = "0.10"
+version = "0.11"
 
 [dependencies.sha2]
-version = "0.10"
+version = "0.11"
 
 [dependencies.thiserror]
-version = "1"
+version = "2"
 
 [dependencies.tokio]
 version = "1"
@@ -146,7 +146,7 @@ version = "0.26"
 version = "0.1"
 
 [dependencies.webpki-roots]
-version = "0.26"
+version = "1"
 
 [dev-dependencies.tokio]
 version = "1"

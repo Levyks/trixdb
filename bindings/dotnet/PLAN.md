@@ -6,7 +6,7 @@ Deliver an embedded TrixDB ADO.NET provider and a first-party EF Core relational
 
 ## Native boundary
 
-The existing `crates/trixdb-ffi` exports database, session, prepared statement, execution, cursor, cancellation and template handles through BoltFFI 0.32.1. Reuse these exports and the structured value and error types. The installed 0.32.1 CLI lists C# generation. Its ability to generate the complete current interface, handle ownership and bounded fetch efficiently is unverified.
+The existing `crates/trixdb-ffi` exports database, session, prepared statement, execution, cursor, cancellation and template handles through BoltFFI 0.33.1. Reuse these exports and the structured value and error types. The installed 0.33.1 CLI lists C# generation. Its ability to generate the complete current interface, handle ownership and bounded fetch efficiently is unverified.
 
 First run generation with skipped declarations forbidden into a disposable directory. Inspect generated signatures, native exports, errors, disposal, callbacks and runtime dependencies. Prove a typed parameter, cursor batch, cancellation and teardown on Windows and Linux. Prefer generated bindings. If a demonstrated gap remains, record it and use a narrow C ABI shim with source-generated P/Invoke and SafeHandle for the missing operation. Do not expose Rust layouts, allocators or unwinding to managed callers. Allocate and free buffers on the same side, validate lengths and versions, and keep handles alive across calls. Check ABI version at load and fail clearly on mismatches.
 

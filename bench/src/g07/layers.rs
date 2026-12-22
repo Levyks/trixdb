@@ -13,6 +13,7 @@
 //! `end_to_end` repeats the hoisted work per operation (and, for Physical,
 //! Session and Wire, the layer's parse/prepare/connect work).
 
+use redb::{ReadableDatabase as _, ReadableTable as _};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -1098,7 +1099,7 @@ impl Worker for RedbWrite {
     fn op(&mut self, i: usize) -> Result<OpOut> {
         let set = &self.sets[i];
         let mut w = self.db.begin_write()?;
-        w.set_durability(redb::Durability::Immediate);
+        w.set_durability(redb::Durability::Immediate)?;
         {
             let mut t = w.open_table(RAW_TABLE)?;
             for (_, k, v) in &set.puts {

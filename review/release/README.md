@@ -9,7 +9,7 @@ Rust applications can enable `listeners` independently for full logging. ABI 3 c
 libraries. The JNI library statically links the same Rust library used to
 produce the C ABI library.
 
-Install Rust targets for the requested platforms, the BoltFFI 0.32.1 generator,
+Install Rust targets for the requested platforms, the BoltFFI 0.33.1 generator,
 and JDK 21. On Windows install Visual Studio C++ x86/x64 tools and the Windows
 SDK. Run from the repository root with an existing output directory.
 

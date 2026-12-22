@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 # Build the pinned BoltFFI Java bindings and the standalone MSVC JNI library.
 #
 # Why this script exists instead of `boltffi pack java`:
-# BoltFFI 0.32.1 links the Rust staticlib into the JNI DLL with
+# BoltFFI 0.33.1 links the Rust staticlib into the JNI DLL with
 # /WHOLEARCHIVE on MSVC. Rust std and the cargo-resolved windows-link crate
 # both embed identical raw-dylib import descriptors for
 # api-ms-win-core-synch-l1-2-0 (and bcryptprimitives). /WHOLEARCHIVE forces

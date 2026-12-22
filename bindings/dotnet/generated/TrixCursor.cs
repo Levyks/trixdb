@@ -47,30 +47,24 @@ namespace TrixDB.Native
         {
             using var receiverLease = AcquireLease();
             ThrowIfDisposed();
-            WireWriter inlineBytesWriter = new WireWriter();
-            if (inlineBytes.HasValue)
-            {
-                inlineBytesWriter.WriteU8(1);
-                inlineBytesWriter.WriteU32(inlineBytes.Value);
-            }
-            else
-            {
-                inlineBytesWriter.WriteU8(0);
-            }
-            byte[] inlineBytesBytes = inlineBytesWriter.ToArray();
-            FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixCursorFetchPacked(this.Handle, maxRows, maxBytes, inlineBytesBytes, (nuint)inlineBytesBytes.Length, out FfiBuf boltffiResultBuffer);
-            if (boltffiErrorBuffer.ptr != 0)
+            var boltffiFallible = NativeMethods.NativeTrixCursorFetchPacked(this.Handle, maxRows, maxBytes, inlineBytes);
+            if (boltffiFallible.outcome != 0)
             {
                 try
                 {
-                    WireReader boltffiErrorReader = new WireReader(boltffiErrorBuffer);
+                    if (boltffiFallible.outcome != 1)
+                    {
+                        throw new global::System.InvalidOperationException("BoltFFI rejected the call arguments");
+                    }
+                    WireReader boltffiErrorReader = new WireReader(boltffiFallible.error);
                     throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
                 }
                 finally
                 {
-                    NativeMethods.FreeBuf(boltffiErrorBuffer);
+                    NativeMethods.FreeBuf(boltffiFallible.error);
                 }
             }
+            FfiBuf boltffiResultBuffer = boltffiFallible.success;
             try
             {
                 WireReader resultReader = new WireReader(boltffiResultBuffer);
@@ -87,19 +81,24 @@ namespace TrixDB.Native
         {
             using var receiverLease = AcquireLease();
             ThrowIfDisposed();
-            FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixCursorReadLob(this.Handle, id, offset, maxBytes, out FfiBuf boltffiResultBuffer);
-            if (boltffiErrorBuffer.ptr != 0)
+            var boltffiFallible = NativeMethods.NativeTrixCursorReadLob(this.Handle, id, offset, maxBytes);
+            if (boltffiFallible.outcome != 0)
             {
                 try
                 {
-                    WireReader boltffiErrorReader = new WireReader(boltffiErrorBuffer);
+                    if (boltffiFallible.outcome != 1)
+                    {
+                        throw new global::System.InvalidOperationException("BoltFFI rejected the call arguments");
+                    }
+                    WireReader boltffiErrorReader = new WireReader(boltffiFallible.error);
                     throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
                 }
                 finally
                 {
-                    NativeMethods.FreeBuf(boltffiErrorBuffer);
+                    NativeMethods.FreeBuf(boltffiFallible.error);
                 }
             }
+            FfiBuf boltffiResultBuffer = boltffiFallible.success;
             try
             {
                 WireReader resultReader = new WireReader(boltffiResultBuffer);
@@ -116,17 +115,21 @@ namespace TrixDB.Native
         {
             using var receiverLease = AcquireLease();
             ThrowIfDisposed();
-            FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixCursorReleaseLob(this.Handle, id);
-            if (boltffiErrorBuffer.ptr != 0)
+            var boltffiFallible = NativeMethods.NativeTrixCursorReleaseLob(this.Handle, id);
+            if (boltffiFallible.outcome != 0)
             {
                 try
                 {
-                    WireReader boltffiErrorReader = new WireReader(boltffiErrorBuffer);
+                    if (boltffiFallible.outcome != 1)
+                    {
+                        throw new global::System.InvalidOperationException("BoltFFI rejected the call arguments");
+                    }
+                    WireReader boltffiErrorReader = new WireReader(boltffiFallible.error);
                     throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
                 }
                 finally
                 {
-                    NativeMethods.FreeBuf(boltffiErrorBuffer);
+                    NativeMethods.FreeBuf(boltffiFallible.error);
                 }
             }
         }
@@ -136,19 +139,24 @@ namespace TrixDB.Native
         {
             using var receiverLease = AcquireLease();
             ThrowIfDisposed();
-            FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixCursorFetch(this.Handle, maxRows, maxBytes, out FfiBuf boltffiResultBuffer);
-            if (boltffiErrorBuffer.ptr != 0)
+            var boltffiFallible = NativeMethods.NativeTrixCursorFetch(this.Handle, maxRows, maxBytes);
+            if (boltffiFallible.outcome != 0)
             {
                 try
                 {
-                    WireReader boltffiErrorReader = new WireReader(boltffiErrorBuffer);
+                    if (boltffiFallible.outcome != 1)
+                    {
+                        throw new global::System.InvalidOperationException("BoltFFI rejected the call arguments");
+                    }
+                    WireReader boltffiErrorReader = new WireReader(boltffiFallible.error);
                     throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
                 }
                 finally
                 {
-                    NativeMethods.FreeBuf(boltffiErrorBuffer);
+                    NativeMethods.FreeBuf(boltffiFallible.error);
                 }
             }
+            FfiBuf boltffiResultBuffer = boltffiFallible.success;
             try
             {
                 WireReader resultReader = new WireReader(boltffiResultBuffer);
@@ -165,17 +173,21 @@ namespace TrixDB.Native
         {
             using var receiverLease = AcquireLease();
             ThrowIfDisposed();
-            FfiBuf boltffiErrorBuffer = NativeMethods.NativeTrixCursorCloseChecked(this.Handle);
-            if (boltffiErrorBuffer.ptr != 0)
+            var boltffiFallible = NativeMethods.NativeTrixCursorCloseChecked(this.Handle);
+            if (boltffiFallible.outcome != 0)
             {
                 try
                 {
-                    WireReader boltffiErrorReader = new WireReader(boltffiErrorBuffer);
+                    if (boltffiFallible.outcome != 1)
+                    {
+                        throw new global::System.InvalidOperationException("BoltFFI rejected the call arguments");
+                    }
+                    WireReader boltffiErrorReader = new WireReader(boltffiFallible.error);
                     throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
                 }
                 finally
                 {
-                    NativeMethods.FreeBuf(boltffiErrorBuffer);
+                    NativeMethods.FreeBuf(boltffiFallible.error);
                 }
             }
         }

@@ -18,7 +18,6 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::protocol::{CapabilityFlags, Column, ErrorKind, OkResponse, StatusFlags};
 use futures_util::io::AsyncWrite;
-use rand::RngCore;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_core::stage::{self, Stage};
@@ -532,7 +531,7 @@ impl TrixdbShim {
         connection_id: u32,
     ) -> Self {
         let mut salt = [0u8; 20];
-        rand::thread_rng().fill_bytes(&mut salt);
+        rand::fill(&mut salt);
         // The protocol cannot carry a NUL (or `$`) in the scramble.
         for byte in &mut salt {
             *byte = 33 + *byte % 94;

@@ -633,9 +633,7 @@ pub fn is_storage_private_key(partition: PartitionId, key: &[u8]) -> bool {
 /// Durability requested for ordinary redb commits.
 ///
 /// `Immediate` is the default and preserves the database contract that a
-/// successful commit is durable when it returns. `Eventual` uses the backend's
-/// weaker sync barrier where one exists; on platforms without a distinct weaker
-/// barrier it is equivalent to `Immediate`. `None` is a volatile mode: ordinary
+/// successful commit is durable when it returns. `None` is a volatile mode: ordinary
 /// single-file commits become visible in process without any durability
 /// guarantee and can vanish after a crash or unclean shutdown. `sync` and clean
 /// close perform one immediate empty redb commit per open file, which also
@@ -648,13 +646,12 @@ pub fn is_storage_private_key(partition: PartitionId, key: &[u8]) -> bool {
 pub enum RedbDurability {
     #[default]
     Immediate,
-    Eventual,
     None,
 }
 
 impl RedbDurability {
     /// `Immediate` is the only mode whose ordinary commits are crash-durable
-    /// by contract. `Eventual` and `None` are relaxed and report false.
+    /// by contract.
     pub fn ordinary_commit_is_durable(self) -> bool {
         matches!(self, Self::Immediate)
     }
@@ -663,7 +660,10 @@ impl RedbDurability {
 #[cfg(feature = "redb")]
 mod redb_backend {
     use super::*;
-    use crate::redb_file::{create_new_redb_file, open_validated_redb, read_kv_value_if_present};
+    use crate::redb_file::{
+        RangeSizes, create_new_redb_file, open_validated_redb, read_kv_value_if_present,
+    };
+    use redb::{ReadableDatabase as _, ReadableTable as _};
 
     const LIFECYCLE_PENDING: u8 = b'P';
     const LIFECYCLE_LIVE: u8 = b'L';
@@ -722,6 +722,7 @@ mod redb_backend {
         pub id: PartitionId,
         pub path: PathBuf,
         db: Mutex<Option<Database>>,
+        sizes: RangeSizes,
         pub unlink_on_drop: AtomicBool,
     }
 
@@ -732,6 +733,7 @@ mod redb_backend {
                 id,
                 path,
                 db: Mutex::new(Some(db)),
+                sizes: RangeSizes::default(),
                 unlink_on_drop: AtomicBool::new(false),
             })
         }
@@ -742,7 +744,9 @@ mod redb_backend {
             // Existing files are never opened with this path.
             let initialized = (|| -> Result<(), DbError> {
                 let mut write = db.begin_write().map_err(storage_error)?;
-                write.set_durability(redb::Durability::Immediate);
+                write
+                    .set_durability(redb::Durability::Immediate)
+                    .map_err(storage_error)?;
                 {
                     let _table = write.open_table(KV_TABLE).map_err(storage_error)?;
                 }
@@ -757,6 +761,7 @@ mod redb_backend {
                 id,
                 path,
                 db: Mutex::new(Some(db)),
+                sizes: RangeSizes::default(),
                 unlink_on_drop: AtomicBool::new(false),
             })
         }
@@ -816,7 +821,6 @@ mod redb_backend {
         pub(crate) fn redb(self) -> redb::Durability {
             match self {
                 Self::Immediate => redb::Durability::Immediate,
-                Self::Eventual => redb::Durability::Eventual,
                 Self::None => redb::Durability::None,
             }
         }
@@ -1233,7 +1237,9 @@ mod redb_backend {
             let db = create_new_redb_file(&meta_path, "metadata partition file")?;
             let initialized = (|| -> Result<(), DbError> {
                 let mut write = db.begin_write().map_err(storage_error)?;
-                write.set_durability(redb::Durability::Immediate);
+                write
+                    .set_durability(redb::Durability::Immediate)
+                    .map_err(storage_error)?;
                 {
                     let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
                     table
@@ -1254,6 +1260,7 @@ mod redb_backend {
                     id: 0,
                     path: meta_path,
                     db: Mutex::new(Some(db)),
+                    sizes: RangeSizes::default(),
                     unlink_on_drop: AtomicBool::new(false),
                 }),
             );
@@ -1314,6 +1321,7 @@ mod redb_backend {
                     id: 0,
                     path: meta_path_for_handle,
                     db: Mutex::new(Some(meta_db)),
+                    sizes: RangeSizes::default(),
                     unlink_on_drop: AtomicBool::new(false),
                 }),
             );
@@ -1605,7 +1613,7 @@ mod redb_backend {
             durability: redb::Durability,
         ) -> Result<(), DbError> {
             let mut write = handle.begin_write()?;
-            write.set_durability(durability);
+            write.set_durability(durability).map_err(storage_error)?;
             {
                 let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
                 for (key, op) in ops {
@@ -1873,7 +1881,7 @@ mod redb_backend {
         /// access previously failed. Errors are permanent per snapshot (the table
         /// set of a read transaction cannot change), so caching them is sound.
         table: SnapshotTableCell,
-        _handle: Arc<PartitionHandle>,
+        handle: Arc<PartitionHandle>,
     }
 
     impl RedbSnapshotPartition {
@@ -1905,10 +1913,10 @@ mod redb_backend {
                 return Ok(Some(0));
             };
             partition
-                .table()?
-                .estimate_range(start, end)
+                .handle
+                .sizes
+                .estimate(partition.table()?, start, end)
                 .map(Some)
-                .map_err(storage_error)
         }
 
         fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
@@ -2016,7 +2024,7 @@ mod redb_backend {
                 return Ok(());
             };
             let table = partition.table()?;
-            for item in table.range::<&[u8]>(..).map_err(storage_error)? {
+            for item in table.range(..).map_err(storage_error)? {
                 let (key, value) = item.map_err(storage_error)?;
                 visitor(key.value(), value.value())?;
             }
@@ -2147,7 +2155,7 @@ mod redb_backend {
                     RedbSnapshotPartition {
                         txn,
                         table: std::sync::OnceLock::new(),
-                        _handle: handle,
+                        handle,
                     },
                 );
             }

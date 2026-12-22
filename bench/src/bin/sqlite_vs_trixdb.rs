@@ -38,7 +38,7 @@ use trixdb_sql::EngineExt as _;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
-use rusqlite::types::{ToSql, ToSqlOutput, Value as LiteValue, ValueRef};
+use rusqlite::types::{Assign, ToSql, Value as LiteValue, ValueRef};
 use serde_json::json;
 use trixdb_core::{Row, Value};
 use trixdb_sql::{
@@ -210,8 +210,8 @@ impl Native {
 struct Bind<'a>(&'a Value);
 
 impl ToSql for Bind<'_> {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(match self.0 {
+    fn to_sql(&self, target: Assign) -> rusqlite::Result<()> {
+        match self.0 {
             Value::Null => ValueRef::Null,
             Value::Int64(v) => ValueRef::Integer(*v),
             Value::Varchar(s) => ValueRef::Text(s.as_bytes()),
@@ -220,7 +220,8 @@ impl ToSql for Bind<'_> {
                     format!("unsupported bind {other:?}").into(),
                 ));
             }
-        }))
+        }
+        .to_sql(target)
     }
 }
 

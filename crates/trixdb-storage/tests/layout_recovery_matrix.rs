@@ -7,6 +7,7 @@
 #![cfg(feature = "fault-injection")]
 
 #[cfg(feature = "grouped-layouts")]
+use redb::{ReadableDatabase as _, ReadableTable as _};
 use std::process::Command;
 
 use trixdb_core::DbError;

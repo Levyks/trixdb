@@ -1,7 +1,6 @@
 //! The modes of `block_encryption_mode` over the AES block cipher.
 
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 
 /// The cipher of `block_encryption_mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +37,7 @@ impl Cipher {
     }
 
     fn run(&self, input: &Block, encrypt: bool) -> Block {
-        let mut block = GenericArray::clone_from_slice(input);
+        let mut block = aes::Block::from(*input);
         match (self, encrypt) {
             (Self::A(c), true) => c.encrypt_block(&mut block),
             (Self::B(c), true) => c.encrypt_block(&mut block),

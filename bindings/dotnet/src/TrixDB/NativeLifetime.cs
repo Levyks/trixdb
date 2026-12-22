@@ -1,6 +1,6 @@
 namespace TrixDB.Native;
 
-// BoltFFI 0.32.1 passes raw handles. Leases keep wrappers alive and defer native
+// BoltFFI 0.33.1 passes raw handles. Leases keep wrappers alive and defer native
 // destruction until all calls using a handle have returned.
 internal sealed class NativeLifetime
 {

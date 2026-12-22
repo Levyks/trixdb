@@ -12,7 +12,7 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
-use pkcs8::EncryptedPrivateKeyInfo;
+use pkcs8::EncryptedPrivateKeyInfoRef;
 use pkcs8::SecretDocument;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -360,8 +360,8 @@ fn load_private_key_from_wallet(
             )));
         }
 
-        // Decode the EncryptedPrivateKeyInfo from DER bytes
-        let encrypted_key = EncryptedPrivateKeyInfo::try_from(secret_doc.as_bytes())
+        // Decode the EncryptedPrivateKeyInfoRef from DER bytes
+        let encrypted_key = EncryptedPrivateKeyInfoRef::try_from(secret_doc.as_bytes())
             .map_err(|e| Error::Internal(format!("Failed to decode encrypted key: {}", e)))?;
 
         // Decrypt the key

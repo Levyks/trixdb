@@ -32,7 +32,7 @@ fn builder_validates_defaults_and_shortcuts_are_coherent() {
     );
     assert!(
         Database::builder()
-            .durability(Durability::Eventual)
+            .durability(Durability::None)
             .in_memory()
             .is_err()
     );

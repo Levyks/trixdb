@@ -25,7 +25,10 @@ keys, joins ordered by cost and able to change to hashing, filters before
 decoding, prefix sorts, and release builds with link-time optimization and a
 profile. [Measurements](PERFORMANCE.md#position-against-sqlite) show about half
 the time and a quarter to a half of the disk space. Stores from earlier builds are
-refused, as none was deployed. 2,068 Windows tests, the FFI tests, the Wasm check
+refused, as none was deployed. Every dependency is now at its latest release and
+`redb` is the published crate, which is about 10% faster on files and takes
+[1.6 times the disk space](PERFORMANCE.md#released-redb-5-against-the-patched-redb-26).
+2,073 Windows tests, the FFI tests, the Wasm check
 and the architecture checks pass. The profiled Linux x64 JNI
 passes the native, JDBC and Flyway tests on Java 21 and those and Micronaut's on
 Java 25. It needs glibc 2.35. Linux arm64 and Windows x86 have not been rebuilt,
@@ -51,7 +54,7 @@ Freeze the candidate. Execute [qualification](QUALIFICATION.md) across platforms
 
 ## Wire dependency
 
-Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `c2b50e17e46781d7728335782c862b29243315dc`, including for embedded Cargo builds. CI checks these pins. This tnswire revision combines cached cursor prefetch with temporary LOB, LONG and output bind support. The matching registry dependency is tnswire 0.1.8. Preserve unrelated sibling work.
+Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `a8e8eea325ef0b87feec63f2c532728532861089`, including for embedded Cargo builds. CI checks these pins. This tnswire revision combines cached cursor prefetch with temporary LOB, LONG and output bind support. The matching registry dependency is tnswire 0.1.9, which is not published yet. Preserve unrelated sibling work.
 
 ## Correctness
 
