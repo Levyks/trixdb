@@ -11,8 +11,12 @@ indexes, and bounded MySQL text folding accelerates repeated search patterns.
 MySQL AUTO_INCREMENT metadata preserves identity on replay. Opt-in scan and
 storage diagnostics are documented in [Storage](STORAGE.md#inspecting-storage-usage).
 
-The [native release](review/release/README.md) shares SQL AST code across
-dialects in trixdb-sql. Linux x64 JNI is 20,390,216 bytes at O3 with both
+Both frontends read SQL through [trixdb-syntax](crates/trixdb-syntax/src/lib.rs),
+one lexer, tree and parser written for the two dialects. `sqlparser` and the
+passes that respelled statements for it are gone. An embedded Windows x64 probe
+at O3 went from 19,446,272 to 14,858,240 bytes, and compiling a three-table
+ORM query allocates 54 times while parsing instead of 709. The Linux x64 JNI
+has not been rebuilt since. It was 20,390,216 bytes at O3 with both
 listeners. The merged wire restores JDBC cursors, LONG, LOB and OUT binds.
 The frontend merge passed 2,047 Windows tests and the architecture checks.
 Final diagnostics at 1fc881cf passed 1,259 SQL tests, the Wasm check and a

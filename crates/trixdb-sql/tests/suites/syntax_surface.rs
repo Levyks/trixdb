@@ -792,3 +792,54 @@ fn binds_are_read_only_outside_literals_and_comments() {
         [[word("?"), int(1), word("?"), int(2)]]
     );
 }
+
+#[test]
+fn oracle_clauses_take_effect() {
+    let done: &[(&[&str], &str)] = &[
+        (
+            &[
+                "CREATE TABLE t (a NUMBER, b NUMBER)",
+                "INSERT INTO t VALUES (1, 2)",
+                "ALTER TABLE t MODIFY (b INVISIBLE)",
+                "SELECT * FROM t",
+            ],
+            "1",
+        ),
+        (
+            &[
+                "CREATE TABLE t (a NUMBER, b NUMBER INVISIBLE)",
+                "INSERT INTO t (a, b) VALUES (1, 2)",
+                "ALTER TABLE t MODIFY b VISIBLE",
+                "SELECT * FROM t",
+            ],
+            "1|2",
+        ),
+        (
+            &[
+                "CREATE TABLE t (a NUMBER)",
+                "INSERT INTO t VALUES (1)",
+                "ALTER TABLE t ADD y NUMBER DEFAULT ON NULL 5",
+                "INSERT INTO t (a, y) VALUES (2, NULL)",
+                "SELECT a, y FROM t ORDER BY a",
+            ],
+            "1|5/2|5",
+        ),
+    ];
+    for (script, expected) in done {
+        assert_eq!(
+            run(SessionConfig::oracle(), script).as_deref(),
+            Ok(*expected),
+            "{script:?}"
+        );
+    }
+    // A cascade the engine does not run is refused, never narrowed to one table.
+    let refused = run(
+        SessionConfig::oracle(),
+        &[
+            "CREATE TABLE p (id NUMBER PRIMARY KEY)",
+            "CREATE TABLE c (id NUMBER, p NUMBER REFERENCES p (id) ON DELETE CASCADE)",
+            "TRUNCATE TABLE p CASCADE",
+        ],
+    );
+    assert!(refused.is_err(), "{refused:?}");
+}

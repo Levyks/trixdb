@@ -43,7 +43,7 @@ For SQL/JSON, extend [json_clause.rs](crates/trixdb-sql/src/dialect/oracle/json_
 
 | ID | State | Build and verify |
 |---|---|---|
-| OR14 | Partial | SELECT, DUAL, wildcard expansion, aliases, correlated and lateral views, ANSI and legacy (+) joins, quantified subqueries, parenthesized set operations, CTE reuse, recursive WITH, SEARCH/CYCLE, CONNECT BY, PRIOR, LEVEL and sibling order. Test cycle, duplicate and NULL cases |
+| OR14 | Partial | SELECT, DUAL, wildcard expansion, aliases, correlated and lateral views, ANSI and legacy (+) joins, quantified subqueries, parenthesized set operations, CTE reuse, recursive WITH, SEARCH/CYCLE, CONNECT BY, PRIOR, LEVEL and sibling order. Test cycle, duplicate and NULL cases. `SAMPLE` is parsed but reads every row |
 | OR15 | Partial | ORDER BY and NULL placement, ROWNUM, OFFSET/FETCH, percentage and ties, analytic windows and peer frames, ordered aggregates, LISTAGG overflow, KEEP, grouping sets, ROLLUP, CUBE, PIVOT/UNPIVOT. Inventory MODEL and pattern matching. Compare order-sensitive fetches across plans |
 | OR16 | Partial | Tables, CTAS, global/private temporary data, ALTER backfill, virtual columns, invisible columns, defaults, identity, sequences, TRUNCATE, comments, synonyms, views and materialized views. Probe invalidation, dependencies, transaction boundaries and reopen |
 | OR17 | Partial | PK, UNIQUE, FK, CHECK, NOT NULL, deferrability, initially deferred, RELY, ENABLE/DISABLE, VALIDATE/NOVALIDATE and backing index ownership. Exercise bad historical data, revalidation, NULL and referenced keys through dictionary and actual writes |
