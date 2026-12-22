@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use trixdb_syntax::ast::{ColumnDef as AstColumn, Ident};
-use trixdb_syntax::{Dialect, Kw, Parser, Tk, Token};
 use trixdb_catalog::ColumnDef;
 use trixdb_compiler_port::{Statement, TriggerEvent};
 use trixdb_core::{DataType, DbError, Value};
+use trixdb_syntax::ast::{ColumnDef as AstColumn, Ident};
+use trixdb_syntax::{Dialect, Kw, Parser, Tk, Token};
 
 use super::lex::{Cursor, syntax_error};
 use super::program::*;
@@ -548,10 +548,7 @@ impl BodyParser<'_> {
 
     fn statement_inner(&mut self) -> Result<Stmt, DbError> {
         let stored = self.kind != Kind::Client;
-        if stored
-            && self.cursor.peek_at(1) == Some(Tk::Colon)
-            && self.cursor.name_at(0).is_some()
-        {
+        if stored && self.cursor.peek_at(1) == Some(Tk::Colon) && self.cursor.name_at(0).is_some() {
             return self.labelled();
         }
         let Some(word) = self.cursor.word_at(0) else {
@@ -990,8 +987,7 @@ impl BodyParser<'_> {
         ) || (first == "CHARACTER" && second == "SET")
             || (first == "DEFAULT" && second == "ROLE")
             || (scoped && second == "TRANSACTION")
-            || (first == "PASSWORD"
-                && (second == "FOR" || self.cursor.peek_at(1) == Some(Tk::Eq)));
+            || (first == "PASSWORD" && (second == "FOR" || self.cursor.peek_at(1) == Some(Tk::Eq)));
         if other_statement {
             self.cursor.at = start;
             return self.sql_statement();
@@ -1054,8 +1050,7 @@ impl BodyParser<'_> {
         self.cursor.lexemes[from..to].iter().any(|token| {
             self.cursor.name_of(*token).is_some_and(|name| {
                 self.slot(&name).is_some()
-                    || row
-                        && (name.eq_ignore_ascii_case("NEW") || name.eq_ignore_ascii_case("OLD"))
+                    || row && (name.eq_ignore_ascii_case("NEW") || name.eq_ignore_ascii_case("OLD"))
             })
         })
     }
@@ -1164,9 +1159,7 @@ impl BodyParser<'_> {
     fn signal(&mut self, required: bool) -> Result<Signal, DbError> {
         let condition = if self.cursor.is_word(0, "SQLSTATE") {
             Some(self.condition_value(false)?)
-        } else if self.cursor.name_at(0).is_some()
-            && !self.cursor.is_word(0, "SET")
-        {
+        } else if self.cursor.name_at(0).is_some() && !self.cursor.is_word(0, "SET") {
             let name = self.cursor.name()?;
             let value = self.condition(&name)?;
             if !matches!(value, ConditionValue::State(_)) {

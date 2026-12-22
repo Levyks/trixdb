@@ -5,13 +5,8 @@
 //! which the planner can turn into key lookups and hash joins; the others are
 //! calls that convert as MySQL converts.
 
-use trixdb_syntax::ast::{
-    BinaryOperator, CaseWhen, DataType as AstDataType, DateTimeField, Expr, Function,
-    FunctionArguments, Interval, JsonFallback, MatchMode as AstMatchMode, MySqlExpr, TemporalKind,
-    TrimSide, UnaryOperator, Value as AstValue,
-};
-use trixdb_core::{CharsetId, CollationId, DataType, DbError, Value};
 use crate::frontend::lower::{LowerHost, SessionValue, call_name};
+use trixdb_core::{CharsetId, CollationId, DataType, DbError, Value};
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, ScalarFunc};
 use trixdb_ir::mysql::temporal::{self, Fields, Kind, Unit};
 use trixdb_ir::mysql::{
@@ -20,6 +15,11 @@ use trixdb_ir::mysql::{
     function, geometry_type, result_type,
 };
 use trixdb_ir::{BinaryOp, CompareOp, Scope, UnaryOp};
+use trixdb_syntax::ast::{
+    BinaryOperator, CaseWhen, DataType as AstDataType, DateTimeField, Expr, Function,
+    FunctionArguments, Interval, JsonFallback, MatchMode as AstMatchMode, MySqlExpr, TemporalKind,
+    TrimSide, UnaryOperator, Value as AstValue,
+};
 
 type Result<T> = std::result::Result<T, DbError>;
 
@@ -399,7 +399,11 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 Ty::time(parsed.decimals),
             ));
         }
-        let shown = if kind == TemporalKind::Date { "DATE" } else { "DATETIME" };
+        let shown = if kind == TemporalKind::Date {
+            "DATE"
+        } else {
+            "DATETIME"
+        };
         let parsed = temporal::parse_datetime(text).ok_or_else(|| refused(shown))?;
         let fields = parsed.fields;
         let zero = fields.is_zero_date();
@@ -1513,7 +1517,9 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 )],
             ),
             ("VERSION", 0) => typed(
-                BoundExpr::literal(Value::Varchar(crate::dialect::mysql::variables::SERVER_VERSION.into())),
+                BoundExpr::literal(Value::Varchar(
+                    crate::dialect::mysql::variables::SERVER_VERSION.into(),
+                )),
                 text(60),
             ),
             ("USER" | "SESSION_USER" | "SYSTEM_USER" | "CURRENT_USER", 0) => {
@@ -1596,9 +1602,7 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 let style = self.bind(style)?;
                 self.resolved(Func::GetFormat, "get_format", vec![kind, style])?
             }
-            MySqlExpr::Introduced { charset, value } => {
-                introduced(charset_named(charset)?, value)?
-            }
+            MySqlExpr::Introduced { charset, value } => introduced(charset_named(charset)?, value)?,
             MySqlExpr::ConvertUsing { expr, charset } => {
                 let charset = charset_named(charset)?;
                 let inner = self.bind(expr)?;

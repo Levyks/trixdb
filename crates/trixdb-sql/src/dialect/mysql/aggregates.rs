@@ -1,16 +1,16 @@
 //! Binding of MySQL aggregates.
 
-use trixdb_syntax::ast::{
-    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgumentClause,
-    FunctionArguments, Value as AstValue,
-};
-use trixdb_core::{DbError, Value};
 use crate::frontend::lower::LowerHost;
+use trixdb_core::{DbError, Value};
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{
     AggregateFunc, AggregateSpec, BoundExpr, OrderedAggregate, ScalarFunc, WindowOrderKey,
 };
 use trixdb_ir::mysql::{AggregateKind, Call, Class, Env, Func, Ty, aggregate_type};
+use trixdb_syntax::ast::{
+    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgumentClause, FunctionArguments,
+    Value as AstValue,
+};
 
 use crate::dialect::mysql::expression::arguments;
 

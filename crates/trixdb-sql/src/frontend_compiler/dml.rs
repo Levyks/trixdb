@@ -3,11 +3,8 @@
 //! DML mutation pipeline.
 
 use crate::dialect::BindConfigExt as _;
-use trixdb_syntax::ast::{
-    AssignmentTarget, Delete, Expr, Insert, JoinConstraint, JoinOperator, Merge,
-    MergeAction, MergeClauseKind, ObjectName, Select, SelectItem, SetExpr,
-    TableFactor, TableWithJoins, Update,
-};
+use crate::frontend::CatalogScope;
+use crate::frontend::expr_bind::{Binder, bind_order_limit};
 use trixdb_catalog::{CatalogState, TableDef};
 use trixdb_compiler_port::BindConfig;
 use trixdb_compiler_port::dml::{
@@ -19,21 +16,23 @@ use trixdb_compiler_port::dml::{
     insert_arity_error, resolve_dml_sequence_refs,
 };
 use trixdb_core::{DbError, Dialect};
-use crate::frontend::CatalogScope;
-use crate::frontend::expr_bind::{Binder, bind_order_limit};
-use trixdb_syntax::visit;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::spec::JoinType;
+use trixdb_syntax::ast::{
+    AssignmentTarget, Delete, Expr, Insert, JoinConstraint, JoinOperator, Merge, MergeAction,
+    MergeClauseKind, ObjectName, Select, SelectItem, SetExpr, TableFactor, TableWithJoins, Update,
+};
+use trixdb_syntax::visit;
 
 const NEW_ROW: &str = "__NEW_ROW";
 
 use std::sync::Arc;
 
-use trixdb_syntax::ast::Statement as Ast;
 use crate::dialect::oracle::insert_all::{
     MultiTableInsertAst, MultiTableIntoAst, MultiTableWhenAst,
 };
+use trixdb_syntax::ast::Statement as Ast;
 
 use crate::parser::ParsedStatement;
 use crate::subquery_runner::{join_source_query, source_query, subquery_plan};
@@ -370,8 +369,7 @@ impl UpdatePlanSource for ViewUpdateLowering {
     }
 
     fn ignore(&self) -> bool {
-        self.update()
-            .is_ok_and(|update| update.ignore)
+        self.update().is_ok_and(|update| update.ignore)
     }
 
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
@@ -774,8 +772,7 @@ impl UpdatePlanSource for UpdateLowering {
     }
 
     fn ignore(&self) -> bool {
-        self.update()
-            .is_ok_and(|update| update.ignore)
+        self.update().is_ok_and(|update| update.ignore)
     }
 
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
@@ -991,8 +988,7 @@ fn add_join_factor(
             "joined UPDATE/DELETE FROM requires base tables".into(),
         ));
     };
-    if args.is_some() || !partitions.is_empty() || !index_hints.is_empty()
-    {
+    if args.is_some() || !partitions.is_empty() || !index_hints.is_empty() {
         return Err(DbError::Unsupported(
             "table functions, hints, and partition selection are not supported".into(),
         ));
@@ -1124,15 +1120,9 @@ fn join_source_layout(
         for join in &item.joins {
             let right = add_join_factor(&join.relation, catalog, config, &mut tables)?;
             let (join_type, constraint): (JoinType, &JoinConstraint) = match &join.join_operator {
-                JoinOperator::Inner(constraint) => {
-                    (JoinType::Inner, constraint)
-                }
-                JoinOperator::LeftOuter(constraint) => {
-                    (JoinType::Left, constraint)
-                }
-                JoinOperator::RightOuter(constraint) => {
-                    (JoinType::Right, constraint)
-                }
+                JoinOperator::Inner(constraint) => (JoinType::Inner, constraint),
+                JoinOperator::LeftOuter(constraint) => (JoinType::Left, constraint),
+                JoinOperator::RightOuter(constraint) => (JoinType::Right, constraint),
                 JoinOperator::FullOuter(constraint) => (JoinType::Full, constraint),
                 JoinOperator::CrossJoin(constraint) => (JoinType::Cross, constraint),
                 other => return Err(super::unsupported_join(other)),
@@ -1211,10 +1201,7 @@ fn resolve_join_update_target(
 
 fn delete_target_name(name: &ObjectName, config: &dyn BindConfig) -> Result<String, DbError> {
     let mut parts = &name.0[..];
-    if parts
-        .last()
-        .is_some_and(|ident| ident.value == "*")
-    {
+    if parts.last().is_some_and(|ident| ident.value == "*") {
         parts = &parts[..parts.len() - 1];
     }
     let Some(ident) = parts.last() else {
@@ -1271,8 +1258,7 @@ impl UpdatePlanSource for MultiUpdateLowering {
     }
 
     fn ignore(&self) -> bool {
-        self.update()
-            .is_ok_and(|update| update.ignore)
+        self.update().is_ok_and(|update| update.ignore)
     }
 
     fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
@@ -1858,10 +1844,7 @@ impl MergePlanSource for MergeLowering {
                 (MergeClauseKind::Matched, MergeAction::Delete) => {
                     clauses.push(BoundMergeClause::MatchedDelete { clause_pred });
                 }
-                (
-                    MergeClauseKind::NotMatched,
-                    MergeAction::Insert(ins),
-                ) => {
+                (MergeClauseKind::NotMatched, MergeAction::Insert(ins)) => {
                     let target_cols = resolve_target_columns(table, &ins.columns, config)?;
                     if ins.values.len() != target_cols.len() {
                         return Err(insert_arity_error(ins.values.len(), target_cols.len()));

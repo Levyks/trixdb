@@ -168,7 +168,11 @@ fn mysql_foreign_key_can_reference_standalone_unique_index() {
             .is_err()
     );
     assert!(session.execute("DROP INDEX ux_code", &[]).is_err());
-    assert!(session.execute("ALTER TABLE parent_key DROP INDEX ux_code", &[]).is_err());
+    assert!(
+        session
+            .execute("ALTER TABLE parent_key DROP INDEX ux_code", &[])
+            .is_err()
+    );
     session
         .execute("ALTER TABLE child_key DROP FOREIGN KEY fk_code", &[])
         .unwrap();

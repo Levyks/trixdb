@@ -1262,14 +1262,20 @@ fn mysql_named_primary_key_reports_primary_in_index_and_reference_metadata() {
         &mut mysql,
         "SELECT INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_NAME = 'named_parent' ORDER BY SEQ_IN_INDEX",
     );
-    assert_eq!(indexes, vec![
-        vec![Value::Varchar("PRIMARY".into()), Value::Varchar("a".into())],
-        vec![Value::Varchar("PRIMARY".into()), Value::Varchar("b".into())],
-    ]);
-    assert_eq!(rows(
-        &mut mysql,
-        "SELECT UNIQUE_CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE TABLE_NAME = 'named_child'",
-    ), vec![vec![Value::Varchar("PRIMARY".into())]]);
+    assert_eq!(
+        indexes,
+        vec![
+            vec![Value::Varchar("PRIMARY".into()), Value::Varchar("a".into())],
+            vec![Value::Varchar("PRIMARY".into()), Value::Varchar("b".into())],
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut mysql,
+            "SELECT UNIQUE_CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE TABLE_NAME = 'named_child'",
+        ),
+        vec![vec![Value::Varchar("PRIMARY".into())]]
+    );
 }
 
 #[test]
@@ -1295,12 +1301,14 @@ fn mysql_check_constraints_are_visible_to_schema_tools() {
 fn mysql_schema_tools_can_discover_dictionary_tables() {
     let engine = Engine::in_memory().unwrap();
     let mut mysql = engine.session(SessionConfig::mysql());
-    assert_eq!(rows(
-        &mut mysql,
-        "SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'CHECK_CONSTRAINTS'",
-    ), vec![vec![Value::Varchar("SYSTEM VIEW".into())]]);
+    assert_eq!(
+        rows(
+            &mut mysql,
+            "SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'CHECK_CONSTRAINTS'",
+        ),
+        vec![vec![Value::Varchar("SYSTEM VIEW".into())]]
+    );
 }
-
 
 #[test]
 fn mysql_writes_oracle_date_with_seconds_and_compares_typed_binds() {
@@ -1309,42 +1317,75 @@ fn mysql_writes_oracle_date_with_seconds_and_compares_typed_binds() {
 
     let engine = Engine::in_memory().unwrap();
     let mut oracle = engine.session(SessionConfig::oracle());
-    oracle.execute("CREATE TABLE date_bridge (id INTEGER PRIMARY KEY, tv DATE)", &[]).unwrap();
+    oracle
+        .execute(
+            "CREATE TABLE date_bridge (id INTEGER PRIMARY KEY, tv DATE)",
+            &[],
+        )
+        .unwrap();
     oracle.commit().unwrap();
     let mut mysql = engine.session(SessionConfig::mysql());
     let first = parse_timestamp("2026-12-18 10:15:30").unwrap();
     let second = parse_timestamp("2026-12-19 17:45:12").unwrap();
-    let timestamp = |v| BoundParam::value(Value::Timestamp(v))
-        .with_data_type(DataType::Timestamp { precision: 6 });
-    mysql.execute_statement_ref(
-        StatementRef::Sql("INSERT INTO date_bridge VALUES (?, ?)"),
-        &[BoundParam::value(Value::Int64(1)), timestamp(first + 123_456)],
-    ).unwrap();
+    let timestamp = |v| {
+        BoundParam::value(Value::Timestamp(v)).with_data_type(DataType::Timestamp { precision: 6 })
+    };
+    mysql
+        .execute_statement_ref(
+            StatementRef::Sql("INSERT INTO date_bridge VALUES (?, ?)"),
+            &[
+                BoundParam::value(Value::Int64(1)),
+                timestamp(first + 123_456),
+            ],
+        )
+        .unwrap();
     mysql.commit().unwrap();
-    let result = mysql.execute_statement_ref(
-        StatementRef::Sql("SELECT tv FROM date_bridge WHERE tv = ?"),
-        &[timestamp(first)],
-    ).unwrap();
-    let Outcome::Rows(cursor) = result.outcome else { panic!("expected rows") };
-    assert_eq!(cursor.into_rows().unwrap()[0].values, vec![Value::Timestamp(first)]);
-    mysql.execute_statement_ref(
-        StatementRef::Sql("UPDATE date_bridge SET tv = ? WHERE id = 1"),
-        &[timestamp(second + 987_654)],
-    ).unwrap();
+    let result = mysql
+        .execute_statement_ref(
+            StatementRef::Sql("SELECT tv FROM date_bridge WHERE tv = ?"),
+            &[timestamp(first)],
+        )
+        .unwrap();
+    let Outcome::Rows(cursor) = result.outcome else {
+        panic!("expected rows")
+    };
+    assert_eq!(
+        cursor.into_rows().unwrap()[0].values,
+        vec![Value::Timestamp(first)]
+    );
+    mysql
+        .execute_statement_ref(
+            StatementRef::Sql("UPDATE date_bridge SET tv = ? WHERE id = 1"),
+            &[timestamp(second + 987_654)],
+        )
+        .unwrap();
     mysql.commit().unwrap();
     oracle.rollback().unwrap();
-    assert_eq!(rows(&mut oracle, "SELECT tv FROM date_bridge WHERE id = 1"),
-        vec![vec![Value::Timestamp(second)]]);
+    assert_eq!(
+        rows(&mut oracle, "SELECT tv FROM date_bridge WHERE id = 1"),
+        vec![vec![Value::Timestamp(second)]]
+    );
 
     // A MySQL-declared DATE still has a calendar-only domain.
-    mysql.execute("CREATE TABLE calendar_only (id INT PRIMARY KEY, tv DATE)", &[]).unwrap();
-    mysql.execute_statement_ref(
-        StatementRef::Sql("INSERT INTO calendar_only VALUES (1, ?)"),
-        &[timestamp(first)],
-    ).unwrap();
+    mysql
+        .execute(
+            "CREATE TABLE calendar_only (id INT PRIMARY KEY, tv DATE)",
+            &[],
+        )
+        .unwrap();
+    mysql
+        .execute_statement_ref(
+            StatementRef::Sql("INSERT INTO calendar_only VALUES (1, ?)"),
+            &[timestamp(first)],
+        )
+        .unwrap();
     mysql.commit().unwrap();
-    assert_eq!(rows(&mut mysql, "SELECT tv FROM calendar_only"),
-        vec![vec![Value::Timestamp(parse_timestamp("2026-12-18").unwrap())]]);
+    assert_eq!(
+        rows(&mut mysql, "SELECT tv FROM calendar_only"),
+        vec![vec![Value::Timestamp(
+            parse_timestamp("2026-12-18").unwrap()
+        )]]
+    );
 }
 
 #[test]
@@ -1357,17 +1398,26 @@ fn oracle_interval_uses_native_syntax_and_rejects_mysql_range_columns() {
     ).unwrap();
     oracle.commit().unwrap();
     let mut mysql = engine.session(SessionConfig::mysql());
-    mysql.execute("INSERT INTO native_intervals VALUES (1, '2026-12-18 10:15:30')", &[]).unwrap();
+    mysql
+        .execute(
+            "INSERT INTO native_intervals VALUES (1, '2026-12-18 10:15:30')",
+            &[],
+        )
+        .unwrap();
     mysql.commit().unwrap();
     oracle.rollback().unwrap();
-    assert_eq!(rows(&mut oracle, "SELECT id FROM native_intervals"), vec![vec![Value::Int64(1)]]);
+    assert_eq!(
+        rows(&mut oracle, "SELECT id FROM native_intervals"),
+        vec![vec![Value::Int64(1)]]
+    );
     for clause in [
         "RANGE COLUMNS(tv) INTERVAL 1 MONTH",
         "RANGE COLUMNS(tv, id) INTERVAL 1 MONTH",
         "RANGE (tv) INTERVAL 1 MONTH",
         "RANGE COLUMNS(tv)",
     ] {
-        let sql = format!("CREATE TABLE invalid_interval (id NUMBER, tv DATE) PARTITION BY {clause}");
+        let sql =
+            format!("CREATE TABLE invalid_interval (id NUMBER, tv DATE) PARTITION BY {clause}");
         assert!(oracle.execute(&sql, &[]).is_err(), "{clause}");
         oracle.rollback().unwrap();
     }

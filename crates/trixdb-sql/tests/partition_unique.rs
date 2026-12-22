@@ -96,15 +96,36 @@ fn alter_unique_validates_existing_rows_atomically() {
 fn interval_primary_key_remains_unique_after_delete_and_rollback() {
     let engine = engine();
     let mut s = engine.session(SessionConfig::mysql());
-    run(&mut s, "CREATE TABLE t (id INTEGER NOT NULL, ts DATETIME NOT NULL, v INTEGER, PRIMARY KEY(id,ts)) PARTITION BY RANGE COLUMNS(ts) INTERVAL 1 DAY");
-    run(&mut s, "INSERT INTO t VALUES (1, '2025-03-01 00:00:00', 10)");
+    run(
+        &mut s,
+        "CREATE TABLE t (id INTEGER NOT NULL, ts DATETIME NOT NULL, v INTEGER, PRIMARY KEY(id,ts)) PARTITION BY RANGE COLUMNS(ts) INTERVAL 1 DAY",
+    );
+    run(
+        &mut s,
+        "INSERT INTO t VALUES (1, '2025-03-01 00:00:00', 10)",
+    );
     s.commit().unwrap();
-    fails(&mut s, "INSERT INTO t VALUES (1, '2025-03-01 00:00:00', 20)");
-    run(&mut s, "DELETE FROM t WHERE id=1 AND ts='2025-03-01 00:00:00'");
-    run(&mut s, "INSERT INTO t VALUES (1, '2025-03-01 00:00:00', 30)");
+    fails(
+        &mut s,
+        "INSERT INTO t VALUES (1, '2025-03-01 00:00:00', 20)",
+    );
+    run(
+        &mut s,
+        "DELETE FROM t WHERE id=1 AND ts='2025-03-01 00:00:00'",
+    );
+    run(
+        &mut s,
+        "INSERT INTO t VALUES (1, '2025-03-01 00:00:00', 30)",
+    );
     s.rollback().unwrap();
-    fails(&mut s, "INSERT INTO t VALUES (1, '2025-03-01 00:00:00', 40)");
-    run(&mut s, "INSERT INTO t VALUES (1, '2025-03-02 00:00:00', 50)");
+    fails(
+        &mut s,
+        "INSERT INTO t VALUES (1, '2025-03-01 00:00:00', 40)",
+    );
+    run(
+        &mut s,
+        "INSERT INTO t VALUES (1, '2025-03-02 00:00:00', 50)",
+    );
     s.commit().unwrap();
 }
 
@@ -115,25 +136,41 @@ fn interval_primary_key_survives_reopen_and_concurrent_creation() {
     {
         let engine = Engine::open(&path).unwrap();
         let mut s = engine.session(SessionConfig::mysql());
-        run(&mut s, "CREATE TABLE t (id INTEGER NOT NULL, ts DATETIME NOT NULL, PRIMARY KEY(id,ts)) PARTITION BY RANGE COLUMNS(ts) INTERVAL 1 DAY");
+        run(
+            &mut s,
+            "CREATE TABLE t (id INTEGER NOT NULL, ts DATETIME NOT NULL, PRIMARY KEY(id,ts)) PARTITION BY RANGE COLUMNS(ts) INTERVAL 1 DAY",
+        );
         s.commit().unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let workers: Vec<_> = (0..4).map(|_| {
-            let engine = engine.clone();
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                let mut s = engine.session(SessionConfig::mysql());
-                barrier.wait();
-                s.execute("INSERT INTO t VALUES (1, '2025-03-01 00:00:00')", &[])
-                    .and_then(|_| s.commit()).is_ok()
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let engine = engine.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut s = engine.session(SessionConfig::mysql());
+                    barrier.wait();
+                    s.execute("INSERT INTO t VALUES (1, '2025-03-01 00:00:00')", &[])
+                        .and_then(|_| s.commit())
+                        .is_ok()
+                })
             })
-        }).collect();
-        assert_eq!(workers.into_iter().map(|w| w.join().unwrap()).filter(|won| *won).count(), 1);
+            .collect();
+        assert_eq!(
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .filter(|won| *won)
+                .count(),
+            1
+        );
     }
     let engine = Engine::open(&path).unwrap();
     let mut s = engine.session(SessionConfig::mysql());
     fails(&mut s, "INSERT INTO t VALUES (1, '2025-03-01 00:00:00')");
-    run(&mut s, "UPDATE t SET ts='2025-03-02 00:00:00' WHERE id=1 AND ts='2025-03-01 00:00:00'");
+    run(
+        &mut s,
+        "UPDATE t SET ts='2025-03-02 00:00:00' WHERE id=1 AND ts='2025-03-01 00:00:00'",
+    );
     s.commit().unwrap();
     run(&mut s, "INSERT INTO t VALUES (1, '2025-03-01 00:00:00')");
     s.commit().unwrap();

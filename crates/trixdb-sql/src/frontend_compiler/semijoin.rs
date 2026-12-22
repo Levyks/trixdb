@@ -1,12 +1,10 @@
 //! Decorrelation of `EXISTS` / `IN` predicates into hash semi-joins.
 
 use crate::dialect::BindConfigExt as _;
-use trixdb_syntax::ast::{BinaryOperator, Expr, GroupByExpr, SelectItem, SetExpr, TableFactor};
-use trixdb_core::DataType;
 use crate::frontend::CatalogScope;
-use crate::frontend::expr_utils::{
-    expr_has_subquery_syntax, lookup_types_exactly_compatible,
-};
+use crate::frontend::expr_utils::{expr_has_subquery_syntax, lookup_types_exactly_compatible};
+use trixdb_core::DataType;
+use trixdb_syntax::ast::{BinaryOperator, Expr, GroupByExpr, SelectItem, SetExpr, TableFactor};
 
 use crate::frontend::expr_bind::Binder;
 use trixdb_ir::Scope;

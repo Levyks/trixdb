@@ -16,11 +16,10 @@ use std::borrow::Cow;
 use std::ops::ControlFlow;
 use trixdb_syntax::visit::{self, VisitMut as _, VisitorMut};
 
-use trixdb_syntax::ast::{
-    BinaryOperator, Expr, Function, Ident, Query, SelectItem, SetExpr, TableFactor,
-    Value,
-};
 use trixdb_core::DbError;
+use trixdb_syntax::ast::{
+    BinaryOperator, Expr, Function, Ident, Query, SelectItem, SetExpr, TableFactor, Value,
+};
 
 use crate::frontend::lower::{RelationShapes, RowAddress};
 

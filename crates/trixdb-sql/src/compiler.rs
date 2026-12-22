@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use crate::frontend::CatalogScope as _;
+use crate::frontend::expr_bind::{Binder, bind_default, bound_default, instantiate_default};
 use trixdb_catalog::{
     CatalogState, CreationContext, DefinitionKey, ProgramUnitDef, TableDef, ViewDef,
 };
@@ -14,10 +16,6 @@ use trixdb_compiler_port::{
     ScriptAnalysis, Source, Statement, TriggerCompiler, ViewAccess,
 };
 use trixdb_core::{DbError, Dialect, Fault, FaultContext, Phase, Span, SqlModes};
-use crate::frontend::CatalogScope as _;
-use crate::frontend::expr_bind::{
-    Binder, bind_default, bound_default, instantiate_default,
-};
 use trixdb_ir::expr::BoundExpr;
 
 use crate::dialect::{BindConfigExt as _, Frontend, creation_binding, definition_ops};

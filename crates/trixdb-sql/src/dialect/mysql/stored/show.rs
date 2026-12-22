@@ -2,10 +2,12 @@
 //! `information_schema`, so filters and visibility are those of any query; the
 //! user's `LIKE` pattern or `WHERE` condition is placed into its tree.
 
-use trixdb_syntax::Tk;
-use trixdb_syntax::ast::{BinaryOperator, Expr, Ident, Query, SelectItem, SetExpr, Value as AstValue};
 use trixdb_catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind};
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, SqlModes, Value};
+use trixdb_syntax::Tk;
+use trixdb_syntax::ast::{
+    BinaryOperator, Expr, Ident, Query, SelectItem, SetExpr, Value as AstValue,
+};
 
 use super::dictionary::{Written, definition_of};
 use super::lex::{Cursor, lex};
@@ -78,7 +80,8 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
             let own = name.last().cloned().unwrap_or_default();
             return Ok(Some(Show::Command(ShowCommand::CreateView { name: own })));
         }
-        let Some(kind) = crate::dialect::mysql::command::unit_kind(cursor.word_at(0).as_deref()) else {
+        let Some(kind) = crate::dialect::mysql::command::unit_kind(cursor.word_at(0).as_deref())
+        else {
             return Ok(None);
         };
         cursor.at += 1;
@@ -134,12 +137,16 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
     let Some((inner, like, schema)) = template(&form) else {
         return Ok(None);
     };
-    let mut inner = crate::dialect::mysql::statement::parse_select_query(&inner, SqlModes::DEFAULT)?;
+    let mut inner =
+        crate::dialect::mysql::statement::parse_select_query(&inner, SqlModes::DEFAULT)?;
     if let Some(column) = schema {
         let database = if cursor.take_word("FROM") || cursor.take_word("IN") {
             Expr::Value(AstValue::String(cursor.name()?.to_lowercase().into()))
         } else {
-            crate::dialect::mysql::statement::parse_scalar_expression("DATABASE()", SqlModes::DEFAULT)?
+            crate::dialect::mysql::statement::parse_scalar_expression(
+                "DATABASE()",
+                SqlModes::DEFAULT,
+            )?
         };
         set_filter(
             &mut inner,
@@ -223,7 +230,10 @@ fn show_filter(cursor: &mut Cursor<'_>, modes: SqlModes) -> Result<Option<ShowFi
         let from = cursor.at;
         cursor.skip_until(|cursor| cursor.peek() == Some(Tk::Semicolon));
         let (start, end) = cursor.span(from);
-        let expr = crate::dialect::mysql::statement::parse_scalar_expression(&cursor.text[start..end], modes)?;
+        let expr = crate::dialect::mysql::statement::parse_scalar_expression(
+            &cursor.text[start..end],
+            modes,
+        )?;
         return Ok(Some(ShowFilter::Where(Box::new(expr))));
     }
     Ok(None)

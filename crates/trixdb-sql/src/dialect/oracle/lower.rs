@@ -2,24 +2,23 @@
 //! calls, `SYS_CONTEXT`, `DBMS_LOB`, the hierarchy path forms, JSON clauses,
 //! ordered aggregates, `AT TIME ZONE` and `DATE` arithmetic.
 
-use trixdb_syntax::ast::{
-    BinaryOperator, DateTimeField, Expr, Function, FunctionArg, FunctionArgOperator,
-    FunctionArgumentClause, FunctionArguments, Ident, Interval, JsonClauses, JsonResponse,
-    JsonWrapper, TemporalKind, UnaryOperator, Value as AstValue,
+use crate::frontend::lower::{
+    LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call, string_literal,
 };
 use trixdb_core::{
     DataType, DatetimeFault, DbError, FunctionFault, Release, TextKind, TextType, Value,
 };
-use crate::frontend::lower::{
-    LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call,
-    string_literal,
-};
 use trixdb_ir::Scope;
-use trixdb_ir::json_spec::{Act, Spec, Wrapper};
 use trixdb_ir::expr::{
     AggregateFunc, AggregateSpec, BoundExpr, CONSTRUCTOR_MARK, ExprKind, ExtractField,
     IntervalField, JsonFunc, KeepInner, OracleFunc, OrderedAggregate, ScalarFunc, WindowOrderKey,
     datetime_literal, interval_literal,
+};
+use trixdb_ir::json_spec::{Act, Spec, Wrapper};
+use trixdb_syntax::ast::{
+    BinaryOperator, DateTimeField, Expr, Function, FunctionArg, FunctionArgOperator,
+    FunctionArgumentClause, FunctionArguments, Ident, Interval, JsonClauses, JsonResponse,
+    JsonWrapper, TemporalKind, UnaryOperator, Value as AstValue,
 };
 
 use crate::dialect::oracle::raise;
@@ -371,7 +370,10 @@ fn json_constructor<H: LowerHost + ?Sized>(
                         _ => None,
                     };
                     let Some(key) = key else {
-                        return Err(crate::dialect::oracle::raise::refused(2000, "missing VALUE keyword"));
+                        return Err(crate::dialect::oracle::raise::refused(
+                            2000,
+                            "missing VALUE keyword",
+                        ));
                     };
                     args.push(string_literal(key));
                     args.push(host.bind(expr, scope)?);
@@ -381,13 +383,19 @@ fn json_constructor<H: LowerHost + ?Sized>(
             }
             FunctionArg::Wildcard => {
                 if !object {
-                    return Err(crate::dialect::oracle::raise::refused(936, "missing expression"));
+                    return Err(crate::dialect::oracle::raise::refused(
+                        936,
+                        "missing expression",
+                    ));
                 }
                 add_wildcard_columns(host, &mut args, scope, None);
             }
             FunctionArg::QualifiedWildcard(object_name) => {
                 if !object {
-                    return Err(crate::dialect::oracle::raise::refused(936, "missing expression"));
+                    return Err(crate::dialect::oracle::raise::refused(
+                        936,
+                        "missing expression",
+                    ));
                 }
                 let qualifier = super::naming::normalize_ident(object_name.last());
                 let before = args.len();
@@ -823,23 +831,23 @@ pub fn ordered_aggregate<H: LowerHost + ?Sized>(
             (func, arg, String::new(), 0.5, keys)
         }
         _ => {
-                if args.len() != 1 || keys.len() != 1 {
-                    return Err(wrong_arguments());
-                }
-                let fraction = match args[0].node() {
-                    ExprKind::Literal(Value::Int64(v)) => Some(*v as f64),
-                    ExprKind::Literal(Value::Decimal(v)) => Some(v.to_f64()),
-                    ExprKind::Literal(Value::Float64(v)) => Some(*v),
-                    _ => None,
-                }
-                .filter(|v| (0.0..=1.0).contains(v))
-                .ok_or_else(|| {
-                    DbError::Rule(trixdb_core::Rule::PercentileFraction(name.to_string()))
-                })?;
-                let func = AggregateFunc::Percentile {
-                    continuous: name == "PERCENTILE_CONT",
-                };
-                (func, keys[0].expr.clone(), String::new(), fraction, keys)
+            if args.len() != 1 || keys.len() != 1 {
+                return Err(wrong_arguments());
+            }
+            let fraction = match args[0].node() {
+                ExprKind::Literal(Value::Int64(v)) => Some(*v as f64),
+                ExprKind::Literal(Value::Decimal(v)) => Some(v.to_f64()),
+                ExprKind::Literal(Value::Float64(v)) => Some(*v),
+                _ => None,
+            }
+            .filter(|v| (0.0..=1.0).contains(v))
+            .ok_or_else(|| {
+                DbError::Rule(trixdb_core::Rule::PercentileFraction(name.to_string()))
+            })?;
+            let func = AggregateFunc::Percentile {
+                continuous: name == "PERCENTILE_CONT",
+            };
+            (func, keys[0].expr.clone(), String::new(), fraction, keys)
         }
     };
     Ok(AggregateSpec {

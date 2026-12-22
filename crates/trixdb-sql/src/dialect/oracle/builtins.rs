@@ -1,8 +1,8 @@
 //! The scalar builtins of Oracle SQL: spellings, argument counts and the types
 //! their arguments are converted to.
 
-use trixdb_core::{DataType, DbError, Release, Rule, Value};
 use crate::frontend::lower::{LowerHost, string_literal};
+use trixdb_core::{DataType, DbError, Release, Rule, Value};
 use trixdb_ir::expr::{
     BoundExpr, ConcatMode, ExprKind, ExtremumNullMode, MathFunc, ModZeroMode, OracleFunc,
     ReplaceMode, ScalarFunc, TrimSide,

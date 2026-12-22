@@ -11,14 +11,14 @@ use std::borrow::Cow;
 use std::ops::ControlFlow;
 use trixdb_syntax::visit::{self, Visit, VisitMut as _, VisitorMut};
 
+use crate::dialect::oracle::plsql;
+use trixdb_catalog::CatalogState;
+use trixdb_compiler_port::procedure::StoredCode;
+use trixdb_core::{DbError, Dialect};
 use trixdb_syntax::ast::{
     Expr, FunctionArg, FunctionArguments, Ident, Query, Select, SelectItem, SetExpr,
     Value as AstValue,
 };
-use trixdb_catalog::CatalogState;
-use trixdb_compiler_port::procedure::StoredCode;
-use trixdb_core::{DbError, Dialect};
-use crate::dialect::oracle::plsql;
 
 /// Alias of the first projection item of a lowered routine call; it carries
 /// the routine's qualified name as a string literal.

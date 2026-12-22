@@ -31,6 +31,7 @@ use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_engine::dml::contains_subquery_marker;
 
 use crate::dialect::BindConfig;
+use crate::frontend::expr_bind::ScalarSubqueryCapture;
 use crate::frontend_compiler::ScalarSubquerySpec;
 use crate::frontend_compiler::subquery::PlannedSubqueryCapture;
 use crate::frontend_compiler::subquery::build_subquery_specs;
@@ -38,7 +39,6 @@ use crate::frontend_compiler::{
     QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, drain,
     plan_query_with_column_usage,
 };
-use crate::frontend::expr_bind::ScalarSubqueryCapture;
 use trixdb_ir::SubqueryRunner;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_storage::{FrozenReadView, Storage, Transaction};
@@ -1081,7 +1081,10 @@ impl DmlSourcePlan for SqlSourceQuery {
     }
 }
 
-pub(crate) fn source_query(query: trixdb_syntax::ast::Query, config: &dyn BindConfig) -> SourceQuery {
+pub(crate) fn source_query(
+    query: trixdb_syntax::ast::Query,
+    config: &dyn BindConfig,
+) -> SourceQuery {
     SourceQuery::new(Arc::new(SqlSourceQuery::new(query, config)))
 }
 

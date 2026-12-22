@@ -1,11 +1,9 @@
 //! The conflict clauses of a MySQL `INSERT`.
 
 use std::ops::ControlFlow;
-use trixdb_syntax::ast::{
-    AssignmentTarget, Expr, FunctionArg, FunctionArguments, Ident, Insert,
-};
-use trixdb_syntax::visit;
 use trixdb_core::DbError;
+use trixdb_syntax::ast::{AssignmentTarget, Expr, FunctionArg, FunctionArguments, Ident, Insert};
+use trixdb_syntax::visit;
 
 /// The parsed form of a MySQL INSERT conflict clause before column binding.
 pub enum UpsertSyntax {
@@ -69,8 +67,7 @@ pub fn rejected_row_values(mut expr: Expr, rejected_row: &str) -> Expr {
         if let Expr::Function(function) = node
             && function.name.to_string().eq_ignore_ascii_case("VALUES")
             && let FunctionArguments::List(list) = &function.args
-            && let [FunctionArg::Unnamed(Expr::Identifier(column))] =
-                list.args.as_slice()
+            && let [FunctionArg::Unnamed(Expr::Identifier(column))] = list.args.as_slice()
         {
             *node = Expr::CompoundIdentifier(vec![
                 Ident::with_quote('`', rejected_row),

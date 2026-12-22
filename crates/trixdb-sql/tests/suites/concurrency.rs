@@ -229,38 +229,62 @@ fn dropping_unique_index_releases_value_guards() {
 
 use trixdb_sql::EngineExt as _;
 
-
 #[test]
 fn mysql_counter_updates_and_locking_reads_do_not_lose_increments() {
     for locking_read in [false, true] {
         let engine = Engine::in_memory().unwrap();
         let mut setup = engine.session(SessionConfig::mysql());
-        setup.execute("CREATE TABLE counter_updates (id INT PRIMARY KEY, n INT NOT NULL)", &[]).unwrap();
-        setup.execute("INSERT INTO counter_updates VALUES (1, 0)", &[]).unwrap();
+        setup
+            .execute(
+                "CREATE TABLE counter_updates (id INT PRIMARY KEY, n INT NOT NULL)",
+                &[],
+            )
+            .unwrap();
+        setup
+            .execute("INSERT INTO counter_updates VALUES (1, 0)", &[])
+            .unwrap();
         setup.commit().unwrap();
 
         let start = std::sync::Arc::new(std::sync::Barrier::new(12));
-        let tasks: Vec<_> = (0..12).map(|_| {
-            let engine = engine.clone();
-            let start = start.clone();
-            std::thread::spawn(move || {
-                let mut session = engine.session(SessionConfig::mysql());
-                start.wait();
-                for _ in 0..25 {
-                    session.execute("START TRANSACTION", &[]).unwrap();
-                    if locking_read {
-                        let n = count(&mut session, "SELECT n FROM counter_updates WHERE id = 1 FOR UPDATE");
-                        session.execute(&format!("UPDATE counter_updates SET n = {} WHERE id = 1", n + 1), &[]).unwrap();
-                    } else {
-                        session.execute("UPDATE counter_updates SET n = n + 1 WHERE id = 1", &[]).unwrap();
+        let tasks: Vec<_> = (0..12)
+            .map(|_| {
+                let engine = engine.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    let mut session = engine.session(SessionConfig::mysql());
+                    start.wait();
+                    for _ in 0..25 {
+                        session.execute("START TRANSACTION", &[]).unwrap();
+                        if locking_read {
+                            let n = count(
+                                &mut session,
+                                "SELECT n FROM counter_updates WHERE id = 1 FOR UPDATE",
+                            );
+                            session
+                                .execute(
+                                    &format!(
+                                        "UPDATE counter_updates SET n = {} WHERE id = 1",
+                                        n + 1
+                                    ),
+                                    &[],
+                                )
+                                .unwrap();
+                        } else {
+                            session
+                                .execute("UPDATE counter_updates SET n = n + 1 WHERE id = 1", &[])
+                                .unwrap();
+                        }
+                        session.commit().unwrap();
                     }
-                    session.commit().unwrap();
-                }
+                })
             })
-        }).collect();
+            .collect();
         for task in tasks {
             task.join().unwrap();
         }
-        assert_eq!(count(&mut setup, "SELECT n FROM counter_updates WHERE id = 1"), 300);
+        assert_eq!(
+            count(&mut setup, "SELECT n FROM counter_updates WHERE id = 1"),
+            300
+        );
     }
 }

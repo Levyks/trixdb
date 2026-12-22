@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use trixdb_syntax::visit::{self, Visit as _, VisitMut as _, Visitor, VisitorMut};
 
+use crate::frontend::lower::RelationShapes;
+use trixdb_core::DbError;
 use trixdb_syntax::ast::{
     BinaryOperator, Expr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, Query, Select,
     SelectItem, TableFactor, TableWithJoins,
 };
-use trixdb_core::DbError;
-use crate::frontend::lower::RelationShapes;
 
 use crate::dialect::oracle::naming::normalize_ident;
 

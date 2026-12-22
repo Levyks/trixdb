@@ -8,11 +8,11 @@
 use std::ops::ControlFlow;
 use trixdb_syntax::visit::{VisitMut as _, VisitorMut};
 
+use trixdb_compiler_port::bind::{BindLabel, BindLayout, Occurrence};
+use trixdb_core::{DataType, DbError, SqlModes};
 use trixdb_syntax::ast::{
     Expr as Ast, Function, FunctionArguments, Statement as AstStatement, Value as AstValue,
 };
-use trixdb_compiler_port::bind::{BindLabel, BindLayout, Occurrence};
-use trixdb_core::{DataType, DbError, SqlModes};
 
 use super::program::Read;
 use crate::dialect::mysql::statement::MysqlStatement;
@@ -59,12 +59,10 @@ impl Substitute<'_> {
 }
 
 fn is_values_call(function: &Function) -> bool {
-    function.name.is_word("VALUES")
-        && matches!(function.args, FunctionArguments::List(_))
+    function.name.is_word("VALUES") && matches!(function.args, FunctionArguments::List(_))
 }
 
 impl VisitorMut for Substitute<'_> {
-
     fn pre_visit_expr(&mut self, expr: &mut Ast) -> ControlFlow<()> {
         if let Ast::Function(function) = expr
             && is_values_call(function)
@@ -169,7 +167,9 @@ pub fn single_item(statement: &mut AstStatement) -> Option<&mut Ast> {
         return None;
     };
     match select.projection.as_mut_slice() {
-        [SelectItem::UnnamedExpr { expr, .. } | SelectItem::ExprWithAlias { expr, .. }] => Some(expr),
+        [SelectItem::UnnamedExpr { expr, .. } | SelectItem::ExprWithAlias { expr, .. }] => {
+            Some(expr)
+        }
         _ => None,
     }
 }

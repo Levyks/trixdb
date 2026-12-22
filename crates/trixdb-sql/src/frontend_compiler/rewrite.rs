@@ -5,9 +5,9 @@
 use std::borrow::Cow;
 use std::ops::ControlFlow;
 
+use trixdb_core::{DbError, Dialect};
 use trixdb_syntax::ast::{Ident, Query, TableAlias, TableFactor};
 use trixdb_syntax::visit::{self, Visit as _, VisitMut as _, Visitor, VisitorMut};
-use trixdb_core::{DbError, Dialect};
 
 pub(crate) fn lower_query<'a>(
     query: &'a Query,

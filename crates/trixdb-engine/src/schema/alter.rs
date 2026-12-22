@@ -743,7 +743,8 @@ impl Alteration<'_> {
                 for (key, desc) in &spec.keys {
                     let IndexKey::Column { name, prefix } = key else {
                         return Err(DbError::Unsupported(
-                            "expression keys in ALTER TABLE require a standalone CREATE INDEX".into(),
+                            "expression keys in ALTER TABLE require a standalone CREATE INDEX"
+                                .into(),
                         ));
                     };
                     if prefix.is_some() {
@@ -770,7 +771,11 @@ impl Alteration<'_> {
                     .as_ref()
                     .map_or(fallback, |label| label.key.clone());
                 if self.table.indexes.iter().any(|index| index.name == name)
-                    || self.env.catalog.find_index(&self.table.schema, &name).is_some()
+                    || self
+                        .env
+                        .catalog
+                        .find_index(&self.table.schema, &name)
+                        .is_some()
                 {
                     return Err(DbError::IndexAlreadyExists(format!(
                         "{}.{}",
@@ -779,7 +784,10 @@ impl Alteration<'_> {
                 }
                 validate_mysql_partition_key_columns(
                     &self.table,
-                    &columns.iter().map(|column| column.column_idx).collect::<Vec<_>>(),
+                    &columns
+                        .iter()
+                        .map(|column| column.column_idx)
+                        .collect::<Vec<_>>(),
                     &name,
                 )?;
                 let index = IndexDef {
@@ -794,7 +802,9 @@ impl Alteration<'_> {
                         .as_ref()
                         .map(|label| label.spelling.clone())
                         .unwrap_or_default(),
-                    constraint: spec.declared_constraint.then_some(ConstraintProvenance::Unique),
+                    constraint: spec
+                        .declared_constraint
+                        .then_some(ConstraintProvenance::Unique),
                     state: ConstraintState::ENABLED_VALIDATED,
                     attributes: spec.attributes.clone(),
                     key_index: None,

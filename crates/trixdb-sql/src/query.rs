@@ -1,11 +1,6 @@
 //! The programs of statements that return rows: queries, `EXPLAIN` and `SHOW`.
 
 use std::sync::{Arc, Mutex};
-use trixdb_syntax::ast::{
-    Expr, LockWait, Query, SelectItem, SetExpr, Statement as Ast,
-    Value as AstValue,
-};
-use trixdb_syntax::visit;
 use trixdb_compiler_port::{
     BindLayout, CompileInput, QueryContext, QueryOutput, QueryProgram as QueryPort, SnapshotRead,
 };
@@ -13,6 +8,10 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_executor::operators::collect;
 use trixdb_ir::controls::{PlanControls, PlanStatsSnapshot};
 use trixdb_storage::FrozenReadView;
+use trixdb_syntax::ast::{
+    Expr, LockWait, Query, SelectItem, SetExpr, Statement as Ast, Value as AstValue,
+};
+use trixdb_syntax::visit;
 
 use crate::frontend_compiler::direct::{self, DirectOutput, DirectPlan};
 use crate::frontend_compiler::{
@@ -869,7 +868,9 @@ impl QueryPort for Show {
         };
         let (schema, rows) = crate::sysrel::with_host(&scan, |host| {
             let Ast::Show(show) = &self.parsed.statement else {
-                return Err(DbError::Internal("a SHOW plan over another statement".into()));
+                return Err(DbError::Internal(
+                    "a SHOW plan over another statement".into(),
+                ));
             };
             crate::dialect::mysql::dictionary::execute_show(show, ctx.catalog, host)
         })?;
@@ -910,7 +911,11 @@ impl QueryPort for MysqlShow {
             rights: crate::rights::concrete_plan_rights(&ctx.rights)?,
         };
         let (schema, rows) = crate::sysrel::with_host(&scan, |host| {
-            crate::dialect::mysql::dictionary::execute_show_command(&self.command, ctx.catalog, host)
+            crate::dialect::mysql::dictionary::execute_show_command(
+                &self.command,
+                ctx.catalog,
+                host,
+            )
         })?;
         Ok(QueryOutput::Rows {
             schema: schema.into(),

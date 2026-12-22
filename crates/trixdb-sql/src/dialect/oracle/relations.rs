@@ -16,7 +16,6 @@ pub const VIRTUAL_RELATIONS: &[&str] = &[
     "ALL_DB_LINKS",
     "ALL_CONTEXT",
     "ALL_CREDENTIALS",
-
     "USER_TABLES",
     "ALL_TABLES",
     "DBA_TABLES",

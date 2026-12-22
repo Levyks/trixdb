@@ -5,19 +5,19 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use trixdb_syntax::visit;
 
-use trixdb_syntax::ast::{
-    AssignmentTarget, GroupByExpr, Insert, ObjectName, Query, Select, SelectItem,
-    SetExpr, Statement as Ast, TableFactor, TableWithJoins, Update,
-};
+use crate::frontend::CatalogScope as _;
+use crate::frontend::expr_bind::Binder;
 use trixdb_catalog::{CatalogState, TableDef, ViewCheckOption, ViewDef};
 use trixdb_compiler_port::dml::{ViewRow, ViewRowSource, ViewWrite, insert_arity_error};
 use trixdb_compiler_port::{BindLayout, CompileInput, QueryContext, TriggerEvent};
 use trixdb_core::{DbError, Dialect, Row, Value};
-use crate::frontend::CatalogScope as _;
-use crate::frontend::expr_bind::Binder;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{BoundExpr, ExprKind, map_bound_children};
 use trixdb_rowstore::values::coerce_column;
+use trixdb_syntax::ast::{
+    AssignmentTarget, GroupByExpr, Insert, ObjectName, Query, Select, SelectItem, SetExpr,
+    Statement as Ast, TableFactor, TableWithJoins, Update,
+};
 
 use crate::dialect::{BindConfig, BindConfigExt as _};
 use crate::frontend_compiler::ReadContext;
@@ -262,7 +262,11 @@ fn resolve_layer(
 /// in an updatable view.
 fn updatable_select(
     query: &Query,
-) -> Option<(&ObjectName, Option<&trixdb_syntax::ast::TableAlias>, &Select)> {
+) -> Option<(
+    &ObjectName,
+    Option<&trixdb_syntax::ast::TableAlias>,
+    &Select,
+)> {
     if query.with.is_some() {
         return None;
     }
@@ -299,8 +303,7 @@ fn updatable_select(
     else {
         return None;
     };
-    if args.is_some() || !partitions.is_empty() || !index_hints.is_empty()
-    {
+    if args.is_some() || !partitions.is_empty() || !index_hints.is_empty() {
         return None;
     }
     Some((name, alias.as_ref(), select))
@@ -537,9 +540,11 @@ pub(crate) fn lower(
     input: &CompileInput<'_>,
 ) -> Result<Option<ViewWriteLower>, DbError> {
     let (target, event, returning) = match &parsed.statement {
-        Ast::Insert(insert) => {
-            (&insert.table, TriggerEvent::Insert, insert.returning.is_some())
-        }
+        Ast::Insert(insert) => (
+            &insert.table,
+            TriggerEvent::Insert,
+            insert.returning.is_some(),
+        ),
         Ast::Update(update) => match update.tables.as_slice() {
             [table] => match table_name(table) {
                 Some(name) => (name, TriggerEvent::Update, update.returning.is_some()),

@@ -4,8 +4,8 @@
 
 use std::collections::HashMap;
 
-use trixdb_core::DbError;
 use crate::frontend::bind::{BindLabel, MAX_BIND_SLOTS, SlotAllocator};
+use trixdb_core::DbError;
 
 /// The slot of every placeholder of an Oracle statement.
 pub fn number(labels: &[BindLabel]) -> Result<Vec<u32>, DbError> {
@@ -31,7 +31,8 @@ pub fn number(labels: &[BindLabel]) -> Result<Vec<u32>, DbError> {
         .iter()
         .map(|label| match label {
             BindLabel::Numbered(number) => Ok(number - 1),
-            BindLabel::Named { spelling, quoted } => match named.get(&(spelling.as_str(), *quoted)) {
+            BindLabel::Named { spelling, quoted } => match named.get(&(spelling.as_str(), *quoted))
+            {
                 Some(slot) => Ok(*slot),
                 None => {
                     let slot = slots.take_free()?;

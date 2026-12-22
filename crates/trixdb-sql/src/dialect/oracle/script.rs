@@ -2,9 +2,9 @@
 
 use std::borrow::Cow;
 
+use crate::frontend::script::{ProceduralEntry, ScriptLexis, split};
 use trixdb_core::DbError;
 use trixdb_core::sqltext::skip_leading_comments;
-use crate::frontend::script::{ProceduralEntry, ScriptLexis, split};
 
 const LEXIS: ScriptLexis = ScriptLexis {
     q_quotes: true,

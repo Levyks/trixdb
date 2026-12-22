@@ -140,10 +140,7 @@ fn clause(cursor: &mut Cursor<'_, '_>) -> Result<Partitioning, DbError> {
                 parse_column_list(cursor, false)?,
             )
         } else {
-            (
-                PartitionMethod::Range,
-                vec![parse_key_expression(cursor)?],
-            )
+            (PartitionMethod::Range, vec![parse_key_expression(cursor)?])
         }
     } else if cursor.eat_word("LIST") {
         if cursor.eat_word("COLUMNS") {
@@ -152,10 +149,7 @@ fn clause(cursor: &mut Cursor<'_, '_>) -> Result<Partitioning, DbError> {
                 parse_column_list(cursor, false)?,
             )
         } else {
-            (
-                PartitionMethod::List,
-                vec![parse_key_expression(cursor)?],
-            )
+            (PartitionMethod::List, vec![parse_key_expression(cursor)?])
         }
     } else {
         return Err(DbError::Syntax(
@@ -377,8 +371,8 @@ fn parse_time_span(cursor: &mut Cursor<'_, '_>) -> Result<(u32, IntervalUnit), D
         .and_then(|text| text.parse::<u32>().ok())
         .filter(|n| *n > 0)
         .ok_or_else(|| {
-        DbError::Partition("interval and retention counts must be positive integers".into())
-    })?;
+            DbError::Partition("interval and retention counts must be positive integers".into())
+        })?;
     let unit = if cursor.eat_word("HOUR") {
         IntervalUnit::Hour
     } else if cursor.eat_word("DAY") {
@@ -680,7 +674,8 @@ mod tests {
             "CREATE TABLE t (a INT, b INT) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 \
              PARTITION BY RANGE COLUMNS(a, b) (PARTITION p0 VALUES LESS THAN (10, 'x'), \
              PARTITION p1 VALUES LESS THAN (MAXVALUE, MAXVALUE))",
-        ).unwrap();
+        )
+        .unwrap();
         let Some(Partitioning::Fixed {
             method,
             key,
@@ -718,7 +713,8 @@ mod tests {
         let range = clause_of(
             "CREATE TABLE tr (d DATE) PARTITION BY RANGE (TO_DAYS(d)) \
              (PARTITION p0 VALUES LESS THAN (730000))",
-        ).unwrap();
+        )
+        .unwrap();
         let Some(Partitioning::Fixed { key, .. }) = range else {
             panic!("expected fixed partitioning");
         };
@@ -752,7 +748,8 @@ mod tests {
         let partitioning = clause_of(
             "CREATE TABLE l (a INT, b INT) PARTITION BY LIST COLUMNS(a, b) \
              (PARTITION p0 VALUES IN ((1, -2), (NULL, 3), (4, 'x')))",
-        ).unwrap();
+        )
+        .unwrap();
         let Some(Partitioning::Fixed { partitions, .. }) = partitioning else {
             panic!("expected fixed partitioning");
         };

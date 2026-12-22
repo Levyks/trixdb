@@ -101,7 +101,8 @@ fn column<'r>(
 
 /// Number and state of a condition as a client sees them.
 pub fn code_and_state(error: &DbError) -> (u16, String) {
-    let diagnostic = crate::dialect::mysql::diagnose(error, &FaultContext::default(), &Default::default());
+    let diagnostic =
+        crate::dialect::mysql::diagnose(error, &FaultContext::default(), &Default::default());
     (
         u16::try_from(diagnostic.code).unwrap_or(u16::MAX),
         diagnostic.state.unwrap_or_default().into_owned(),

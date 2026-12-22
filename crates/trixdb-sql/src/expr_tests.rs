@@ -2,12 +2,12 @@
 mod builtin_tests {
     use crate::config::LanguageState;
     use crate::dialect::BindConfigExt as _;
-    use trixdb_syntax::ast::{SelectItem, SetExpr, Statement};
-    use trixdb_core::Dialect;
-    use trixdb_core::{DbError, Decimal, Row, Value};
     use crate::frontend::bind::BindLayout;
     use crate::frontend::expr_bind::Binder;
+    use trixdb_core::Dialect;
+    use trixdb_core::{DbError, Decimal, Row, Value};
     use trixdb_ir::Scope;
+    use trixdb_syntax::ast::{SelectItem, SetExpr, Statement};
 
     fn eval_sql(dialect: Dialect, sql: &str) -> Result<Value, DbError> {
         let config = match dialect {

@@ -14,7 +14,10 @@ fn mysql_reports_explicit_transaction_before_storage_is_opened() {
         let execution = session.execute(sql, &[]).unwrap();
         execution.status.in_transaction
     };
-    assert!(!execute(&mut session, "CREATE TABLE t (id INT PRIMARY KEY)"));
+    assert!(!execute(
+        &mut session,
+        "CREATE TABLE t (id INT PRIMARY KEY)"
+    ));
     assert!(!execute(&mut session, "SELECT 1"));
     assert!(execute(&mut session, "BEGIN"));
     assert!(execute(&mut session, "SELECT 1"));

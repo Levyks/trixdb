@@ -174,7 +174,9 @@ impl MaterializedList {
                             return None;
                         }
                         let key = collation.group_key(text).into_owned();
-                        bytes = bytes.saturating_add(48).saturating_add(key.capacity() as u64);
+                        bytes = bytes
+                            .saturating_add(48)
+                            .saturating_add(key.capacity() as u64);
                         if bytes > self.budget {
                             *cached = Some(TextIndex {
                                 collation,

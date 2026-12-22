@@ -632,8 +632,13 @@ fn mysql_serializable_join_protects_both_inputs_from_read_committed_writers() {
     run(&mut writer, "UPDATE a SET x = 8 WHERE id = 1");
     run(&mut writer, "UPDATE b SET y = 8 WHERE id = 1");
     run(&mut reader, "START TRANSACTION");
-    run(&mut reader, "SELECT a.id FROM a JOIN b ON a.id = b.a_id WHERE b.id = 1 FOR UPDATE OF a");
-    let error = writer.execute("UPDATE b SET y = 9 WHERE id = 1", &[]).unwrap_err();
+    run(
+        &mut reader,
+        "SELECT a.id FROM a JOIN b ON a.id = b.a_id WHERE b.id = 1 FOR UPDATE OF a",
+    );
+    let error = writer
+        .execute("UPDATE b SET y = 9 WHERE id = 1", &[])
+        .unwrap_err();
     assert!(matches!(error, DbError::LockWaitTimeout), "{error:?}");
     run(&mut reader, "ROLLBACK");
     run(&mut writer, "UPDATE b SET y = 9 WHERE id = 1");
@@ -642,23 +647,45 @@ fn mysql_serializable_join_protects_both_inputs_from_read_committed_writers() {
 #[test]
 fn mysql_serializable_set_branches_and_views_lock_their_base_rows() {
     let (_engine, mut reader, mut writer) = world(SessionConfig::mysql);
-    run(&mut writer, "CREATE VIEW serial_view AS SELECT id, x FROM a");
+    run(
+        &mut writer,
+        "CREATE VIEW serial_view AS SELECT id, x FROM a",
+    );
     run(&mut writer, "SET SESSION innodb_lock_wait_timeout = 0");
-    run(&mut reader, "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    run(
+        &mut reader,
+        "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+    );
     for (query, writes) in [
-        ("SELECT id FROM a WHERE id = 1 UNION ALL SELECT id FROM b WHERE id = 3",
-         vec!["UPDATE a SET x = 8 WHERE id = 1", "UPDATE b SET y = 8 WHERE id = 3"]),
-        ("SELECT id FROM serial_view WHERE id = 2", vec!["UPDATE a SET x = 8 WHERE id = 2"]),
-        ("WITH q AS (SELECT id FROM a WHERE id = 3) SELECT id FROM q", vec!["UPDATE a SET x = 8 WHERE id = 3"]),
+        (
+            "SELECT id FROM a WHERE id = 1 UNION ALL SELECT id FROM b WHERE id = 3",
+            vec![
+                "UPDATE a SET x = 8 WHERE id = 1",
+                "UPDATE b SET y = 8 WHERE id = 3",
+            ],
+        ),
+        (
+            "SELECT id FROM serial_view WHERE id = 2",
+            vec!["UPDATE a SET x = 8 WHERE id = 2"],
+        ),
+        (
+            "WITH q AS (SELECT id FROM a WHERE id = 3) SELECT id FROM q",
+            vec!["UPDATE a SET x = 8 WHERE id = 3"],
+        ),
     ] {
         run(&mut reader, "START TRANSACTION");
         run(&mut reader, query);
         for sql in &writes {
             let error = writer.execute(sql, &[]).unwrap_err();
-            assert!(matches!(error, DbError::LockWaitTimeout), "{query}: {sql}: {error:?}");
+            assert!(
+                matches!(error, DbError::LockWaitTimeout),
+                "{query}: {sql}: {error:?}"
+            );
         }
         run(&mut reader, "ROLLBACK");
-        for sql in writes { run(&mut writer, sql); }
+        for sql in writes {
+            run(&mut writer, sql);
+        }
     }
 }
 
@@ -799,21 +826,36 @@ fn mysql_locking_reads_recognize_own_writes_after_an_unrelated_commit() {
     let engine = Engine::in_memory().unwrap();
     let mut owner = engine.session(SessionConfig::mysql());
     let mut other = engine.session(SessionConfig::mysql());
-    run(&mut owner, "CREATE TABLE own_lock_t (id INT PRIMARY KEY, n INT)");
+    run(
+        &mut owner,
+        "CREATE TABLE own_lock_t (id INT PRIMARY KEY, n INT)",
+    );
     run(&mut owner, "INSERT INTO own_lock_t VALUES (1, 1)");
     run(&mut owner, "START TRANSACTION");
     run(&mut owner, "UPDATE own_lock_t SET n = 2 WHERE id = 1");
     run(&mut other, "INSERT INTO own_lock_t VALUES (2, 9)");
     assert_eq!(
-        ids(&mut owner, "SELECT n FROM own_lock_t WHERE id = 1 FOR UPDATE"),
+        ids(
+            &mut owner,
+            "SELECT n FROM own_lock_t WHERE id = 1 FOR UPDATE"
+        ),
         [2]
     );
     run(&mut owner, "UPDATE own_lock_t SET n = n + 1 WHERE id = 1");
     assert_eq!(
-        ids(&mut owner, "SELECT n FROM own_lock_t WHERE id = 1 FOR UPDATE"),
+        ids(
+            &mut owner,
+            "SELECT n FROM own_lock_t WHERE id = 1 FOR UPDATE"
+        ),
         [3]
     );
     run(&mut owner, "ROLLBACK");
-    assert_eq!(ids(&mut other, "SELECT n FROM own_lock_t WHERE id = 1"), [1]);
-    assert_eq!(ids(&mut other, "SELECT n FROM own_lock_t WHERE id = 2"), [9]);
+    assert_eq!(
+        ids(&mut other, "SELECT n FROM own_lock_t WHERE id = 1"),
+        [1]
+    );
+    assert_eq!(
+        ids(&mut other, "SELECT n FROM own_lock_t WHERE id = 2"),
+        [9]
+    );
 }

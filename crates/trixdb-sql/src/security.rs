@@ -4,15 +4,15 @@
 //! statement uses on a catalog cut and lists one requirement per use. The
 //! engine decides each of them against the grants current on that cut.
 
+use crate::dialect::oracle::ddl::OracleDdlCommand;
+use trixdb_catalog::{CatalogState, ProgramUnitKind, ViewDef};
+use trixdb_compiler_port::{AccessPlan, AccessRequirement, ViewAccess};
+use trixdb_core::DbError;
 use trixdb_syntax::ast::{
     AssignmentTarget, MergeAction, ObjectName, ObjectType, ShowKind, Statement, TableFactor,
     TableWithJoins,
 };
 use trixdb_syntax::visit::Visit;
-use trixdb_catalog::{CatalogState, ProgramUnitKind, ViewDef};
-use trixdb_compiler_port::{AccessPlan, AccessRequirement, ViewAccess};
-use trixdb_core::DbError;
-use crate::dialect::oracle::ddl::OracleDdlCommand;
 
 pub use trixdb_catalog::{
     Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, ObjectClass, PUBLIC_ID, Principal,

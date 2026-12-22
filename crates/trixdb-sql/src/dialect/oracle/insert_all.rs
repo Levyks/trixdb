@@ -53,10 +53,7 @@ fn into_clause(parser: &mut Parser<'_>) -> Result<MultiTableIntoAst, DbError> {
 }
 
 /// The `INTO` clauses at the cursor. `missing` is the error of having none.
-fn into_clauses(
-    parser: &mut Parser<'_>,
-    missing: &str,
-) -> Result<Vec<MultiTableIntoAst>, DbError> {
+fn into_clauses(parser: &mut Parser<'_>, missing: &str) -> Result<Vec<MultiTableIntoAst>, DbError> {
     let mut clauses = Vec::new();
     while parser.is_kw(Kw::Into) {
         clauses.push(into_clause(parser)?);

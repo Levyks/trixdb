@@ -1,4 +1,3 @@
-use trixdb_syntax::ast::Statement;
 use trixdb_core::Dialect;
 use trixdb_core::{DataType, Row, Value};
 use trixdb_executor::operators::collect;
@@ -8,6 +7,7 @@ use trixdb_sql::config::CreationContextExt as _;
 use trixdb_sql::planner::{ReadContext, plan_query};
 use trixdb_sql::rowstore::write_row_and_indexes;
 use trixdb_storage::Storage;
+use trixdb_syntax::ast::Statement;
 
 fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) -> TableDef {
     TableDef {

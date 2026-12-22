@@ -1,8 +1,8 @@
 //! MySQL script splitting and the lexical entry into stored code.
 
+use crate::frontend::script::{ScriptLexis, split};
 use trixdb_core::DbError;
 use trixdb_core::sqltext::skip_leading_comments;
-use crate::frontend::script::{ScriptLexis, split};
 
 const LEXIS: ScriptLexis = ScriptLexis {
     q_quotes: false,

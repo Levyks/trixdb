@@ -5,13 +5,6 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use trixdb_catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind};
-use trixdb_compiler_port::procedure::{ProceduralHost, RowImage, StoredCode, UnitIdentity};
-use trixdb_compiler_port::{
-    CompiledTrigger, Effects, PlsqlOutBind, ProceduralRuntime, Statement, StatementAction,
-    StatementClass, TriggerCompiler, TriggerHeader, TriggerRun, VarValue,
-};
-use trixdb_core::{DataType, DbError, Dialect, Fault, FaultContext, Phase, SqlModes, Value};
 use crate::dialect::mysql::statement::MysqlStatement;
 use crate::dialect::mysql::stored::program::Program;
 use crate::dialect::mysql::stored::run::{Machine, Routines};
@@ -19,6 +12,13 @@ use crate::dialect::mysql::stored::{
     self as mysql, CompiledRoutine, Definition, Header, StatementCompiler,
 };
 use crate::dialect::oracle::plsql;
+use trixdb_catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind};
+use trixdb_compiler_port::procedure::{ProceduralHost, RowImage, StoredCode, UnitIdentity};
+use trixdb_compiler_port::{
+    CompiledTrigger, Effects, PlsqlOutBind, ProceduralRuntime, Statement, StatementAction,
+    StatementClass, TriggerCompiler, TriggerHeader, TriggerRun, VarValue,
+};
+use trixdb_core::{DataType, DbError, Dialect, Fault, FaultContext, Phase, SqlModes, Value};
 
 use crate::parser::ParsedStatement;
 

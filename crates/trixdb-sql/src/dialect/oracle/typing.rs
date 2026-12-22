@@ -2,12 +2,12 @@
 //! type and convert the others with the session's formats; this decides the
 //! conversions when an expression is bound, so evaluation never guesses.
 
-use trixdb_syntax::ast::Expr;
+use crate::frontend::lower::{LowerHost, SessionValue, string_literal};
 use trixdb_compiler_port::BindConfig;
 use trixdb_core::{DataType, DbError, Row, TextKind, TextType, Value};
-use crate::frontend::lower::{LowerHost, SessionValue, string_literal};
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, OracleFunc, ScalarFunc};
 use trixdb_ir::{BinaryOp, Scope};
+use trixdb_syntax::ast::Expr;
 
 /// The families conversion tells apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

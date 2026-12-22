@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use trixdb_syntax::ast::{
-    Expr, ShowKind, Statement as Ast, TransactionMode,
-    Value as AstValue,
-};
+use crate::dialect::mysql::command::MysqlCommand;
+use crate::dialect::mysql::session::{SessionCommand, session_command, value_query};
+use crate::dialect::oracle::ddl::OracleDdlCommand;
+use crate::frontend::classify::Classification;
 use trixdb_compiler_port::dml::Mutation;
 use trixdb_compiler_port::{
     AccessPlan, Assigned, Command, CompileInput, Program, SessionChange, SessionStatement,
@@ -14,12 +14,9 @@ use trixdb_compiler_port::{
 };
 use trixdb_core::sqltext::skip_leading_comments;
 use trixdb_core::{DbError, Dialect, IsolationLevel, Language, SqlModes, Value};
-use crate::dialect::mysql::command::MysqlCommand;
-use crate::dialect::mysql::session::{SessionCommand, session_command, value_query};
-use crate::dialect::oracle::ddl::OracleDdlCommand;
 use trixdb_engine::result::ContextFingerprint;
-use crate::frontend::classify::Classification;
 use trixdb_ir::Validity;
+use trixdb_syntax::ast::{Expr, ShowKind, Statement as Ast, TransactionMode, Value as AstValue};
 
 use crate::dialect::{BindConfig, semantics_for};
 use crate::frontend_compiler::dml;

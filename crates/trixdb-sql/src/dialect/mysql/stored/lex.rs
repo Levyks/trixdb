@@ -1,8 +1,8 @@
 //! The tokens of stored code with their place in the text, and the cursor the
 //! block parser reads them through.
 
-use trixdb_syntax::SmolStr;
 use trixdb_core::{DbError, SqlModes};
+use trixdb_syntax::SmolStr;
 use trixdb_syntax::{Dialect, Tk, Token, lexer};
 
 /// The tokens of `text`, written under `modes`, without the end.

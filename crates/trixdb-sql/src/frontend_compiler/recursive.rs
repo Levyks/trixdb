@@ -6,13 +6,13 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use trixdb_syntax::ast::{Cte, Query, SetExpr, SetOperator};
+use crate::frontend::expr_bind::Binder;
 use trixdb_core::{ColumnMeta, DbError, Row, Rule, Value};
 use trixdb_executor::operators::DistinctRows;
-use crate::frontend::expr_bind::Binder;
-use trixdb_syntax::visit;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::spec::{FetchCount, RowLimit};
+use trixdb_syntax::ast::{Cte, Query, SetExpr, SetOperator};
+use trixdb_syntax::visit;
 
 use crate::dialect::BindConfigExt as _;
 
@@ -192,8 +192,7 @@ pub(super) fn compile(
     let distinct = branches(&cte.query.body, bounded, &mut all)?;
     let (recursive, anchors): (Vec<_>, Vec<_>) = all.into_iter().partition(|branch| {
         visit::visit_relations(*branch, |relation| {
-            let found = relation.0.len() == 1
-                && normalize_ident(&relation.0[0], dialect) == name;
+            let found = relation.0.len() == 1 && normalize_ident(&relation.0[0], dialect) == name;
             if found {
                 std::ops::ControlFlow::Break(())
             } else {

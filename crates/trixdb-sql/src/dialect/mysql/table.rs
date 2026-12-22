@@ -1,15 +1,15 @@
 //! MySQL column and constraint lowering: declared types are kept and
 //! `AUTO_INCREMENT` makes an identity column.
 
-use trixdb_syntax::ast::{
-    ColumnDef, ColumnOption, ColumnOptionDef, ConstraintAttributes, DataType as AstDataType, Expr,
-    Ident, Statement, TableConstraint,
-};
-use trixdb_catalog::Label;
-use trixdb_core::{CollationId, DataType, DbError};
 use crate::frontend::ddl::{
     ColumnChange, ColumnSpec, ConstraintSpec, DdlRules, lower_change, lower_column,
     lower_constraint,
+};
+use trixdb_catalog::Label;
+use trixdb_core::{CollationId, DataType, DbError};
+use trixdb_syntax::ast::{
+    ColumnDef, ColumnOption, ColumnOptionDef, ConstraintAttributes, DataType as AstDataType, Expr,
+    Ident, Statement, TableConstraint,
 };
 
 use crate::dialect::mysql::expression::{charset_named, collation_named};
@@ -221,7 +221,8 @@ mod tests {
     use crate::frontend::ddl::IdentityKind;
 
     fn table(sql: &str) -> trixdb_syntax::ast::CreateTable {
-        let parsed = crate::dialect::mysql::statement::parse(sql, trixdb_core::SqlModes::DEFAULT).unwrap();
+        let parsed =
+            crate::dialect::mysql::statement::parse(sql, trixdb_core::SqlModes::DEFAULT).unwrap();
         let Statement::CreateTable(create) = parsed.statement else {
             panic!("expected CREATE TABLE");
         };

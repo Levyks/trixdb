@@ -2,6 +2,10 @@
 
 use std::sync::Arc;
 
+use crate::dialect::mysql::command::MysqlCommand;
+use crate::dialect::mysql::stored::{
+    self, Account, Characteristics, Definition, EventHeader, Header, raise,
+};
 use trixdb_catalog::{
     EventSchedule, EventTimes, ProgramUnitDef, ProgramUnitKind, RightsPolicy, UnitAttributes,
 };
@@ -9,10 +13,6 @@ use trixdb_compiler_port::diagnostics::{Condition, ConditionLevel};
 use trixdb_compiler_port::schema::{CreateProgramUnit, ObjectTarget};
 use trixdb_compiler_port::{Command, CompileInput, SchemaCommand, TriggerEvent, TriggerTiming};
 use trixdb_core::{DbError, Value};
-use crate::dialect::mysql::command::MysqlCommand;
-use crate::dialect::mysql::stored::{
-    self, Account, Characteristics, Definition, EventHeader, Header, raise,
-};
 
 use crate::dialect::BindConfigExt as _;
 use crate::stored::BodySql;
@@ -39,9 +39,7 @@ pub(crate) fn lower(command: &MysqlCommand, input: &CompileInput<'_>) -> Result<
             if_exists,
             name,
         } => lowering.drop_unit(*kind, *if_exists, name)?,
-        MysqlCommand::ShowCreateUnit { .. }
-        | MysqlCommand::Show(_)
-        | MysqlCommand::Role(_) => {
+        MysqlCommand::ShowCreateUnit { .. } | MysqlCommand::Show(_) | MysqlCommand::Role(_) => {
             return Err(DbError::Internal("SHOW is not a definition".into()));
         }
     }))

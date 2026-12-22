@@ -1421,13 +1421,21 @@ fn partition_high_value(table: &TableDef, partition: &PartitionMeta) -> Value {
     match &partition.bounds {
         PartitionBounds::Timestamp { high_bound, .. } => {
             if key_types.first().is_some_and(|ty| **ty == DataType::Uuid) {
-                return Value::Varchar(if trixdb_core::uuid_v7::boundary(*high_bound, false).is_ok() {
-                    format!("UUID_V7_MIN(TIMESTAMP'{}')", signed_timestamp_text(*high_bound))
-                } else {
-                    "MAXVALUE".into()
-                });
+                return Value::Varchar(
+                    if trixdb_core::uuid_v7::boundary(*high_bound, false).is_ok() {
+                        format!(
+                            "UUID_V7_MIN(TIMESTAMP'{}')",
+                            signed_timestamp_text(*high_bound)
+                        )
+                    } else {
+                        "MAXVALUE".into()
+                    },
+                );
             }
-            Value::Varchar(temporal_partition_text(*high_bound, key_types.first().copied()))
+            Value::Varchar(temporal_partition_text(
+                *high_bound,
+                key_types.first().copied(),
+            ))
         }
         PartitionBounds::RangeUpper(values) => Value::Varchar(
             values
@@ -1845,10 +1853,18 @@ impl OracleCursor {
                         privileges.extend(["CREATE TABLE".into(), "CREATE SEQUENCE".into()]);
                     }
                     if subject.is_dba {
-                        privileges.extend(trixdb_catalog::SYSTEM_PRIVILEGES.iter().map(|s| (*s).to_owned()));
+                        privileges.extend(
+                            trixdb_catalog::SYSTEM_PRIVILEGES
+                                .iter()
+                                .map(|s| (*s).to_owned()),
+                        );
                     }
                 } else {
-                    privileges.extend(trixdb_catalog::SYSTEM_PRIVILEGES.iter().map(|s| (*s).to_owned()));
+                    privileges.extend(
+                        trixdb_catalog::SYSTEM_PRIVILEGES
+                            .iter()
+                            .map(|s| (*s).to_owned()),
+                    );
                 }
                 for name in privileges {
                     static_rows.push(Row::new(vec![Value::Varchar(name)]));
@@ -1863,7 +1879,9 @@ impl OracleCursor {
                         }
                     }
                     for (name, principal) in catalog.principals() {
-                        if principal.kind == trixdb_catalog::PrincipalKind::Role && subject.holders.contains(&principal.id) {
+                        if principal.kind == trixdb_catalog::PrincipalKind::Role
+                            && subject.holders.contains(&principal.id)
+                        {
                             roles.insert(name.to_owned());
                         }
                     }
@@ -2043,7 +2061,8 @@ impl OracleCursor {
                     .iter()
                     .filter(|unit| unit.kind == ProgramUnitKind::Type)
                 {
-                    let header = crate::dialect::oracle::ddl::parse_oracle_type_header(&unit.source).ok();
+                    let header =
+                        crate::dialect::oracle::ddl::parse_oracle_type_header(&unit.source).ok();
                     let (typecode, attributes) = match header {
                         Some(crate::dialect::oracle::ddl::OracleTypeHeader {
                             kind: crate::dialect::oracle::ddl::OracleTypeKind::Object,

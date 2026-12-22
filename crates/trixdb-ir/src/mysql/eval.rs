@@ -975,13 +975,22 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
             } else {
                 let name = args.text(0)?;
                 let Some(ref text) = name else {
-                    return Err(super::error(3057, "Incorrect user-level lock name 'NULL'. The name is empty, NULL, or can not be expressed in the current character-set."));
+                    return Err(super::error(
+                        3057,
+                        "Incorrect user-level lock name 'NULL'. The name is empty, NULL, or can not be expressed in the current character-set.",
+                    ));
                 };
                 if text.is_empty() {
-                    return Err(super::error(3057, "Incorrect user-level lock name ''. The name is empty, NULL, or can not be expressed in the current character-set."));
+                    return Err(super::error(
+                        3057,
+                        "Incorrect user-level lock name ''. The name is empty, NULL, or can not be expressed in the current character-set.",
+                    ));
                 }
                 if text.chars().count() > 64 {
-                    return Err(super::error(4163, format!("User-level lock name '{text}' should not exceed 64 characters.")));
+                    return Err(super::error(
+                        4163,
+                        format!("User-level lock name '{text}' should not exceed 64 characters."),
+                    ));
                 }
                 name
             };
@@ -990,9 +999,11 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
             } else {
                 0.0
             };
-            let service = env.named_locks.0.as_ref().ok_or_else(|| {
-                DbError::Unsupported("named locks require a session".into())
-            })?;
+            let service = env
+                .named_locks
+                .0
+                .as_ref()
+                .ok_or_else(|| DbError::Unsupported("named locks require a session".into()))?;
             service.execute(op, name.as_deref(), timeout, &env.cancel)?
         }
         Sleep => {

@@ -4,29 +4,29 @@
 use crate::dialect::BindConfigExt as _;
 use std::sync::Arc;
 
-use trixdb_syntax::ast::Statement;
 use trixdb_core::DbError;
+use trixdb_syntax::ast::Statement;
 
+pub(crate) use crate::dialect::oracle::statement::StatementExtension;
+use crate::frontend::bind::BindLayout;
+use crate::frontend::classify::{Classification, Effects};
 use trixdb_catalog::{CatalogState, DefinitionKey, ViewDef};
 use trixdb_compiler_port::schema::Partitioning;
 use trixdb_core::sqltext::skip_leading_comments;
 use trixdb_core::{Dialect, Language};
-pub(crate) use crate::dialect::oracle::statement::StatementExtension;
-use crate::frontend::bind::BindLayout;
-use crate::frontend::classify::{Classification, Effects};
 
 use std::borrow::Cow;
 
 use crate::dialect::{BindConfig, DialectSemantics, Frontend};
-use trixdb_syntax::ast::{
-    BinaryOperator, DataType as AstDataType, Expr, Ident, ObjectName, Query, TableFactor,
-};
 use crate::frontend::ddl::{ColumnChange, ColumnSpec, ConstraintSpec};
 use crate::frontend::expr_bind::FrontendOps;
 use crate::frontend::lower::{LowerHost, RelationShapes};
 use crate::frontend::script::ProceduralEntry;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, BuiltinDef};
+use trixdb_syntax::ast::{
+    BinaryOperator, DataType as AstDataType, Expr, Ident, ObjectName, Query, TableFactor,
+};
 
 #[derive(Debug, Clone)]
 pub struct ParsedStatement {
@@ -197,7 +197,11 @@ impl Frontend {
         &self,
         name: &ObjectName,
     ) -> Result<Vec<String>, trixdb_core::DbError> {
-        Ok(name.0.iter().map(|part| self.normalize_ident(part)).collect())
+        Ok(name
+            .0
+            .iter()
+            .map(|part| self.normalize_ident(part))
+            .collect())
     }
 
     /// Split an object name into `(schema, object)` with a session default.
@@ -308,7 +312,9 @@ impl Frontend {
             Self::Oracle(_) => {
                 crate::dialect::oracle::lower::ordered_aggregate(host, function, name, scope)
             }
-            Self::MySql(..) => crate::dialect::mysql::aggregates::lower(host, function, name, scope),
+            Self::MySql(..) => {
+                crate::dialect::mysql::aggregates::lower(host, function, name, scope)
+            }
         }
     }
 
@@ -573,7 +579,10 @@ impl FrontendOps for crate::dialect::Frontend {
         crate::dialect::Frontend::fold_unquoted(self, name)
     }
 
-    fn object_name_parts(&self, name: &trixdb_syntax::ast::ObjectName) -> Result<Vec<String>, DbError> {
+    fn object_name_parts(
+        &self,
+        name: &trixdb_syntax::ast::ObjectName,
+    ) -> Result<Vec<String>, DbError> {
         crate::dialect::Frontend::object_name_parts(self, name)
     }
 
@@ -657,10 +666,7 @@ impl FrontendOps for crate::dialect::Frontend {
         crate::dialect::Frontend::lower_table_factor(self, factor, shapes)
     }
 
-    fn lower_column(
-        &self,
-        column: &trixdb_syntax::ast::ColumnDef,
-    ) -> Result<ColumnSpec, DbError> {
+    fn lower_column(&self, column: &trixdb_syntax::ast::ColumnDef) -> Result<ColumnSpec, DbError> {
         crate::dialect::Frontend::lower_column(self, column)
     }
 

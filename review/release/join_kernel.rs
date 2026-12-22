@@ -8,7 +8,8 @@ fn ordered(tx: &Transaction, lp: &[u8], rp: &[u8], branch: i64) -> i64 {
     tx.scan_visit(0, &lo, &hi, &mut |k, _| {
         ids.push(k[lo.len()..].try_into().unwrap());
         Ok(Visit::Continue)
-    }).unwrap();
+    })
+    .unwrap();
     if ids.is_empty() {
         return 0;
     }
@@ -31,7 +32,8 @@ fn ordered(tx: &Transaction, lp: &[u8], rp: &[u8], branch: i64) -> i64 {
             count += 1;
         }
         Ok(Visit::Continue)
-    }).unwrap();
+    })
+    .unwrap();
     count
 }
 

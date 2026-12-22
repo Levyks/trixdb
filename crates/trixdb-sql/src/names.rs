@@ -3,11 +3,11 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use trixdb_syntax::ast::{Expr, ObjectName, Query};
-use trixdb_syntax::visit::{self, Visit, Visitor};
 use trixdb_catalog::CatalogState;
 use trixdb_core::DbError;
 use trixdb_ir::{ObjectKind, ObjectVersion};
+use trixdb_syntax::ast::{Expr, ObjectName, Query};
+use trixdb_syntax::visit::{self, Visit, Visitor};
 
 use crate::dialect::{BindConfig, BindConfigExt as _};
 

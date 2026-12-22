@@ -677,23 +677,58 @@ fn session_privileges_and_roles_follow_grants() {
         admin.execute(sql, &[]).unwrap();
     }
     let mut bob = crate::support::login_as(
-        &engine, "BOB", "secret",
-        SessionConfig { schema: "BOB".into(), ..SessionConfig::oracle() },
-    ).unwrap();
-    assert_eq!(rows(&mut bob, "SELECT PRIVILEGE FROM SESSION_PRIVS ORDER BY PRIVILEGE"),
-        vec![vec![Value::Varchar("CREATE SESSION".into())], vec![Value::Varchar("CREATE TABLE".into())]]);
-    assert_eq!(rows(&mut bob, "SELECT ROLE FROM SYS.SESSION_ROLES"),
-        vec![vec![Value::Varchar("READERS".into())]]);
-    assert!(rows(&mut bob, "SELECT PRIVILEGE FROM SESSION_PRIVS WHERE PRIVILEGE = 'CREATE USER'").is_empty());
+        &engine,
+        "BOB",
+        "secret",
+        SessionConfig {
+            schema: "BOB".into(),
+            ..SessionConfig::oracle()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rows(
+            &mut bob,
+            "SELECT PRIVILEGE FROM SESSION_PRIVS ORDER BY PRIVILEGE"
+        ),
+        vec![
+            vec![Value::Varchar("CREATE SESSION".into())],
+            vec![Value::Varchar("CREATE TABLE".into())]
+        ]
+    );
+    assert_eq!(
+        rows(&mut bob, "SELECT ROLE FROM SYS.SESSION_ROLES"),
+        vec![vec![Value::Varchar("READERS".into())]]
+    );
+    assert!(
+        rows(
+            &mut bob,
+            "SELECT PRIVILEGE FROM SESSION_PRIVS WHERE PRIVILEGE = 'CREATE USER'"
+        )
+        .is_empty()
+    );
 }
 
 #[test]
 fn oracle_dictionary_union_accepts_character_literals() {
     let (_engine, mut session) = fixture();
-    let result = rows(&mut session,
-        "SELECT DISTINCT OBJECT_TYPE FROM ALL_OBJECTS WHERE OBJECT_TYPE = 'TABLE' UNION SELECT 'MATERIALIZED VIEW LOG' FROM DUAL");
+    let result = rows(
+        &mut session,
+        "SELECT DISTINCT OBJECT_TYPE FROM ALL_OBJECTS WHERE OBJECT_TYPE = 'TABLE' UNION SELECT 'MATERIALIZED VIEW LOG' FROM DUAL",
+    );
     assert_eq!(result.len(), 2);
     assert!(result.iter().any(|row| varchar(&row[0]) == "TABLE"));
-    assert!(result.iter().any(|row| varchar(&row[0]) == "MATERIALIZED VIEW LOG"));
-    assert!(session.execute("SELECT OBJECT_TYPE FROM ALL_OBJECTS UNION SELECT 1 FROM DUAL", &[]).is_err());
+    assert!(
+        result
+            .iter()
+            .any(|row| varchar(&row[0]) == "MATERIALIZED VIEW LOG")
+    );
+    assert!(
+        session
+            .execute(
+                "SELECT OBJECT_TYPE FROM ALL_OBJECTS UNION SELECT 1 FROM DUAL",
+                &[]
+            )
+            .is_err()
+    );
 }

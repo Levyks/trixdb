@@ -6,12 +6,12 @@
 
 #[allow(unused_imports)]
 use trixdb_core::{DataType, DbError, TextKind, TextType, Value};
-use trixdb_sql::dialect::oracle::ddl::{self, OracleDdlCommand};
-use trixdb_syntax::ast::Statement;
-use trixdb_syntax::{Dialect as Syntax, Parser};
 use trixdb_sql::Outcome;
 use trixdb_sql::catalog::{IdentityGeneration, TempTableScope};
+use trixdb_sql::dialect::oracle::ddl::{self, OracleDdlCommand};
 use trixdb_sql::{Engine, SessionConfig};
+use trixdb_syntax::ast::Statement;
+use trixdb_syntax::{Dialect as Syntax, Parser};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut cursor) = session

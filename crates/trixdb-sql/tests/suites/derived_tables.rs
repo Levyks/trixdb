@@ -146,12 +146,22 @@ fn quoted_derived_names_survive_pagination_and_joins() {
             vec![Value::Int64(2), Value::Int64(42)],
         ]
     );
-    assert!(session.execute(
-        r#"SELECT "o0"."ID" FROM (SELECT "Id" FROM "orders") "o0""#, &[]
-    ).is_err());
-    assert!(session.execute(
-        r#"SELECT "o0".id FROM (SELECT "Id" FROM "orders") "o0""#, &[]
-    ).is_err());
+    assert!(
+        session
+            .execute(
+                r#"SELECT "o0"."ID" FROM (SELECT "Id" FROM "orders") "o0""#,
+                &[]
+            )
+            .is_err()
+    );
+    assert!(
+        session
+            .execute(
+                r#"SELECT "o0".id FROM (SELECT "Id" FROM "orders") "o0""#,
+                &[]
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -159,27 +169,46 @@ fn derived_and_cte_aliases_keep_their_lookup_names() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     assert_eq!(
-        rows(&mut session, r#"SELECT "d"."Mixed" FROM (SELECT 7 AS "Mixed" FROM DUAL) "d""#),
+        rows(
+            &mut session,
+            r#"SELECT "d"."Mixed" FROM (SELECT 7 AS "Mixed" FROM DUAL) "d""#
+        ),
         vec![vec![Value::Int64(7)]]
     );
     assert_eq!(
-        rows(&mut session, r#"SELECT d.mixed FROM (SELECT 8 AS mixed FROM DUAL) d"#),
+        rows(
+            &mut session,
+            r#"SELECT d.mixed FROM (SELECT 8 AS mixed FROM DUAL) d"#
+        ),
         vec![vec![Value::Int64(8)]]
     );
     assert_eq!(
-        rows(&mut session, r#"WITH "c" ("Mixed") AS (SELECT 9 FROM DUAL)
-            SELECT "c"."Mixed" FROM "c""#),
+        rows(
+            &mut session,
+            r#"WITH "c" ("Mixed") AS (SELECT 9 FROM DUAL)
+            SELECT "c"."Mixed" FROM "c""#
+        ),
         vec![vec![Value::Int64(9)]]
     );
     assert_eq!(
-        rows(&mut session, r#"SELECT "d"."Mixed" FROM (SELECT 10 FROM DUAL) "d" ("Mixed")"#),
+        rows(
+            &mut session,
+            r#"SELECT "d"."Mixed" FROM (SELECT 10 FROM DUAL) "d" ("Mixed")"#
+        ),
         vec![vec![Value::Int64(10)]]
     );
     let mut mysql = engine.session(SessionConfig::mysql());
-    mysql.execute("CREATE TABLE mixedCase (someColumn INTEGER)", &[]).unwrap();
-    mysql.execute("INSERT INTO mixedCase VALUES (11)", &[]).unwrap();
+    mysql
+        .execute("CREATE TABLE mixedCase (someColumn INTEGER)", &[])
+        .unwrap();
+    mysql
+        .execute("INSERT INTO mixedCase VALUES (11)", &[])
+        .unwrap();
     assert_eq!(
-        rows(&mut mysql, "SELECT d.someColumn FROM (SELECT * FROM mixedCase) d"),
+        rows(
+            &mut mysql,
+            "SELECT d.someColumn FROM (SELECT * FROM mixedCase) d"
+        ),
         vec![vec![Value::Int64(11)]]
     );
 }

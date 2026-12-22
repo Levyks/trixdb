@@ -48,7 +48,11 @@ impl NamedLockService for SessionLocks {
     }
 
     fn close(&self) {
-        let mut locks = self.registry.locks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut locks = self
+            .registry
+            .locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.closed.store(true, Ordering::Relaxed);
         locks.retain(|_, lock| lock.owner != self.owner);
         self.registry.changed.notify_all();
@@ -62,7 +66,11 @@ impl NamedLockService for SessionLocks {
         cancel: &Cancel,
     ) -> Result<Value, DbError> {
         let name = name.map(str::to_lowercase);
-        let mut locks = self.registry.locks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut locks = self
+            .registry
+            .locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.closed.load(Ordering::Relaxed) {
             return Ok(Value::Null);
         }
@@ -125,11 +133,14 @@ impl NamedLockService for SessionLocks {
                             return Ok(Value::Int64(1));
                         }
                         None => {
-                            locks.insert(name, Held {
-                                owner: self.owner,
-                                connection: self.connection.load(Ordering::Relaxed),
-                                count: 1,
-                            });
+                            locks.insert(
+                                name,
+                                Held {
+                                    owner: self.owner,
+                                    connection: self.connection.load(Ordering::Relaxed),
+                                    count: 1,
+                                },
+                            );
                             return Ok(Value::Int64(1));
                         }
                         _ => {}
@@ -149,8 +160,12 @@ impl NamedLockService for SessionLocks {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         // The condition wait releases the registry mutex.
-                        locks = self.registry.changed.wait_timeout(locks, wait)
-                            .unwrap_or_else(|e| e.into_inner()).0;
+                        locks = self
+                            .registry
+                            .changed
+                            .wait_timeout(locks, wait)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
                     }
                 }
             }
@@ -169,21 +184,34 @@ mod tests {
         let waiter = registry.session(12, CancelHandle::default()).0.unwrap();
         let cancel = Cancel::never();
         assert_eq!(
-            owner.execute(NamedLockOp::Acquire, Some("migration"), 0.0, &cancel).unwrap(),
+            owner
+                .execute(NamedLockOp::Acquire, Some("migration"), 0.0, &cancel)
+                .unwrap(),
             Value::Int64(1)
         );
         assert_eq!(
-            waiter.execute(NamedLockOp::Acquire, Some("migration"), 0.01, &cancel).unwrap(),
+            waiter
+                .execute(NamedLockOp::Acquire, Some("migration"), 0.01, &cancel)
+                .unwrap(),
             Value::Int64(0)
         );
         assert_eq!(
-            waiter.execute(NamedLockOp::IsUsed, Some("migration"), 0.0, &cancel).unwrap(),
+            waiter
+                .execute(NamedLockOp::IsUsed, Some("migration"), 0.0, &cancel)
+                .unwrap(),
             Value::Int64(11)
         );
         let (started, ready) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             started.send(()).unwrap();
-            waiter.execute(NamedLockOp::Acquire, Some("migration"), 2.0, &Cancel::never()).unwrap()
+            waiter
+                .execute(
+                    NamedLockOp::Acquire,
+                    Some("migration"),
+                    2.0,
+                    &Cancel::never(),
+                )
+                .unwrap()
         });
         ready.recv().unwrap();
         owner.close();

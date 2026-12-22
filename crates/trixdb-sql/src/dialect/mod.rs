@@ -5,12 +5,12 @@
 pub use trixdb_compiler_port::{BindConfig, DialectPolicy, DialectPolicyOp, DialectPolicyResult};
 pub mod mysql;
 pub mod oracle;
+pub use crate::frontend::expr_bind::FrontendOps;
+pub use crate::frontend::script::ProceduralEntry;
 pub use trixdb_engine::dialect::{
     CreationBinding, DialectSemantics, ParamSlot, SEMANTICS_VERSION, creation_binding,
     fold_unquoted, resolve_schema_name, semantics_for,
 };
-pub use crate::frontend::expr_bind::FrontendOps;
-pub use crate::frontend::script::ProceduralEntry;
 
 use trixdb_core::{DbError, Dialect, SqlModes};
 
@@ -94,7 +94,10 @@ pub trait BindConfigExt: BindConfig {
         self.frontend().normalize_ident(ident)
     }
 
-    fn object_name_parts(&self, name: &trixdb_syntax::ast::ObjectName) -> Result<Vec<String>, DbError> {
+    fn object_name_parts(
+        &self,
+        name: &trixdb_syntax::ast::ObjectName,
+    ) -> Result<Vec<String>, DbError> {
         self.frontend().object_name_parts(name)
     }
 

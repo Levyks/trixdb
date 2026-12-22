@@ -3,12 +3,12 @@
 
 use std::ops::ControlFlow;
 
+use trixdb_core::DbError;
 use trixdb_syntax::ast::{
     BinaryOperator, CaseWhen, Expr, FunctionArg, FunctionArguments, GroupByExpr, Ident, Query,
     Select, SelectItem, SetExpr, SetOperator, TableFactor, TableWithJoins, Value,
 };
 use trixdb_syntax::visit;
-use trixdb_core::DbError;
 
 use crate::frontend::lower::RelationShapes;
 
@@ -86,9 +86,7 @@ pub fn lower(
     let (query, alias) = match factor {
         TableFactor::Pivot(pivot) => {
             let [column] = pivot.value_column.as_slice() else {
-                return Err(DbError::Unsupported(
-                    "PIVOT supports one FOR column".into(),
-                ));
+                return Err(DbError::Unsupported("PIVOT supports one FOR column".into()));
             };
             // Every source column that the clause does not consume groups.
             let mut consumed = Vec::new();

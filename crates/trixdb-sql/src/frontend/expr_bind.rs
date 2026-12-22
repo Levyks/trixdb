@@ -1,16 +1,16 @@
 //! AST-to-BoundExpr binding, parameter/sequence/subquery capture, and dialect normalization.
 
-use trixdb_syntax::visit;
-use trixdb_syntax::ast::{
-    self as ast, BinaryOperator, CaseWhen, DataType as AstDataType, DateTimeField, Expr,
-    FunctionArg, FunctionArguments, Ident, OrderByExpr, SelectItem, SetExpr, TemporalKind,
-    Value as AstValue,
-};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 use trixdb_core::{DataType, DbError, Value, WindowFrameFault};
+use trixdb_syntax::ast::{
+    self as ast, BinaryOperator, CaseWhen, DataType as AstDataType, DateTimeField, Expr,
+    FunctionArg, FunctionArguments, Ident, OrderByExpr, SelectItem, SetExpr, TemporalKind,
+    Value as AstValue,
+};
+use trixdb_syntax::visit;
 
 use trixdb_catalog::{CatalogState, DefinitionKey, TableDef};
 use trixdb_core::Dialect;
@@ -36,7 +36,10 @@ pub trait FrontendOps: Send + Sync {
     fn diagnose(&self, fault: &trixdb_core::Fault) -> trixdb_core::Diagnostic;
     fn normalize_ident(&self, ident: &Ident) -> String;
     fn fold_unquoted(&self, name: &str) -> String;
-    fn object_name_parts(&self, name: &trixdb_syntax::ast::ObjectName) -> Result<Vec<String>, DbError>;
+    fn object_name_parts(
+        &self,
+        name: &trixdb_syntax::ast::ObjectName,
+    ) -> Result<Vec<String>, DbError>;
     fn resolve_schema_name(&self, parts: &[String], default_schema: &str) -> (String, String);
     fn parse_select_query(&self, sql: &str) -> Result<trixdb_syntax::ast::Query, DbError>;
     fn parse_scalar_expression(&self, sql: &str) -> Result<Expr, DbError>;
@@ -119,7 +122,10 @@ pub trait FrontendOps: Send + Sync {
     ) -> Option<Box<dyn trixdb_catalog::VirtualRelation>>;
     fn data_type(&self, ast: &AstDataType) -> Result<DataType, DbError>;
     fn split_statements(&self, sql: &str) -> Result<Vec<String>, DbError>;
-    fn procedural_entry<'a>(&self, sql: &'a str) -> Option<crate::frontend::script::ProceduralEntry<'a>>;
+    fn procedural_entry<'a>(
+        &self,
+        sql: &'a str,
+    ) -> Option<crate::frontend::script::ProceduralEntry<'a>>;
     fn supports_account_statements(&self) -> bool;
     fn source_span(&self, sql: &str, error: &DbError) -> trixdb_core::Span;
     fn cached_expression(
@@ -282,7 +288,12 @@ fn bind_default_expr(
     config: &dyn BindConfig,
     frontend: &dyn FrontendOps,
 ) -> Result<(BoundExpr, bool), DbError> {
-    let mut binder = Binder::new(&[], config, frontend, crate::frontend::bind::BindLayout::empty());
+    let mut binder = Binder::new(
+        &[],
+        config,
+        frontend,
+        crate::frontend::bind::BindLayout::empty(),
+    );
     binder.allow_sequence_refs = true;
     binder.capture_bind_slots = true;
     binder.slot_definition_values = true;
@@ -1411,8 +1422,8 @@ impl<'a> Binder<'a> {
         &mut self,
         definitions: &[trixdb_syntax::ast::NamedWindowDefinition],
     ) -> Result<(), DbError> {
-        use trixdb_syntax::ast::{NamedWindowDefinition, WindowSpec as Spec, WindowType};
         use trixdb_core::NamedWindowFault as Fault;
+        use trixdb_syntax::ast::{NamedWindowDefinition, WindowSpec as Spec, WindowType};
 
         let mut open: Vec<(String, Spec)> = Vec::with_capacity(definitions.len());
         for NamedWindowDefinition { name, window } in definitions {
@@ -2085,8 +2096,7 @@ fn function_arg_is_wildcard(function: &trixdb_syntax::ast::Function) -> bool {
         FunctionArguments::List(list) => list.args.iter().any(|arg| {
             matches!(
                 arg,
-                FunctionArg::Wildcard
-                    | FunctionArg::QualifiedWildcard(_)
+                FunctionArg::Wildcard | FunctionArg::QualifiedWildcard(_)
             )
         }),
         _ => false,

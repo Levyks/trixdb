@@ -7,13 +7,13 @@
 use std::ops::ControlFlow;
 use trixdb_syntax::visit;
 
-use trixdb_syntax::ast::{
-    self, AlterColumn, AlterTable as AstAlterTable, AlterTableOperation, CheckOption,
-    CreateIndex as AstCreateIndex, CreateIndexKind, CreateTable as AstCreateTable,
-    CreateView as AstCreateView, Expr, Ident, ObjectName, ObjectType, OnCommit, References,
-    ReferentialAction, SequenceOption, Statement, Stored, Temporary,
-    ViewAlgorithm as AstViewAlgorithm,
+use crate::dialect::oracle::ddl::{AlterSequenceOption, OracleDdlCommand};
+use crate::dialect::oracle::raise;
+use crate::frontend::ddl::{
+    ColumnChange as ChangeSpec, ColumnEdit as EditSpec, ColumnSpec, ConstraintSpec, IdentityKind,
+    IndexSpec, KeySpec, index_attributes, prefixed_column,
 };
+use crate::frontend::expr_bind::Binder;
 use trixdb_catalog::{
     ColumnDef, DeleteRule, FUNCTION_INDEX_PREFIX, IdentityGeneration, IndexKind, Label,
     ProgramUnitKind, RightsPolicy, TableDef, TempTableScope, ViewAlgorithm, ViewCheckOption,
@@ -29,14 +29,14 @@ use trixdb_compiler_port::{
     SchemaCommand, SessionLockTables, SessionTableLock, TriggerTiming, TruncateTable,
 };
 use trixdb_core::{ConstraintState, DbError, Row, Rule, Value};
-use crate::dialect::oracle::ddl::{AlterSequenceOption, OracleDdlCommand};
-use crate::dialect::oracle::raise;
-use crate::frontend::ddl::{
-    ColumnChange as ChangeSpec, ColumnEdit as EditSpec, ColumnSpec, ConstraintSpec,
-    IdentityKind, IndexSpec, KeySpec, index_attributes, prefixed_column,
-};
-use crate::frontend::expr_bind::Binder;
 use trixdb_ir::Scope;
+use trixdb_syntax::ast::{
+    self, AlterColumn, AlterTable as AstAlterTable, AlterTableOperation, CheckOption,
+    CreateIndex as AstCreateIndex, CreateIndexKind, CreateTable as AstCreateTable,
+    CreateView as AstCreateView, Expr, Ident, ObjectName, ObjectType, OnCommit, References,
+    ReferentialAction, SequenceOption, Statement, Stored, Temporary,
+    ViewAlgorithm as AstViewAlgorithm,
+};
 
 use crate::dialect::{BindConfig, BindConfigExt as _, FrontendOps};
 use crate::names;
@@ -401,10 +401,7 @@ impl Lowering<'_> {
     }
 
     /// A column as a definition stores it, and the constraints written on it.
-    fn column(
-        &self,
-        ast: &ast::ColumnDef,
-    ) -> Result<(TableColumn, Vec<ConstraintSpec>), DbError> {
+    fn column(&self, ast: &ast::ColumnDef) -> Result<(TableColumn, Vec<ConstraintSpec>), DbError> {
         let ColumnSpec {
             name,
             data_type,
@@ -556,7 +553,10 @@ impl Lowering<'_> {
         // The sequence behind the generated column starts at the first key. Zero
         // asks for the default, as MySQL reads it.
         if let Some(first) = options.next_key.filter(|first| *first > 0) {
-            for identity in columns.iter_mut().filter_map(|column| column.identity.as_mut()) {
+            for identity in columns
+                .iter_mut()
+                .filter_map(|column| column.identity.as_mut())
+            {
                 identity.sequence.start = first;
             }
         }
@@ -787,7 +787,10 @@ impl Lowering<'_> {
                 "unsupported CREATE INDEX options".into(),
             ));
         }
-        if matches!(create.kind, CreateIndexKind::Fulltext | CreateIndexKind::Spatial) {
+        if matches!(
+            create.kind,
+            CreateIndexKind::Fulltext | CreateIndexKind::Spatial
+        ) {
             return Err(DbError::Unsupported(
                 "unsupported CREATE INDEX options".into(),
             ));
