@@ -29,15 +29,12 @@ trixdb-rowstore.workspace = true
 trixdb-planner.workspace = true
 trixdb-executor.workspace = true
 bytes.workspace = true
-chrono.workspace = true
 pbkdf2.workspace = true
 rand.workspace = true
 sha1.workspace = true
 sha2.workspace = true
-regex = "1"
 postcard.workspace = true
 serde.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

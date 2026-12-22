@@ -21,7 +21,7 @@ use trixdb_core::Dialect;
 use trixdb_core::PartitionMeta;
 use trixdb_core::Value;
 use trixdb_executor::operators::RowBuf;
-use trixdb_executor::{partitions_for_scan, scan_table_rows};
+use trixdb_executor::{RowRead, partitions_for_scan, scan_table_rows};
 use trixdb_ir::BinaryOp;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_planner::access::{choose_access, partition_bounds};
@@ -500,9 +500,7 @@ impl Worker for RowStoreRead {
             &self.table,
             parts,
             &choose_access(&self.table, pred, false),
-            Some(&self.needed),
-            None,
-            &self.cancel,
+            RowRead::all(&self.cancel).columns(&self.needed),
         )?;
         let mut out = OpOut::default();
         let mut projected: Vec<Value> = Vec::with_capacity(self.plan.proj.len());

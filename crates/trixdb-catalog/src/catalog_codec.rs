@@ -14,9 +14,9 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use trixdb_core::{
-    DataType, DbError, Domain, DomainProvenance, IntervalUnit, LengthUnit, PartitionBoundValue,
-    PartitionBounds, PartitionHashing, PartitionId, PartitionKeyComponent, PartitionKeyFunction,
-    PartitionMeta, PartitionMethod, PartitionNullOrder, PartitionSpec, TextKind, TextType, Value,
+    DataType, DbError, Domain, IntervalUnit, LengthUnit, PartitionBoundValue, PartitionBounds,
+    PartitionHashing, PartitionId, PartitionKeyComponent, PartitionKeyFunction, PartitionMeta,
+    PartitionMethod, PartitionNullOrder, PartitionSpec, TextKind, TextType, Value,
 };
 
 use crate::catalog::{
@@ -1038,16 +1038,11 @@ pub const COLUMN_FIELD_DEFAULT: u8 = 5;
 pub const COLUMN_FIELD_SPELLING: u8 = 6;
 pub const COLUMN_FIELD_DECLARED: u8 = 7;
 pub const COLUMN_FIELD_DOMAIN: u8 = 8;
-pub const COLUMN_FIELD_DOMAIN_PROVENANCE: u8 = 9;
 pub const COLUMN_FIELD_DEFAULT_CREATION: u8 = 10;
 pub const COLUMN_FIELD_NOT_NULL_FROM_KEY: u8 = 11;
 pub const COLUMN_FIELD_INVISIBLE: u8 = 12;
 pub const COLUMN_FIELD_NOT_NULL: u8 = 13;
 pub const COLUMN_FIELD_NOT_NULL_STATE: u8 = 14;
-
-const PROVENANCE_CANONICAL: u8 = 1;
-const PROVENANCE_DECLARATION: u8 = 2;
-const PROVENANCE_LEGACY_UNKNOWN: u8 = 3;
 
 fn encode_column(column: &ColumnDef) -> Vec<u8> {
     let mut w = TlvWriter::default();
@@ -1075,14 +1070,6 @@ fn encode_column(column: &ColumnDef) -> Vec<u8> {
         w.strf(COLUMN_FIELD_DECLARED, &column.declared);
     }
     w.raw(COLUMN_FIELD_DOMAIN, &encode_domain(&column.domain));
-    w.u8f(
-        COLUMN_FIELD_DOMAIN_PROVENANCE,
-        match column.domain_provenance {
-            DomainProvenance::CanonicalType => PROVENANCE_CANONICAL,
-            DomainProvenance::Declaration => PROVENANCE_DECLARATION,
-            DomainProvenance::LegacyUnknown => PROVENANCE_LEGACY_UNKNOWN,
-        },
-    );
     if let Some(creation) = &column.default_creation {
         w.raw(COLUMN_FIELD_DEFAULT_CREATION, &encode_creation(creation));
     }
@@ -1100,7 +1087,6 @@ pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
         COLUMN_FIELD_SPELLING,
         COLUMN_FIELD_DECLARED,
         COLUMN_FIELD_DOMAIN,
-        COLUMN_FIELD_DOMAIN_PROVENANCE,
         COLUMN_FIELD_DEFAULT_CREATION,
         COLUMN_FIELD_NOT_NULL_FROM_KEY,
         COLUMN_FIELD_INVISIBLE,
@@ -1110,36 +1096,7 @@ pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
     let type_payload = r.required(COLUMN_FIELD_TYPE)?;
     let data_type = decode_data_type(type_payload)?;
     let declared = r.opt_strf(COLUMN_FIELD_DECLARED)?.unwrap_or_default();
-    let (domain, domain_provenance) = match r.fields.get(&COLUMN_FIELD_DOMAIN) {
-        Some(payload) => {
-            let domain = decode_domain(payload)?;
-            let provenance = match r.opt_u8f(COLUMN_FIELD_DOMAIN_PROVENANCE)? {
-                Some(PROVENANCE_CANONICAL) | None => DomainProvenance::CanonicalType,
-                Some(PROVENANCE_DECLARATION) => DomainProvenance::Declaration,
-                Some(PROVENANCE_LEGACY_UNKNOWN) => DomainProvenance::LegacyUnknown,
-                Some(other) => {
-                    return Err(corrupt(format!("unknown domain provenance tag {other}")));
-                }
-            };
-            (domain, provenance)
-        }
-        None => {
-            if r.fields.contains_key(&COLUMN_FIELD_DOMAIN_PROVENANCE) {
-                return Err(corrupt(
-                    "domain provenance present without typed domain field",
-                ));
-            }
-            // Legacy record: migrate once from stored canonical type and the
-            // legacy declaration when present. Never consult the caller's
-            // current dialect or invent a width.
-            let declared_opt = if declared.is_empty() {
-                None
-            } else {
-                Some(declared.as_str())
-            };
-            Domain::migrate_declared(&data_type, declared_opt)?
-        }
-    };
+    let domain = decode_domain(r.required(COLUMN_FIELD_DOMAIN)?)?;
     let default_creation = r
         .fields
         .get(&COLUMN_FIELD_DEFAULT_CREATION)
@@ -1161,12 +1118,10 @@ pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
         hidden: r.boolf(COLUMN_FIELD_HIDDEN)?,
         invisible: r.opt_boolf(COLUMN_FIELD_INVISIBLE)?.unwrap_or(false),
         default_sql: r.opt_strf(COLUMN_FIELD_DEFAULT)?,
-        // Absent on objects persisted before spelling capture: the canonical
-        // key is the correct fallback spelling for them.
+        // Absent when the canonical key is the spelling.
         spelling: r.opt_strf(COLUMN_FIELD_SPELLING)?.unwrap_or_default(),
         declared,
         domain,
-        domain_provenance,
         default_creation,
     };
     column.validate_domain()?;
@@ -1780,11 +1735,7 @@ fn decode_null_order(tag: u8) -> Result<PartitionNullOrder, DbError> {
 
 /// Encode the table-owned partitioning scheme.
 ///
-/// The nested payload is explicitly format-tagged at field zero. Payloads
-/// without field zero are the legacy v1 interval encoding `(1=column,
-/// 2=unit, 3=count, 4=retention, 5=transition)` and continue to decode as
-/// `PartitionSpec::Interval`. New payloads never reuse that ambiguity: their
-/// variant and variant-specific fields are validated under format v2.
+/// Field zero names the format, and each variant has fields of its own.
 fn encode_partition_spec(spec: &PartitionSpec) -> Vec<u8> {
     let mut w = TlvWriter::default();
     w.u8f(0, PARTITION_SPEC_FORMAT_V2);
@@ -1841,24 +1792,6 @@ fn decode_retention(payload: &[u8]) -> Result<(IntervalUnit, u32), DbError> {
 
 fn decode_partition_spec(data: &[u8]) -> Result<PartitionSpec, DbError> {
     let r = TlvReader::parse(data)?;
-    if !r.fields.contains_key(&0) {
-        // Legacy v1 interval spec: fields 1..5 exactly as persisted by the
-        // original interval-only catalog. No fixed-shape field is accepted here.
-        r.reject_unknown(&[1, 2, 3, 4, 5])?;
-        let retention = r
-            .fields
-            .get(&4)
-            .map(|payload| decode_retention(payload))
-            .transpose()?;
-        return Ok(PartitionSpec::Interval {
-            column_idx: r.u32f(1)? as usize,
-            interval_unit: decode_unit(r.u8f(2)?)?,
-            interval_count: r.u32f(3)?,
-            retention,
-            transition_bound: r.opt_i64f(5)?,
-        });
-    }
-
     r.reject_unknown(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])?;
     if r.u8f(0)? != PARTITION_SPEC_FORMAT_V2 {
         return Err(corrupt("unsupported partition spec format"));
@@ -2555,8 +2488,6 @@ fn decode_event(data: &[u8]) -> Result<crate::unit::EventSchedule, DbError> {
 }
 
 /// Encode persisted definition metadata for a program unit (G13.A/B).
-/// Legacy stores hold raw UTF-8 source bytes with no magic prefix; the magic
-/// is outside the grammar of any legacy source text.
 pub fn encode_program_unit(unit: &crate::catalog::ProgramUnitDef) -> Vec<u8> {
     let mut w = TlvWriter::default();
     w.raw(1, &encode_creation(&unit.creation));
@@ -2581,46 +2512,16 @@ pub fn encode_program_unit(unit: &crate::catalog::ProgramUnitDef) -> Vec<u8> {
     out
 }
 
-/// Decode a program unit value. Legacy raw-source values decode under their
-/// persisted schema with the Oracle defaults (G11/G13.A migration).
+/// Decode a program unit value.
 pub fn decode_program_unit(
     data: &[u8],
     schema: &str,
     kind: crate::catalog::ProgramUnitKind,
     name: &str,
 ) -> Result<crate::catalog::ProgramUnitDef, DbError> {
-    let unit = |source, creation, rights, owner_id, definition_version, references, attributes| {
-        crate::catalog::ProgramUnitDef {
-            schema: schema.to_string(),
-            name: name.to_string(),
-            kind,
-            source,
-            creation,
-            rights,
-            owner_id,
-            definition_version,
-            references,
-            attributes,
-            compiled: Default::default(),
-        }
-    };
-    let Some(body) = data.strip_prefix(PROGRAM_UNIT_FORMAT_MAGIC) else {
-        // Raw source predates stored contexts. Only the Oracle procedural
-        // frontend could create program units, so their language is known.
-        let source = String::from_utf8(data.to_vec())
-            .map_err(|_| corrupt("invalid UTF-8 in legacy program unit source"))?;
-        let creation =
-            crate::creation::CreationContext::new(trixdb_core::Dialect::Oracle, schema, true);
-        return Ok(unit(
-            source,
-            creation,
-            crate::creation::RightsPolicy::Definer,
-            0,
-            0,
-            Vec::new(),
-            Default::default(),
-        ));
-    };
+    let body = data
+        .strip_prefix(PROGRAM_UNIT_FORMAT_MAGIC)
+        .ok_or_else(|| corrupt("program unit without its format tag"))?;
     let r = TlvReader::parse(body)?;
     r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
     let references = match r.fields.get(&6) {
@@ -2638,22 +2539,25 @@ pub fn decode_program_unit(
             })
             .collect::<Result<Vec<_>, _>>()?,
     };
-    let version = if r.required(5).is_ok() { r.u64f(5)? } else { 0 };
     let rights_tag = r.u8f(2)?;
     let rights = crate::creation::RightsPolicy::from_tag(rights_tag)
         .ok_or_else(|| corrupt(format!("unknown rights policy tag {rights_tag}")))?;
-    Ok(unit(
-        r.strf(4)?,
-        decode_creation(r.required(1)?)?,
+    Ok(crate::catalog::ProgramUnitDef {
+        schema: schema.to_string(),
+        name: name.to_string(),
+        kind,
+        source: r.strf(4)?,
+        creation: decode_creation(r.required(1)?)?,
         rights,
-        r.u64f(3)?,
-        version,
+        owner_id: r.u64f(3)?,
+        definition_version: r.u64f(5)?,
         references,
-        match r.fields.get(&7) {
+        attributes: match r.fields.get(&7) {
             None => Default::default(),
             Some(payload) => decode_unit_attributes(payload)?,
         },
-    ))
+        compiled: Default::default(),
+    })
 }
 
 pub fn encode_partition_meta(partition: &PartitionMeta) -> Vec<u8> {
@@ -2667,34 +2571,9 @@ pub fn encode_partition_meta(partition: &PartitionMeta) -> Vec<u8> {
 }
 
 /// Decode one physical partition record.
-///
-/// Records without the v2 format tag are legacy v1 interval records
-/// `(1=id, 2=name, 3=low, 4=high)`. They decode as timestamp bounds with
-/// ordinal zero; interval scans order those records by bounds, so no invented
-/// declaration order is needed. New records carry ordinal and a typed bounds
-/// object under an explicit format tag.
 pub fn decode_partition_meta(data: &[u8]) -> Result<PartitionMeta, DbError> {
     let body = open_envelope(data, KIND_PARTITION_META)?;
     let r = TlvReader::parse(body)?;
-    if !r.fields.contains_key(&0) {
-        r.reject_unknown(&[1, 2, 3, 4])?;
-        let low_bound = r.i64f(3)?;
-        let high_bound = r.i64f(4)?;
-        if low_bound > high_bound {
-            return Err(corrupt(format!(
-                "partition {} has low bound above high bound",
-                r.strf(2)?
-            )));
-        }
-        return Ok(PartitionMeta::timestamp(
-            r.u64f(1)? as PartitionId,
-            r.strf(2)?,
-            0,
-            low_bound,
-            high_bound,
-        ));
-    }
-
     r.reject_unknown(&[0, 1, 2, 3, 4])?;
     if r.u8f(0)? != PARTITION_META_FORMAT_V2 {
         return Err(corrupt("unsupported partition metadata format"));
@@ -2924,37 +2803,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_interval_partition_spec_decodes_as_interval() {
-        let mut w = TlvWriter::default();
-        w.u32f(1, 2);
-        w.u8f(2, encode_unit(IntervalUnit::Month));
-        w.u32f(3, 3);
-        let mut retention = Vec::new();
-        retention.push(encode_unit(IntervalUnit::Year));
-        retention.extend_from_slice(&2u32.to_be_bytes());
-        w.raw(4, &retention);
-        w.i64f(5, 1_700_000_000_000_000);
-
-        assert_eq!(
-            decode_partition_spec(&w.out).unwrap(),
-            PartitionSpec::Interval {
-                column_idx: 2,
-                interval_unit: IntervalUnit::Month,
-                interval_count: 3,
-                retention: Some((IntervalUnit::Year, 2)),
-                transition_bound: Some(1_700_000_000_000_000),
-            }
-        );
-
-        let mut unknown = TlvWriter::default();
-        unknown.u32f(1, 2);
-        unknown.u8f(2, encode_unit(IntervalUnit::Month));
-        unknown.u32f(3, 3);
-        unknown.u32f(6, 4);
-        assert!(decode_partition_spec(&unknown.out).is_err());
-    }
-
-    #[test]
     fn partition_spec_v2_roundtrips_interval_and_fixed_variants() {
         let specs = vec![
             PartitionSpec::Interval {
@@ -3030,28 +2878,6 @@ mod tests {
             hashing: PartitionHashing::Stable,
         };
         assert!(decode_partition_spec(&encode_partition_spec(&wrong_count)).is_err());
-    }
-
-    #[test]
-    fn legacy_partition_meta_decodes_as_timestamp_bounds() {
-        let mut w = TlvWriter::default();
-        w.u64f(1, 44);
-        w.strf(2, "P_OLD");
-        w.i64f(3, -10);
-        w.i64f(4, 99);
-        let bytes = envelope(KIND_PARTITION_META, w.out);
-
-        assert_eq!(
-            decode_partition_meta(&bytes).unwrap(),
-            PartitionMeta::timestamp(44, "P_OLD", 0, -10, 99)
-        );
-
-        let mut invalid = TlvWriter::default();
-        invalid.u64f(1, 44);
-        invalid.strf(2, "P_OLD");
-        invalid.i64f(3, 100);
-        invalid.i64f(4, 99);
-        assert!(decode_partition_meta(&envelope(KIND_PARTITION_META, invalid.out)).is_err());
     }
 
     #[test]

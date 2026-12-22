@@ -15,6 +15,8 @@ pub mod error;
 #[cfg(feature = "listeners")]
 mod listeners;
 mod packed;
+#[cfg(all(trixdb_pgo_training, feature = "listeners"))]
+mod pgo_training;
 pub mod types;
 
 use std::num::NonZeroUsize;

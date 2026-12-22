@@ -21,10 +21,7 @@ pub mod uuid_v7;
 pub use collation::{CharsetId, CollationId};
 pub use constraint::ConstraintState;
 pub use dialect::{Dialect, Language, Release, UniqueNulls};
-pub use domain::{
-    CoercionPlan, Comparison, ComparisonDomain, Domain, DomainProvenance, OwnedBind,
-    probe_domain_key,
-};
+pub use domain::{CoercionPlan, Comparison, ComparisonDomain, Domain, OwnedBind, probe_domain_key};
 pub use error::{
     ConstraintAction, DatetimeFault, DbError, DefinitionFrame, DevelopmentRefusal, Diagnostic,
     EvaluatorFault, Fault, FaultContext, ForeignKeyRef, FunctionFault, IdentityFault, LengthUnit,

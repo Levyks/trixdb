@@ -47,7 +47,7 @@ fn seed(session: &mut Session) {
                     &[
                         Value::Int64(id),
                         Value::Int64(line),
-                        Value::Varchar("x".repeat(width).into()),
+                        Value::Varchar("x".repeat(width)),
                     ],
                 )
                 .unwrap();

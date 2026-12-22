@@ -1,0 +1,17 @@
+[package]
+name = "pgo-client"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Drives both listeners while a release build is profiled"
+publish = false
+
+# A client linked with the engine would change the features its dependencies are
+# built with, and the profiled library is the released one.
+[workspace]
+
+[dependencies]
+libloading = "0.8"
+mysql_async = { version = "0.36", default-features = false, features = ["default-rustls"] }
+oracle-rs = "0.1"
+tokio = { version = "1", features = ["rt", "macros"] }

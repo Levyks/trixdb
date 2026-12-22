@@ -25,6 +25,19 @@ mkdir -p "$out/native/$rid" "$out/scripts" "$symbols"
 export TRIXDB_CARGO_QUEUE=1
 cd "$repo"
 log="$out/scripts/$rid-build.log"
+# A profile made elsewhere for the same sources, or one made now. A host that
+# cannot run the target has to be given one.
+profile=${TRIXDB_PGO_PROFILE:-}
+if [ -z "$profile" ] && [ "$(rustc -vV | sed -n 's/^host: //p')" = "$target" ]; then
+    profile=$(python3 -B review/release/pgo.py "$target" "$repo/crates/trixdb-ffi/target/pgo/$rid")
+fi
+if [ -n "$profile" ]; then
+    # Only the code that does most of the work grows for speed. The default
+    # reaches further, for a megabyte and no time.
+    export CARGO_ENCODED_RUSTFLAGS="-Cprofile-use=$(realpath "$profile")$(printf '\037')-Cllvm-args=-profile-summary-cutoff-hot=950000"
+else
+    echo "Building $rid without a profile: set TRIXDB_PGO_PROFILE to one made on that platform" >&2
+fi
 if ! python3 -B review/roadmap/check.py root 3600 rustc --locked \
     --manifest-path crates/trixdb-ffi/Cargo.toml --lib --target "$target" \
     --release --features native-package -- --print native-static-libs >"$log" 2>&1; then

@@ -112,18 +112,6 @@ pub enum Domain {
     Geometry,
 }
 
-/// How a column's resolved domain was obtained from legacy persisted metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DomainProvenance {
-    /// Derived directly from the canonical `DataType`.
-    CanonicalType,
-    /// Parsed from the captured declaration during definition or migration.
-    Declaration,
-    /// Legacy record whose declaration could not be reconstructed; the old
-    /// effective canonical domain is preserved without inventing a width.
-    LegacyUnknown,
-}
-
 impl Domain {
     /// Checked constructor for signed integer widths (8, 16, 24, 32, 64 bits).
     pub fn signed(bits: u8) -> Result<Self, DbError> {
@@ -556,25 +544,6 @@ impl Domain {
             // Unknown vendor spelling: preserve the validated canonical type
             // rather than inventing a width from the current caller.
             _ => Self::from_data_type(data_type),
-        }
-    }
-
-    /// Resolve a declaration for migration/provenance. Distinguished from the
-    /// definition-time helper so legacy records without a declaration keep
-    /// their old canonical effective domain and are marked unknown.
-    pub fn migrate_declared(
-        data_type: &DataType,
-        declared: Option<&str>,
-    ) -> Result<(Self, DomainProvenance), DbError> {
-        match declared.map(str::trim).filter(|text| !text.is_empty()) {
-            Some(declared) => {
-                let resolved = Self::from_data_type_and_declared(data_type, declared)?;
-                Ok((resolved, DomainProvenance::Declaration))
-            }
-            None => Ok((
-                Self::from_data_type(data_type)?,
-                DomainProvenance::LegacyUnknown,
-            )),
         }
     }
 

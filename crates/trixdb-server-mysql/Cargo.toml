@@ -10,7 +10,6 @@ description = "MySQL wire protocol listener adapter for TrixDB"
 trixdb-core.workspace = true
 trixdb-engine.workspace = true
 trixdb-sql.workspace = true
-chrono.workspace = true
 mysqlwire = { workspace = true, features = ["transport"] }
 futures-util = { version = "0.3", default-features = false, features = ["io"] }
 tokio-util = { version = "0.7", default-features = false, features = ["compat"] }

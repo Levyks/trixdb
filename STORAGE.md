@@ -11,13 +11,12 @@ Resolve these risks in the existing code before using the migration path on valu
 | Entry point | Risk to eliminate | Test that must fail on the unsafe path |
 |---|---|---|
 | [Single-file open](crates/trixdb-storage/src/single_file.rs) | Create-capable open and bootstrap can reach a pre-existing unmarked file | Present empty, truncated, valid empty redb, wrong layout, missing marker and foreign files. Opening an existing store must never initialize them |
-| [Engine inspection](crates/trixdb-engine/src/db_upgrade.rs) | Copying files while writers change the source can mix generations even when metadata appears unchanged | Change rows, partition membership, journal and metadata during copy, including same-size replacement. Require exclusion, an immutable snapshot or refusal |
 | [Layout copy](crates/trixdb-storage/src/layout_migration.rs) and `migrate_database_layout` | Storage publishes before the engine loads the catalog. On a later failure `rollback_published_layout_destination` recursively removes the destination | Inject catalog failure, replace a path, create a racing destination and deny cleanup. No third-party entry may be removed. No unverified store may appear at the final path |
 | [Spill](crates/trixdb-ir/src/spill.rs) and [executor](crates/trixdb-executor/src/spill.rs) | Temp data must be private, bounded and owned even under a permissive parent | Check file and directory access, link substitution, stale cleanup, cancellation, quota and disk failure |
 
 ### Open and format contract
 
-Separate create-new from open-existing at the storage boundary. Detect the root once under ownership, distinguish absent from empty or corrupt and refuse mixed or ambiguous shapes. Validate the existing layout marker before entering a mutating recovery path. Keep a tested reader for recognized legacy marker-only stores. An explicit requested layout must agree with recorded layout. Never fall through from an unsuccessful open to another format.
+Separate create-new from open-existing at the storage boundary. Detect the root once under ownership, distinguish absent from empty or corrupt and refuse mixed or ambiguous shapes. Validate the existing layout marker before entering a mutating recovery path. An explicit requested layout must agree with recorded layout. Never fall through from an unsuccessful open to another format.
 
 Document a byte-level manifest for each format. Include magic, version, required and optional feature bits, layout ID, codec and collation revisions, partition lifecycle and catalog provenance. Decode lengths with checked arithmetic before allocation. Reject unknown required tags, duplicate mandatory fields, impossible IDs and incompatible features. Preserve explicitly skippable metadata on round trip. Do not invent a creation dialect for an old definition. Require an explicit conversion decision where behavior cannot be recovered.
 
@@ -26,7 +25,7 @@ Document a byte-level manifest for each format. Include magic, version, required
 1. Refuse aliasing, ancestor/descendant overlap, links, junctions, mount surprises, concurrent ownership and existing destinations. Use handle-based identity where available and fail safely if exclusive publication cannot be guaranteed. Pin the complete offline cut including catalog, partition set, dropped-partition tombstones and journal. A before/after timestamp check is insufficient.
 2. Inspect without writing to the source. For recovery-required inputs either refuse with a specific diagnostic or replay on an isolated private copy. Hash the source file set and contents before and after in tests. Exclude normal opener cleanup from the source path.
 3. Reserve a fresh same-filesystem staging directory exclusively. Use private permissions at creation, Unix 0700 directories and 0600 files or equivalent Windows ACLs. Track ownership through an unforgeable creation handle. Never adopt a pre-existing directory or recursively clean a path merely because its name matches.
-4. Stream bounded batches. Layout-only moves preserve ordered logical keys, values and lifecycle exactly. Format upgrades decode and check domains, rebuild derived keys, unique guards, FK state and statistics, detect collisions and preserve generations, grants, sequences and definition metadata. Give dry-run counts and actionable failure identities without row secrets.
+4. Stream bounded batches. Layout-only moves preserve ordered logical keys, values and lifecycle exactly. Give dry-run counts and actionable failure identities without row secrets.
 5. Flush, close, reopen **inside staging**, validate layout, load the engine catalog, resolve dependencies and compare both directions against the source. Verify logical row identity and values, exact partition set, indexes, guards, counters and tombstones. Detect same-count corruption and destination-only records. Close successfully and sync required files and directories.
 6. Publish once with an atomic no-replace primitive supported by the platform. Sync the parent where needed. Before publication clean only the still-owned private staging area and surface cleanup errors. After publication never delete by path on failure. If durability is uncertain, return an explicit outcome and recovery instructions.
 
@@ -42,6 +41,28 @@ let receipt = ready.publish_no_replace(destination)?;
 Keep storage independent of the catalog by passing a verification callback or returning a private staged handle to the engine. Validate cancellation and injected failures at every boundary in [layout migration tests](crates/trixdb-storage/tests/layout_migration.rs) and [facade cutover](crates/trixdb/tests/layout_cutover.rs).
 
 **Operator rehearsal.** Stop writers, confirm backup restore independently, inspect and dry-run a disposable copy, migrate to a fresh destination, check the report, open read-only for application checks, then switch the application once. Before new writes, return to the untouched original if necessary. After new writes, require a tested export/reconciliation or restore-and-replay plan. The original lacks those writes. Keep the original until recovery and acceptance are proved.
+
+## Bytes on disk
+
+There is one format. The engine has not been deployed, so a store written by an
+earlier layout is refused at open instead of converted. The marker
+`TRIXDB-LAYOUT` ends in the format's number, and any change to what follows
+changes it.
+
+| Part | Encoding |
+|---|---|
+| Key | The partition in one byte when its number is small, the table in as few bytes as it needs, the kind of entry, the index if any, then the columns in their SQL order |
+| Whole number in a key | A byte for sign and length, then only the significant bytes |
+| Decimal in a key | A byte for sign and exponent, then pairs of digits |
+| Row | The end of each column, in the smallest width that fits, then the columns. A column is a tag and its bytes. A whole number up to 127 is a tag alone, and NULL is nothing |
+| Page | The vendored `redb` ([patches](vendor/redb/PATCHES.md)) fills leaves on ordered loads |
+
+[key_codec.rs](crates/trixdb-storage/src/key_codec.rs)
+and [row_codec.rs](crates/trixdb-storage/src/row_codec.rs) own the
+encodings.
+
+The memory tree keeps the first twelve bytes of each key in its nodes, so a
+search reads few of the pairs themselves.
 
 ## Commit and publication
 

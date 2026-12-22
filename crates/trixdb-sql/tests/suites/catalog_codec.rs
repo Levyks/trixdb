@@ -206,19 +206,29 @@ fn sequence_and_view_roundtrips() {
 }
 
 #[test]
-fn legacy_program_unit_source_decodes_with_oracle_context_and_roundtrips() {
-    use trixdb_sql::catalog::ProgramUnitKind;
+fn program_unit_roundtrips_and_bare_source_is_refused() {
+    use trixdb_sql::catalog::{ProgramUnitDef, ProgramUnitKind, RightsPolicy};
     use trixdb_sql::catalog_codec::{decode_program_unit, encode_program_unit};
-    let legacy = b"CREATE OR REPLACE PROCEDURE P IS BEGIN NULL; END;";
-    let unit = decode_program_unit(legacy, "APP", ProgramUnitKind::Procedure, "P").unwrap();
-    assert_eq!(unit.source.as_bytes(), legacy);
-    assert_eq!(unit.creation.dialect, trixdb_core::Dialect::Oracle);
-    assert_eq!(unit.creation.schema, "APP");
-    assert_eq!(unit.rights, trixdb_sql::catalog::RightsPolicy::Definer);
-    assert_eq!(unit.owner_id, 0);
+    use trixdb_sql::config::CreationContext;
+    let source = "CREATE OR REPLACE PROCEDURE P IS BEGIN NULL; END;";
+    let unit = ProgramUnitDef {
+        schema: "APP".into(),
+        name: "P".into(),
+        kind: ProgramUnitKind::Procedure,
+        source: source.into(),
+        creation: CreationContext::new(trixdb_core::Dialect::Oracle, "APP", true),
+        rights: RightsPolicy::Definer,
+        owner_id: 3,
+        definition_version: 9,
+        references: vec![("APP".into(), "T".into())],
+        attributes: Default::default(),
+        compiled: Default::default(),
+    };
     let encoded = encode_program_unit(&unit);
     let decoded = decode_program_unit(&encoded, "APP", ProgramUnitKind::Procedure, "P").unwrap();
     assert_eq!(decoded, unit);
+    let bare = decode_program_unit(source.as_bytes(), "APP", ProgramUnitKind::Procedure, "P");
+    assert!(bare.is_err());
 }
 
 #[test]
@@ -351,39 +361,6 @@ fn temporal_column_types_round_trip() {
 }
 
 #[test]
-fn legacy_column_without_typed_domain_migrates_once_from_stored_declaration() {
-    use trixdb_core::{Domain, DomainProvenance};
-    use trixdb_sql::catalog_codec::{decode_column, encode_data_type};
-    fn tlv(tag: u8, payload: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag];
-        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        out.extend_from_slice(payload);
-        out
-    }
-    // Simulate a pre-G11 column record: tags 1..7 only, no tag 8/9.
-    let mut body = Vec::new();
-    body.extend(tlv(1, b"N"));
-    body.extend(tlv(2, &encode_data_type(&DataType::Int64)));
-    body.extend(tlv(3, &[1]));
-    body.extend(tlv(4, &[0]));
-    body.extend(tlv(7, b"int"));
-    let decoded = decode_column(&body).unwrap();
-    assert_eq!(decoded.domain, Domain::Signed { bits: 32 });
-    assert_eq!(decoded.domain_provenance, DomainProvenance::Declaration);
-
-    // Without a declaration the old canonical width is preserved and marked
-    // unknown rather than invented from the current caller dialect.
-    let mut body = Vec::new();
-    body.extend(tlv(1, b"N"));
-    body.extend(tlv(2, &encode_data_type(&DataType::Int64)));
-    body.extend(tlv(3, &[1]));
-    body.extend(tlv(4, &[0]));
-    let decoded = decode_column(&body).unwrap();
-    assert_eq!(decoded.domain, Domain::Signed { bits: 64 });
-    assert_eq!(decoded.domain_provenance, DomainProvenance::LegacyUnknown);
-}
-
-#[test]
 fn typed_domain_codec_roundtrips_every_variant_and_rejects_unknown_tag() {
     use trixdb_core::domain::{
         CollationId, FloatWidth, IntervalSpec, Pad, SpecialPolicy, ZonePolicy,
@@ -460,7 +437,6 @@ fn table_version_and_dependency_list_roundtrip() {
 
 #[test]
 fn catalog_header_codec_and_compatibility_checks() {
-    use trixdb_core::DomainProvenance;
     use trixdb_sql::catalog_codec::CATALOG_FORMAT_VERSION;
     use trixdb_sql::format::{CATALOG_MAJOR, CatalogHeader, FeatureBits, tag_registry};
     assert_eq!(CATALOG_FORMAT_VERSION, 1);
@@ -473,7 +449,6 @@ fn catalog_header_codec_and_compatibility_checks() {
     let mut unknown = header;
     unknown.required = FeatureBits(FeatureBits::KNOWN_MASK | (1 << 40));
     assert!(unknown.check_compatible().is_err());
-    let _ = DomainProvenance::CanonicalType;
 
     let mut seen = std::collections::BTreeSet::new();
     for entry in tag_registry::METADATA_KEYS {
@@ -496,7 +471,7 @@ fn catalog_header_codec_and_compatibility_checks() {
 #[test]
 fn case_insensitive_column_collation_is_refused_on_decode() {
     use trixdb_core::domain::{CollationId, Pad};
-    use trixdb_core::{Domain, DomainProvenance, LengthUnit};
+    use trixdb_core::{Domain, LengthUnit};
     let mut table = fixture_table();
     table.columns[1].domain = Domain::text(
         Some(100),
@@ -505,7 +480,6 @@ fn case_insensitive_column_collation_is_refused_on_decode() {
         CollationId::UTF8MB4_GENERAL_CI,
     )
     .unwrap();
-    table.columns[1].domain_provenance = DomainProvenance::LegacyUnknown;
     assert!(decode_table(&encode_table(&table)).is_err());
 }
 

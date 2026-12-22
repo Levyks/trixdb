@@ -9,13 +9,18 @@ description = "BoltFFI native bridge over the public trixdb embedded facade"
 
 [lib]
 name = "trixdb_ffi"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Cargo skips the link-time optimization below for a library that is also an
+# rlib, without a word.
+crate-type = ["staticlib", "cdylib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(trixdb_pgo_training)"] }
 
 [features]
 # The native library owns its process's Rust allocations, so the packaged
 # build installs mimalloc (median 1.28x over the Windows heap on the query
-# patterns, review/evidence/campaign3). A Rust program that links the rlib keeps
-# its own allocator: this stays off unless the packaging script asks for it.
+# patterns, review/evidence/campaign3). It stays off unless the packaging script
+# asks for it.
 native-allocator = ["dep:mimalloc"]
 # Wire runtimes are opt-in for the Java server surface. Embedded-only native
 # builds retain their synchronous dependency closure.

@@ -510,17 +510,12 @@ pub mod tag_registry {
         TagDoc {
             tag: 7,
             name: "declared",
-            note: "legacy MySQL COLUMN_TYPE declaration provenance",
+            note: "MySQL COLUMN_TYPE declaration; absent = none",
         },
         TagDoc {
             tag: 8,
             name: "domain",
-            note: "validated typed Domain TLV (new records)",
-        },
-        TagDoc {
-            tag: 9,
-            name: "domain_provenance",
-            note: "CanonicalType=1, Declaration=2, LegacyUnknown=3",
+            note: "validated typed Domain TLV",
         },
         TagDoc {
             tag: 10,
@@ -661,8 +656,7 @@ pub mod tag_registry {
         },
     ];
 
-    /// Program unit values are `b"TXPU\x01"` followed by these fields; a value
-    /// without the magic is legacy raw source.
+    /// Program unit values are `b"TXPU\x01"` followed by these fields.
     pub const PROGRAM_UNIT_FIELDS: &[TagDoc] = &[
         TagDoc {
             tag: 1,
@@ -687,7 +681,7 @@ pub mod tag_registry {
         TagDoc {
             tag: 5,
             name: "definition_version",
-            note: "u64; absent = legacy version 0",
+            note: "u64",
         },
         TagDoc {
             tag: 6,

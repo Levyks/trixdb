@@ -235,7 +235,7 @@ fn any_order_gives_the_rows_of_the_written_one() {
         let count = 2 + random.below(4) as usize;
         let mut on: Vec<Vec<Condition>> = vec![Vec::new(); count];
         let mut filter = Vec::new();
-        for table in 1..count {
+        for (table, on) in on.iter_mut().enumerate().skip(1) {
             for _ in 0..1 + random.below(2) {
                 let other = random.below(table as u64) as usize;
                 let op = ["=", "=", "=", "<"][random.below(4) as usize];
@@ -245,7 +245,7 @@ fn any_order_gives_the_rows_of_the_written_one() {
                     (other, random.below(3) as usize),
                 );
                 if random.below(2) == 0 {
-                    on[table].push(condition);
+                    on.push(condition);
                 } else {
                     filter.push(condition);
                 }

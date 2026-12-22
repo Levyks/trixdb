@@ -39,6 +39,26 @@ versions and Windows Visual C++ runtime dependencies on the intended
 deployment platforms. Rebuild against an appropriate older sysroot when
 support for older systems is required.
 
+## Profile-guided optimization
+
+Both scripts first run `pgo.py`. It builds the library with counters and with
+its [training](../../crates/trixdb-ffi/src/pgo_training.rs), has it train, and
+hands the compiler what was counted. The
+library is then smaller and faster than one built without
+([measurements](../../PERFORMANCE.md#profile-guided-release-builds)). This
+needs the `llvm-tools` component (`rustup component add llvm-tools`), and
+about doubles the build time.
+
+The training covers both dialects, in memory and on disk, prepared and textual
+statements, reports, bulk writes, and both listeners driven by
+`pgo-client`. The compiler takes what training never runs for rare. When a new
+path must be fast, add it there.
+
+A profile fits only the sources, features and toolchain it was made with, and
+the platform it was made on. To build for a platform the host cannot run, such
+as `linux-arm64` on x64, make the profile there and name it in
+`TRIXDB_PGO_PROFILE`. Without one the script says so and builds unprofiled.
+
 ## Library size and symbol policy
 
 Run the checked-in release scripts for packaged binaries. The FFI release

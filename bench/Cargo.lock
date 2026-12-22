@@ -1416,7 +1416,7 @@ checksum = "4fd5efad563b2bde33ad41db3809edf91cdb185c7321eca9d02ce80c01ede792"
 dependencies = [
  "bincode",
  "gluesql-core",
- "redb",
+ "redb 2.6.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
  "thiserror 2.0.21",
  "uuid",
@@ -2941,6 +2941,13 @@ dependencies = [
 [[package]]
 name = "redb"
 version = "2.6.4"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "redb"
+version = "2.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d64e07496d293ad8ed401c4d193d5b9f0f97671fbd5bf21d691a0c7d2c53dc8"
 dependencies = [
@@ -3993,7 +4000,7 @@ dependencies = [
  "mimalloc",
  "mysql_async",
  "oracle-rs",
- "redb",
+ "redb 2.6.4",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4049,16 +4056,13 @@ name = "trixdb-engine"
 version = "0.1.8"
 dependencies = [
  "bytes",
- "chrono",
  "getrandom 0.2.17",
  "pbkdf2",
  "postcard",
  "rand 0.8.8",
- "regex",
  "serde",
  "sha1",
  "sha2",
- "thiserror 2.0.21",
  "tracing",
  "trixdb-catalog",
  "trixdb-compiler-port",
@@ -4074,7 +4078,6 @@ dependencies = [
 name = "trixdb-executor"
 version = "0.1.8"
 dependencies = [
- "postcard",
  "trixdb-catalog",
  "trixdb-core",
  "trixdb-ir",
@@ -4124,7 +4127,6 @@ dependencies = [
 name = "trixdb-server-mysql"
 version = "0.1.8"
 dependencies = [
- "chrono",
  "futures-util",
  "mysqlwire",
  "rand 0.8.8",
@@ -4173,10 +4175,10 @@ name = "trixdb-storage"
 version = "0.1.8"
 dependencies = [
  "bytes",
+ "foldhash 0.2.0",
  "postcard",
- "redb",
+ "redb 2.6.4",
  "serde",
- "thiserror 2.0.21",
  "tracing",
  "trixdb-core",
 ]

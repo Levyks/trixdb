@@ -7,8 +7,7 @@ use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use trixdb_core::{
-    ConstraintState, DataType, DbError, Domain, DomainProvenance, PartitionMeta, PartitionSpec,
-    UniqueNulls,
+    ConstraintState, DataType, DbError, Domain, PartitionMeta, PartitionSpec, UniqueNulls,
 };
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
@@ -60,8 +59,6 @@ pub struct ColumnDef {
     /// Validated logical domain resolved from the declaration and canonical
     /// type at definition or migration time. Never re-parsed on hot paths.
     pub domain: Domain,
-    /// Provenance of [`Self::domain`] for stable legacy migration.
-    pub domain_provenance: DomainProvenance,
     /// Creation context of this column's default expression (G13.A). The
     /// column's CREATE TABLE context when the table was created, or the ALTER
     /// context that added/replaced the default. `None` on legacy objects means
@@ -165,7 +162,6 @@ impl ColumnDef {
             declared: String::new(),
             default_creation: None,
             domain,
-            domain_provenance: DomainProvenance::CanonicalType,
         })
     }
 
@@ -175,17 +171,9 @@ impl ColumnDef {
         if declared.trim().is_empty() {
             self.declared = String::new();
             self.domain = Domain::from_data_type(&self.data_type)?;
-            self.domain_provenance = DomainProvenance::CanonicalType;
         } else {
-            let resolved = Domain::from_data_type_and_declared(&self.data_type, &declared)?;
-            let provenance = if resolved == Domain::from_data_type(&self.data_type)? {
-                DomainProvenance::CanonicalType
-            } else {
-                DomainProvenance::Declaration
-            };
+            self.domain = Domain::from_data_type_and_declared(&self.data_type, &declared)?;
             self.declared = declared;
-            self.domain = resolved;
-            self.domain_provenance = provenance;
         }
         Ok(())
     }
@@ -198,32 +186,15 @@ impl ColumnDef {
     }
 
     /// Reopen-time validation of the typed domain against its canonical type
-    /// and (when present) its declaration. Legacy records migrated without a
-    /// declaration still carry the canonical effective domain.
+    /// and (when present) its declaration.
     pub fn validate_domain(&self) -> Result<(), DbError> {
         self.domain.validate()?;
-        // The pre-collation catalog compared operator keys as raw bytes, so a
-        // legacy migrated column must not carry a case-insensitive collation.
-        if self.domain_provenance == DomainProvenance::LegacyUnknown
-            && matches!(
-                self.domain,
-                Domain::Text {
-                    collation: trixdb_core::CollationId::UTF8MB4_GENERAL_CI,
-                    ..
-                }
-            )
-        {
-            return Err(DbError::Storage(format!(
-                "legacy column {} carries a case-insensitive collation",
-                self.name
-            )));
-        }
         let expected = if self.declared.trim().is_empty() {
             Domain::from_data_type(&self.data_type)?
         } else {
             Domain::from_data_type_and_declared(&self.data_type, &self.declared)?
         };
-        if self.domain != expected && self.domain_provenance != DomainProvenance::LegacyUnknown {
+        if self.domain != expected {
             return Err(DbError::Storage(format!(
                 "column {} typed domain does not match its stored type/declaration",
                 self.name
@@ -281,7 +252,6 @@ impl ColumnDef {
             spelling: String::new(),
             declared: String::new(),
             domain: Domain::Signed { bits: 64 },
-            domain_provenance: DomainProvenance::CanonicalType,
             default_creation: None,
         }
     }
@@ -3717,16 +3687,7 @@ mod shared_maps {
 #[cfg(test)]
 mod record_fixtures {
     use super::*;
-    use crate::catalog_codec::{decode_column, decode_program_unit, decode_sequence, decode_view};
-    use trixdb_core::{Domain, DomainProvenance};
-
-    /// A column as the interrupted format wrote it: tag 7 declaration, no
-    /// typed domain.
-    const COLUMN_TAG7: &[u8] = b"\x01\x00\x00\x00\x01N\
-        \x02\x00\x00\x00\x01\x02\
-        \x03\x00\x00\x00\x01\x01\
-        \x04\x00\x00\x00\x01\x00\
-        \x07\x00\x00\x00\x07tinyint";
+    use crate::catalog_codec::{decode_program_unit, decode_sequence, decode_view};
 
     const VIEW: &[u8] = b"\x01\x02\
         \x01\x00\x00\x00\x04\x00\x00\x00\x09\
@@ -3748,14 +3709,11 @@ mod record_fixtures {
         \x01\x00\x00\x00\x12\x01\x00\x00\x00\x01\x01\x02\x00\x00\x00\x01S\x03\x00\x00\x00\x01\x01\
         \x02\x00\x00\x00\x01\x01\
         \x03\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x2a\
-        \x04\x00\x00\x00\x03src";
+        \x04\x00\x00\x00\x03src\
+        \x05\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x07";
 
     #[test]
     fn tagged_records_decode_from_fixed_bytes() {
-        let column = decode_column(COLUMN_TAG7).unwrap();
-        assert_eq!(column.domain, Domain::signed(8).unwrap());
-        assert_eq!(column.domain_provenance, DomainProvenance::Declaration);
-
         let view = decode_view(VIEW).unwrap();
         assert_eq!((view.id, view.query_sql.as_str()), (9, "SELECT 1"));
         assert_eq!(view.definition_version, 0);
@@ -3766,8 +3724,8 @@ mod record_fixtures {
 
         let unit = decode_program_unit(PROGRAM_UNIT, "S", ProgramUnitKind::Procedure, "P").unwrap();
         assert_eq!((unit.owner_id, unit.source.as_str()), (42, "src"));
-        let legacy = decode_program_unit(b"src", "S", ProgramUnitKind::Procedure, "P").unwrap();
-        assert_eq!((legacy.owner_id, legacy.definition_version), (0, 0));
+        assert_eq!(unit.definition_version, 7);
+        assert!(decode_program_unit(b"src", "S", ProgramUnitKind::Procedure, "P").is_err());
     }
 
     #[test]
