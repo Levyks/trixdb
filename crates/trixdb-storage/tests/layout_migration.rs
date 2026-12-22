@@ -11,10 +11,10 @@ use trixdb_storage::GroupedRedbKv;
 use trixdb_storage::key_codec::meta_partition_key;
 use trixdb_storage::{
     DEFAULT_PERSISTENT_LAYOUT, FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE,
-    LAYOUT_MIGRATION_MAX_BATCH_BYTES, LAYOUT_MIGRATION_MAX_BATCH_KEYS, OrderedKv, RedbDurability,
-    RedbKv, SingleFileRedbKv, StorageLayout, WriteOp, detect_persistent_layout, migrate_layout,
-    migrate_layout_verified, open_persistent_layout, open_persistent_layout_with_durability,
-    open_persistent_with_default,
+    LAYOUT_MIGRATION_MAX_BATCH_BYTES, LAYOUT_MIGRATION_MAX_BATCH_KEYS, OrderedKv, RedbKv,
+    SingleFileRedbKv, StorageLayout, StoreOptions, WriteOp, detect_persistent_layout,
+    migrate_layout, migrate_layout_verified, open_persistent_layout,
+    open_persistent_layout_with_options, open_persistent_with_default,
 };
 
 const KV_TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
@@ -679,12 +679,9 @@ fn detection_preserves_legacy_stores_and_defaults_only_new_stores() {
 
     let missing = dir.path().join("missing");
     assert_eq!(detect_persistent_layout(&missing).unwrap(), None);
-    let (fresh, fresh_layout) = open_persistent_with_default(
-        &missing,
-        DEFAULT_PERSISTENT_LAYOUT,
-        RedbDurability::Immediate,
-    )
-    .unwrap();
+    let (fresh, fresh_layout) =
+        open_persistent_with_default(&missing, DEFAULT_PERSISTENT_LAYOUT, StoreOptions::default())
+            .unwrap();
     assert_eq!(fresh_layout, StorageLayout::SingleFile);
     fresh
         .apply_batch(&[(
@@ -701,7 +698,7 @@ fn detection_preserves_legacy_stores_and_defaults_only_new_stores() {
     let (reopened, actual) = open_persistent_with_default(
         &missing,
         StorageLayout::FilePerPartition,
-        RedbDurability::Immediate,
+        StoreOptions::default(),
     )
     .unwrap();
     assert_eq!(actual, StorageLayout::SingleFile);
@@ -723,12 +720,9 @@ fn detection_preserves_legacy_stores_and_defaults_only_new_stores() {
         detect_persistent_layout(&legacy).unwrap(),
         Some(StorageLayout::FilePerPartition)
     );
-    let (opened, actual) = open_persistent_with_default(
-        &legacy,
-        StorageLayout::SingleFile,
-        RedbDurability::Immediate,
-    )
-    .unwrap();
+    let (opened, actual) =
+        open_persistent_with_default(&legacy, StorageLayout::SingleFile, StoreOptions::default())
+            .unwrap();
     assert_eq!(actual, StorageLayout::FilePerPartition);
     assert_eq!(
         opened.snapshot().unwrap().get(2, b"row-2-a").unwrap(),
@@ -741,10 +735,10 @@ fn detection_preserves_legacy_stores_and_defaults_only_new_stores() {
         Some(StorageLayout::FilePerPartition)
     );
     let after_open = tree(&legacy);
-    let error = open_persistent_layout_with_durability(
+    let error = open_persistent_layout_with_options(
         &legacy,
         StorageLayout::SingleFile,
-        RedbDurability::Immediate,
+        StoreOptions::default(),
     )
     .err()
     .expect("explicit mismatch must be refused");
@@ -770,7 +764,7 @@ fn detection_preserves_legacy_stores_and_defaults_only_new_stores() {
         let (opened, actual) = open_persistent_with_default(
             &grouped,
             StorageLayout::SingleFile,
-            RedbDurability::Immediate,
+            StoreOptions::default(),
         )
         .unwrap();
         assert_eq!(actual, StorageLayout::Grouped4);

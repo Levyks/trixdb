@@ -9,6 +9,44 @@ use trixdb::{
     params, params_bound, query_one, query_optional, query_optional_scalar, query_scalar,
 };
 
+/// The page cache is a setting of one opening of the file, not of the file:
+/// a store reads and writes alike with none to speak of and with more than it
+/// fills.
+#[test]
+fn a_file_opens_with_any_page_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    for (opened, bytes) in [0, 64 << 10, 1 << 30, 0].into_iter().enumerate() {
+        let db = Database::builder()
+            .page_cache_bytes(bytes)
+            .open(&path)
+            .unwrap();
+        let mut session = db.session_with(SessionConfig::mysql()).unwrap();
+        if opened == 0 {
+            session
+                .execute("CREATE TABLE t (id INT PRIMARY KEY, pad VARCHAR(200))", &[])
+                .unwrap();
+        }
+        for id in 0..500 {
+            session
+                .execute(
+                    "INSERT INTO t VALUES (?, REPEAT('x', 200))",
+                    &[Value::Int64(opened as i64 * 500 + id)],
+                )
+                .unwrap();
+        }
+        let count: i64 = query_scalar(
+            &mut session,
+            "SELECT COUNT(*) FROM t WHERE LENGTH(pad) = 200",
+            params![],
+        )
+        .unwrap();
+        assert_eq!(count, (opened as i64 + 1) * 500);
+        drop(session);
+        db.close().unwrap();
+    }
+}
+
 #[test]
 fn builder_validates_defaults_and_shortcuts_are_coherent() {
     let db = Database::builder()

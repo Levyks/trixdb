@@ -7,10 +7,11 @@ namespace TrixDB;
 
 internal static class DatabaseRegistry
 {
-    private const uint ExpectedAbiVersion = 3;
-    internal sealed class Entry(TrixDatabase database)
+    private const uint ExpectedAbiVersion = 4;
+    internal sealed class Entry(TrixDatabase database, long? pageCacheBytes = null)
     {
         internal readonly TrixDatabase Database = database;
+        internal readonly long? PageCacheBytes = pageCacheBytes;
         internal int References;
     }
     private static readonly object Gate = new();
@@ -31,11 +32,17 @@ internal static class DatabaseRegistry
                 {
                     if (TrixNative.TrixdbAbiVersion() != ExpectedAbiVersion)
                         throw new InvalidOperationException("TrixDB native ABI mismatch.");
-                    entry = new Entry(memory ? TrixNative.OpenInMemory() : TrixNative.OpenFile(name));
+                    entry = new Entry(
+                        memory ? TrixNative.OpenInMemory() : TrixNative.OpenFileWithOptions(name,
+                            new OpenOptions(true, (ulong?)options.PageCacheBytes)),
+                        options.PageCacheBytes);
                 }
                 catch (TrixErrorException e) { throw TrixDbException.From(e); }
                 Entries.Add(key, entry);
             }
+            else if (!memory && entry.PageCacheBytes != options.PageCacheBytes)
+                throw new InvalidOperationException(
+                    "The database file is already open with another Page Cache Bytes.");
             entry.References++;
             return (key, entry);
         }

@@ -1943,7 +1943,7 @@ impl Storage {
 
     #[cfg(feature = "redb")]
     pub fn redb(path: impl AsRef<std::path::Path>) -> Result<Self, DbError> {
-        Self::redb_with_durability(path, crate::RedbDurability::Immediate)
+        Self::redb_with_options(path, crate::StoreOptions::default())
     }
 
     /// Open persistent storage with an explicitly selected layout. The
@@ -1958,32 +1958,26 @@ impl Storage {
         Self::new_with_layout(kv, Some(layout))
     }
 
-    /// Explicit layout selection with an ordinary-commit durability mode.
+    /// Explicit layout selection with explicit store options.
     #[cfg(feature = "redb")]
-    pub fn redb_with_layout_and_durability(
+    pub fn redb_with_layout_and_options(
         path: impl AsRef<std::path::Path>,
         layout: crate::StorageLayout,
-        durability: crate::RedbDurability,
+        options: crate::StoreOptions,
     ) -> Result<Self, DbError> {
-        let kv = crate::layout_migration::open_persistent_layout_with_durability(
-            path, layout, durability,
-        )?;
+        let kv =
+            crate::layout_migration::open_persistent_layout_with_options(path, layout, options)?;
         Self::new_with_layout(kv, Some(layout))
     }
 
-    /// Open persistent redb storage with an explicit ordinary-commit
-    /// durability mode. Multi-file atomic commits remain immediately durable;
+    /// Open persistent redb storage with explicit store options. Multi-file atomic commits remain immediately durable;
     /// see [`crate::RedbDurability`] for the exact relaxed-durability contract.
     #[cfg(feature = "redb")]
-    pub fn redb_with_durability(
+    pub fn redb_with_options(
         path: impl AsRef<std::path::Path>,
-        durability: crate::RedbDurability,
+        options: crate::StoreOptions,
     ) -> Result<Self, DbError> {
-        Self::redb_with_layout_and_durability(
-            path,
-            crate::StorageLayout::FilePerPartition,
-            durability,
-        )
+        Self::redb_with_layout_and_options(path, crate::StorageLayout::FilePerPartition, options)
     }
 
     /// Open an existing persistent store in its recorded layout, or create a
@@ -1993,19 +1987,19 @@ impl Storage {
     pub fn open_persistent(
         path: impl AsRef<std::path::Path>,
         layout: Option<crate::StorageLayout>,
-        durability: crate::RedbDurability,
+        options: crate::StoreOptions,
     ) -> Result<(Self, crate::StorageLayout), DbError> {
         let (kv, actual) = match layout {
             Some(layout) => (
-                crate::layout_migration::open_persistent_layout_with_durability(
-                    path, layout, durability,
+                crate::layout_migration::open_persistent_layout_with_options(
+                    path, layout, options,
                 )?,
                 layout,
             ),
             None => crate::layout_migration::open_persistent_with_default(
                 path,
                 crate::DEFAULT_PERSISTENT_LAYOUT,
-                durability,
+                options,
             )?,
         };
         let storage = Self::new_with_layout(kv, Some(actual))?;

@@ -492,14 +492,19 @@ namespace TrixDB.Native
             return boltffiHandle == 0 ? throw new global::System.InvalidOperationException("BoltFFI returned a null TrixDatabase handle") : new TrixDatabase(boltffiHandle);
         }
 
-        public static TrixDatabase OpenFileWithDurability(string path, bool immediateDurability)
+        public static TrixDatabase OpenFileWithOptions(string path, global::TrixDB.Native.OpenOptions options)
         {
             WireWriter pathWriter = new WireWriter();
             {
                 pathWriter.WriteString(path);
             }
             byte[] pathBytes = pathWriter.ToArray();
-            var boltffiFallible = NativeMethods.NativeOpenFileWithDurability(pathBytes, immediateDurability);
+            WireWriter optionsWriter = new WireWriter();
+            {
+                options.Encode(optionsWriter);
+            }
+            byte[] optionsBytes = optionsWriter.ToArray();
+            var boltffiFallible = NativeMethods.NativeOpenFileWithOptions(pathBytes, optionsBytes);
             if (boltffiFallible.outcome != 0)
             {
                 try
@@ -566,14 +571,15 @@ namespace TrixDB.Native
     {
         internal const string LibName = "trixdb_ffi";
 
-        [DllImport(LibName, EntryPoint = "boltffi_init_class_10trixdb_ffi12TrixDatabase20open_with_durability", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiFallible<ulong> NativeTrixDatabaseOpenWithDurability(FfiSpan pathSpan, [MarshalAs(UnmanagedType.I1)] bool immediateDurability);
+        [DllImport(LibName, EntryPoint = "boltffi_init_class_10trixdb_ffi12TrixDatabase17open_with_options", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
+        internal static extern FfiFallible<ulong> NativeTrixDatabaseOpenWithOptions(FfiSpan pathSpan, FfiSpan optionsSpan);
 
-        internal static unsafe FfiFallible<ulong> NativeTrixDatabaseOpenWithDurability(byte[] buffer0, bool argument1)
+        internal static unsafe FfiFallible<ulong> NativeTrixDatabaseOpenWithOptions(byte[] buffer0, byte[] buffer1)
         {
             fixed (byte* pointer0 = buffer0)
+            fixed (byte* pointer1 = buffer1)
             {
-                return NativeTrixDatabaseOpenWithDurability(new FfiSpan { ptr = (nint)pointer0, len = (nuint)buffer0.Length }, argument1);
+                return NativeTrixDatabaseOpenWithOptions(new FfiSpan { ptr = (nint)pointer0, len = (nuint)buffer0.Length }, new FfiSpan { ptr = (nint)pointer1, len = (nuint)buffer1.Length });
             }
         }
 
@@ -952,14 +958,15 @@ namespace TrixDB.Native
             }
         }
 
-        [DllImport(LibName, EntryPoint = "boltffi_function_10trixdb_ffi25open_file_with_durability", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
-        internal static extern FfiFallible<ulong> NativeOpenFileWithDurability(FfiSpan pathSpan, [MarshalAs(UnmanagedType.I1)] bool immediateDurability);
+        [DllImport(LibName, EntryPoint = "boltffi_function_10trixdb_ffi22open_file_with_options", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
+        internal static extern FfiFallible<ulong> NativeOpenFileWithOptions(FfiSpan pathSpan, FfiSpan optionsSpan);
 
-        internal static unsafe FfiFallible<ulong> NativeOpenFileWithDurability(byte[] buffer0, bool argument1)
+        internal static unsafe FfiFallible<ulong> NativeOpenFileWithOptions(byte[] buffer0, byte[] buffer1)
         {
             fixed (byte* pointer0 = buffer0)
+            fixed (byte* pointer1 = buffer1)
             {
-                return NativeOpenFileWithDurability(new FfiSpan { ptr = (nint)pointer0, len = (nuint)buffer0.Length }, argument1);
+                return NativeOpenFileWithOptions(new FfiSpan { ptr = (nint)pointer0, len = (nuint)buffer0.Length }, new FfiSpan { ptr = (nint)pointer1, len = (nuint)buffer1.Length });
             }
         }
 

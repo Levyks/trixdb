@@ -15,6 +15,20 @@ class TrixUrlHandleTest {
         check("jdbc:trixdb:file:" + tmp.resolve("db.redb") + "?dialect=mysql");
     }
 
+    @Test void pageCacheIsAnOptionOfTheUrl(@TempDir Path tmp) throws Exception {
+        String url = "jdbc:trixdb:file:" + tmp.resolve("cache.redb") + "?dialect=mysql";
+        assertTrue(TrixJdbcUrl.parse(url, null).openOptions().pageCacheBytes().isEmpty());
+        assertThrows(SQLException.class, () -> TrixJdbcUrl.parse(url + "&pageCacheBytes=0", null));
+        assertThrows(SQLException.class, () -> TrixJdbcUrl.parse(url + "&pageCacheBytes=big", null));
+        try (var db = TrixEmbeddedDatabase.open(url + "&pageCacheBytes=1048576");
+             var peer = DriverManager.getConnection(url + "&pageCacheBytes=1048576");
+             var s = peer.createStatement()) {
+            s.execute("CREATE TABLE cached (id INTEGER PRIMARY KEY)");
+            assertThrows(SQLException.class, () -> DriverManager.getConnection(url));
+        }
+        check(url + "&pageCacheBytes=1048576");
+    }
+
     private void check(String url) throws Exception {
         try (var db = TrixEmbeddedDatabase.open(url);
              var ds = db.dataSource(SqlDialect.MY_SQL);

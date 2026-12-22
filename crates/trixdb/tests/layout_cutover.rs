@@ -357,7 +357,7 @@ fn migration_verification_failure_rolls_back_destination_and_preserves_source() 
         let storage = trixdb_storage::Storage::open_persistent(
             &source,
             Some(StorageLayout::FilePerPartition),
-            trixdb_storage::RedbDurability::Immediate,
+            trixdb_storage::StoreOptions::default(),
         )
         .unwrap()
         .0;

@@ -32,6 +32,15 @@ impl From<Dialect> for SqlDialect {
     }
 }
 
+/// How a database file is opened.
+#[data]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenOptions {
+    pub immediate_durability: bool,
+    /// Bytes of the file's pages kept in memory, or the engine's default.
+    pub page_cache_bytes: Option<u64>,
+}
+
 #[data]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOptions {

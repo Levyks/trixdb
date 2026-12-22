@@ -27,7 +27,7 @@ use super::key_codec::META_PARTITION;
 use super::kv::FaultMode;
 use super::kv::{
     FaultPoint, KV_TABLE, KvPair, KvSnapshot, KvVisitor, OrderedKv, PartitionWrites,
-    RedbDurability, StorageLayout, Visit, Visitor, WriteOp,
+    RedbDurability, StorageLayout, StoreOptions, Visit, Visitor, WriteOp,
 };
 use super::redb_file::{
     RangeSizes, create_new_redb_file, open_validated_redb, read_existing_kv_values,
@@ -267,8 +267,12 @@ impl GroupDb {
     /// Open an existing group file, validating the redb header and TrixDB
     /// marker/layout id via read-only transactions before any recovery or
     /// table creation can write to the file.
-    fn open_existing(path: PathBuf, layout: StorageLayout) -> Result<Arc<Self>, DbError> {
-        let (db, ()) = open_validated_redb(&path, "layout group file", |db| {
+    fn open_existing(
+        path: PathBuf,
+        layout: StorageLayout,
+        cache: usize,
+    ) -> Result<Arc<Self>, DbError> {
+        let (db, ()) = open_validated_redb(&path, "layout group file", cache, |db| {
             validate_group_marker(db, &path, layout)
         })?;
         Ok(Arc::new(Self {
@@ -280,8 +284,12 @@ impl GroupDb {
 
     /// Create a brand-new group file exclusively and initialize its marker
     /// and layout id together with the empty table.
-    fn create_new(path: PathBuf, layout: StorageLayout) -> Result<Arc<Self>, DbError> {
-        let db = create_new_redb_file(&path, "layout group file")?;
+    fn create_new(
+        path: PathBuf,
+        layout: StorageLayout,
+        cache: usize,
+    ) -> Result<Arc<Self>, DbError> {
+        let db = create_new_redb_file(&path, "layout group file", cache)?;
         {
             let mut write = db.begin_write().map_err(storage_error)?;
             write
@@ -713,7 +721,7 @@ pub struct SingleFileRedbKv {
     consistency: RwLock<()>,
     counts: RwLock<Arc<CountEpoch>>,
     in_doubt: AtomicBool,
-    durability: RedbDurability,
+    options: StoreOptions,
     #[cfg(feature = "fault-injection")]
     fault: RwLock<Option<GroupedArmedFault>>,
     #[cfg(feature = "fault-injection")]
@@ -730,17 +738,17 @@ impl SingleFileRedbKv {
     /// An existing store is always opened read-only-validated; a pre-existing
     /// unmarked or ambiguous file is refused, never initialized.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, DbError> {
-        Self::open_with_durability(root, RedbDurability::Immediate)
+        Self::open_with_options(root, StoreOptions::default())
     }
 
-    pub fn open_with_durability(
+    pub fn open_with_options(
         root: impl AsRef<Path>,
-        durability: RedbDurability,
+        options: StoreOptions,
     ) -> Result<Self, DbError> {
         Self::open_dispatch(
             root.as_ref().to_path_buf(),
             StorageLayout::SingleFile,
-            durability,
+            options,
             #[cfg(feature = "fault-injection")]
             None,
         )
@@ -750,17 +758,17 @@ impl SingleFileRedbKv {
     /// pre-existing entry in `root`; never initializes or adopts an existing
     /// file.
     pub fn create(root: impl AsRef<Path>) -> Result<Self, DbError> {
-        Self::create_with_durability(root, RedbDurability::Immediate)
+        Self::create_with_options(root, StoreOptions::default())
     }
 
-    pub fn create_with_durability(
+    pub fn create_with_options(
         root: impl AsRef<Path>,
-        durability: RedbDurability,
+        options: StoreOptions,
     ) -> Result<Self, DbError> {
         Self::create_new_impl(
             root.as_ref().to_path_buf(),
             StorageLayout::SingleFile,
-            durability,
+            options,
             #[cfg(feature = "fault-injection")]
             None,
         )
@@ -770,17 +778,17 @@ impl SingleFileRedbKv {
     /// corrupt or differently-labelled stores without creating or writing any
     /// file.
     pub fn open_existing(root: impl AsRef<Path>) -> Result<Self, DbError> {
-        Self::open_existing_with_durability(root, RedbDurability::Immediate)
+        Self::open_existing_with_options(root, StoreOptions::default())
     }
 
-    pub fn open_existing_with_durability(
+    pub fn open_existing_with_options(
         root: impl AsRef<Path>,
-        durability: RedbDurability,
+        options: StoreOptions,
     ) -> Result<Self, DbError> {
         Self::open_existing_impl(
             root.as_ref().to_path_buf(),
             StorageLayout::SingleFile,
-            durability,
+            options,
             #[cfg(feature = "fault-injection")]
             None,
         )
@@ -790,24 +798,24 @@ impl SingleFileRedbKv {
     /// `Grouped64`). Requires the non-default `grouped-layouts` feature.
     #[cfg(feature = "grouped-layouts")]
     pub fn open_grouped(root: impl AsRef<Path>, layout: StorageLayout) -> Result<Self, DbError> {
-        Self::open_layout_with_durability(root, layout, RedbDurability::Immediate)
+        Self::open_layout_with_options(root, layout, StoreOptions::default())
     }
 
     #[cfg(feature = "grouped-layouts")]
     pub fn create_grouped(root: impl AsRef<Path>, layout: StorageLayout) -> Result<Self, DbError> {
-        Self::create_grouped_with_durability(root, layout, RedbDurability::Immediate)
+        Self::create_grouped_with_options(root, layout, StoreOptions::default())
     }
 
     #[cfg(feature = "grouped-layouts")]
-    pub fn create_grouped_with_durability(
+    pub fn create_grouped_with_options(
         root: impl AsRef<Path>,
         layout: StorageLayout,
-        durability: RedbDurability,
+        options: StoreOptions,
     ) -> Result<Self, DbError> {
         Self::create_new_impl(
             root.as_ref().to_path_buf(),
             layout,
-            durability,
+            options,
             #[cfg(feature = "fault-injection")]
             None,
         )
@@ -818,34 +826,34 @@ impl SingleFileRedbKv {
         root: impl AsRef<Path>,
         layout: StorageLayout,
     ) -> Result<Self, DbError> {
-        Self::open_grouped_existing_with_durability(root, layout, RedbDurability::Immediate)
+        Self::open_grouped_existing_with_options(root, layout, StoreOptions::default())
     }
 
     #[cfg(feature = "grouped-layouts")]
-    pub fn open_grouped_existing_with_durability(
+    pub fn open_grouped_existing_with_options(
         root: impl AsRef<Path>,
         layout: StorageLayout,
-        durability: RedbDurability,
+        options: StoreOptions,
     ) -> Result<Self, DbError> {
         Self::open_existing_impl(
             root.as_ref().to_path_buf(),
             layout,
-            durability,
+            options,
             #[cfg(feature = "fault-injection")]
             None,
         )
     }
 
     #[cfg(feature = "grouped-layouts")]
-    pub fn open_layout_with_durability(
+    pub fn open_layout_with_options(
         root: impl AsRef<Path>,
         layout: StorageLayout,
-        durability: RedbDurability,
+        options: StoreOptions,
     ) -> Result<Self, DbError> {
         Self::open_dispatch(
             root.as_ref().to_path_buf(),
             layout,
-            durability,
+            options,
             #[cfg(feature = "fault-injection")]
             None,
         )
@@ -861,7 +869,7 @@ impl SingleFileRedbKv {
         Self::open_dispatch(
             root.as_ref().to_path_buf(),
             layout,
-            RedbDurability::Immediate,
+            StoreOptions::default(),
             Some(GroupedArmedFault { point, mode }),
         )
     }
@@ -869,21 +877,21 @@ impl SingleFileRedbKv {
     fn open_dispatch(
         root: PathBuf,
         layout: StorageLayout,
-        durability: RedbDurability,
+        options: StoreOptions,
         #[cfg(feature = "fault-injection")] armed: Option<GroupedArmedFault>,
     ) -> Result<Self, DbError> {
         match detect_root_shape(&root, layout)? {
             RootShape::Absent | RootShape::Empty => Self::create_new_impl(
                 root,
                 layout,
-                durability,
+                options,
                 #[cfg(feature = "fault-injection")]
                 armed,
             ),
             RootShape::Existing(groups) => open_existing_groups(
                 root,
                 layout,
-                durability,
+                options,
                 groups,
                 #[cfg(feature = "fault-injection")]
                 armed,
@@ -894,7 +902,7 @@ impl SingleFileRedbKv {
     fn create_new_impl(
         root: PathBuf,
         layout: StorageLayout,
-        durability: RedbDurability,
+        options: StoreOptions,
         #[cfg(feature = "fault-injection")] armed: Option<GroupedArmedFault>,
     ) -> Result<Self, DbError> {
         let divider = layout_divider(layout)?;
@@ -927,7 +935,7 @@ impl SingleFileRedbKv {
             }
         }
         let path = root.join(group_file_name(layout, 0));
-        let group = GroupDb::create_new(path, layout)?;
+        let group = GroupDb::create_new(path, layout, options.page_cache_bytes)?;
         let mut groups = BTreeMap::new();
         groups.insert(0, group);
         let kv = Self {
@@ -939,7 +947,7 @@ impl SingleFileRedbKv {
             consistency: RwLock::new(()),
             counts: RwLock::new(Arc::new(CountEpoch::default())),
             in_doubt: AtomicBool::new(false),
-            durability,
+            options,
             #[cfg(feature = "fault-injection")]
             fault: RwLock::new(armed),
             #[cfg(feature = "fault-injection")]
@@ -952,7 +960,7 @@ impl SingleFileRedbKv {
     fn open_existing_impl(
         root: PathBuf,
         layout: StorageLayout,
-        durability: RedbDurability,
+        options: StoreOptions,
         #[cfg(feature = "fault-injection")] armed: Option<GroupedArmedFault>,
     ) -> Result<Self, DbError> {
         let groups = match detect_root_shape(&root, layout)? {
@@ -967,7 +975,7 @@ impl SingleFileRedbKv {
         open_existing_groups(
             root,
             layout,
-            durability,
+            options,
             groups,
             #[cfg(feature = "fault-injection")]
             armed,
@@ -1053,7 +1061,7 @@ impl SingleFileRedbKv {
             return Ok(existing);
         }
         let path = self.group_path(group);
-        let created = GroupDb::create_new(path, self.layout)?;
+        let created = GroupDb::create_new(path, self.layout, self.options.page_cache_bytes)?;
         let mut groups = self
             .groups
             .write()
@@ -1615,14 +1623,14 @@ fn detect_root_shape(root: &Path, layout: StorageLayout) -> Result<RootShape, Db
 fn open_existing_groups(
     root: PathBuf,
     layout: StorageLayout,
-    durability: RedbDurability,
+    options: StoreOptions,
     existing: Vec<(u64, PathBuf)>,
     #[cfg(feature = "fault-injection")] armed: Option<GroupedArmedFault>,
 ) -> Result<SingleFileRedbKv, DbError> {
     let divider = layout_divider(layout)?;
     let mut groups = BTreeMap::new();
     for (group, path) in existing {
-        let db = GroupDb::open_existing(path, layout)?;
+        let db = GroupDb::open_existing(path, layout, options.page_cache_bytes)?;
         if groups.insert(group, db).is_some() {
             return Err(DbError::Storage(format!(
                 "duplicate layout group {group} in {}",
@@ -1646,7 +1654,7 @@ fn open_existing_groups(
         consistency: RwLock::new(()),
         counts: RwLock::new(Arc::new(CountEpoch::default())),
         in_doubt: AtomicBool::new(false),
-        durability,
+        options,
         #[cfg(feature = "fault-injection")]
         fault: RwLock::new(armed),
         #[cfg(feature = "fault-injection")]
@@ -1696,7 +1704,7 @@ impl OrderedKv for SingleFileRedbKv {
     }
 
     fn ordinary_commit_durable(&self) -> bool {
-        self.durability.ordinary_commit_is_durable()
+        self.options.durability.ordinary_commit_is_durable()
     }
 
     fn live_partition_ids(&self) -> Result<Vec<PartitionId>, DbError> {
@@ -1762,7 +1770,7 @@ impl OrderedKv for SingleFileRedbKv {
             .cloned()
             .collect();
         let mut result = Ok(());
-        if self.durability == RedbDurability::None {
+        if self.options.durability == RedbDurability::None {
             for db in &groups {
                 if let Err(error) = db.flush(RedbDurability::Immediate) {
                     result = Err(error);
@@ -1850,7 +1858,7 @@ impl OrderedKv for SingleFileRedbKv {
                 writes,
                 &publish_live,
                 &mark_dropped,
-                self.durability.redb(),
+                self.options.durability.redb(),
                 count_changes.as_mut(),
             ) {
                 self.in_doubt.store(true, Ordering::Release);
@@ -2005,7 +2013,7 @@ impl OrderedKv for SingleFileRedbKv {
         let db = self.group_or_create(group)?;
         let mut write = db.begin_write()?;
         write
-            .set_durability(self.durability.redb())
+            .set_durability(self.options.durability.redb())
             .map_err(storage_error)?;
         {
             let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;

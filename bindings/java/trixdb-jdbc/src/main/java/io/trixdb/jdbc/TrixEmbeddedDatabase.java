@@ -1,5 +1,6 @@
 package io.trixdb.jdbc;
 
+import io.trixdb.nativeffi.OpenOptions;
 import io.trixdb.nativeffi.SqlDialect;
 import io.trixdb.nativeffi.TrixDatabase;
 import io.trixdb.nativeffi.TrixError;
@@ -65,9 +66,9 @@ public final class TrixEmbeddedDatabase implements AutoCloseable {
         }
     }
 
-    public static TrixEmbeddedDatabase open(Path path, boolean immediateDurability) throws SQLException {
+    public static TrixEmbeddedDatabase open(Path path, OpenOptions options) throws SQLException {
         try {
-            return new TrixEmbeddedDatabase(TrixNative.openFile(path, immediateDurability));
+            return new TrixEmbeddedDatabase(TrixNative.openFile(path, options));
         } catch (TrixError err) {
             throw TrixErrorMapper.toSqlException(err);
         }

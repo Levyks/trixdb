@@ -10,7 +10,7 @@ import java.util.Objects;
  * native artifacts fail fast with a clear diagnostic.</p>
  */
 public final class TrixNative {
-    public static final int EXPECTED_ABI_VERSION = 3;
+    public static final int EXPECTED_ABI_VERSION = 4;
 
     private static volatile boolean verified;
 
@@ -62,9 +62,10 @@ public final class TrixNative {
         return TrixdbFfi.openFile(path.toAbsolutePath().toString());
     }
 
-    public static TrixDatabase openFile(Path path, boolean immediateDurability) {
+    public static TrixDatabase openFile(Path path, OpenOptions options) {
         Objects.requireNonNull(path, "path");
+        Objects.requireNonNull(options, "options");
         ensureLoaded();
-        return TrixdbFfi.openFileWithDurability(path.toAbsolutePath().toString(), immediateDurability);
+        return TrixdbFfi.openFileWithOptions(path.toAbsolutePath().toString(), options);
     }
 }

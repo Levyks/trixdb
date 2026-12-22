@@ -62,7 +62,9 @@ use trixdb::{Database, DbError, params, query_one, query_optional_scalar};
 
 fn main() -> Result<(), DbError> {
     // `Database::builder().open(path)` configures a persistent database;
-    // durability defaults to `Durability::Immediate`. No listener starts.
+    // durability defaults to `Durability::Immediate`, and up to 256 MB of the
+    // file's pages stay in memory unless `page_cache_bytes` says otherwise.
+    // No listener starts.
     let db = Database::builder().in_memory()?;
     let mut s = db.session()?;
     s.execute("CREATE TABLE t (id NUMBER PRIMARY KEY, note VARCHAR2(20))", &[])?;

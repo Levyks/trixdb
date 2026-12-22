@@ -78,14 +78,19 @@ namespace TrixDB.Native
 
 
 
-        public static TrixDatabase OpenWithDurability(string path, bool immediateDurability)
+        public static TrixDatabase OpenWithOptions(string path, global::TrixDB.Native.OpenOptions options)
         {
             WireWriter pathWriter = new WireWriter();
             {
                 pathWriter.WriteString(path);
             }
             byte[] pathBytes = pathWriter.ToArray();
-            var boltffiFallible = NativeMethods.NativeTrixDatabaseOpenWithDurability(pathBytes, immediateDurability);
+            WireWriter optionsWriter = new WireWriter();
+            {
+                options.Encode(optionsWriter);
+            }
+            byte[] optionsBytes = optionsWriter.ToArray();
+            var boltffiFallible = NativeMethods.NativeTrixDatabaseOpenWithOptions(pathBytes, optionsBytes);
             if (boltffiFallible.outcome != 0)
             {
                 try

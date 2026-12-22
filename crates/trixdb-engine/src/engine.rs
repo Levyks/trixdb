@@ -196,8 +196,7 @@ impl Engine {
         options: EngineOptions,
         compiler: Arc<dyn Compiler>,
     ) -> Result<Self, DbError> {
-        let (storage, _) =
-            Storage::open_persistent(path, options.storage_layout, options.redb_durability)?;
+        let (storage, _) = Storage::open_persistent(path, options.storage_layout, options.store())?;
         Self::new_with_options_and_compiler(storage, options, compiler)
     }
 

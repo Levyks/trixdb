@@ -17,6 +17,10 @@ Keep the data source alive while using a named memory database. Memory data
 is volatile. For persistence, use `Mode=File` and a database path as the
 data source. Choose `Dialect=Oracle` for Oracle SQL.
 
+A file's pages are kept in memory up to 256 MB. `Page Cache Bytes=1073741824`
+changes that where more of the data is read again and again, or where memory is
+scarce. Every connection to an open file names the same size.
+
 The ADO.NET package is marked AOT-compatible. To publish a NativeAOT
 application, set `PublishAot` to `true` and publish for a supported RID.
 The native library is included as a NuGet runtime asset and must remain

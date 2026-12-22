@@ -1,5 +1,6 @@
 package io.trixdb.jdbc;
 
+import io.trixdb.nativeffi.OpenOptions;
 import io.trixdb.nativeffi.SessionOptions;
 import io.trixdb.nativeffi.SqlDialect;
 
@@ -23,6 +24,9 @@ import java.util.Properties;
  *   <li>{@code jdbc:trixdb:mem:<name>?dialect=oracle} (named shared in-memory database)</li>
  *   <li>{@code jdbc:trixdb:file:<path>?dialect=mysql} (persistent file-backed database)</li>
  * </ul>
+ *
+ * <p>A file takes {@code durability=immediate|none} and {@code pageCacheBytes=<n>},
+ * the bytes of its pages kept in memory.</p>
  */
 public final class TrixJdbcUrl {
     public static final String PREFIX = "jdbc:trixdb:";
@@ -44,7 +48,7 @@ public final class TrixJdbcUrl {
     private final Boolean emptyStringAsNull;
     private final boolean strictVendor;
     private final boolean keepAlive;
-    private final boolean immediateDurability;
+    private final OpenOptions openOptions;
     private final int fetchSize;
     private final Map<String, String> rawParams;
 
@@ -61,7 +65,7 @@ public final class TrixJdbcUrl {
             Boolean emptyStringAsNull,
             boolean strictVendor,
             boolean keepAlive,
-            boolean immediateDurability,
+            OpenOptions openOptions,
             int fetchSize,
             Map<String, String> rawParams) {
         this.rawUrl = rawUrl;
@@ -76,7 +80,7 @@ public final class TrixJdbcUrl {
         this.emptyStringAsNull = emptyStringAsNull;
         this.strictVendor = strictVendor;
         this.keepAlive = keepAlive;
-        this.immediateDurability = immediateDurability;
+        this.openOptions = openOptions;
         this.fetchSize = fetchSize;
         this.rawParams = Collections.unmodifiableMap(rawParams);
     }
@@ -152,7 +156,9 @@ public final class TrixJdbcUrl {
                 : null;
         boolean strictVendor = parseBool(params.get("strictvendor"), false);
         boolean keepAlive = parseBool(params.get("keepalive"), false);
-        boolean immediateDurability = parseDurability(params.get("durability"));
+        OpenOptions openOptions = new OpenOptions(
+                parseDurability(params.get("durability")),
+                parsePageCacheBytes(params.get("pagecachebytes")));
         int fetchSize = parsePositiveInt(params.get("fetchsize"), 512, "fetchSize");
 
         return new TrixJdbcUrl(
@@ -168,7 +174,7 @@ public final class TrixJdbcUrl {
                 emptyStringAsNull,
                 strictVendor,
                 keepAlive,
-                immediateDurability,
+                openOptions,
                 fetchSize,
                 params);
     }
@@ -195,6 +201,22 @@ public final class TrixJdbcUrl {
             default -> throw new SQLException(
                     "Unsupported durability mode '" + raw + "'; expected 'immediate' or 'none'", "08001");
         };
+    }
+
+    /** Bytes of the file's pages kept in memory, or empty for the engine's default. */
+    private static Optional<Long> parsePageCacheBytes(String raw) throws SQLException {
+        if (raw == null || raw.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            long bytes = Long.parseLong(raw.trim());
+            if (bytes <= 0) {
+                throw new SQLException("pageCacheBytes must be positive: " + raw, "08001");
+            }
+            return Optional.of(bytes);
+        } catch (NumberFormatException e) {
+            throw new SQLException("Invalid integer for pageCacheBytes: " + raw, "08001", e);
+        }
     }
 
     private static boolean parseBool(String raw, boolean defaultValue) throws SQLException {
@@ -241,7 +263,7 @@ public final class TrixJdbcUrl {
     public Boolean emptyStringAsNull() { return emptyStringAsNull; }
     public boolean strictVendor() { return strictVendor; }
     public boolean keepAlive() { return keepAlive; }
-    public boolean immediateDurability() { return immediateDurability; }
+    public OpenOptions openOptions() { return openOptions; }
     public int fetchSize() { return fetchSize; }
     public Map<String, String> rawParams() { return rawParams; }
 

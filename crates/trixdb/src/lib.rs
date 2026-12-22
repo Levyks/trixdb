@@ -267,6 +267,15 @@ impl DatabaseBuilder {
         self
     }
 
+    /// Bytes of a file's pages kept in memory, 256 MB unless set. The operating
+    /// system caches the file as well. Raise it where the data read again and
+    /// again is larger, and lower it where memory is scarce or many databases
+    /// are open: each has its own. In-memory databases have no such cache.
+    pub fn page_cache_bytes(mut self, bytes: usize) -> Self {
+        self.options.page_cache_bytes = bytes;
+        self
+    }
+
     /// Select the persistent storage layout explicitly. New stores are
     /// created in `layout`; an existing store must record exactly the same
     /// layout or the open is refused without modifying it. Without this call,

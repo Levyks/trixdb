@@ -1265,9 +1265,9 @@ pub fn write_run(
         }
         Layer::OrderedKv => {
             let kv: Arc<dyn OrderedKv> = if env.file {
-                Arc::new(RedbKv::open_with_durability(
+                Arc::new(RedbKv::open_with_options(
                     dir.join("kv"),
-                    RedbDurability::Immediate,
+                    RedbDurability::Immediate.into(),
                 )?)
             } else {
                 Arc::new(trixdb_storage::InMemoryKv::new())
@@ -1290,7 +1290,7 @@ pub fn write_run(
         }
         Layer::Transaction => {
             let storage = if env.file {
-                Storage::redb_with_durability(dir.join("txn"), RedbDurability::Immediate)?
+                Storage::redb_with_options(dir.join("txn"), RedbDurability::Immediate.into())?
             } else {
                 Storage::in_memory()?
             };

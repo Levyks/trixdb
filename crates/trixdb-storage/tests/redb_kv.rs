@@ -41,7 +41,7 @@ fn redb_persists_and_reopens_partitions() {
 fn volatile_redb_commits_are_flushed_by_clean_close() {
     let dir = tempfile::tempdir().unwrap();
     {
-        let kv = RedbKv::open_with_durability(dir.path(), RedbDurability::None).unwrap();
+        let kv = RedbKv::open_with_options(dir.path(), RedbDurability::None.into()).unwrap();
         kv.apply_batch(&[(
             0,
             vec![(b"volatile".to_vec(), WriteOp::Put(b"flushed".to_vec()))],

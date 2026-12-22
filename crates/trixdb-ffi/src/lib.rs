@@ -35,7 +35,7 @@ pub use error::{ErrorCode, ErrorPhase, RetryKind, TrixError};
 pub use listeners::TrixListener;
 pub use types::{
     BatchOutcome, BindKindTag, ColumnDescriptor, ExecutionSummary, FfiParam, FfiRow, FfiValue,
-    KeyRequest, KeyRows, MutationOutcome, OutcomeKind, ParamMeta, ParamRow, RowBatch,
+    KeyRequest, KeyRows, MutationOutcome, OpenOptions, OutcomeKind, ParamMeta, ParamRow, RowBatch,
     SessionOptions, SessionStateSnapshot, SqlDialect, SqlTypeTag, StatementDescription,
     StatementKindTag, TxnStateKind,
 };
@@ -43,7 +43,7 @@ pub use types::{
 boltffi::scaffolding!();
 
 /// Checked by managed loaders before any database operation.
-pub const TRIXDB_FFI_ABI_VERSION: u32 = 3;
+pub const TRIXDB_FFI_ABI_VERSION: u32 = 4;
 
 #[export]
 pub fn trixdb_abi_version() -> u32 {
@@ -66,11 +66,11 @@ pub fn open_file(path: String) -> Result<TrixDatabase, TrixError> {
 }
 
 #[export]
-pub fn open_file_with_durability(
+pub fn open_file_with_options(
     path: String,
-    immediate_durability: bool,
+    options: OpenOptions,
 ) -> Result<TrixDatabase, TrixError> {
-    TrixDatabase::open_with_durability(path, immediate_durability)
+    TrixDatabase::open_with_options(path, options)
 }
 
 /// An embedded TrixDB database instance (in-memory or persistent file-backed).
@@ -100,24 +100,28 @@ impl TrixDatabase {
     }
 
     pub fn open(path: String) -> Result<TrixDatabase, TrixError> {
-        let db = Database::builder()
-            .retention_janitor_interval(None)
-            .open(&path)
-            .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Connect))?;
-        Ok(Self::from_database(db))
+        Self::open_with_options(
+            path,
+            OpenOptions {
+                immediate_durability: true,
+                page_cache_bytes: None,
+            },
+        )
     }
 
-    pub fn open_with_durability(
+    pub fn open_with_options(
         path: String,
-        immediate_durability: bool,
+        options: OpenOptions,
     ) -> Result<TrixDatabase, TrixError> {
-        let durability = if immediate_durability {
+        let mut builder = Database::builder().durability(if options.immediate_durability {
             Durability::Immediate
         } else {
             Durability::None
-        };
-        let db = Database::builder()
-            .durability(durability)
+        });
+        if let Some(bytes) = options.page_cache_bytes {
+            builder = builder.page_cache_bytes(usize::try_from(bytes).unwrap_or(usize::MAX));
+        }
+        let db = builder
             .retention_janitor_interval(None)
             .open(&path)
             .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Connect))?;

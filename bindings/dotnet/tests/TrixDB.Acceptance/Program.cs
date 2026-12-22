@@ -210,6 +210,13 @@ foreach (var dialect in new[] { TrixDbDialect.MySql, TrixDbDialect.Oracle })
         using var reopened = TrixDbDataSource.Create(cs);
         using var connection = reopened.OpenConnection();
         Check(Convert.ToInt32(Scalar(connection, "SELECT COUNT(*) FROM sample")) == 1, "reopen");
+        string small = $"Data Source={Path.Combine(dir, "small.redb")};Mode=File;Dialect={dialect}";
+        string cached = small + ";Page Cache Bytes=1048576";
+        Run(dialect, cached);
+        using var held = TrixDbDataSource.Create(cached);
+        using var holder = held.OpenConnection();
+        try { TrixDbDataSource.Create(small).Dispose(); Check(false, "another page cache"); }
+        catch (InvalidOperationException) { }
     }
     finally { Directory.Delete(dir, recursive: true); }
     using (var seed = TrixDbDataSource.Create($"Data Source={Guid.NewGuid():N};Mode=Memory;Dialect={dialect}"))

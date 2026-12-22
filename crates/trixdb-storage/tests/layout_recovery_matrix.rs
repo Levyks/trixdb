@@ -66,9 +66,9 @@ fn journal_present(dir: &std::path::Path, layout: StorageLayout) -> bool {
 fn single_file_single_transaction_faults() {
     let dir = tempfile::tempdir().unwrap();
     {
-        let kv = SingleFileRedbKv::open_with_durability(
+        let kv = SingleFileRedbKv::open_with_options(
             dir.path(),
-            trixdb_storage::RedbDurability::Immediate,
+            trixdb_storage::StoreOptions::default(),
         )
         .unwrap();
         prepare(&kv);

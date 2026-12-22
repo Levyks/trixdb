@@ -22,8 +22,8 @@ use super::key_codec::META_2PC_WAL;
 #[cfg(feature = "fault-injection")]
 use super::kv::FaultMode;
 use super::kv::{
-    FORMAT_MARKER_KEY, KvSnapshot, LEGACY_FORMAT_MARKER_VALUE, OrderedKv, RedbDurability, RedbKv,
-    StorageLayout, WriteOp, is_storage_private_key,
+    FORMAT_MARKER_KEY, KvSnapshot, LEGACY_FORMAT_MARKER_VALUE, OrderedKv, RedbKv, StorageLayout,
+    StoreOptions, WriteOp, is_storage_private_key,
 };
 use super::redb_file::read_existing_kv_values;
 #[cfg(feature = "grouped-layouts")]
@@ -270,23 +270,22 @@ fn read_fpp_marker_layout(root: &Path) -> Result<StorageLayout, DbError> {
 fn open_existing_layout_raw(
     root: &Path,
     layout: StorageLayout,
-    durability: RedbDurability,
+    options: StoreOptions,
 ) -> Result<Arc<dyn OrderedKv>, DbError> {
     match layout {
         StorageLayout::FilePerPartition => {
-            let kv = RedbKv::open_existing_with_durability(root, durability)?;
+            let kv = RedbKv::open_existing_with_options(root, options)?;
             check_layout(kv.layout(), layout, root)?;
             Ok(Arc::new(kv))
         }
         StorageLayout::SingleFile => {
-            let kv = SingleFileRedbKv::open_existing_with_durability(root, durability)?;
+            let kv = SingleFileRedbKv::open_existing_with_options(root, options)?;
             check_layout(kv.layout(), layout, root)?;
             Ok(Arc::new(kv))
         }
         #[cfg(feature = "grouped-layouts")]
         StorageLayout::Grouped4 | StorageLayout::Grouped16 | StorageLayout::Grouped64 => {
-            let kv =
-                GroupedRedbKv::open_grouped_existing_with_durability(root, layout, durability)?;
+            let kv = GroupedRedbKv::open_grouped_existing_with_options(root, layout, options)?;
             check_layout(kv.layout(), layout, root)?;
             Ok(Arc::new(kv))
         }
@@ -296,35 +295,35 @@ fn open_existing_layout_raw(
 fn create_layout_raw(
     root: &Path,
     layout: StorageLayout,
-    durability: RedbDurability,
+    options: StoreOptions,
 ) -> Result<Arc<dyn OrderedKv>, DbError> {
     match layout {
         StorageLayout::FilePerPartition => {
-            let kv = RedbKv::create_with_durability(root, durability)?;
+            let kv = RedbKv::create_with_options(root, options)?;
             check_layout(kv.layout(), layout, root)?;
             Ok(Arc::new(kv))
         }
         StorageLayout::SingleFile => {
-            let kv = SingleFileRedbKv::create_with_durability(root, durability)?;
+            let kv = SingleFileRedbKv::create_with_options(root, options)?;
             check_layout(kv.layout(), layout, root)?;
             Ok(Arc::new(kv))
         }
         #[cfg(feature = "grouped-layouts")]
         StorageLayout::Grouped4 | StorageLayout::Grouped16 | StorageLayout::Grouped64 => {
-            let kv = GroupedRedbKv::create_grouped_with_durability(root, layout, durability)?;
+            let kv = GroupedRedbKv::create_grouped_with_options(root, layout, options)?;
             check_layout(kv.layout(), layout, root)?;
             Ok(Arc::new(kv))
         }
     }
 }
 
-/// Open a persistent store with an explicitly selected layout and durability.
+/// Open a persistent store with an explicitly selected layout and options.
 /// An existing store must match the requested layout; a missing or empty target
 /// is created in that layout. Mismatches and ambiguous roots are refused.
-pub fn open_persistent_layout_with_durability(
+pub fn open_persistent_layout_with_options(
     root: impl AsRef<Path>,
     layout: StorageLayout,
-    durability: RedbDurability,
+    options: StoreOptions,
 ) -> Result<Arc<dyn OrderedKv>, DbError> {
     let root = root.as_ref();
     match detect_persistent_layout_for_open(root)? {
@@ -337,9 +336,9 @@ pub fn open_persistent_layout_with_durability(
                     layout.id()
                 )));
             }
-            open_existing_layout_raw(root, existing, durability)
+            open_existing_layout_raw(root, existing, options)
         }
-        None => create_layout_raw(root, layout, durability),
+        None => create_layout_raw(root, layout, options),
     }
 }
 
@@ -348,13 +347,13 @@ pub fn open_persistent_layout_with_durability(
 pub fn open_persistent_with_default(
     root: impl AsRef<Path>,
     default_layout: StorageLayout,
-    durability: RedbDurability,
+    options: StoreOptions,
 ) -> Result<(Arc<dyn OrderedKv>, StorageLayout), DbError> {
     let root = root.as_ref();
     match detect_persistent_layout_for_open(root)? {
-        Some(layout) => Ok((open_existing_layout_raw(root, layout, durability)?, layout)),
+        Some(layout) => Ok((open_existing_layout_raw(root, layout, options)?, layout)),
         None => Ok((
-            create_layout_raw(root, default_layout, durability)?,
+            create_layout_raw(root, default_layout, options)?,
             default_layout,
         )),
     }
@@ -367,7 +366,7 @@ pub fn open_persistent_layout(
     root: impl AsRef<Path>,
     layout: StorageLayout,
 ) -> Result<Arc<dyn OrderedKv>, DbError> {
-    open_persistent_layout_with_durability(root, layout, RedbDurability::Immediate)
+    open_persistent_layout_with_options(root, layout, StoreOptions::default())
 }
 
 fn check_layout(

@@ -7,7 +7,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 
-use trixdb_storage::{RedbDurability, Storage, StorageLayout};
+use trixdb_storage::{Storage, StorageLayout, StoreOptions};
 
 fn layouts() -> Vec<StorageLayout> {
     #[allow(unused_mut)]
@@ -75,7 +75,7 @@ fn persistent_layouts_keep_independent_snapshots_monotonic_sequences_and_conflic
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("store");
         let (storage, actual) =
-            Storage::open_persistent(&root, Some(layout), RedbDurability::Immediate).unwrap();
+            Storage::open_persistent(&root, Some(layout), StoreOptions::default()).unwrap();
         assert_eq!(actual, layout);
         storage.ensure_partition(1).unwrap();
         storage.ensure_partition(4).unwrap();
@@ -121,7 +121,7 @@ fn persistent_layouts_keep_independent_snapshots_monotonic_sequences_and_conflic
 
         storage.close().unwrap();
         let (reopened, actual) =
-            Storage::open_persistent(&root, Some(layout), RedbDurability::Immediate).unwrap();
+            Storage::open_persistent(&root, Some(layout), StoreOptions::default()).unwrap();
         assert_eq!(actual, layout);
         let snapshot = reopened.kv().snapshot().unwrap();
         assert_eq!(snapshot.get(0, b"guard").unwrap(), Some(b"owner".to_vec()));
@@ -140,7 +140,7 @@ fn child_ack_entrypoint() {
     };
     let layout = parse_layout(&std::env::var("TRIXDB_PERSIST_ACK_LAYOUT").unwrap());
     let (storage, actual) =
-        Storage::open_persistent(&root, Some(layout), RedbDurability::Immediate).unwrap();
+        Storage::open_persistent(&root, Some(layout), StoreOptions::default()).unwrap();
     assert_eq!(actual, layout);
     storage.ensure_partition(1).unwrap();
     storage.ensure_partition(4).unwrap();
@@ -198,7 +198,7 @@ fn acknowledged_immediate_commit_survives_abrupt_child_termination() {
         }
         for _ in 0..2 {
             let (storage, actual) =
-                Storage::open_persistent(&root, Some(layout), RedbDurability::Immediate).unwrap();
+                Storage::open_persistent(&root, Some(layout), StoreOptions::default()).unwrap();
             assert_eq!(actual, layout);
             assert_keys_present(&storage);
             storage.close().unwrap();
@@ -213,7 +213,7 @@ fn write_failure_before_commit_leaves_nothing_visible_or_persisted() {
     let (storage, _) = Storage::open_persistent(
         &root,
         Some(StorageLayout::SingleFile),
-        RedbDurability::Immediate,
+        StoreOptions::default(),
     )
     .unwrap();
     storage.ensure_partition(1).unwrap();
@@ -230,7 +230,7 @@ fn write_failure_before_commit_leaves_nothing_visible_or_persisted() {
     let (storage, _) = Storage::open_persistent(
         &root,
         Some(StorageLayout::SingleFile),
-        RedbDurability::Immediate,
+        StoreOptions::default(),
     )
     .unwrap();
     assert_keys_absent(&storage);

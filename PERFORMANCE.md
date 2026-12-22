@@ -184,12 +184,34 @@ such rows then took 134 ms instead of 0.7.
 Memory in use after loading a file is the median of three runs: 76, 148 and
 123 MB on Oracle and 44, 155 and 132 MB on MySQL, in the order above. The runs
 vary, on 2.6 from 44 to 107 MB. About 44 MB of it is freed memory that the
-allocator has not returned yet, and closing the store returns the rest. Page
-caches of 16 to 128 MB gave the same memory within the variation and the same
-times within 1%, and it is limited to 64 MB, where it could grow to 1 GB. That
-file is itself about 38 MB, so what the limit costs a much larger one is unmeasured.
-The profiled Windows x64 library is 16,542,720, 16,778,752 and 16,867,328 bytes,
+allocator has not returned yet, and closing the store returns the rest. The
+profiled Windows x64 library is 16,542,720, 16,778,752 and 16,867,328 bytes,
 and the unprofiled one 18,199,552, 18,489,856 and 18,507,264.
+
+### Page cache size
+
+Each open file keeps up to 256 MB of its pages in memory, set by
+`DatabaseBuilder::page_cache_bytes`, `pageCacheBytes` in a JDBC URL and
+`Page Cache Bytes` in .NET. It fills as pages are read, so a smaller file takes
+at most its own size. Screening on Windows, 2026-12-22, unprofiled, MySQL, with
+12 million rows of 2.4 GB, primary key and one index, best of two rounds of
+three. The operating system had the file in its own cache, so a miss here costs a
+read call and not a disk access. Nothing larger than memory was measured.
+
+| Page cache, MB | 16 | 64 | 256 | 512 | 1,024 |
+|---|---:|---:|---:|---:|---:|
+| Read by key anywhere, µs | 9.5 | 7.8 | 6.5 | 6.0 | 5.9 |
+| Read by key in a tenth of the rows, µs | 5.9 | 5.1 | 2.0 | 2.0 | 2.0 |
+| The same on four threads, thousand reads/s | 161 | 204 | 1,493 | 1,465 | 1,487 |
+| 21 rows through the index, µs | 206 | 171 | 136 | 123 | 105 |
+| Scan of 600 MB, repeated, ms | 709 | 733 | 742 | 711 | 407 |
+| Memory in use, MB | 53 | 122 | 398 | 753 | 1,454 |
+
+What is read again and again should fit. A tenth of the rows is about 240 MB,
+and once it fits a larger cache gains nothing. Reads that miss do not scale over
+threads on Windows. Updates of 10,000 rows varied by as much between runs as
+between sizes. On a file of 38 MB, sizes of 16 to 128 MB took the same time
+within 1%.
 
 ### Bulk writes
 

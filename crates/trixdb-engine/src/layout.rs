@@ -31,7 +31,7 @@ pub fn migrate_database_layout(
         let (storage, actual) = Storage::open_persistent(
             staged,
             Some(target_layout),
-            trixdb_storage::RedbDurability::Immediate,
+            trixdb_storage::StoreOptions::default(),
         )?;
         if actual != target_layout {
             let _ = storage.close();

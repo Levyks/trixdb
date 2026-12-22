@@ -640,6 +640,39 @@ pub enum RedbDurability {
     None,
 }
 
+/// Page cache of one open file when none is configured. It fills only as pages
+/// are read, so a smaller file takes no more than its own size.
+pub const DEFAULT_PAGE_CACHE_BYTES: usize = 256 << 20;
+
+/// How a persistent store is opened. None of it is recorded in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreOptions {
+    /// Durability of ordinary commits.
+    pub durability: RedbDurability,
+    /// Bytes of pages that each open file keeps in memory, over what the
+    /// operating system caches of it. A layout of several files has as many
+    /// caches.
+    pub page_cache_bytes: usize,
+}
+
+impl Default for StoreOptions {
+    fn default() -> Self {
+        Self {
+            durability: RedbDurability::default(),
+            page_cache_bytes: DEFAULT_PAGE_CACHE_BYTES,
+        }
+    }
+}
+
+impl From<RedbDurability> for StoreOptions {
+    fn from(durability: RedbDurability) -> Self {
+        Self {
+            durability,
+            ..Self::default()
+        }
+    }
+}
+
 impl RedbDurability {
     /// `Immediate` is the only mode whose ordinary commits are crash-durable
     /// by contract.
@@ -718,8 +751,8 @@ mod redb_backend {
     }
 
     impl PartitionHandle {
-        fn open_existing(id: PartitionId, path: PathBuf) -> Result<Self, DbError> {
-            let (db, ()) = open_validated_redb(&path, "partition file", |_| Ok(()))?;
+        fn open_existing(id: PartitionId, path: PathBuf, cache: usize) -> Result<Self, DbError> {
+            let (db, ()) = open_validated_redb(&path, "partition file", cache, |_| Ok(()))?;
             Ok(Self {
                 id,
                 path,
@@ -729,8 +762,8 @@ mod redb_backend {
             })
         }
 
-        fn create_new(id: PartitionId, path: PathBuf) -> Result<Self, DbError> {
-            let db = create_new_redb_file(&path, "partition file")?;
+        fn create_new(id: PartitionId, path: PathBuf, cache: usize) -> Result<Self, DbError> {
+            let db = create_new_redb_file(&path, "partition file", cache)?;
             // Initialize the singleton KV table in the brand-new file only.
             // Existing files are never opened with this path.
             let initialized = (|| -> Result<(), DbError> {
@@ -891,7 +924,7 @@ mod redb_backend {
         /// in-doubt atomic batch safely.
         wal_in_doubt: AtomicBool,
         next_wal_id: AtomicU64,
-        durability: RedbDurability,
+        options: StoreOptions,
         layout: StorageLayout,
         /// Test-only fault arming. `None` in every production build.
         #[cfg(feature = "fault-injection")]
@@ -1063,7 +1096,7 @@ mod redb_backend {
         }
 
         pub fn open(root: impl AsRef<Path>) -> Result<Self, DbError> {
-            Self::open_with_durability(root, RedbDurability::Immediate)
+            Self::open_with_options(root, StoreOptions::default())
         }
 
         /// Create a brand-new file-per-partition store exclusively. Refuses
@@ -1071,19 +1104,19 @@ mod redb_backend {
         pub fn create(root: impl AsRef<Path>) -> Result<Self, DbError> {
             Self::create_new_impl(
                 root.as_ref().to_path_buf(),
-                RedbDurability::Immediate,
+                StoreOptions::default(),
                 #[cfg(feature = "fault-injection")]
                 None,
             )
         }
 
-        pub fn create_with_durability(
+        pub fn create_with_options(
             root: impl AsRef<Path>,
-            durability: RedbDurability,
+            options: StoreOptions,
         ) -> Result<Self, DbError> {
             Self::create_new_impl(
                 root.as_ref().to_path_buf(),
-                durability,
+                options,
                 #[cfg(feature = "fault-injection")]
                 None,
             )
@@ -1094,19 +1127,19 @@ mod redb_backend {
         pub fn open_existing(root: impl AsRef<Path>) -> Result<Self, DbError> {
             Self::open_existing_impl(
                 root.as_ref().to_path_buf(),
-                RedbDurability::Immediate,
+                StoreOptions::default(),
                 #[cfg(feature = "fault-injection")]
                 None,
             )
         }
 
-        pub fn open_existing_with_durability(
+        pub fn open_existing_with_options(
             root: impl AsRef<Path>,
-            durability: RedbDurability,
+            options: StoreOptions,
         ) -> Result<Self, DbError> {
             Self::open_existing_impl(
                 root.as_ref().to_path_buf(),
-                durability,
+                options,
                 #[cfg(feature = "fault-injection")]
                 None,
             )
@@ -1114,13 +1147,13 @@ mod redb_backend {
 
         /// Open persistent storage with an explicit ordinary-commit durability
         /// mode. See [`RedbDurability`] for the exact crash-safety tradeoff.
-        pub fn open_with_durability(
+        pub fn open_with_options(
             root: impl AsRef<Path>,
-            durability: RedbDurability,
+            options: StoreOptions,
         ) -> Result<Self, DbError> {
             Self::open_impl(
                 root.as_ref().to_path_buf(),
-                durability,
+                options,
                 #[cfg(feature = "fault-injection")]
                 None,
             )
@@ -1136,7 +1169,7 @@ mod redb_backend {
         ) -> Result<Self, DbError> {
             Self::open_impl(
                 root.as_ref().to_path_buf(),
-                RedbDurability::Immediate,
+                StoreOptions::default(),
                 Some(ArmedFault {
                     point,
                     mode,
@@ -1147,19 +1180,19 @@ mod redb_backend {
 
         fn open_impl(
             root: PathBuf,
-            durability: RedbDurability,
+            options: StoreOptions,
             #[cfg(feature = "fault-injection")] armed: Option<ArmedFault>,
         ) -> Result<Self, DbError> {
             match detect_fpp_root(&root)? {
                 FppRootShape::Absent | FppRootShape::Empty => Self::create_new_impl(
                     root,
-                    durability,
+                    options,
                     #[cfg(feature = "fault-injection")]
                     armed,
                 ),
                 FppRootShape::Existing => Self::open_existing_impl(
                     root,
-                    durability,
+                    options,
                     #[cfg(feature = "fault-injection")]
                     armed,
                 ),
@@ -1168,7 +1201,7 @@ mod redb_backend {
 
         fn new_kv(
             root: PathBuf,
-            durability: RedbDurability,
+            options: StoreOptions,
             partitions: BTreeMap<PartitionId, Arc<PartitionHandle>>,
             #[cfg(feature = "fault-injection")] armed: Option<ArmedFault>,
         ) -> Self {
@@ -1179,7 +1212,7 @@ mod redb_backend {
                 consistency: RwLock::new(()),
                 wal_in_doubt: AtomicBool::new(false),
                 next_wal_id: AtomicU64::new(1),
-                durability,
+                options,
                 layout: StorageLayout::FilePerPartition,
                 #[cfg(feature = "fault-injection")]
                 fault: RwLock::new(armed),
@@ -1192,7 +1225,7 @@ mod redb_backend {
 
         fn create_new_impl(
             root: PathBuf,
-            durability: RedbDurability,
+            options: StoreOptions,
             #[cfg(feature = "fault-injection")] armed: Option<ArmedFault>,
         ) -> Result<Self, DbError> {
             match detect_fpp_root(&root)? {
@@ -1225,7 +1258,11 @@ mod redb_backend {
             }
             create_store_dir(&root.join("chunks")).map_err(storage_error)?;
             let meta_path = root.join("meta.redb");
-            let db = create_new_redb_file(&meta_path, "metadata partition file")?;
+            let db = create_new_redb_file(
+                &meta_path,
+                "metadata partition file",
+                options.page_cache_bytes,
+            )?;
             let initialized = (|| -> Result<(), DbError> {
                 let mut write = db.begin_write().map_err(storage_error)?;
                 write
@@ -1257,7 +1294,7 @@ mod redb_backend {
             );
             let kv = Self::new_kv(
                 root,
-                durability,
+                options,
                 partitions,
                 #[cfg(feature = "fault-injection")]
                 armed,
@@ -1268,15 +1305,19 @@ mod redb_backend {
 
         fn open_existing_impl(
             root: PathBuf,
-            durability: RedbDurability,
+            options: StoreOptions,
             #[cfg(feature = "fault-injection")] armed: Option<ArmedFault>,
         ) -> Result<Self, DbError> {
             let meta_path = root.join("meta.redb");
-            let (meta_db, recorded_layout) =
-                open_validated_redb(&meta_path, "metadata partition file", |db| {
+            let (meta_db, recorded_layout) = open_validated_redb(
+                &meta_path,
+                "metadata partition file",
+                options.page_cache_bytes,
+                |db| {
                     let marker = read_kv_value_if_present(db, &FORMAT_MARKER_KEY)?;
                     parse_marker_layout(marker, &root)
-                })?;
+                },
+            )?;
             if recorded_layout != StorageLayout::FilePerPartition {
                 drop(meta_db);
                 return Err(DbError::Storage(format!(
@@ -1318,7 +1359,7 @@ mod redb_backend {
             );
             let kv = Self::new_kv(
                 root,
-                durability,
+                options,
                 partitions,
                 #[cfg(feature = "fault-injection")]
                 armed,
@@ -1475,9 +1516,17 @@ mod redb_backend {
                 // Existing partition files are validated and opened without
                 // any write transaction; table creation is never a side effect
                 // of opening an existing file.
-                Arc::new(PartitionHandle::open_existing(partition, path)?)
+                Arc::new(PartitionHandle::open_existing(
+                    partition,
+                    path,
+                    self.options.page_cache_bytes,
+                )?)
             } else if create_if_missing {
-                Arc::new(PartitionHandle::create_new(partition, path)?)
+                Arc::new(PartitionHandle::create_new(
+                    partition,
+                    path,
+                    self.options.page_cache_bytes,
+                )?)
             } else {
                 return Err(DbError::Storage(format!(
                     "committed-live partition {partition} file {} is missing",
@@ -2044,7 +2093,7 @@ mod redb_backend {
         }
 
         fn ordinary_commit_durable(&self) -> bool {
-            self.durability.ordinary_commit_is_durable()
+            self.options.durability.ordinary_commit_is_durable()
         }
 
         fn live_partition_ids(&self) -> Result<Vec<PartitionId>, DbError> {
@@ -2098,7 +2147,7 @@ mod redb_backend {
                 let mut guard = self.partitions.write().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *guard).into_values().collect()
             };
-            if self.durability == RedbDurability::None {
+            if self.options.durability == RedbDurability::None {
                 for handle in &handles {
                     Self::commit_ops(handle, &[], &[])?;
                 }
@@ -2198,9 +2247,12 @@ mod redb_backend {
                     let handle = handles
                         .get(partition)
                         .expect("all batch partitions were resolved before writing");
-                    if let Err(error) =
-                        Self::commit_ops_with_durability(handle, ops, &[], self.durability.redb())
-                    {
+                    if let Err(error) = Self::commit_ops_with_durability(
+                        handle,
+                        ops,
+                        &[],
+                        self.options.durability.redb(),
+                    ) {
                         // The redb commit may or may not be durable; redb keeps
                         // the file consistent either way, but this process can no
                         // longer tell which state it is in.
@@ -2214,7 +2266,7 @@ mod redb_backend {
                     &meta,
                     &metadata_ops,
                     &[],
-                    self.durability.redb(),
+                    self.options.durability.redb(),
                 ) {
                     self.mark_wal_in_doubt();
                     return Err(DbError::CommitOutcomeUnknown {

@@ -1,5 +1,6 @@
 package io.trixdb.jdbc;
 
+import io.trixdb.nativeffi.OpenOptions;
 import io.trixdb.nativeffi.TrixDatabase;
 import io.trixdb.nativeffi.TrixError;
 import io.trixdb.nativeffi.TrixNative;
@@ -42,7 +43,7 @@ public final class TrixDatabaseRegistry {
         if (url.mode() == TrixJdbcUrl.Mode.MEMORY) {
             return acquireNamedMemory(url.target(), url.keepAlive());
         }
-        return acquireFile(url.filePath(), url.immediateDurability(), url.keepAlive());
+        return acquireFile(url.filePath(), url.openOptions(), url.keepAlive());
     }
 
     public Lease acquireNamedMemory(String name, boolean keepAlive) throws SQLException {
@@ -61,7 +62,7 @@ public final class TrixDatabaseRegistry {
             }
             try {
                 TrixDatabase db = TrixNative.openInMemory();
-                SharedEntry entry = new SharedEntry(db, true, keepAlive);
+                SharedEntry entry = new SharedEntry(db, null, keepAlive);
                 entry.refs.incrementAndGet();
                 memoryEntries.put(name, entry);
                 return new Lease(entry, db, () -> releaseMemory(name, entry));
@@ -71,16 +72,15 @@ public final class TrixDatabaseRegistry {
         }
     }
 
-    public Lease acquireFile(Path path, boolean immediateDurability, boolean keepAlive) throws SQLException {
+    public Lease acquireFile(Path path, OpenOptions options, boolean keepAlive) throws SQLException {
         Path normalized = path.toAbsolutePath().normalize();
         synchronized (fileEntries) {
             SharedEntry existing = fileEntries.get(normalized);
             if (existing != null) {
-                if (existing.immediateDurability != immediateDurability) {
+                if (!existing.options.equals(options)) {
                     throw new SQLException(
-                            "Conflicting durability option for open database at " + normalized
-                                    + ": existing immediateDurability=" + existing.immediateDurability
-                                    + ", requested=" + immediateDurability,
+                            "Conflicting options for open database at " + normalized
+                                    + ": existing " + existing.options + ", requested " + options,
                             "08001");
                 }
                 if (keepAlive) {
@@ -90,8 +90,8 @@ public final class TrixDatabaseRegistry {
                 return new Lease(existing, existing.database, () -> releaseFile(normalized, existing));
             }
             try {
-                TrixDatabase db = TrixNative.openFile(normalized, immediateDurability);
-                SharedEntry entry = new SharedEntry(db, immediateDurability, keepAlive);
+                TrixDatabase db = TrixNative.openFile(normalized, options);
+                SharedEntry entry = new SharedEntry(db, options, keepAlive);
                 entry.refs.incrementAndGet();
                 fileEntries.put(normalized, entry);
                 return new Lease(entry, db, () -> releaseFile(normalized, entry));
@@ -178,13 +178,14 @@ public final class TrixDatabaseRegistry {
 
     static final class SharedEntry {
         final TrixDatabase database;
-        final boolean immediateDurability;
+        /** How the file was opened; {@code null} for a database in memory. */
+        final OpenOptions options;
         volatile boolean keepAlive;
         final AtomicInteger refs = new AtomicInteger(0);
 
-        SharedEntry(TrixDatabase database, boolean immediateDurability, boolean keepAlive) {
+        SharedEntry(TrixDatabase database, OpenOptions options, boolean keepAlive) {
             this.database = database;
-            this.immediateDurability = immediateDurability;
+            this.options = options;
             this.keepAlive = keepAlive;
         }
     }
