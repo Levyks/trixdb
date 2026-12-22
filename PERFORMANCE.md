@@ -135,34 +135,43 @@ and undo, and in joins that keep few rows. TrixDB is ahead in grouping and
 windows. A durable commit of one row is one sync for all of them, about 1 ms here.
 
 These figures are from a patched `redb` 2.6, which the next section compares with
-the released `redb` 5 now in use.
+the `redb` 5 now in use.
 
-### Released redb 5 against the patched redb 2.6
+### redb 5 against the patched redb 2.6
 
-The same statements before and after every dependency was brought up to date and
-the vendored `redb` was dropped. Best of three alternated rounds, geometric mean
-of new time over old, neither build profiled.
+Three versions of `redb` under the same statements: the 2.6 vendored before, with
+its own page split and file growth, the published 5.0.1, and 5.0.1 with
+[one change](vendor/redb/PATCHES.md) to the page split, which is the one in use.
+The first is from before every other dependency was brought up to date. Best of
+three alternated rounds on files, geometric mean of time over patched 2.6, no
+build profiled. Stores in memory do not use `redb`.
 
-| Store | Oracle | MySQL |
-|---|---:|---:|
-| File, all statements | 0.90 | 0.90 |
-| File, reads | 0.90 | 0.91 |
-| File, writes | 0.86 | 0.87 |
-| Memory, all statements | 1.00 | 1.00 |
+| File store | Published 5.0.1, Oracle | MySQL | In use, Oracle | MySQL |
+|---|---:|---:|---:|---:|
+| All statements | 0.90 | 0.90 | 0.87 | 0.88 |
+| Reads | 0.90 | 0.91 | 0.88 | 0.89 |
+| Writes | 0.88 | 0.88 | 0.81 | 0.82 |
 
-| Closed file, MB | Patched redb 2.6 | redb 5 | SQLite |
-|---|---:|---:|---:|
-| Loaded, Oracle | 44.4 | 72.9 | 28.6 |
-| Loaded, MySQL | 44.4 | 74.3 | 28.6 |
-| After 100,000 updates, Oracle | 44.4 | 145.2 | |
-| After 100,000 updates, MySQL | 44.4 | 148.7 | |
+The first query after reopening an Oracle store takes 1.12 times as long as on
+2.6, and point reads from eight threads on MySQL 1.09 times.
 
-The patch left pages full when keys arrived in order anywhere in the file. The
-released crate does so only at the end of its table, and a store keeps all its
-tables and indexes in one, so an ordered load leaves most pages half full. Memory
-in use after loading a file also grew, from 76 to 123 MB (Oracle) and 106 to
-139 MB (MySQL). The profiled Windows x64 library went from 16,542,720 to
-16,778,752 bytes, and the unprofiled one from 18,199,552 to 18,489,856.
+| Closed file, MB | Patched 2.6 | Published 5.0.1 | In use | SQLite |
+|---|---:|---:|---:|---:|
+| Loaded, Oracle | 44.4 | 72.9 | 37.9 | 28.6 |
+| Loaded, MySQL | 44.4 | 74.3 | 38.9 | 28.6 |
+| After 100,000 updates, Oracle | 44.4 | 145.2 | 75.9 | |
+| After 100,000 updates, MySQL | 44.4 | 148.7 | 77.7 | |
+
+The published crate leaves pages full only at the end of its table, and a store
+keeps all its tables and indexes in one, so an ordered load leaves most pages
+half full. The change leaves them full wherever keys arrive in order. The file
+still doubles after many updates, as on the published crate.
+
+Memory in use after loading a file is the median of three runs: 76, 148 and
+123 MB on Oracle and 44, 155 and 132 MB on MySQL, in the order above. The runs
+vary, on 2.6 from 44 to 107 MB. The profiled Windows x64 library is 16,542,720,
+16,778,752 and 16,793,088 bytes, and the unprofiled one 18,199,552, 18,489,856
+and 18,504,192.
 
 ### Profile-guided release builds
 

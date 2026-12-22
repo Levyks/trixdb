@@ -45,7 +45,7 @@ trixdb-planner = { path = "../crates/trixdb-planner" }
 trixdb-executor = { path = "../crates/trixdb-executor" }
 trixdb-storage = { path = "../crates/trixdb-storage" }
 anyhow = "1"
-redb = "5"
+redb = { path = "../vendor/redb", version = "5.0.1" }
 sha2 = "0.11"
 oracle-rs = { version = "0.1", optional = true }
 mysql_async = { version = "0.37", optional = true, default-features = false, features = ["default-rustls"] }

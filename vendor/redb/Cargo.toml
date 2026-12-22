@@ -1,0 +1,28 @@
+[package]
+name = "redb"
+version = "5.0.1"
+edition = "2024"
+rust-version = "1.90"
+authors = ["Christopher Berner <me@cberner.com>"]
+description = "Rust Embedded DataBase, with fuller leaves for ordered inserts (see PATCHES.md)"
+homepage = "https://www.redb.org"
+repository = "https://github.com/cberner/redb"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = ["std"]
+cache_metrics = []
+std = []
+
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
+libc = "0.2.174"
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+libc = "0.2.174"
+
+[lints.rust]
+unexpected_cfgs = { level = "allow" }
