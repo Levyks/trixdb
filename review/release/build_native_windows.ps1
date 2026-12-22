@@ -42,7 +42,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Profiling failed" }
     }
     # Only the code that does most of the work grows for speed. The default
-    # reaches further, for a megabyte and no time.
+    # reaches further, for two megabytes and one or two percent.
     $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-use=$((Resolve-Path $pgoProfile).Path)$([char]0x1f)-Cllvm-args=-profile-summary-cutoff-hot=950000"
     $lines = & python -B review/roadmap/check.py root 3600 rustc --locked --manifest-path crates/trixdb-ffi/Cargo.toml --lib --target $target --release --features native-package -- --print native-static-libs 2>&1
     $exit = $LASTEXITCODE

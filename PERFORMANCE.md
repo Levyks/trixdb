@@ -108,6 +108,51 @@ Missing counters remain null with an `unavailable` reason. The production hooks 
 - `counters.storage_profile` stays unavailable until the bench is built with the `join-profile` feature; full
   instrumentation A/B over five release pairs and p99 claims remain future work (quick has only 40 requests/thread).
 
+### Position against SQLite
+
+Medians in milliseconds on one Windows host, 2026-12-22, one session, 10,000
+customers, 100,000 orders and their lines, statistics gathered. "Before" is the
+native parser branch at 8f2a47ef. Neither TrixDB build is profiled. A screening
+comparison, not a qualification run.
+
+| In memory | SQLite | Oracle before | Oracle | MySQL before | MySQL |
+|---|---:|---:|---:|---:|---:|
+| Filtered sum over a scan | 6.7 | 26.5 | 6.7 | 19.3 | 8.2 |
+| Decimal sum over a scan | 10.8 | 136.5 | 54.3 | 153.4 | 70.1 |
+| Join, one row out of all orders | 20.9 | 193.5 | 62.8 | 99.1 | 61.7 |
+| Join and group | 69.3 | 124.0 | 51.3 | 93.8 | 54.7 |
+| Sort of all orders | 50.9 | 246.4 | 65.9 | 242.4 | 66.0 |
+| Window over all orders | 123.5 | 143.1 | 72.3 | 152.9 | 73.3 |
+| `IN` with a subquery | 1.0 | 59.2 | 11.4 | 36.6 | 11.8 |
+| Create an index | 51.9 | 481.2 | 100.5 | 471.2 | 103.2 |
+| Update 10,000 rows | 1.2 | 30.6 | 11.9 | 35.9 | 15.0 |
+| Insert 50,000 rows from a query | 10.2 | 211.5 | 103.6 | 197.1 | 100.9 |
+
+Over 35 such statements TrixDB took 0.45 (Oracle) and 0.56 (MySQL) of its time
+before, geometric mean, and on disk 0.48 for both. SQLite still takes about half
+of that. It is far ahead in bulk writes, where each TrixDB row keeps its versions
+and undo, and in joins that keep few rows. TrixDB is ahead in grouping and
+windows. A durable commit of one row is one sync for all of them, about 1 ms here.
+
+The same data takes 63 MB on disk in the Oracle profile and 71 MB in the MySQL
+one, from 135 and 270 MB. SQLite takes 29 MB.
+
+### Profile-guided release builds
+
+The released library ([how](review/release/README.md#profile-guided-optimization)),
+loaded and timed on the statements above, which are not those it trains on. Two
+runs each, geometric mean of time against the same library without a profile.
+
+| Library, Windows x64 | Size | Oracle | MySQL |
+|---|---:|---:|---:|
+| Link-time optimization only | 18,207,744 | 1 | 1 |
+| Profile, default hot cutoff | 18,846,208 | 0.77 | 0.77 |
+| Profile, 95% hot cutoff, as released | 16,549,376 | 0.78 | 0.79 |
+
+No statement was slower in both runs. The JNI library is 16,566,784 bytes. A profile taken from a program that links
+the library matches none of its functions, since Cargo puts the way a crate is
+built into its symbols. That build was larger and no faster.
+
 ## Attribute cost before choosing a path
 
 | Layer | Hold constant | Measure separately |

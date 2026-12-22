@@ -33,7 +33,7 @@ if [ -z "$profile" ] && [ "$(rustc -vV | sed -n 's/^host: //p')" = "$target" ]; 
 fi
 if [ -n "$profile" ]; then
     # Only the code that does most of the work grows for speed. The default
-    # reaches further, for a megabyte and no time.
+    # reaches further, for two megabytes and one or two percent.
     export CARGO_ENCODED_RUSTFLAGS="-Cprofile-use=$(realpath "$profile")$(printf '\037')-Cllvm-args=-profile-summary-cutoff-hot=950000"
 else
     echo "Building $rid without a profile: set TRIXDB_PGO_PROFILE to one made on that platform" >&2

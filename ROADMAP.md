@@ -19,8 +19,16 @@ ORM query allocates 54 times while parsing instead of 709. The Linux x64 JNI
 has not been rebuilt since. It was 20,390,216 bytes at O3 with both
 listeners. The merged wire restores JDBC cursors, LONG, LOB and OUT binds.
 The frontend merge passed 2,047 Windows tests and the architecture checks.
-Final diagnostics at 1fc881cf passed 1,259 SQL tests, the Wasm check and a
-Linux x64 JAR smoke test. The [Micronaut integration](bindings/java/trixdb-micronaut/README.md) shares JDBC URL handles and starts listeners after Flyway 12 migrations.
+The [Micronaut integration](bindings/java/trixdb-micronaut/README.md) shares JDBC URL handles and starts listeners after Flyway 12 migrations.
+
+Queries, bulk writes and stores were then reworked together: compact rows and
+keys, joins ordered by cost and able to change to hashing, filters before
+decoding, prefix sorts, and release builds with link-time optimization and a
+profile. [Measurements](PERFORMANCE.md#position-against-sqlite) show about half
+the time and a quarter to a half of the disk space. Stores from earlier builds are
+refused, as none was deployed. 2,068 Windows tests, the FFI tests, the Wasm check
+and the architecture checks pass. The Linux libraries have not been rebuilt, and
+no vendor comparison has been rerun.
 
 ## Campaign 1. Architecture and embedded applications
 
