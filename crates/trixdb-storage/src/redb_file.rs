@@ -54,9 +54,24 @@ type Range = (Box<[u8]>, Box<[u8]>);
 /// redb knows how many entries a file holds, but not a part of it. So a range
 /// is counted, up to a limit, and the count kept until the file has gained or
 /// lost enough entries to change it by an eighth. A range past the limit is
-/// given the size of the file, which it cannot exceed.
+/// estimated from where its ends lie in the tree.
 #[derive(Default)]
 pub(crate) struct RangeSizes(Mutex<HashMap<Range, RangeSize>>);
+
+/// Stands in for `ReadOnlyTable::estimate_range`, which the vendored redb adds
+/// and which takes precedence where it exists. The published crate has nothing
+/// like it, so with that a range is given the size of the file, which it cannot
+/// exceed.
+#[allow(dead_code, reason = "used only with the published redb")]
+trait EstimateRange {
+    fn estimate_range(&self, start: &[u8], end: &[u8]) -> Result<u64, redb::StorageError>;
+}
+
+impl EstimateRange for ReadOnlyTable<&'static [u8], &'static [u8]> {
+    fn estimate_range(&self, _: &[u8], _: &[u8]) -> Result<u64, redb::StorageError> {
+        self.len()
+    }
+}
 
 #[derive(Clone, Copy)]
 struct RangeSize {
@@ -98,11 +113,11 @@ impl RangeSizes {
                 size
             }
         };
-        Ok(if size.counted > COUNTED {
-            file
-        } else {
-            size.counted
-        })
+        if size.counted <= COUNTED {
+            return Ok(size.counted);
+        }
+        let estimate = table.estimate_range(start, end).map_err(storage_error)?;
+        Ok(estimate.clamp(COUNTED, file))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Range, RangeSize>> {

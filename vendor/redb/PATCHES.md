@@ -1,8 +1,9 @@
-# redb 5.0.1 with smaller files
+# redb 5.0.1 with smaller files and range estimates
 
-`src/` is the crates.io release except for the two changes below. The API and
-the file format are unchanged, so TrixDB also builds and runs on the published
-crate, with larger files.
+`src/` is the crates.io release except for the three changes below. The file
+format is unchanged and TrixDB does without the one new method where it is
+missing, so it also builds and runs on the published crate, with larger files
+and, until statistics are gathered, worse join plans over large tables.
 
 1. **Fuller leaves** (`tree_store/btree_base.rs`, `tree_store/btree_mutator.rs`).
    Upstream halves a full leaf, except when a key arrives past the end of its
@@ -16,6 +17,10 @@ crate, with larger files.
    block that fits. Those are at the end of a file that has just doubled, and one
    page in use there keeps the rest from being trimmed when the file closes, so
    updates left files at twice their size.
+3. **Range estimates** (`table.rs`, `ReadOnlyTable::estimate_range`, and
+   `tree_store/btree.rs`, `rank`). New: about how many entries lie between two
+   keys, from the position of each in the tree, for the planner. Upstream only
+   knows the size of a whole table, and a store keeps everything in one.
 
-Drop this copy once a `redb` release has both. The optional `log` and `uuid`
+Drop this copy once a `redb` release has them all. The optional `log` and `uuid`
 dependencies are left out.

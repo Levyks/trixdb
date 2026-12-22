@@ -2294,6 +2294,37 @@ mod count_cache_tests {
         assert_eq!(snapshot.estimate_range(3, b"a", b"b").unwrap(), Some(0));
     }
 
+    /// Tables too large to count: each is told from the others, and from the
+    /// file they share.
+    #[test]
+    fn large_tables_in_one_file_are_estimated_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = SingleFileRedbKv::open(dir.path().join("db")).unwrap();
+        let sizes = [(1u8, 80_000u32), (2, 100), (3, 300_000)];
+        for (table, rows) in sizes {
+            let writes = (0..rows)
+                .map(|row| {
+                    let mut key = vec![table];
+                    key.extend_from_slice(&row.to_be_bytes());
+                    (key, WriteOp::Put(vec![7; 30]))
+                })
+                .collect();
+            kv.apply_batch(&[(0, writes)]).unwrap();
+        }
+        let snapshot = kv.snapshot().unwrap();
+        for (table, rows) in sizes {
+            let estimate = snapshot
+                .estimate_range(0, &[table], &[table + 1])
+                .unwrap()
+                .unwrap();
+            let rows = u64::from(rows);
+            assert!(
+                estimate * 2 >= rows && estimate <= rows * 2,
+                "table {table} of {rows} rows: {estimate}"
+            );
+        }
+    }
+
     #[test]
     fn count_cache_bounds_cancellation_and_overflow_are_conservative() {
         let dir = tempfile::tempdir().unwrap();

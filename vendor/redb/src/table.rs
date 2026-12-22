@@ -732,6 +732,17 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
             .map(|x| OwnedAccessGuard::new(x, self.transaction_guard.clone())))
     }
 
+    /// About how many entries lie from `start` up to `end`, at the cost of two lookups.
+    pub fn estimate_range<'a>(
+        &self,
+        start: impl Borrow<K::SelfType<'a>>,
+        end: impl Borrow<K::SelfType<'a>>,
+    ) -> Result<u64> {
+        let start = self.tree.rank(K::as_bytes(start.borrow()).as_ref())?;
+        let end = self.tree.rank(K::as_bytes(end.borrow()).as_ref())?;
+        Ok(((end - start).max(0.0) * self.tree.len()? as f64) as u64)
+    }
+
     fn range_in_bounds(
         &self,
         lower: Bound<Vec<u8>>,
