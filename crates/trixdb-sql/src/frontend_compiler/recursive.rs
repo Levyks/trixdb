@@ -41,6 +41,21 @@ fn keep_new(known: &mut DistinctRows, level: &mut Vec<Row>) -> Result<(), DbErro
     Ok(())
 }
 
+/// Feed `row` to `state` so that rows that differ rarely hash alike.
+fn hash_row(row: &Row, state: &mut impl Hasher) {
+    row.values.len().hash(state);
+    for value in &row.values {
+        std::mem::discriminant(value).hash(state);
+        match value {
+            Value::Int64(value) => value.hash(state),
+            Value::Decimal(value) => value.hash(state),
+            Value::Varchar(value) => value.hash(state),
+            Value::Null => {}
+            other => format!("{other:?}").hash(state),
+        }
+    }
+}
+
 fn cycle() -> DbError {
     DbError::Rule(Rule::RecursiveCycle)
 }
@@ -316,7 +331,9 @@ pub(super) fn materialize(
         }
         if !bounded {
             let mut signature = std::hash::DefaultHasher::new();
-            format!("{level:?}").hash(&mut signature);
+            for row in &level {
+                hash_row(row, &mut signature);
+            }
             if !seen.insert(signature.finish()) {
                 return Err(cycle());
             }

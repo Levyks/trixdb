@@ -76,6 +76,8 @@ pub struct ProjectExec {
     input: Box<dyn Executor>,
     expressions: Vec<BoundExpr>,
     direct_projection: Option<Vec<usize>>,
+    /// Per expression, the input column it is and nothing more.
+    columns: Vec<Option<usize>>,
     schema: Vec<ColumnMeta>,
     append_input_row: bool,
     scratch: RowBuf,
@@ -91,6 +93,7 @@ impl ProjectExec {
         let direct_projection = Self::compute_direct_projection(&expressions, false);
         Self {
             input,
+            columns: plain_columns(&expressions),
             expressions,
             direct_projection,
             schema,
@@ -111,6 +114,7 @@ impl ProjectExec {
         let scratch = RowBuf::with_capacity(input.schema().len());
         Self {
             input,
+            columns: plain_columns(&expressions),
             expressions,
             direct_projection: None,
             schema,
@@ -141,6 +145,36 @@ impl ProjectExec {
             .len();
         (unique == indexes.len()).then_some(indexes)
     }
+}
+
+fn plain_columns(expressions: &[BoundExpr]) -> Vec<Option<usize>> {
+    expressions
+        .iter()
+        .map(|expression| match expression.node() {
+            ExprKind::Column { index, .. } => Some(*index),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Make `values` the value of each expression over `input`. A column is copied
+/// into the value already there, reusing its text.
+fn assign_projection(
+    expressions: &[BoundExpr],
+    columns: &[Option<usize>],
+    input: &Row,
+    values: &mut Vec<Value>,
+) -> Result<(), DbError> {
+    for (at, (expression, column)) in expressions.iter().zip(columns).enumerate() {
+        let column = column.and_then(|index| input.values.get(index));
+        match (values.get_mut(at), column) {
+            (Some(slot), Some(source)) => slot.clone_from(source),
+            (None, Some(source)) => values.push(source.clone()),
+            (Some(slot), None) => *slot = expression.eval(input)?,
+            (None, None) => values.push(expression.eval(input)?),
+        }
+    }
+    Ok(())
 }
 
 /// Text or bytes large enough that a projection moves rather than copies it.
@@ -218,19 +252,12 @@ impl Executor for ProjectExec {
                 *value = Value::Null;
             }
         }
-        let input = self.scratch.as_row();
-        for (at, expression) in self.expressions.iter().enumerate() {
-            let column = match expression.node() {
-                ExprKind::Column { index, .. } => input.values.get(*index),
-                _ => None,
-            };
-            match (values.get_mut(at), column) {
-                (Some(slot), Some(source)) => slot.clone_from(source),
-                (None, Some(source)) => values.push(source.clone()),
-                (Some(slot), None) => *slot = expression.eval(input)?,
-                (None, None) => values.push(expression.eval(input)?),
-            }
-        }
+        assign_projection(
+            &self.expressions,
+            &self.columns,
+            self.scratch.as_row(),
+            values,
+        )?;
         if self.append_input_row {
             for (at, source) in self.scratch.values_mut().iter_mut().enumerate() {
                 let moved = is_large(source).then(|| std::mem::replace(source, Value::Null));
@@ -253,30 +280,21 @@ impl Executor for ProjectExec {
         // consumption mode, but draining still skips every per-row cost
         // below this operator (scan copies, intermediate dispatch). Values
         // are cloned rather than moved out of the drained row: a projection
-        // may reference one input position more than once.
-        let direct = self.direct_projection.clone();
-        let expressions = &self.expressions;
+        // may reference one input position more than once, and a join keeps its
+        // outer half in place between two of its rows.
+        let (expressions, columns) = (&self.expressions, &self.columns);
         let append_input_row = self.append_input_row;
-        let width = self.schema.len();
+        let width = expressions.len();
         let mut projected = RowBuf::with_capacity(width);
         self.input.drain(&mut |row| {
             let values = projected.values_mut();
-            values.clear();
-            if let Some(indexes) = &direct {
-                for index in indexes {
-                    let Some(value) = row.values.get(*index) else {
-                        return Err(DbError::Internal(format!(
-                            "row column index {index} out of bounds"
-                        )));
-                    };
-                    values.push(value.clone());
-                }
-            } else {
-                for expression in expressions {
-                    values.push(expression.eval(row)?);
-                }
-                if append_input_row {
-                    values.extend(row.values.iter().cloned());
+            let appended: &[Value] = if append_input_row { &row.values } else { &[] };
+            values.truncate(width + appended.len());
+            assign_projection(expressions, columns, row, values)?;
+            for (at, source) in appended.iter().enumerate() {
+                match values.get_mut(width + at) {
+                    Some(slot) => slot.clone_from(source),
+                    None => values.push(source.clone()),
                 }
             }
             sink(projected.as_row_mut())
@@ -1117,7 +1135,7 @@ impl ScanLocks<'_> {
         let mut at = start.to_vec();
         loop {
             self.runtime.cancel.check()?;
-            let page = |view: &trixdb_storage::FrozenReadView| -> Result<Vec<(Vec<u8>, Vec<u8>)>, DbError> {
+            let page = |view: &trixdb_storage::FrozenReadView| -> Result<Vec<trixdb_storage::KvPair>, DbError> {
                 let mut rows = Vec::new();
                 view.scan_visit(partition, &at, end, &mut |key, value| {
                     rows.push((key.to_vec(), value.to_vec()));
@@ -1125,7 +1143,7 @@ impl ScanLocks<'_> {
                 })?;
                 Ok(rows)
             };
-            let before = page(&self.frozen)?;
+            let before = page(self.frozen)?;
             let after = page(&current)?;
             if before != after {
                 self.runtime

@@ -333,7 +333,7 @@ pub(crate) fn open_validated_redb<T>(
     validate: impl Fn(&dyn ReadableDatabase) -> Result<T, DbError>,
 ) -> Result<(Database, T), DbError> {
     let value = with_unmodified(path, label, validate)?;
-    let db = Database::open(path).map_err(storage_error)?;
+    let db = builder().open(path).map_err(storage_error)?;
     Ok((db, value))
 }
 
@@ -353,6 +353,17 @@ fn with_unmodified<T>(
             read(&db)
         }
     }
+}
+
+/// Bytes of pages one open file keeps in memory. The operating system caches
+/// the file as well, so a larger bound buys little and its pages stay for as
+/// long as the database is open.
+const PAGE_CACHE_BYTES: usize = 64 << 20;
+
+fn builder() -> redb::Builder {
+    let mut builder = Database::builder();
+    builder.set_cache_size(PAGE_CACHE_BYTES);
+    builder
 }
 
 /// Create a brand-new redb file exclusively (`create_new`), never touching or
@@ -384,7 +395,7 @@ pub(crate) fn create_new_redb_file(path: &Path, label: &str) -> Result<Database,
             path.display()
         ))
     })?;
-    match Database::builder().create_with_backend(FileBackend::new(file)) {
+    match builder().create_with_backend(FileBackend::new(file)) {
         Ok(db) => Ok(db),
         Err(error) => {
             // The path was exclusively created by us above; remove the empty

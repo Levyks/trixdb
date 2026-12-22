@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use trixdb_core::{DataType, DbError, Dialect, PartitionId, PartitionMeta, UniqueKey, Value};
-use trixdb_storage::{Storage, Transaction};
+use trixdb_storage::{Storage, Transaction, Visit, WriteOp};
 use trixdb_storage::{key_codec, row_codec};
 
 use crate::keyutil::{
@@ -290,26 +290,132 @@ pub fn write_keyed_row_and_indexes(
     }
     txn.put(partition, row_key, encoded_row);
     for index in table.physical_indexes() {
-        scratch.idx_vals.clear();
-        scratch.idx_desc.clear();
-        for column in &index.columns {
-            let column_def = &table.columns[column.column_idx];
-            scratch
-                .idx_vals
-                .push(column_def.domain.canonical_key(&row[column.column_idx])?);
-            scratch.idx_desc.push(column.desc);
-        }
-        key_codec::index_key_into(
-            table.id,
-            index.id,
-            &scratch.idx_vals,
-            &scratch.idx_desc,
-            &scratch.pk_buf,
-            &mut scratch.key_buf,
-        );
+        encode_index_key_scratch(table, index, row, scratch)?;
         txn.put(partition, scratch.key_buf.to_vec(), Vec::new());
     }
     Ok(())
+}
+
+/// Leave in `scratch.key_buf` the entry of `row`, whose key is in
+/// `scratch.pk_buf`, in `index`.
+fn encode_index_key_scratch(
+    table: &TableDef,
+    index: &IndexDef,
+    row: &[Value],
+    scratch: &mut super::WriteScratch,
+) -> Result<(), DbError> {
+    scratch.idx_vals.clear();
+    scratch.idx_desc.clear();
+    for column in &index.columns {
+        let column_def = &table.columns[column.column_idx];
+        scratch
+            .idx_vals
+            .push(column_def.domain.canonical_key(&row[column.column_idx])?);
+        scratch.idx_desc.push(column.desc);
+    }
+    key_codec::index_key_into(
+        table.id,
+        index.id,
+        &scratch.idx_vals,
+        &scratch.idx_desc,
+        &scratch.pk_buf,
+        &mut scratch.key_buf,
+    );
+    Ok(())
+}
+
+/// New rows of one statement, encoded and not yet in the transaction. Written
+/// together, rows in key order need one search for a duplicate between them
+/// and join the write buffer as one run.
+///
+/// The transaction cannot see the rows before [`Self::publish`], and nothing
+/// has locked their keys: the statement locks what it wrote when it ends.
+#[derive(Default)]
+pub struct HeldRows {
+    rows: Vec<(Vec<u8>, WriteOp)>,
+    /// Entries of each physical index.
+    entries: Vec<Vec<(Vec<u8>, WriteOp)>>,
+}
+
+impl HeldRows {
+    /// Whether the rows of `table` can be held: they are in one partition and
+    /// only their own key can be a duplicate.
+    pub fn suits(table: &TableDef) -> bool {
+        table.partition.is_none()
+            && !table
+                .physical_indexes()
+                .any(|index| index.refuses_duplicates())
+    }
+
+    /// Add `row`, whose key is in `scratch`.
+    pub fn push(
+        &mut self,
+        table: &TableDef,
+        row: &[Value],
+        scratch: &mut super::WriteScratch,
+    ) -> Result<(), DbError> {
+        row_codec::encode_row_into(row, &mut scratch.row_bytes)?;
+        self.rows.push((
+            scratch.key_buf.to_vec(),
+            WriteOp::Put(scratch.row_bytes.to_vec()),
+        ));
+        for (at, index) in table.physical_indexes().enumerate() {
+            encode_index_key_scratch(table, index, row, scratch)?;
+            if self.entries.len() == at {
+                self.entries.push(Vec::new());
+            }
+            self.entries[at].push((scratch.key_buf.to_vec(), WriteOp::Put(Vec::new())));
+        }
+        Ok(())
+    }
+
+    /// Write the rows held. `failed` learns the position of a duplicate.
+    pub fn publish(
+        &mut self,
+        txn: &mut Transaction,
+        table: &TableDef,
+        partition: PartitionId,
+        failed: impl FnOnce(usize),
+    ) -> Result<(), DbError> {
+        let rows = std::mem::take(&mut self.rows);
+        let entries = std::mem::take(&mut self.entries);
+        let (Some((first, _)), Some((last, _))) = (rows.first(), rows.last()) else {
+            return Ok(());
+        };
+        txn.intend_write(table.id)?;
+        let mut in_order = rows.is_sorted_by(|a, b| a.0 < b.0);
+        if in_order {
+            let mut end = last.clone();
+            end.push(0);
+            txn.scan_visit(partition, first, &end, &mut |_, _| {
+                in_order = false;
+                Ok(Visit::Stop)
+            })?;
+        }
+        if in_order {
+            txn.put_sorted(partition, rows);
+        } else {
+            for (at, (key, op)) in rows.into_iter().enumerate() {
+                let WriteOp::Put(value) = op else {
+                    continue;
+                };
+                if txn.contains_key(partition, &key)? {
+                    failed(at);
+                    return Err(unique_violation(
+                        table,
+                        None,
+                        &row_codec::decode_row(&value)?,
+                    ));
+                }
+                txn.put(partition, key, value);
+            }
+        }
+        for mut entries in entries {
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            txn.put_sorted(partition, entries);
+        }
+        Ok(())
+    }
 }
 
 /// Every partition-zero guard key `row` claims.
@@ -452,7 +558,7 @@ fn enforce_unique_indexes_impl(
                         Some(catalog) => scan_partitions_visible(txn, catalog, table.id)?,
                         None => scan_partitions(txn, table.id)?.into(),
                     };
-                    ids.extend(metadata.into_iter().map(|part| part.id));
+                    ids.extend(metadata.iter().map(|part| part.id));
                 }
                 all_partitions = Some(ids.into_iter().collect());
             }

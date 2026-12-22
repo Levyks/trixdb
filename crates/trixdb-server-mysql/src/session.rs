@@ -30,6 +30,9 @@ use trixdb_sql::{Engine, Prepared, Session, SessionConfig};
 use crate::convert::{Cell, ResultMode, RowEncoder, param_value, wire_error, wire_fault};
 use crate::wire::{InitWriter, QueryResultWriter, StatementMetaWriter};
 
+/// The cells of some rows and the bytes they point into.
+type CellBatch = (Vec<Cell>, Vec<u8>);
+
 const MYSQL_NATIVE_PASSWORD: &str = "mysql_native_password";
 /// Maximum pending result batches per connection: one queued and one being
 /// written to the socket (G20.B).
@@ -346,7 +349,7 @@ impl Drop for ActiveWorkerGuard {
 enum Reply {
     Point {
         columns: Vec<Column>,
-        batch: Result<Option<(Vec<Cell>, Vec<u8>)>, DbError>,
+        batch: Result<Option<CellBatch>, DbError>,
         claim: Claim,
         status: SessionStatus,
         diagnostics: Arc<Diagnostics>,
@@ -390,7 +393,7 @@ struct Executed {
 
 struct PointBatch {
     columns: Vec<Column>,
-    batch: Result<Option<(Vec<Cell>, Vec<u8>)>, DbError>,
+    batch: Result<Option<CellBatch>, DbError>,
 }
 
 #[derive(Clone, Copy)]

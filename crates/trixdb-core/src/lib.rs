@@ -45,7 +45,9 @@ pub use types::{
     Value, assign_values,
 };
 
-pub use number::{MAX_DIGITS, MAX_PRECISION, Number, NumberError, RoundingStrategy, Wide};
+pub use number::{
+    ExactSum, MAX_DIGITS, MAX_PRECISION, Number, NumberError, RoundingStrategy, Wide,
+};
 /// The exact decimal carried by `Value::Decimal`.
 pub type Decimal = Number;
 

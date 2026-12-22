@@ -370,8 +370,13 @@ impl Clone for Value {
 
     /// Text and bytes are copied into the buffer the value already has, so
     /// a row reassigned for each output reuses its allocations.
+    #[inline]
     fn clone_from(&mut self, source: &Self) {
         match (self, source) {
+            (Value::Null, Value::Null) => {}
+            (Value::Int64(dst), Value::Int64(src)) => *dst = *src,
+            (Value::Decimal(dst), Value::Decimal(src)) => *dst = *src,
+            (Value::Timestamp(dst), Value::Timestamp(src)) => *dst = *src,
             (Value::Varchar(dst), Value::Varchar(src)) => dst.clone_from(src),
             (Value::Bytes(dst), Value::Bytes(src)) => dst.clone_from(src),
             (dst, src) => *dst = src.clone(),

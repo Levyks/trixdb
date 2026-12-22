@@ -12,13 +12,15 @@ use trixdb_ir::spec::JoinType;
 use trixdb_storage::{FrozenReadView, Visit, key_codec};
 
 use crate::physical::{PhysicalPlan, PhysicalScanSpec};
-use crate::scan::{KeyAccess, index_column_types};
+use crate::scan::{CoveringLayout, IndexEntries, KeyAccess, analyze_covering, index_column_types};
 use crate::volcano::OuterIndex;
 
 /// Outer rows a semi-join just reads: looking for fewer cannot pay.
 const FEW_ROWS: u64 = 512;
 /// Rows of a scan one lookup by key costs.
 const ROWS_PER_LOOKUP: u64 = 8;
+/// Rows of a scan it costs to read an index entry and put it in row order.
+const ROWS_PER_ENTRY: u64 = 2;
 
 /// The keys a scan of a whole table was left with after it was planned. Set
 /// before the scan yields its first row, or never.
@@ -40,7 +42,9 @@ enum Lookup {
     Row,
     /// The column leads the primary key.
     RowPrefix,
-    Index(IndexDef),
+    /// With how to take the rows from the entries alone, if they hold all that
+    /// is read of the table.
+    Index(IndexDef, Option<Arc<CoveringLayout>>),
 }
 
 /// The outer table of a semi-join, read whole unless its keys turn out few.
@@ -118,17 +122,30 @@ impl KeyedOuter {
             } else if table.primary_key.first() == Some(&column) {
                 Lookup::RowPrefix
             } else {
-                Lookup::Index(
-                    table
-                        .usable_indexes()
-                        .find(|index| {
-                            index
-                                .columns
-                                .first()
-                                .is_some_and(|first| first.column_idx == column)
-                        })?
-                        .clone(),
-                )
+                let full = instr.is_some_and(|instr| instr.controls.full_decode);
+                let needed = scan.needed_columns.as_deref().filter(|_| !full);
+                let mut found = None;
+                for index in table.usable_indexes() {
+                    if index.columns.first().map(|first| first.column_idx) != Some(column) {
+                        continue;
+                    }
+                    let layout = analyze_covering(
+                        table,
+                        index,
+                        &index_column_types(table, index),
+                        needed,
+                        scan.output_reachable.as_deref(),
+                    );
+                    if layout.is_some() || found.is_none() {
+                        let covers = layout.is_some();
+                        found = Some((index, layout));
+                        if covers {
+                            break;
+                        }
+                    }
+                }
+                let (index, layout) = found?;
+                Lookup::Index(index.clone(), layout.map(Arc::new))
             };
             let keys = Narrowed::default();
             let outer = Self {
@@ -149,6 +166,75 @@ impl KeyedOuter {
     fn rows(&self) -> Result<Option<u64>, DbError> {
         let (start, end) = key_codec::row_range(self.table.id);
         self.read.estimate_range(self.partition, &start, &end)
+    }
+
+    /// The entries the index holds under `prefixes` in the order of their
+    /// rows, unless there are more than `most`.
+    fn entries(
+        &self,
+        index: &IndexDef,
+        layout: &Arc<CoveringLayout>,
+        prefixes: &[Vec<u8>],
+        most: u64,
+    ) -> Result<Option<IndexEntries>, DbError> {
+        /// An entry, where its row's key starts, and the first bytes of that.
+        struct Found {
+            head: u64,
+            start: usize,
+            row: usize,
+            end: usize,
+        }
+        let columns = index_column_types(&self.table, index);
+        let mut arena = Vec::new();
+        let mut found = Vec::new();
+        for (count, prefix) in prefixes.iter().enumerate() {
+            if count.is_multiple_of(256) {
+                self.cancel.check()?;
+            }
+            let Some(end) = key_codec::prefix_successor(prefix) else {
+                continue;
+            };
+            self.read
+                .scan_visit(self.partition, prefix, &end, &mut |entry, _| {
+                    let suffix = trixdb_rowstore::keyutil::index_key_pk_suffix_slice(
+                        entry,
+                        self.table.id,
+                        index.id,
+                        &columns,
+                    )?;
+                    let mut head = [0; 8];
+                    let len = suffix.len().min(8);
+                    head[..len].copy_from_slice(&suffix[..len]);
+                    let start = arena.len();
+                    arena.extend_from_slice(entry);
+                    found.push(Found {
+                        head: u64::from_be_bytes(head),
+                        start,
+                        row: arena.len() - suffix.len(),
+                        end: arena.len(),
+                    });
+                    Ok(if found.len() as u64 > most {
+                        Visit::Stop
+                    } else {
+                        Visit::Continue
+                    })
+                })?;
+            if found.len() as u64 > most {
+                return Ok(None);
+            }
+        }
+        found.sort_unstable_by(|a, b| {
+            a.head
+                .cmp(&b.head)
+                .then_with(|| arena[a.row..a.end].cmp(&arena[b.row..b.end]))
+        });
+        Ok(Some(IndexEntries {
+            index: index.clone(),
+            index_columns: columns,
+            layout: Arc::clone(layout),
+            spans: found.iter().map(|entry| (entry.start, entry.end)).collect(),
+            arena,
+        }))
     }
 
     /// The row keys the index holds under `prefixes`, unless there are more
@@ -208,7 +294,7 @@ impl OuterIndex for KeyedOuter {
         let column = &self.table.columns[self.column];
         let (base, desc) = match &self.lookup {
             Lookup::Row | Lookup::RowPrefix => (key_codec::row_prefix(self.table.id), false),
-            Lookup::Index(index) => (
+            Lookup::Index(index, _) => (
                 key_codec::index_prefix(self.table.id, index.id),
                 index.columns[0].desc,
             ),
@@ -238,7 +324,19 @@ impl OuterIndex for KeyedOuter {
                     .map(|(end, start)| (start, end))
                     .collect(),
             },
-            Lookup::Index(index) => {
+            Lookup::Index(index, Some(layout)) => {
+                let most = self.rows()?.unwrap_or(0) / ROWS_PER_ENTRY;
+                match self.entries(index, layout, &prefixes, most)? {
+                    Some(entries) => {
+                        if let Some(instr) = &self.instr {
+                            instr.stats.count(&instr.stats.covering_index_scans, 1);
+                        }
+                        KeyAccess::IndexEntries(entries)
+                    }
+                    None => return Ok(()),
+                }
+            }
+            Lookup::Index(index, None) => {
                 let most = self.rows()?.unwrap_or(0) / ROWS_PER_LOOKUP * 2;
                 match self.row_keys(index, &prefixes, most)? {
                     Some(keys) => KeyAccess::Points { keys },

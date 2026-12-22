@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
+use trixdb_core::{ColumnMeta, DataType, DbError, Decimal, Domain, ExactSum, Row, Value};
 
 use super::{
     Executor, KeyDomain, KeyTable, OperatorLimits, RowBuf, VolcanoExpr, coerce_key_row,
@@ -834,7 +834,7 @@ impl<E: VolcanoExpr> Executor for HashAggregateExec<E> {
 pub struct AggState<E: VolcanoExpr> {
     func: AggregateFunc,
     count: u64,
-    sum: Value,
+    sum: Sum,
     extreme: Value,
     /// Domain of a `MIN`/`MAX` argument, the one predicates and sorts use.
     extreme_domain: Option<Domain>,
@@ -843,16 +843,6 @@ pub struct AggState<E: VolcanoExpr> {
     /// expression evaluator. Outer `None` means the aggregate has no
     /// argument (COUNT(*)); inner `None` means a generic expression input.
     input_column: Option<Option<usize>>,
-    /// Specialized integer accumulation (P3.2): while every contribution
-    /// is Int64 the running sum lives here as a bare i64, bit-identical to
-    /// the generic pairwise left-fold because the generic path performs
-    /// exactly the same checked additions in the same scan order —
-    /// including the overflow error at the exact same row. On the first
-    /// non-Int64 contribution the accumulator flushes into `sum` once and
-    /// accumulation continues generically, again exactly as the generic
-    /// path computes it. Invariant: at most one of `sum_int`/`sum` is
-    /// active (`sum` non-null implies `sum_int` is None).
-    sum_int: Option<i64>,
     /// The inputs `DISTINCT` has met.
     distinct: Option<Box<KeyTable>>,
     /// Order-sensitive aggregates keep their non-null inputs, each with its
@@ -863,6 +853,71 @@ pub struct AggState<E: VolcanoExpr> {
     keep: Option<Box<KeepState<E>>>,
     /// MySQL's own aggregates keep their own state.
     mysql: Option<Box<Accumulator>>,
+}
+
+/// A running `SUM`, in the narrowest form that holds it exactly. Each form
+/// gives the value that adding the inputs pairwise in order would.
+#[derive(Debug)]
+enum Sum {
+    Empty,
+    /// Every input was an integer.
+    Int(i64),
+    Exact(ExactSum),
+    Value(Value),
+}
+
+impl Sum {
+    /// Add an input that is not NULL.
+    #[inline]
+    fn add<E: VolcanoExpr>(&mut self, value: &Value) -> Result<(), DbError> {
+        match (&mut *self, value) {
+            (Self::Int(sum), Value::Int64(value)) => {
+                if let Some(next) = sum.checked_add(*value) {
+                    *sum = next;
+                    return Ok(());
+                }
+            }
+            (Self::Exact(sum), Value::Decimal(value)) => {
+                if sum.add(*value) {
+                    return Ok(());
+                }
+            }
+            (Self::Exact(sum), Value::Int64(value)) => {
+                if sum.add(Decimal::from(*value)) {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        self.widen::<E>(value)
+    }
+
+    /// Add an input that the current form cannot take in.
+    fn widen<E: VolcanoExpr>(&mut self, value: &Value) -> Result<(), DbError> {
+        let sum = match self {
+            Self::Empty => value.clone(),
+            _ => E::num_add(&self.value(), value)?,
+        };
+        let start = match (&sum, &*self) {
+            (Value::Int64(sum), _) => Self::Int(*sum),
+            // A sum that has outgrown the exact form stays out of it.
+            (Value::Decimal(sum), Self::Empty | Self::Int(_)) => {
+                ExactSum::new(*sum).map_or(Self::Value(Value::Decimal(*sum)), Self::Exact)
+            }
+            _ => Self::Value(sum),
+        };
+        *self = start;
+        Ok(())
+    }
+
+    fn value(&self) -> Value {
+        match self {
+            Self::Empty => Value::Null,
+            Self::Int(sum) => Value::Int64(*sum),
+            Self::Exact(sum) => Value::Decimal(sum.value()),
+            Self::Value(sum) => sum.clone(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1029,7 +1084,7 @@ impl<E: VolcanoExpr> AggState<E> {
             mysql,
             func: spec.func,
             count: 0,
-            sum: Value::Null,
+            sum: Sum::Empty,
             extreme: Value::Null,
             extreme_domain: match spec.func {
                 AggregateFunc::Min | AggregateFunc::Max => spec
@@ -1039,7 +1094,6 @@ impl<E: VolcanoExpr> AggState<E> {
                 _ => None,
             },
             input_column,
-            sum_int: None,
             distinct: spec
                 .arg
                 .as_ref()
@@ -1059,19 +1113,21 @@ impl<E: VolcanoExpr> AggState<E> {
             return keep.update(spec, row);
         }
         // Bare-column inputs read the slot directly (P3.2) — same value the
-        // evaluator would produce, without the dispatch. Small scalar clones
-        // are memcpy-cheap; allocation-bearing values only clone where the
-        // generic path requires ownership anyway.
+        // evaluator would produce, without the dispatch or a copy.
+        let computed;
         let value = match (self.input_column, &spec.arg) {
-            (Some(Some(index)), Some(_)) => row.values.get(index).cloned().ok_or_else(|| {
+            (Some(Some(index)), Some(_)) => row.values.get(index).ok_or_else(|| {
                 DbError::Internal(format!("row column index {index} out of bounds"))
             })?,
-            (_, Some(arg)) => arg.eval_row(row)?,
-            (_, None) => Value::Int64(1),
+            (_, Some(arg)) => {
+                computed = arg.eval_row(row)?;
+                &computed
+            }
+            (_, None) => &Value::Int64(1),
         };
         if let Some(distinct) = self.distinct.as_mut() {
             distinct.start();
-            distinct.push(&value)?;
+            distinct.push(value)?;
             let (_, new) = distinct.insert()?;
             if !new {
                 return Ok(());
@@ -1083,7 +1139,7 @@ impl<E: VolcanoExpr> AggState<E> {
                 if let Some(state) = self.mysql.as_mut()
                     && (!value.is_null() || Accumulator::counts_null(kind))
                 {
-                    state.update(&value)?;
+                    state.update(value)?;
                 }
             }
             AggregateFunc::ListAgg
@@ -1101,7 +1157,7 @@ impl<E: VolcanoExpr> AggState<E> {
                             .collect::<Result<Vec<_>, _>>()?,
                         _ => vec![value.clone()],
                     };
-                    state.items.push((keys, value));
+                    state.items.push((keys, value.clone()));
                 }
             }
             AggregateFunc::Count => {
@@ -1112,40 +1168,21 @@ impl<E: VolcanoExpr> AggState<E> {
             AggregateFunc::Sum | AggregateFunc::Avg => {
                 if !value.is_null() {
                     self.count += 1;
-                    // Integer fast path. A sum leaving `i64` continues in
-                    // the exact decimal domain below.
-                    if self.sum.is_null()
-                        && let Value::Int64(contribution) = value
-                        && let Some(next) = self.sum_int.unwrap_or(0).checked_add(contribution)
-                    {
-                        self.sum_int = Some(next);
-                        return Ok(());
-                    }
-                    // First contribution, or a non-integer/mixed input: flush
-                    // any integer accumulator into the generic sum exactly as
-                    // the generic path would hold it, then fold generically.
-                    if self.sum.is_null() {
-                        self.sum = match self.sum_int.take() {
-                            Some(acc) => E::num_add(&Value::Int64(acc), &value)?,
-                            None => value,
-                        };
-                    } else {
-                        self.sum = E::num_add(&self.sum, &value)?;
-                    }
+                    self.sum.add::<E>(value)?;
                 }
             }
             AggregateFunc::Min | AggregateFunc::Max => {
                 if !value.is_null() {
                     if self.extreme.is_null() {
-                        self.extreme = value;
+                        self.extreme = value.clone();
                     } else {
                         // Values the domain does not order itself (mixed
                         // families) keep the SQL conversion rules.
                         let ordering = match &self.extreme_domain {
-                            Some(domain) if domain.orders(&value, &self.extreme) => {
-                                domain.compare_sql(&value, &self.extreme)?
+                            Some(domain) if domain.orders(value, &self.extreme) => {
+                                domain.compare_sql(value, &self.extreme)?
                             }
-                            _ => E::compare_sql(&value, &self.extreme)?,
+                            _ => E::compare_sql(value, &self.extreme)?,
                         };
                         let replace = match (self.func, ordering) {
                             (AggregateFunc::Min, Some(std::cmp::Ordering::Less)) => true,
@@ -1158,7 +1195,7 @@ impl<E: VolcanoExpr> AggState<E> {
                             _ => false,
                         };
                         if replace {
-                            self.extreme = value;
+                            self.extreme.clone_from(value);
                         }
                     }
                 }
@@ -1194,23 +1231,14 @@ impl<E: VolcanoExpr> AggState<E> {
                 None => Value::Null,
             },
             AggregateFunc::Count => Value::Int64(self.count as i64),
-            AggregateFunc::Sum => match self.sum_int {
-                Some(acc) => Value::Int64(acc),
-                None => self.sum.clone(),
-            },
+            AggregateFunc::Sum => self.sum.value(),
             AggregateFunc::Min | AggregateFunc::Max => self.extreme.clone(),
             AggregateFunc::Avg => {
-                let sum = match self.sum_int {
-                    Some(acc) => Value::Int64(acc),
-                    None => self.sum.clone(),
-                };
+                let sum = self.sum.value();
                 if self.count == 0 || sum.is_null() {
                     Value::Null
                 } else {
-                    E::num_div(
-                        &sum,
-                        &Value::Decimal(trixdb_core::Decimal::from(self.count)),
-                    )?
+                    E::num_div(&sum, &Value::Decimal(Decimal::from(self.count)))?
                 }
             }
         })

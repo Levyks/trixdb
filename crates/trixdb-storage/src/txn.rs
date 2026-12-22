@@ -2913,8 +2913,10 @@ impl Transaction {
                 _ => false,
             }
         });
-        // Keys written before keep their undo record and their place.
-        if writes.len() < 64 || !untouched {
+        // Keys written before keep their undo record and their place. Joining a
+        // run to the buffer rebuilds it whole.
+        let buffered = self.ctx.write_buf.get(&partition).map_or(0, BTreeMap::len);
+        if writes.len() < 64.max(buffered / 16) || !untouched {
             for (key, op) in writes {
                 self.write_op(partition, key, op);
             }

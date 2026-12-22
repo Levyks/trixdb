@@ -895,7 +895,11 @@ impl Domain {
         if value.is_null() {
             return Ok(Value::Null);
         }
-        let value = self.enforce("", value.clone())?;
+        self.key_form(self.enforce("", value.clone())?)
+    }
+
+    /// The key of a value the domain has already accepted.
+    fn key_form(&self, value: Value) -> Result<Value, DbError> {
         match (self, &value) {
             (_, Value::Null) => Ok(Value::Null),
             (Self::Decimal { .. } | Self::Unsigned { .. } | Self::Bit { .. }, Value::Int64(n)) => {
@@ -1387,7 +1391,7 @@ pub fn probe_domain_key(data_type: &DataType, domain: &Domain, probe: &Value) ->
     }
     let prepared = domain.normalize_input("", prepared).ok()?;
     domain
-        .canonical_key(&prepared)
+        .key_form(prepared)
         .ok()
         .filter(|value| !value.is_null())
 }

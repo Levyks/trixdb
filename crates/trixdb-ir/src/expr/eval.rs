@@ -13,6 +13,21 @@ use super::coerce::{Comparer, compare_sql_values};
 use super::functions::{eval_scalar, scalar_data_type};
 use super::{AggregateFunc, AggregateSpec, BoundExpr, ExprKind, ExprRef, SequenceOp};
 
+impl BinaryOp {
+    /// The operation on numbers this operator is, if it is one.
+    #[inline]
+    fn arithmetic(self) -> Option<NumericOp> {
+        Some(match self {
+            Self::Plus => NumericOp::Add,
+            Self::Minus => NumericOp::Sub,
+            Self::Multiply => NumericOp::Mul,
+            Self::Divide => NumericOp::Div,
+            Self::Modulo => NumericOp::Mod,
+            _ => return None,
+        })
+    }
+}
+
 impl<'a> ExprRef<'a> {
     /// Evaluate for a consumer that only reads the value using the unified D10
     /// [`crate::EvalCtx`] (aggregate values, bind frame, runtime slots,
@@ -22,8 +37,10 @@ impl<'a> ExprRef<'a> {
         row: &'a Row,
         ctx: &crate::EvalCtx<'a>,
     ) -> Result<Cow<'a, Value>, DbError> {
+        if let Some(value) = self.leaf(row) {
+            return Ok(Cow::Borrowed(value));
+        }
         match self.node() {
-            ExprKind::Literal(value) => Ok(Cow::Borrowed(value)),
             ExprKind::BindSlot { index, .. } => ctx.bind(*index).map(Cow::Borrowed),
             ExprKind::Column { index, .. } => {
                 row.values.get(*index).map(Cow::Borrowed).ok_or_else(|| {
@@ -37,8 +54,10 @@ impl<'a> ExprRef<'a> {
     /// Evaluate for a consumer that only reads the value: column references
     /// and literals are borrowed, so comparing text allocates nothing.
     pub fn eval_ref(self, row: &'a Row) -> Result<Cow<'a, Value>, DbError> {
+        if let Some(value) = self.leaf(row) {
+            return Ok(Cow::Borrowed(value));
+        }
         match self.node() {
-            ExprKind::Literal(value) => Ok(Cow::Borrowed(value)),
             ExprKind::Column { index, .. } => {
                 row.values.get(*index).map(Cow::Borrowed).ok_or_else(|| {
                     DbError::Internal(format!("row column index {index} out of bounds"))
@@ -80,6 +99,9 @@ impl<'a> ExprRef<'a> {
             }
             ExprKind::Binary { left, op, right } => {
                 let a = left.eval_ref_ctx(row, ctx)?;
+                if let Some(op) = op.arithmetic() {
+                    return numeric_binary(&a, &*right.eval_ref_ctx(row, ctx)?, op);
+                }
                 // The left side alone can decide, and then guards the right:
                 // `n = 0 OR 1 / n > 2` divides by no zero.
                 match op {
@@ -522,11 +544,14 @@ pub fn eval_binary(left: &Value, op: &BinaryOp, right: &Value) -> Result<Value, 
             (None, _) | (_, None) if left.is_null() || right.is_null() => Ok(Value::Null),
             _ => Err(DbError::TypeMismatch("OR requires boolean operands".into())),
         },
-        BinaryOp::Plus => numeric_binary(left, right, NumericOp::Add),
-        BinaryOp::Minus => numeric_binary(left, right, NumericOp::Sub),
-        BinaryOp::Multiply => numeric_binary(left, right, NumericOp::Mul),
-        BinaryOp::Divide => numeric_binary(left, right, NumericOp::Div),
-        BinaryOp::Modulo => numeric_binary(left, right, NumericOp::Mod),
+        BinaryOp::Plus
+        | BinaryOp::Minus
+        | BinaryOp::Multiply
+        | BinaryOp::Divide
+        | BinaryOp::Modulo => {
+            let op = op.arithmetic().expect("matched an arithmetic operator");
+            numeric_binary(left, right, op)
+        }
         BinaryOp::StringConcat => {
             if left.is_null() && right.is_null() {
                 return Ok(Value::Null);

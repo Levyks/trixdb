@@ -419,6 +419,93 @@ fn narrowing(engine: &Engine) {
 }
 
 #[test]
+fn a_semi_join_reads_only_the_index_that_holds_all_it_needs() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    for sql in [
+        "CREATE TABLE wanted (v NUMBER(10))",
+        "CREATE TABLE sales (id NUMBER(10) PRIMARY KEY, buyer NUMBER(10), kind NUMBER(10), note VARCHAR2(20))",
+        "CREATE INDEX sales_other ON sales (buyer)",
+        "CREATE INDEX sales_buyer ON sales (buyer DESC, kind)",
+        "INSERT INTO wanted VALUES (5)",
+        "INSERT INTO wanted VALUES (3)",
+        "INSERT INTO wanted VALUES (77)",
+        "INSERT INTO wanted VALUES (NULL)",
+    ] {
+        session.execute(sql, &[]).unwrap();
+    }
+    for id in 0..2000 {
+        let buyer = if id % 7 == 0 {
+            "NULL".into()
+        } else {
+            (id % 100).to_string()
+        };
+        session
+            .execute(
+                &format!(
+                    "INSERT INTO sales VALUES ({id}, {buyer}, {}, 'n{id}')",
+                    id % 2
+                ),
+                &[],
+            )
+            .unwrap();
+    }
+    session.commit().unwrap();
+    // Own uncommitted changes are seen too.
+    session
+        .execute("DELETE FROM sales WHERE id = 105", &[])
+        .unwrap();
+    session
+        .execute("DELETE FROM sales WHERE id = 103", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO sales VALUES (2500, 3, 1, 'x')", &[])
+        .unwrap();
+    let matching: Vec<i64> = (0..2000)
+        .filter(|id| id % 7 != 0 && [3, 5, 77].contains(&(id % 100)) && *id != 103)
+        .chain([2500])
+        .collect();
+    for (sql, covered, expected) in [
+        (
+            "SELECT id FROM sales WHERE buyer IN (SELECT v FROM wanted)",
+            true,
+            matching.clone(),
+        ),
+        (
+            "SELECT id FROM sales WHERE buyer IN (SELECT v FROM wanted) AND kind = 0",
+            true,
+            matching
+                .iter()
+                .copied()
+                .filter(|id| id % 2 == 0 && *id != 2500)
+                .collect(),
+        ),
+        (
+            "SELECT COUNT(*) FROM sales WHERE buyer IN (SELECT v FROM wanted)",
+            true,
+            vec![matching.len() as i64],
+        ),
+        (
+            "SELECT id FROM sales WHERE buyer IN (SELECT v FROM wanted) AND note <> 'n3'",
+            false,
+            matching.iter().copied().filter(|id| *id != 3).collect(),
+        ),
+    ] {
+        let before = session.plan_stats();
+        // In row order without being asked for it, as a whole scan is.
+        let got: Vec<i64> = ints(rows(&mut session, sql))
+            .into_iter()
+            .map(|row| row[0].unwrap())
+            .collect();
+        assert_eq!(got, expected, "{sql}");
+        let after = session.plan_stats();
+        assert_eq!(after.narrowed_scans - before.narrowed_scans, 1, "{sql}");
+        let used = after.covering_index_scans - before.covering_index_scans;
+        assert_eq!(used, u64::from(covered), "{sql}");
+    }
+}
+
+#[test]
 fn a_semi_join_reads_the_rows_its_keys_name_in_memory() {
     narrowing(&Engine::in_memory().unwrap());
 }

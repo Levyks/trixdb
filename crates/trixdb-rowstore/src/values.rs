@@ -32,6 +32,21 @@ pub fn coerce_column(
     column: &trixdb_catalog::ColumnDef,
     mysql: Option<&trixdb_ir::mysql::Env>,
 ) -> Result<Value, DbError> {
+    // A whole number in range is stored as it is.
+    if mysql.is_none()
+        && let (
+            Value::Int64(number),
+            DataType::Decimal { precision, scale },
+            trixdb_core::Domain::Decimal {
+                precision: kept,
+                scale: kept_scale,
+            },
+        ) = (&value, &column.data_type, &column.domain)
+        && (precision, scale.map(i16::from)) == (kept, *kept_scale)
+        && trixdb_core::numeric::whole_number_fits(*number, *precision, *kept_scale)
+    {
+        return Ok(value);
+    }
     let name = column.display_spelling();
     let foreign = matches!(
         column.data_type,

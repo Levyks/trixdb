@@ -6,8 +6,8 @@ use trixdb_compiler_port::{
 };
 use trixdb_core::{ColumnMeta, DbError, NotNullColumn, Row, Value};
 use trixdb_storage::FrozenReadView;
+use trixdb_storage::row_codec;
 use trixdb_storage::{Storage, Transaction};
-use trixdb_storage::{key_codec, row_codec};
 
 use crate::catalog::{
     ColumnDef, DefinitionKey, DeleteRule, IdentityGeneration, TableDef, allocate_table_rowids,
@@ -473,6 +473,8 @@ pub struct TableWriter<'a> {
     cascaded: bool,
     /// Keys and rows are encoded here, kept from row to row.
     scratch: crate::rowstore::WriteScratch,
+    /// Inserted rows that wait to be written together.
+    held: Option<trixdb_rowstore::mutate::HeldRows>,
 }
 
 /// What writing one table takes that binding produces, reusable while the
@@ -552,7 +554,24 @@ impl<'a> TableWriter<'a> {
             deferred: None,
             cascaded: false,
             scratch: Default::default(),
+            held: None,
         })
+    }
+
+    /// Write the rows [`Self::insert`] is given together, where that cannot be
+    /// told from writing them one by one. Nothing may read the table through
+    /// the transaction before [`Self::publish_held`].
+    fn hold_inserts(&mut self) {
+        if self.triggers.is_none() && trixdb_rowstore::mutate::HeldRows::suits(&self.table) {
+            self.held = Some(Default::default());
+        }
+    }
+
+    fn publish_held(&mut self, txn: &mut Transaction, env: &WriteEnv<'_>) -> Result<(), DbError> {
+        match &mut self.held {
+            Some(held) => held.publish(txn, &self.table, 0, |row| env.note_row(row)),
+            None => Ok(()),
+        }
     }
 
     /// Check primary and unique keys when the statement finishes instead of
@@ -668,6 +687,13 @@ impl<'a> TableWriter<'a> {
         env: &WriteEnv<'_>,
         row: &[Value],
     ) -> Result<(), DbError> {
+        if let Some(held) = &mut self.held {
+            let keyed =
+                crate::rowstore::encode_row_key_scratch(&self.table, row, &mut self.scratch);
+            self.constraints.row_written(row)?;
+            keyed?;
+            return held.push(&self.table, row, &mut self.scratch);
+        }
         insert_row_effects_parts(
             txn,
             env.storage,
@@ -901,6 +927,7 @@ impl<'a> TableWriter<'a> {
     /// children of every parent key they removed.
     pub fn finish(&mut self, txn: &mut Transaction, env: &WriteEnv<'a>) -> Result<(), DbError> {
         self.store_deferred(txn, env)?;
+        self.publish_held(txn, env)?;
         self.constraints.verify_written(txn)?;
         let removed = self.constraints.take_removed();
         if removed.is_empty() {
@@ -1387,97 +1414,118 @@ pub fn insert_tracked(
     // Each row is prepared in these, kept from row to row.
     let mut assignments = Vec::new();
     let mut row = Vec::new();
-    for (row_number, input) in rows.into_iter().enumerate() {
-        // Cooperative cancellation + executor fairness in long batches (G):
-        // the loop body is effectively synchronous - its awaits resolve
-        // immediately - so without an explicit yield a large batch starves
-        // the wire task racing a client break on the same connection.
-        env.note_row(row_number);
-        if row_number % 256 == 0 {
-            env.cancel.check()?;
-            if row_number != 0 {
-                std::thread::yield_now();
+    // Query rows are all known, so nothing computed for a later one can tell
+    // whether the earlier ones are written yet.
+    if matches!(compiled.inputs, BoundInsertInputs::Query(_))
+        && upsert.is_none()
+        && returned.is_none()
+        && program.identity.is_none()
+    {
+        writer.hold_inserts();
+    }
+    let write_rows = || -> Result<(), DbError> {
+        for (row_number, input) in rows.into_iter().enumerate() {
+            // Cooperative cancellation + executor fairness in long batches (G):
+            // the loop body is effectively synchronous - its awaits resolve
+            // immediately - so without an explicit yield a large batch starves
+            // the wire task racing a client break on the same connection.
+            env.note_row(row_number);
+            if row_number % 256 == 0 {
+                env.cancel.check()?;
+                if row_number != 0 {
+                    std::thread::yield_now();
+                }
             }
-        }
-        let rowid = match first_rowid {
-            Some(first) => {
-                let offset = i64::try_from(row_number)
-                    .map_err(|_| DbError::Internal("rowid counter overflow".into()))?;
-                Some(
-                    first
-                        .checked_add(offset)
-                        .ok_or_else(|| DbError::Internal("rowid counter overflow".into()))?,
-                )
-            }
-            None => None,
-        };
-        let mut input = match input {
-            PendingRow::Cells(cells) => cells,
-            PendingRow::Exprs(cells) => evaluate_cells(
-                txn,
+            let rowid = match first_rowid {
+                Some(first) => {
+                    let offset = i64::try_from(row_number)
+                        .map_err(|_| DbError::Internal("rowid counter overflow".into()))?;
+                    Some(
+                        first
+                            .checked_add(offset)
+                            .ok_or_else(|| DbError::Internal("rowid counter overflow".into()))?,
+                    )
+                }
+                None => None,
+            };
+            let mut input = match input {
+                PendingRow::Cells(cells) => cells,
+                PendingRow::Exprs(cells) => evaluate_cells(
+                    txn,
+                    storage,
+                    catalog,
+                    &cells,
+                    &empty,
+                    sequence_currval,
+                    &mut value_subq_eval,
+                )?,
+            };
+            program.prepare_row_into(
                 storage,
                 catalog,
-                &cells,
-                &empty,
+                &mut input,
+                rowid,
                 sequence_currval,
-                &mut value_subq_eval,
-            )?,
-        };
-        program.prepare_row_into(
-            storage,
-            catalog,
-            &mut input,
-            rowid,
-            sequence_currval,
-            &mut assignments,
-            &mut row,
-            env.mysql(),
-            writer.triggers.is_some(),
-        )?;
-        if let Some(mysql) = env.mysql() {
-            relax_mysql_nulls(&table, &mut row, mysql)?;
-        }
-        writer.observe_sequences(sequence_currval);
-        writer.before_insert(txn, &mut row, sequence_currval.generated_column())?;
-        check_view_options(&row_checks, &row)?;
-        if let Some(upsert) = &upsert {
-            let partition =
-                find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row)?;
-            let mut updated = None;
-            let applied = crate::upsert::apply(
-                upsert,
-                txn,
-                env,
-                &mut writer,
-                partition,
-                &row,
-                &mut affected,
-                &mut updated,
+                &mut assignments,
+                &mut row,
+                env.mysql(),
+                writer.triggers.is_some(),
             )?;
-            if let (Some(out), Some(image)) = (returned, &updated) {
-                return_row(out, &returning, image)?;
+            if let Some(mysql) = env.mysql() {
+                relax_mysql_nulls(&table, &mut row, mysql)?;
             }
-            if let Some(changed) = applied {
-                // INSERT IGNORE skipping a conflicting row is a warning.
-                if changed == 0 {
-                    if matches!(upsert, BoundUpsert::Ignore) {
-                        if let Some(mysql) = env.mysql() {
-                            mysql.note(trixdb_ir::mysql::Level::Warning, 1062, "Duplicate entry");
-                        }
-                    } else {
-                        unchanged += 1;
-                    }
+            writer.observe_sequences(sequence_currval);
+            writer.before_insert(txn, &mut row, sequence_currval.generated_column())?;
+            check_view_options(&row_checks, &row)?;
+            if let Some(upsert) = &upsert {
+                let partition =
+                    find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row)?;
+                let mut updated = None;
+                let applied = crate::upsert::apply(
+                    upsert,
+                    txn,
+                    env,
+                    &mut writer,
+                    partition,
+                    &row,
+                    &mut affected,
+                    &mut updated,
+                )?;
+                if let (Some(out), Some(image)) = (returned, &updated) {
+                    return_row(out, &returning, image)?;
                 }
-                affected += changed;
-                continue;
+                if let Some(changed) = applied {
+                    // INSERT IGNORE skipping a conflicting row is a warning.
+                    if changed == 0 {
+                        if matches!(upsert, BoundUpsert::Ignore) {
+                            if let Some(mysql) = env.mysql() {
+                                mysql.note(
+                                    trixdb_ir::mysql::Level::Warning,
+                                    1062,
+                                    "Duplicate entry",
+                                );
+                            }
+                        } else {
+                            unchanged += 1;
+                        }
+                    }
+                    affected += changed;
+                    continue;
+                }
             }
+            writer.insert(txn, env, &row)?;
+            program.report_stored(&row, sequence_currval)?;
+            if let Some(out) = returned {
+                return_row(out, &returning, &row)?;
+            }
+            affected += 1;
         }
-        writer.insert(txn, env, &row)?;
-        program.report_stored(&row, sequence_currval)?;
-        if let Some(out) = returned {
-            return_row(out, &returning, &row)?;
-        }
-        affected += 1;
+        Ok(())
+    };
+    if let Err(error) = write_rows() {
+        // A duplicate among the rows before the failed one came first.
+        writer.publish_held(txn, env)?;
+        return Err(error);
     }
     // Deferred checks and statement triggers are not row failures.
     env.clear_row();

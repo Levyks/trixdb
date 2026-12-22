@@ -12,7 +12,7 @@ fn fails(session: &mut Session, sql: &str) {
 }
 
 fn fails_coverage(session: &mut Session, sql: &str) {
-    let error = session.execute(sql, &[]).err().expect(sql);
+    let error = session.execute(sql, &[]).expect_err(sql);
     assert!(
         error
             .to_string()

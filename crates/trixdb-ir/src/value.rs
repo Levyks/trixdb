@@ -556,6 +556,14 @@ fn temporal_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Option<
 }
 
 pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Value, DbError> {
+    // Exact numbers on both sides need none of the conversions below.
+    match (left, right) {
+        (Value::Decimal(a), Value::Decimal(b)) => return decimal_binary(*a, *b, op),
+        (Value::Decimal(a), Value::Int64(b)) => return decimal_binary(*a, Decimal::from(*b), op),
+        (Value::Int64(a), Value::Decimal(b)) => return decimal_binary(Decimal::from(*a), *b, op),
+        (Value::Int64(a), Value::Int64(b)) => return integer_binary(*a, *b, op),
+        _ => {}
+    }
     if left.is_null() || right.is_null() {
         return Ok(Value::Null);
     }
@@ -592,60 +600,47 @@ pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Valu
         }
         return Ok(Value::Float64(result));
     }
-    if matches!(left, Value::Decimal(_))
-        || matches!(right, Value::Decimal(_))
-        || op == NumericOp::Div
-    {
-        let a = numeric_to_decimal(left)?;
-        let b = numeric_to_decimal(right)?;
-        let result = match op {
-            NumericOp::Add => a.checked_add(b),
-            NumericOp::Sub => a.checked_sub(b),
-            NumericOp::Mul => a.checked_mul(b),
-            NumericOp::Div => {
-                if b.is_zero() {
-                    return Err(divisor_is_zero());
-                }
-                a.checked_div(b)
-            }
-            NumericOp::Mod => {
-                if b.is_zero() {
-                    return Err(divisor_is_zero());
-                }
-                a.checked_rem(b)
-            }
-        }
-        .ok_or_else(|| DbError::NumericOverflow {
-            operation: "arithmetic".into(),
-        })?;
-        return Ok(Value::Decimal(result));
-    }
     match (left, right) {
-        (Value::Int64(a), Value::Int64(b)) => {
-            let exact = |r: Option<i64>, wide: fn(Decimal, Decimal) -> Option<Decimal>| {
-                r.map(Value::Int64)
-                    .or_else(|| wide(Decimal::from(*a), Decimal::from(*b)).map(Value::Decimal))
-                    .ok_or_else(|| DbError::NumericOverflow {
-                        operation: "arithmetic".into(),
-                    })
-            };
-            match op {
-                NumericOp::Add => exact(a.checked_add(*b), Decimal::checked_add),
-                NumericOp::Sub => exact(a.checked_sub(*b), Decimal::checked_sub),
-                NumericOp::Mul => exact(a.checked_mul(*b), Decimal::checked_mul),
-                NumericOp::Mod => {
-                    if *b == 0 {
-                        return Err(divisor_is_zero());
-                    }
-                    // Only `i64::MIN % -1` wraps, and it is zero.
-                    Ok(Value::Int64(a.wrapping_rem(*b)))
-                }
-                NumericOp::Div => unreachable!("integer division is decimal division above"),
-            }
-        }
-        _ => Err(DbError::TypeMismatch(format!(
-            "arithmetic requires numeric operands, got {left:?} and {right:?}"
-        ))),
+        (Value::Int64(a), Value::Int64(b)) => integer_binary(*a, *b, op),
+        _ => decimal_binary(numeric_to_decimal(left)?, numeric_to_decimal(right)?, op),
+    }
+}
+
+fn arithmetic_overflow() -> DbError {
+    DbError::NumericOverflow {
+        operation: "arithmetic".into(),
+    }
+}
+
+fn decimal_binary(a: Decimal, b: Decimal, op: NumericOp) -> Result<Value, DbError> {
+    let result = match op {
+        NumericOp::Add => a.checked_add(b),
+        NumericOp::Sub => a.checked_sub(b),
+        NumericOp::Mul => a.checked_mul(b),
+        NumericOp::Div | NumericOp::Mod if b.is_zero() => return Err(divisor_is_zero()),
+        NumericOp::Div => a.checked_div(b),
+        NumericOp::Mod => a.checked_rem(b),
+    };
+    match result {
+        Some(result) => Ok(Value::Decimal(result)),
+        None => Err(arithmetic_overflow()),
+    }
+}
+
+/// Whole while the result fits, and an exact decimal beyond that.
+fn integer_binary(a: i64, b: i64, op: NumericOp) -> Result<Value, DbError> {
+    let result = match op {
+        NumericOp::Add => a.checked_add(b),
+        NumericOp::Sub => a.checked_sub(b),
+        NumericOp::Mul => a.checked_mul(b),
+        NumericOp::Mod if b == 0 => return Err(divisor_is_zero()),
+        // Only `i64::MIN % -1` wraps, and it is zero.
+        NumericOp::Mod => Some(a.wrapping_rem(b)),
+        NumericOp::Div => None,
+    };
+    match result {
+        Some(result) => Ok(Value::Int64(result)),
+        None => decimal_binary(Decimal::from(a), Decimal::from(b), op),
     }
 }
 

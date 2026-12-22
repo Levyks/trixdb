@@ -591,7 +591,15 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
                 for (index, domain) in self.left_keys.iter().zip(&self.key_domains) {
                     let value = &row.values[*index];
                     key_values.push(value.clone());
-                    coerced.push(domain.coerce(value)?);
+                    // An integer meets another without the conversion.
+                    coerced.push(match (value, domain) {
+                        (Value::Int64(_), KeyDomain::Numeric(numeric))
+                            if *numeric != NumericDomain::Float =>
+                        {
+                            value.clone()
+                        }
+                        _ => domain.coerce(value)?,
+                    });
                 }
                 positions.clear();
                 positions.push(position);
@@ -642,6 +650,15 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             let Some(value) = right.values.get(*index).filter(|value| !value.is_null()) else {
                 return Ok(false);
             };
+            if let (Value::Int64(left), Value::Int64(right)) = (left, value) {
+                if left == right {
+                    continue;
+                }
+                // Different integers can be one float.
+                if *domain != KeyDomain::Numeric(NumericDomain::Float) {
+                    return Ok(false);
+                }
+            }
             let right = domain.coerce_ref(value)?;
             if !key_position_eq(left, &right, *domain) {
                 return Ok(false);

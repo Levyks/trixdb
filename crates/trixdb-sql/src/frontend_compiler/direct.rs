@@ -1673,6 +1673,9 @@ fn point_read<'a>(view: ReadView<'a>) -> trixdb_executor::PointRead<'a> {
     }
 }
 
+/// The columns of a point read, and its row if there is one.
+type PointRow = (Arc<[ColumnMeta]>, Option<Row>);
+
 #[allow(clippy::too_many_arguments)]
 fn try_execute_direct_point(
     plan: &DirectPlan,
@@ -1682,7 +1685,7 @@ fn try_execute_direct_point(
     binds: &[Value],
     instr: Option<&PlanInstrumentation>,
     cancel: &trixdb_core::cancel::Cancel,
-) -> Result<Option<(Arc<[ColumnMeta]>, Option<Row>)>, DbError> {
+) -> Result<Option<PointRow>, DbError> {
     let keys = match &direct.target {
         PointTarget::PrimaryKey { keys } | PointTarget::UniqueIndex { keys, .. } => keys,
     };

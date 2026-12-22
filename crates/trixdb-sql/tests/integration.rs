@@ -116,6 +116,8 @@ mod identifier_policy;
 mod independent;
 #[path = "suites/input_cells.rs"]
 mod input_cells;
+#[path = "suites/insert_from_query.rs"]
+mod insert_from_query;
 #[path = "suites/join_order.rs"]
 mod join_order;
 #[cfg(feature = "test-support")]

@@ -477,33 +477,36 @@ impl SortExec {
         let batch = top.saturating_mul(2).max(64);
         let mut rows: Vec<Row> = Vec::new();
         let mut bounded = false;
-        let mut buf = RowBuf::with_capacity(self.schema.len());
         // Rows cut from the kept set give their values to the rows that
         // replace them, so their text is reused.
         let mut spare: Vec<Vec<Value>> = Vec::new();
-        while top > 0 && input.next_into(&mut buf)? {
-            self.examined += 1;
-            self.limits.poll_cancel(self.examined)?;
+        let (keys, domains, limits) = (&self.keys, &self.domains, &mut self.limits);
+        let examined = &mut self.examined;
+        let mut keep = |row: &mut Row| {
+            *examined += 1;
+            limits.poll_cancel(*examined)?;
             if bounded
-                && compare_rows_for_sort(buf.as_row(), &rows[top - 1], &self.keys, &self.domains)?
+                && compare_rows_for_sort(row, &rows[top - 1], keys, domains)?
                     != std::cmp::Ordering::Less
             {
-                continue;
+                return Ok(());
             }
-            self.limits
-                .charge_workspace(estimate_row_bytes(buf.as_row()), "sort")?;
-            rows.push(buf.take_row());
-            if let Some(values) = spare.pop() {
-                *buf.values_mut() = values;
-            }
+            limits.charge_workspace(estimate_row_bytes(row), "sort")?;
+            let mut values = spare.pop().unwrap_or_default();
+            trixdb_core::assign_values(&mut values, &[&row.values]);
+            rows.push(Row::new(values));
             if rows.len() >= batch {
-                sort_rows(&mut rows, &self.keys, &self.domains)?;
+                sort_rows(&mut rows, keys, domains)?;
                 for dropped in rows.drain(top..) {
-                    self.limits.release_workspace(estimate_row_bytes(&dropped));
+                    limits.release_workspace(estimate_row_bytes(&dropped));
                     spare.push(dropped.values);
                 }
                 bounded = true;
             }
+            Ok(())
+        };
+        if top > 0 {
+            input.drain(&mut keep)?;
         }
         sort_rows(&mut rows, &self.keys, &self.domains)?;
         rows.truncate(top);

@@ -48,6 +48,9 @@ fn assert_matches_oracle(tree: &Tree, oracle: &Oracle) {
 
 /// Boundary-focused fill: exactly at, below and above leaf capacity, and
 /// deep enough to force branch splits.
+/// What a tree should hold.
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
 #[test]
 fn boundary_fills_match_oracle() {
     for target in [
@@ -584,7 +587,7 @@ fn applied_batches_match_the_oracle_and_leave_older_versions_alone() {
         };
         let mut tree = Tree::new();
         let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        let mut older: Vec<(Tree, BTreeMap<Vec<u8>, Vec<u8>>)> = Vec::new();
+        let mut older: Vec<(Tree, Model)> = Vec::new();
         for batch in 0..40u64 {
             let keys = [200, 5_000, 1_000_000][next(3) as usize];
             let deletes = [0, 10, 50, 95][next(4) as usize];

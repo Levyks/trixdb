@@ -712,6 +712,17 @@ impl<'a> ExprRef<'a> {
         self.0.as_ptr_range().end as usize
     }
 
+    /// The value of a column of `row` or of a literal, without taking the
+    /// node apart; `None` for any other expression.
+    #[inline]
+    pub(crate) fn leaf(self, row: &'a trixdb_core::Row) -> Option<&'a Value> {
+        match &self.0[self.0.len() - 1].op {
+            Op::Column { index, .. } => row.values.get(*index),
+            Op::Literal(value) => Some(value),
+            _ => None,
+        }
+    }
+
     pub fn node(self) -> ExprKind<'a> {
         let list = |offsets: &'a [u32]| ExprList {
             nodes: self.0,

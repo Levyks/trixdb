@@ -318,7 +318,7 @@ fn simple_scan_filter(expr: ExprRef<'_>) -> bool {
             expr,
             list,
             negated: false,
-        } => operand(expr) && list.iter().all(|item| operand(item)),
+        } => operand(expr) && list.iter().all(operand),
         _ => false,
     }
 }
@@ -566,7 +566,7 @@ fn push_scan_filter<P: PlanPayload>(plan: &mut LogicalPlan<P>, filter: BoundExpr
             ..
         } if direct_filter
             .as_ref()
-            .is_none_or(|p| trixdb_ir::expr::is_discardable(p))
+            .is_none_or(trixdb_ir::expr::is_discardable)
             && post_conjuncts
                 .iter()
                 .all(|p| trixdb_ir::expr::is_discardable(&p.expr)) =>

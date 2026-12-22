@@ -56,6 +56,63 @@ pub struct Number {
     neg: bool,
 }
 
+/// A running sum of numbers, exact and in machine integers for as long as it
+/// has no more digits than every [`Number`] can hold.
+#[derive(Debug, Clone, Copy)]
+pub struct ExactSum {
+    total: i128,
+    exp: i32,
+}
+
+impl ExactSum {
+    const LIMIT: u128 = 10u128.pow(NATIVE_DIGITS);
+
+    /// A sum of `first` alone, unless its coefficient is too wide.
+    #[must_use]
+    pub fn new(first: Number) -> Option<Self> {
+        let exp = i32::from(first.exp);
+        let total = first.small()?;
+        (-64..=62).contains(&exp).then_some(Self { total, exp })
+    }
+
+    /// Add `value`; `false`, leaving the sum as it was, if that needs a
+    /// [`Number`] of its own.
+    #[inline]
+    #[must_use]
+    pub fn add(&mut self, value: Number) -> bool {
+        let Some(added) = value.small() else {
+            return false;
+        };
+        let shift = i32::from(value.exp) - self.exp;
+        let Some(factor) = POWERS.get(shift.unsigned_abs() as usize) else {
+            return added == 0;
+        };
+        let factor = i128::from(*factor);
+        let (sum, exp) = if shift >= 0 {
+            (self.total.checked_add(added * factor), self.exp)
+        } else {
+            let scaled = self.total.checked_mul(factor);
+            (
+                scaled.and_then(|total| total.checked_add(added)),
+                i32::from(value.exp),
+            )
+        };
+        match sum {
+            Some(total) if total.unsigned_abs() < Self::LIMIT && exp >= -64 => {
+                *self = Self { total, exp };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn value(&self) -> Number {
+        Number::canonical(self.total < 0, self.total.unsigned_abs(), self.exp)
+            .expect("38 digits at a small exponent are inside the domain")
+    }
+}
+
 /// How digits beyond the requested position are discarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoundingStrategy {
@@ -217,6 +274,15 @@ impl Number {
 
     /// Canonicalize a wide intermediate, rounding half away from zero to the
     /// digits `NUMBER` keeps.
+    #[inline]
+    fn from_native(neg: bool, coefficient: u128, exp: i32) -> Option<Self> {
+        match u64::try_from(coefficient) {
+            Ok(small) if SMALL_EXPONENTS.contains(&exp) => Some(Self::from_small(neg, small, exp)),
+            _ => Self::from_wide(neg, Wide::from_u128(coefficient), exp),
+        }
+    }
+
+    /// As [`Self::from_native`], of any width.
     fn from_wide(neg: bool, mut wide: Wide, mut exp: i32) -> Option<Self> {
         if let Some(native) = wide.native()
             && native < pow10(NATIVE_DIGITS)
@@ -537,6 +603,7 @@ impl Number {
     }
 
     #[must_use]
+    #[inline]
     pub fn checked_add(self, other: Self) -> Option<Self> {
         if other.is_zero() {
             return Some(self);
@@ -547,8 +614,13 @@ impl Number {
         if let Some((a, b, exp)) = self.aligned_small(&other)
             && let Some(sum) = a.checked_add(b)
         {
-            return Self::from_wide(sum < 0, Wide::from_u128(sum.unsigned_abs()), exp);
+            return Self::from_native(sum < 0, sum.unsigned_abs(), exp);
         }
+        self.add_wide(other)
+    }
+
+    /// The sum of two nonzero numbers of any width.
+    fn add_wide(self, other: Self) -> Option<Self> {
         // Equal exponents add as machine integers.
         if self.exp == other.exp
             && self.top == 0
@@ -601,12 +673,13 @@ impl Number {
     }
 
     #[must_use]
+    #[inline]
     pub fn checked_mul(self, other: Self) -> Option<Self> {
         if let (Some(a), Some(b)) = (self.small(), other.small()) {
             let product = a.unsigned_abs() * b.unsigned_abs();
-            return Self::from_wide(
+            return Self::from_native(
                 self.neg != other.neg,
-                Wide::from_u128(product),
+                product,
                 i32::from(self.exp) + i32::from(other.exp),
             );
         }
@@ -1412,5 +1485,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Sums of numbers of many sizes, against adding them one by one.
+    #[test]
+    fn an_exact_sum_is_the_sum_of_its_numbers() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut declined = 0;
+        for round in 0..400 {
+            let digits = [3, 9, 19][round % 3];
+            let spread = [1, 6, 30][round / 3 % 3];
+            let mut value = || {
+                let magnitude = next(10u64.checked_pow(digits).unwrap_or(u64::MAX)) as i128;
+                let mantissa = if next(2) == 0 { magnitude } else { -magnitude };
+                Number::from_i128_with_scale(mantissa, next(spread) as u32)
+            };
+            let first = value();
+            let mut plain = first;
+            let Some(mut exact) = ExactSum::new(first) else {
+                panic!("{first} is small");
+            };
+            for _ in 0..200 {
+                let value = value();
+                let before = exact.value();
+                if !exact.add(value) {
+                    assert_eq!(exact.value(), before);
+                    declined += 1;
+                    break;
+                }
+                plain = plain.checked_add(value).unwrap();
+                assert_eq!(exact.value(), plain);
+            }
+        }
+        assert!(declined > 0);
     }
 }

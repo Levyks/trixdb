@@ -22,6 +22,11 @@ pub trait OuterIndex: Send {
 /// encoded keys instead of being re-queried for every outer row.
 pub struct SemiJoinExec<E: VolcanoExpr> {
     input: Box<dyn Executor>,
+    test: MatchTest<E>,
+}
+
+/// Which outer rows a semi-join keeps.
+struct MatchTest<E: VolcanoExpr> {
     inner: Option<Box<dyn Executor>>,
     /// The values an outer row is looked up by: correlation columns in inner
     /// column order, then the `IN` needle if there is one.
@@ -102,32 +107,36 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
             .collect();
         Self {
             input,
-            inner: Some(inner),
-            probes,
-            types,
-            negated,
-            needle,
-            fallback,
-            eager,
-            keys: KeyTable::new(domains),
-            built: false,
-            outer: None,
-            set_has_null: false,
-            limits: OperatorLimits::default(),
-            examined: 0,
+            test: MatchTest {
+                inner: Some(inner),
+                probes,
+                types,
+                negated,
+                needle,
+                fallback,
+                eager,
+                keys: KeyTable::new(domains),
+                built: false,
+                outer: None,
+                set_has_null: false,
+                limits: OperatorLimits::default(),
+                examined: 0,
+            },
         }
     }
 
     pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
-        self.limits = limits;
+        self.test.limits = limits;
         self
     }
 
     pub fn with_outer_index(mut self, outer: Option<(usize, Box<dyn OuterIndex>)>) -> Self {
-        self.outer = outer;
+        self.test.outer = outer;
         self
     }
+}
 
+impl<E: VolcanoExpr> MatchTest<E> {
     /// Before any outer row: read the inner side, and if its keys are few,
     /// only the outer rows they match.
     fn drive(&mut self) -> Result<(), DbError> {
@@ -195,6 +204,21 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
         Ok(())
     }
 
+    fn accepts(&mut self, row: &Row) -> Result<bool, DbError> {
+        self.examined += 1;
+        if self.examined.is_multiple_of(256) {
+            self.limits.cancel.check()?;
+        }
+        if !self.built && self.inner.is_some() && self.examined > self.eager {
+            self.build(None)?;
+        }
+        if self.built {
+            self.probe(row)
+        } else {
+            Ok(self.fallback.eval_row(row)?.truthy() == Some(true))
+        }
+    }
+
     /// Whether the set lookup accepts `row`.
     fn probe(&mut self, row: &Row) -> Result<bool, DbError> {
         // `NOT IN` over an empty set is true even for a NULL needle.
@@ -241,26 +265,26 @@ impl<E: VolcanoExpr> Executor for SemiJoinExec<E> {
     }
 
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
-        if self.outer.is_some() {
-            self.drive()?;
-        }
+        self.test.drive()?;
         while self.input.next_into(out)? {
-            self.examined += 1;
-            if self.examined.is_multiple_of(256) {
-                self.limits.cancel.check()?;
-            }
-            if !self.built && self.inner.is_some() && self.examined > self.eager {
-                self.build(None)?;
-            }
-            let accepted = if self.built {
-                self.probe(out.as_row())?
-            } else {
-                self.fallback.eval_row(out.as_row())?.truthy() == Some(true)
-            };
-            if accepted {
+            if self.test.accepts(out.as_row())? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let Self { input, test } = self;
+        test.drive()?;
+        input.drain(&mut |row| {
+            if test.accepts(row)? {
+                sink(row)?;
+            }
+            Ok(())
+        })
     }
 }

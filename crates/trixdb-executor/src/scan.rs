@@ -127,6 +127,19 @@ pub(crate) enum KeyAccess {
         end: Vec<u8>,
         index_columns: Vec<(trixdb_core::DataType, bool)>,
     },
+    /// Entries of an index already read, holding every column needed.
+    IndexEntries(IndexEntries),
+}
+
+/// Index entries in the order of the rows they stand for.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexEntries {
+    pub index: IndexDef,
+    pub index_columns: Vec<(trixdb_core::DataType, bool)>,
+    pub layout: std::sync::Arc<CoveringLayout>,
+    /// The entries end to end, and where each is.
+    pub arena: Vec<u8>,
+    pub spans: std::collections::VecDeque<(usize, usize)>,
 }
 
 pub(crate) fn index_column_types(
@@ -271,12 +284,15 @@ pub(crate) fn encode_access(table: &TableDef, path: &AccessPath) -> Result<KeyAc
     })
 }
 
+/// Where a scan starts and ends, and whether it is of one unique record.
+pub type KeyBounds = (Vec<u8>, Vec<u8>, bool);
+
 /// Encoded bounds of a secondary scan, shared with locking reads so their
 /// intervals cover exactly the entries visited by the scan.
 pub fn secondary_lock_interval(
     table: &TableDef,
     path: &AccessPath,
-) -> Result<Option<(Vec<u8>, Vec<u8>, bool)>, DbError> {
+) -> Result<Option<KeyBounds>, DbError> {
     let AccessPath::IndexRange {
         prefix,
         lower,
@@ -416,6 +432,9 @@ pub fn visit_table_rows(
             cancel.check()?;
         }
         match &access {
+            KeyAccess::IndexEntries(_) => {
+                return Err(DbError::Internal("no path reads index entries".into()));
+            }
             KeyAccess::Point { key } => {
                 if let Some(instr) = instr {
                     instr.stats.count(&instr.stats.point_scans, 1);
@@ -580,14 +599,20 @@ fn scan_index_range(
                 })
                 .map(drop);
         };
-        let mut values =
-            LazyScan::decode_covering_row_impl(layout, column_count, out.needed, instr, key)?;
+        LazyScan::decode_covering_row_impl(
+            layout,
+            column_count,
+            out.needed,
+            instr,
+            key,
+            &mut out.values,
+        )?;
         let kept = match &mut out.filter {
-            Some(filter) => filter.accepts_values(&mut values)?,
+            Some(filter) => filter.accepts_values(&mut out.values)?,
             None => true,
         };
         if kept {
-            (out.visit)(partition, &row_key, &mut values)?;
+            (out.visit)(partition, &row_key, &mut out.values)?;
         }
         Ok(())
     })?;
@@ -651,6 +676,14 @@ pub struct CoveringLayout {
     pk_types: Vec<trixdb_core::DataType>,
     /// Byte length of the index prefix the components follow.
     prefix_len: usize,
+}
+
+/// How many leading slots hold every one that is used.
+fn used_slots(slots: &[Option<usize>]) -> usize {
+    slots
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(0, |last| last + 1)
 }
 
 /// Column types whose key encoding round-trips representation-exactly.
@@ -742,6 +775,12 @@ pub(crate) fn analyze_covering(
             CoveringSource::Index(position) => index_slot_column[position] = Some(column),
             CoveringSource::Pk(position) => pk_slot_column[position] = Some(column),
         }
+    }
+    // What follows the last component needed is never read. The key columns
+    // come after every index column.
+    pk_slot_column.truncate(used_slots(&pk_slot_column));
+    if pk_slot_column.is_empty() {
+        index_slot_column.truncate(used_slots(&index_slot_column));
     }
     Some(CoveringLayout {
         index_slot_column,
@@ -1277,9 +1316,9 @@ impl LazyScan {
                         instr.stats.count(&instr.stats.index_scans, 1);
                     }
                 }
-                KeyAccess::RowRanges { .. } | KeyAccess::IndexRange { .. } => {
-                    instr.stats.count(&instr.stats.index_scans, 1)
-                }
+                KeyAccess::RowRanges { .. }
+                | KeyAccess::IndexRange { .. }
+                | KeyAccess::IndexEntries(_) => instr.stats.count(&instr.stats.index_scans, 1),
             }
             if covering.is_some() {
                 instr.stats.count(&instr.stats.covering_index_scans, 1);
@@ -1376,8 +1415,7 @@ impl LazyScan {
     pub fn next_row_into(&mut self, out: &mut Vec<Value>) -> Result<bool, DbError> {
         loop {
             if let Some((_key, values)) = self.covering_rows.pop_front() {
-                out.clear();
-                out.extend(values);
+                *out = values;
                 return Ok(true);
             }
             while let Some(accepted) = self.next_chunk_row(out, None)? {
@@ -1572,6 +1610,22 @@ impl LazyScan {
                 self.range_end.extend_from_slice(end);
                 self.phase = ScanPhase::IndexEntries;
             }
+            KeyAccess::IndexEntries(_) => {
+                let KeyAccess::IndexEntries(entries) = &mut self.access else {
+                    unreachable!("matched index entries")
+                };
+                // The one chunk of the one partition they were read from.
+                self.index_arena = std::mem::take(&mut entries.arena);
+                self.index_spans = std::mem::take(&mut entries.spans);
+                if self.desc {
+                    self.index_spans.make_contiguous().reverse();
+                }
+                self.index_range_done = true;
+                if let Some(instr) = &self.instr {
+                    instr.examined(self.index_spans.len() as u64);
+                }
+                self.phase = ScanPhase::IndexEntries;
+            }
         }
         Ok(())
     }
@@ -1685,8 +1739,9 @@ impl LazyScan {
             RowRange(Vec<u8>, Vec<u8>),
             RowRanges(Vec<(Vec<u8>, Vec<u8>)>),
             IndexRange(Vec<u8>, Vec<u8>, Vec<(trixdb_core::DataType, bool)>),
+            IndexEntries(Vec<u8>, Vec<(usize, usize)>),
         }
-        let shape = match &self.access {
+        let shape = match &mut self.access {
             KeyAccess::Point { key } => AccessShape::Point(vec![key.clone()]),
             KeyAccess::Points { keys } => AccessShape::Point(keys.clone()),
             KeyAccess::RowRange { start, end } => AccessShape::RowRange(start.clone(), end.clone()),
@@ -1697,6 +1752,13 @@ impl LazyScan {
                 index_columns,
                 ..
             } => AccessShape::IndexRange(start.clone(), end.clone(), index_columns.clone()),
+            KeyAccess::IndexEntries(entries) => {
+                let mut spans = std::mem::take(&mut entries.spans);
+                if self.desc {
+                    spans.make_contiguous().reverse();
+                }
+                AccessShape::IndexEntries(std::mem::take(&mut entries.arena), spans.into())
+            }
         };
         let needed = self.needed_columns.clone();
         let instr = self.instr.clone();
@@ -1807,6 +1869,30 @@ impl LazyScan {
                         }
                     }
                 }
+                AccessShape::IndexEntries(arena, spans) => {
+                    let Some(layout) = &covering else {
+                        return Err(DbError::Internal("index entries without layout".into()));
+                    };
+                    if let Some(instr) = instr_ref {
+                        instr.examined(spans.len() as u64);
+                    }
+                    for (start, end) in spans {
+                        Self::decode_covering_row_impl(
+                            layout,
+                            column_count,
+                            needed.as_deref(),
+                            instr_ref,
+                            &arena[*start..*end],
+                            &mut row.values,
+                        )?;
+                        if match filter.as_mut() {
+                            Some(filter) => filter.accepts_values(&mut row.values)?,
+                            None => true,
+                        } {
+                            sink(row)?;
+                        }
+                    }
+                }
                 AccessShape::IndexRange(start, end, index_columns) => {
                     let index_id = match &index_id {
                         Ok(id) => *id,
@@ -1833,14 +1919,14 @@ impl LazyScan {
                                 // reconstructs from the index key — no
                                 // base-row probe in the hot aggregate
                                 // path either.
-                                let values = Self::decode_covering_row_impl(
+                                Self::decode_covering_row_impl(
                                     layout,
                                     column_count,
                                     needed.as_deref(),
                                     instr_ref,
                                     index_key,
+                                    &mut row.values,
                                 )?;
-                                row.values = values;
                                 if match filter.as_mut() {
                                     Some(filter) => filter.accepts_values(&mut row.values)?,
                                     None => true,
@@ -2065,17 +2151,20 @@ impl LazyScan {
     /// full-length vector with `Null` in positions no consumer reads.
     /// Decode failures are storage corruption and propagate — the base
     /// probe path fails on the same malformed keys.
-    fn decode_covering_row(&mut self, index_key: &[u8]) -> Result<Vec<Value>, DbError> {
+    fn decode_covering_row(&self, index_key: &[u8]) -> Result<Vec<Value>, DbError> {
         let Some(layout) = &self.covering else {
             return Err(DbError::Internal("covering decode without layout".into()));
         };
+        let mut values = Vec::new();
         Self::decode_covering_row_impl(
             layout,
             self.table.columns.len(),
             self.needed_columns.as_deref(),
             self.instr.as_deref(),
             index_key,
-        )
+            &mut values,
+        )?;
+        Ok(values)
     }
 
     /// Free-form covering decode shared by the pull and drain paths: the
@@ -2087,42 +2176,44 @@ impl LazyScan {
         needed_columns: Option<&[bool]>,
         instr: Option<&PlanInstrumentation>,
         index_key: &[u8],
-    ) -> Result<Vec<Value>, DbError> {
+        values: &mut Vec<Value>,
+    ) -> Result<(), DbError> {
         if let Some(needed) = needed_columns
             && !needed.iter().any(|needed| *needed)
         {
-            return Ok(Vec::new());
+            values.clear();
+            return Ok(());
         }
-        let mut values = vec![Value::Null; column_count];
+        values.resize(column_count, Value::Null);
+        for slot in values.iter_mut().filter(|slot| !slot.is_null()) {
+            *slot = Value::Null;
+        }
         let mut pos = layout.prefix_len;
         // Walk the key in physical order once: index columns in key order,
         // then the primary-key suffix columns in their order. Positions the
         // layout does not need are skipped without decoding; dispatch is the
         // precomputed flat slot maps — no per-row lookup construction.
-        for (position, (data_type, desc)) in layout.index_columns.iter().enumerate() {
-            let (value, next) = trixdb_rowstore::keyutil::decode_canonical_key_component(
-                index_key, pos, data_type, *desc,
+        let index_slots = layout.index_slot_column.iter().zip(&layout.index_columns);
+        // The suffix encodes ascending regardless of index column directions:
+        // the pk key order is the row key order.
+        let pk_slots = layout.pk_slot_column.iter().zip(&layout.pk_types);
+        for (slot, data_type, desc) in index_slots
+            .map(|(slot, (data_type, desc))| (slot, data_type, *desc))
+            .chain(pk_slots.map(|(slot, data_type)| (slot, data_type, false)))
+        {
+            let Some(column) = slot else {
+                pos =
+                    trixdb_rowstore::keyutil::skip_key_component(index_key, pos, data_type, desc)?;
+                continue;
+            };
+            (values[*column], pos) = trixdb_rowstore::keyutil::decode_canonical_key_component(
+                index_key, pos, data_type, desc,
             )?;
-            if let Some(column) = layout.index_slot_column[position] {
-                values[column] = value;
-            }
-            pos = next;
-        }
-        for (position, data_type) in layout.pk_types.iter().enumerate() {
-            // The suffix encodes ascending regardless of index column
-            // directions — the pk key order is the row key order.
-            let (value, next) = trixdb_rowstore::keyutil::decode_canonical_key_component(
-                index_key, pos, data_type, false,
-            )?;
-            if let Some(column) = layout.pk_slot_column[position] {
-                values[column] = value;
-            }
-            pos = next;
         }
         if let Some(instr) = instr {
             instr.stats.count(&instr.stats.projected_row_decodes, 1);
         }
-        Ok(values)
+        Ok(())
     }
 
     fn refill_index_probe(&mut self) -> Result<(), DbError> {
@@ -2244,7 +2335,9 @@ impl LazyScan {
         index_key: &[u8],
         row_key: &mut Vec<u8>,
     ) -> Result<bool, DbError> {
-        let KeyAccess::IndexRange { index_columns, .. } = &self.access else {
+        let (KeyAccess::IndexRange { index_columns, .. }
+        | KeyAccess::IndexEntries(IndexEntries { index_columns, .. })) = &self.access
+        else {
             return Err(DbError::Internal(
                 "index scan phase without index access".into(),
             ));
@@ -2299,6 +2392,7 @@ impl LazyScan {
             RowRange(Vec<u8>, Vec<u8>),
             RowRanges(Vec<(Vec<u8>, Vec<u8>)>),
             IndexRange(Vec<u8>, Vec<u8>),
+            Counted(u64),
         }
         let shape = match &self.access {
             KeyAccess::Point { key } => AccessShape::Point(vec![key.clone()]),
@@ -2308,6 +2402,7 @@ impl LazyScan {
             KeyAccess::IndexRange { start, end, .. } => {
                 AccessShape::IndexRange(start.clone(), end.clone())
             }
+            KeyAccess::IndexEntries(entries) => AccessShape::Counted(entries.spans.len() as u64),
         };
         let instr = self.instr.clone();
         let mut total: u64 = 0;
@@ -2337,6 +2432,7 @@ impl LazyScan {
                         total += self.read.count_range(partition_id, start, end, cancel)?;
                     }
                 }
+                AccessShape::Counted(entries) => total += entries,
                 AccessShape::RowRange(start, end) | AccessShape::IndexRange(start, end) => {
                     // Index entries and their base rows are committed atomically.
                     // Counting either range therefore needs only visible keys.
@@ -2357,7 +2453,8 @@ impl LazyScan {
 
     fn index_id(&self) -> Result<u32, DbError> {
         match &self.access {
-            KeyAccess::IndexRange { index, .. } => Ok(index.id),
+            KeyAccess::IndexRange { index, .. }
+            | KeyAccess::IndexEntries(IndexEntries { index, .. }) => Ok(index.id),
             _ => Err(DbError::Internal("not an index scan".into())),
         }
     }
@@ -2408,6 +2505,9 @@ impl ScanExec {
 
     fn settle(&mut self) {
         if let Some(access) = self.narrowed.take().and_then(crate::Narrowed::take) {
+            if let KeyAccess::IndexEntries(entries) = &access {
+                self.scan.covering = Some(std::sync::Arc::clone(&entries.layout));
+            }
             self.scan.access = access;
         }
     }

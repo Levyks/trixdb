@@ -219,7 +219,7 @@ fn key_form(data_type: &DataType) -> KeyForm {
     }
 }
 
-fn skip_key_component(
+pub fn skip_key_component(
     key: &[u8],
     mut pos: usize,
     data_type: &DataType,
