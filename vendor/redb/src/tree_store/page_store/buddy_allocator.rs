@@ -308,26 +308,15 @@ impl BuddyAllocator {
     // Allocates a page of the given order at the lowest index possible. Will split a higher order page,
     // to get one of lower index
     pub(crate) fn alloc_lowest(&mut self, order: u8) -> Option<u32> {
-        // Lowest index at the requested order
-        let mut best_index_at_order = self.alloc_inner(order)?;
-        // Best (index, order) found
-        let mut best = (best_index_at_order, order);
-
-        // Find the lowest index at which we can fill this allocation, across all orders
-        let mut multiplier = 2;
-        for i in (order + 1)..=self.max_order {
-            if let Some(index) = self.alloc_inner(i) {
-                let index_at_order = index * multiplier;
-                if index_at_order < best_index_at_order {
-                    self.free_inner(best.0, best.1);
-                    best_index_at_order = index_at_order;
-                    best = (index, i);
-                } else {
-                    self.free_inner(index, i);
-                }
-            }
-            multiplier *= 2;
-        }
+        // The first free block of each order, compared by where it starts
+        let (index_at_order, found_order) = (order..=self.max_order)
+            .filter_map(|i| {
+                let index = self.get_order_free(i).find_first_unset()?;
+                Some((index << (i - order), i))
+            })
+            .min()?;
+        let mut best = (index_at_order >> (found_order - order), found_order);
+        self.get_order_free_mut(best.1).set(best.0);
 
         // Split the page, until we get to the requested order
         while best.1 > order {
@@ -339,7 +328,7 @@ impl BuddyAllocator {
             allocator.clear(free2);
             best = (free1, best_order - 1);
         }
-        assert_eq!(best.0, best_index_at_order);
+        assert_eq!(best.0, index_at_order);
 
         Some(best.0)
     }

@@ -2480,7 +2480,9 @@ impl TransactionalMemory {
         allocation_size: usize,
         allocated: &PageTracker,
     ) -> Result<PageMut<'txn>> {
-        let result = self.allocate_helper(allocation_size, false);
+        // The lowest free page, not the best fit. The smallest free blocks are at the end of a file
+        // that has just grown, where one page in use keeps the rest from being trimmed
+        let result = self.allocate_helper(allocation_size, true);
         if let Ok(ref page) = result {
             allocated.insert(page.get_page_number());
         }

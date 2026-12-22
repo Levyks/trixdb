@@ -338,3 +338,32 @@ fn ordered_loads_leave_full_pages() {
         "{file} bytes hold {logical} bytes of rows"
     );
 }
+
+/// Updates write new pages and free the old ones, which grows the file for a
+/// while. Closing it gives that space back.
+#[test]
+fn updates_do_not_leave_a_larger_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let file = root.join("single.redb");
+    const ROWS: u32 = 40_000;
+    let write = |kv: &SingleFileRedbKv, rows: std::ops::Range<u32>, value: u8| {
+        let puts = rows.map(|row| (row.to_be_bytes().to_vec(), WriteOp::Put(vec![value; 100])));
+        kv.apply_batch(&[(0, puts.collect())]).unwrap();
+    };
+    let kv = SingleFileRedbKv::open(&root).unwrap();
+    write(&kv, 0..ROWS, 1);
+    drop(kv);
+    let loaded = std::fs::metadata(&file).unwrap().len();
+
+    let kv = SingleFileRedbKv::open(&root).unwrap();
+    for part in 0..10 {
+        write(&kv, part * ROWS / 10..part * ROWS / 10 + ROWS / 20, 2);
+    }
+    drop(kv);
+    let updated = std::fs::metadata(&file).unwrap().len();
+    assert!(
+        updated < loaded * 5 / 4,
+        "{loaded} bytes became {updated} by updates"
+    );
+}
