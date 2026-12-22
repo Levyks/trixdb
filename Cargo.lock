@@ -2352,6 +2352,7 @@ name = "trixdb-storage"
 version = "0.1.8"
 dependencies = [
  "bytes",
+ "foldhash",
  "postcard",
  "redb",
  "serde",

@@ -30,7 +30,7 @@ pub use physical::{
 pub use raw::{RawTruth, compare_raw, compares_raw};
 pub use scan::{
     LazyScan, LocatedRow, RowRead, ScanExec, UniqueKey, UniqueProbe, partitions_for_scan,
-    scan_table_rows, secondary_lock_interval,
+    scan_table_rows, secondary_lock_interval, visit_table_rows,
 };
 
 pub use spill::{SpillPolicy, SpillScope};

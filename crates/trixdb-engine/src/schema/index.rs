@@ -1,7 +1,5 @@
 //! Index builds: `CREATE INDEX` and the indexes behind unique constraints.
 
-use std::collections::HashSet;
-
 use trixdb_catalog::{
     ColumnDef, FUNCTION_INDEX_PREFIX, IndexColumnDef, IndexDef, IndexKind, TableDef, TableExtras,
     persist_table, persist_table_extras,
@@ -9,13 +7,13 @@ use trixdb_catalog::{
 use trixdb_compiler_port::schema::{CreateIndex, IndexKey};
 use trixdb_core::cancel::Cancel;
 use trixdb_core::{ConstraintState, DbError, Row, Value};
-use trixdb_executor::{RowRead, rewrite_visible_payload, scan_table_rows};
+use trixdb_executor::{RowRead, rewrite_visible_payload, visit_table_rows};
 use trixdb_ir::access::AccessPath;
 use trixdb_rowstore::keyutil::{
     encode_guard_owner, unique_index_guard_key, unique_index_guard_range,
 };
 use trixdb_rowstore::values::coerce_column;
-use trixdb_storage::{FrozenReadView, Transaction, key_codec};
+use trixdb_storage::{FrozenReadView, Transaction, WriteOp, key_codec};
 
 use super::{SchemaEnv, is_rowid, stored_rows, table_partitions};
 
@@ -170,50 +168,62 @@ pub(super) fn build_index(
     budget: usize,
 ) -> Result<(), DbError> {
     let partitions = table_partitions(txn, table)?;
-    let rows = scan_table_rows(
-        &FrozenReadView::capture(txn),
-        table,
-        &partitions,
-        &AccessPath::Full,
-        RowRead::all(cancel),
-    )?;
     let desc: Vec<bool> = index.columns.iter().map(|column| column.desc).collect();
-    let mut seen: HashSet<Vec<u8>> = HashSet::new();
-    for (examined, row) in rows.into_iter().enumerate() {
-        if examined % 256 == 0 {
-            cancel.check()?;
-        }
-        let values = table.index_values(index, &row.values);
-        let key = table.canonical_index(index, &values)?;
-        let primary = table.canonical_pk(&table.pk_values(&row.values))?;
-        if guarded && index.nulls.guard_required(&values) {
-            let guard = unique_index_guard_key(table.id, index.id, &key);
-            if seen.len() >= budget {
-                return Err(DbError::Unsupported(format!(
-                    "unique index {} build exceeds the workspace budget of {budget} guards",
-                    index.name
-                )));
-            }
-            if !seen.insert(guard.clone()) {
-                return Err(DbError::UniqueViolation(
-                    format!("existing rows violate unique constraint {}", index.name).into(),
-                ));
-            }
-            // Guards name their owner exactly like live writes: later claims
-            // are validated against the owner's liveness.
-            let owner = encode_guard_owner(
-                row.partition,
-                0,
-                &key_codec::encode_composite_key(&primary, &[]),
-            );
-            txn.put(0, guard, owner);
-        }
-        txn.put(
-            row.partition,
-            key_codec::index_key(table.id, index.id, &key, &desc, &primary),
-            Vec::new(),
-        );
+    let mut needed = vec![false; table.columns.len()];
+    for column in &index.columns {
+        needed[column.column_idx] = true;
     }
+    let row_prefix = key_codec::table_range(table.id).0.len();
+    let entry_prefix = key_codec::index_prefix(table.id, index.id);
+    let view = FrozenReadView::capture(txn);
+    let mut guards: Vec<(Vec<u8>, WriteOp)> = Vec::new();
+    for partition in &partitions {
+        let mut entries: Vec<(Vec<u8>, WriteOp)> = Vec::new();
+        visit_table_rows(
+            &view,
+            table,
+            std::slice::from_ref(partition),
+            &AccessPath::Full,
+            RowRead::all(cancel).columns(&needed),
+            |_, row_key, row| {
+                let values = table.index_values(index, row);
+                let key = table.canonical_index(index, &values)?;
+                // A row key is the table's prefix and the primary key, which
+                // is also what identifies the row in the index.
+                let primary = &row_key[row_prefix..];
+                if guarded && index.nulls.guard_required(&values) {
+                    if guards.len() >= budget {
+                        return Err(DbError::Unsupported(format!(
+                            "unique index {} build exceeds the workspace budget of {budget} guards",
+                            index.name
+                        )));
+                    }
+                    // Guards name their owner exactly like live writes: later
+                    // claims are validated against the owner's liveness.
+                    let owner = encode_guard_owner(partition.id, 0, primary);
+                    let guard = unique_index_guard_key(table.id, index.id, &key);
+                    guards.push((guard, WriteOp::Put(owner)));
+                }
+                let mut entry =
+                    Vec::with_capacity(entry_prefix.len() + key.len() * 9 + primary.len() + 2);
+                entry.extend_from_slice(&entry_prefix);
+                key_codec::encode_composite_key_into(&key, &desc, &mut entry);
+                entry.extend_from_slice(primary);
+                entries.push((entry, WriteOp::Put(Vec::new())));
+                Ok(())
+            },
+        )?;
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        txn.put_sorted(partition.id, entries);
+    }
+    drop(view);
+    guards.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if guards.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(DbError::UniqueViolation(
+            format!("existing rows violate unique constraint {}", index.name).into(),
+        ));
+    }
+    txn.put_sorted(0, guards);
     Ok(())
 }
 

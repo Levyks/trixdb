@@ -343,6 +343,35 @@ pub fn scan_table_rows(
     path: &AccessPath,
     read: RowRead<'_>,
 ) -> Result<Vec<LocatedRow>, DbError> {
+    let mut rows = Vec::new();
+    visit_table_rows(
+        view,
+        table,
+        partitions,
+        path,
+        read,
+        |partition, key, values| {
+            rows.push(LocatedRow {
+                partition,
+                key: key.to_vec(),
+                values: std::mem::take(values),
+            });
+            Ok(())
+        },
+    )?;
+    Ok(rows)
+}
+
+/// Visit the rows `path` selects in `partitions` with their row keys. The
+/// values may be taken; otherwise the next row reuses them.
+pub fn visit_table_rows(
+    view: &FrozenReadView,
+    table: &TableDef,
+    partitions: &[PartitionMeta],
+    path: &AccessPath,
+    read: RowRead<'_>,
+    mut visit: impl FnMut(PartitionId, &[u8], &mut Vec<Value>) -> Result<(), DbError>,
+) -> Result<(), DbError> {
     let RowRead {
         needed_columns,
         instr,
@@ -374,7 +403,8 @@ pub fn scan_table_rows(
                 cancel.clone(),
             )
         }),
-        rows: Vec::new(),
+        values: Vec::new(),
+        visit: &mut visit,
     };
     let mut examined = 0u64;
     for partition in partitions {
@@ -428,33 +458,32 @@ pub fn scan_table_rows(
             }
         }
     }
-    Ok(out.rows)
+    Ok(())
 }
 
-/// The rows [`scan_table_rows`] has kept.
+/// Receives a row's partition, key and values.
+type RowVisitor<'a> = dyn FnMut(PartitionId, &[u8], &mut Vec<Value>) -> Result<(), DbError> + 'a;
+
+/// Passes on the rows [`visit_table_rows`] keeps.
 struct RowSink<'a> {
     needed: Option<&'a [bool]>,
     instr: Option<&'a PlanInstrumentation>,
     filter: Option<ScanFilter>,
-    rows: Vec<LocatedRow>,
+    values: Vec<Value>,
+    visit: &'a mut RowVisitor<'a>,
 }
 
 impl RowSink<'_> {
-    /// Keep the stored row unless the filter rejects it.
+    /// Pass the stored row on unless the filter rejects it.
     fn push(&mut self, partition: PartitionId, key: &[u8], bytes: &[u8]) -> Result<(), DbError> {
-        let mut values = Vec::new();
         if decode_accepted(
             self.filter.as_mut(),
             bytes,
             self.needed,
             self.instr,
-            &mut values,
+            &mut self.values,
         )? {
-            self.rows.push(LocatedRow {
-                partition,
-                key: key.to_vec(),
-                values,
-            });
+            (self.visit)(partition, key, &mut self.values)?;
         }
         Ok(())
     }
@@ -557,11 +586,7 @@ fn scan_index_range(
             None => true,
         };
         if kept {
-            out.rows.push(LocatedRow {
-                partition,
-                key: row_key,
-                values,
-            });
+            (out.visit)(partition, &row_key, &mut values)?;
         }
         Ok(())
     })?;

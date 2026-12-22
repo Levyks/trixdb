@@ -46,10 +46,53 @@ pub enum LockWait {
 /// the lock table, the transaction's lock log and the commit history hold
 /// the same bytes.
 pub type ConflictKey = (PartitionId, Arc<[u8]>);
+
+/// Tables of keys on the write path. The hasher is seeded per process, so
+/// keys a client chooses cannot be made to collide.
+type KeyMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+
+/// A [`ConflictKey`] looked up by the parts of one, without owning the key.
+trait KeyParts {
+    fn parts(&self) -> (PartitionId, &[u8]);
+}
+
+impl KeyParts for ConflictKey {
+    fn parts(&self) -> (PartitionId, &[u8]) {
+        (self.0, &self.1)
+    }
+}
+
+impl KeyParts for (PartitionId, &[u8]) {
+    fn parts(&self) -> (PartitionId, &[u8]) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn KeyParts + 'a> for ConflictKey {
+    fn borrow(&self) -> &(dyn KeyParts + 'a) {
+        self
+    }
+}
+
+impl std::hash::Hash for dyn KeyParts + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn KeyParts + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn KeyParts + '_ {}
+
 /// Undo records of one savepoint frame: by partition and key, the write
 /// buffer's entry before the frame first wrote the key. Keys are shared, so
 /// the statement's new keys reach the lock table without a copy.
-pub type UndoLog = HashMap<PartitionId, HashMap<Arc<[u8]>, Option<WriteOp>>>;
+pub type UndoLog =
+    HashMap<PartitionId, HashMap<Arc<[u8]>, Option<WriteOp>, foldhash::fast::RandomState>>;
 
 /// Who created one savepoint frame. User frames are visible to SQL
 /// SAVEPOINT/ROLLBACK TO/RELEASE by name; statement frames are private to the
@@ -323,46 +366,160 @@ struct RangeHold {
     partition: PartitionId,
     start: Vec<u8>,
     end: Vec<u8>,
-    holders: HashMap<TxnId, LockMode>,
+    holders: Holders,
+}
+
+/// The transactions holding one lock. Almost always there is one.
+struct Holders {
+    first: (TxnId, LockMode),
+    others: Vec<(TxnId, LockMode)>,
+}
+
+impl Holders {
+    fn new(txn_id: TxnId, mode: LockMode) -> Self {
+        Self {
+            first: (txn_id, mode),
+            others: Vec::new(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (TxnId, LockMode)> {
+        std::iter::once(self.first).chain(self.others.iter().copied())
+    }
+
+    fn mode(&self, txn_id: TxnId) -> Option<LockMode> {
+        self.iter()
+            .find_map(|(holder, mode)| (holder == txn_id).then_some(mode))
+    }
+
+    fn held_by_another(&self, txn_id: TxnId) -> bool {
+        self.iter().any(|(holder, _)| holder != txn_id)
+    }
+
+    /// Hold the lock in `mode`, whatever `txn_id` held it in before.
+    fn set(&mut self, txn_id: TxnId, mode: LockMode) {
+        match std::iter::once(&mut self.first)
+            .chain(&mut self.others)
+            .find(|(holder, _)| *holder == txn_id)
+        {
+            Some(held) => held.1 = mode,
+            None => self.others.push((txn_id, mode)),
+        }
+    }
+
+    /// Let `txn_id` go; `true` when nobody holds the lock any more.
+    fn release(&mut self, txn_id: TxnId) -> bool {
+        if self.first.0 == txn_id {
+            let Some(next) = self.others.pop() else {
+                return true;
+            };
+            self.first = next;
+        } else {
+            self.others.retain(|(holder, _)| *holder != txn_id);
+        }
+        false
+    }
 }
 
 #[derive(Default)]
 struct LockTableState {
-    keys: HashMap<ConflictKey, HashMap<TxnId, LockMode>>,
-    ranges: HashMap<ConflictKey, RangeHold>,
-    held_by_txn: HashMap<TxnId, HashSet<ConflictKey>>,
+    keys: KeyMap<ConflictKey, Holders>,
+    ranges: KeyMap<ConflictKey, RangeHold>,
+    /// The writes of transactions being committed. Their keys are locked for
+    /// the time it takes, held as the sorted lists the commit has anyway.
+    committing: Vec<(TxnId, Arc<Vec<PartitionWrites>>)>,
+    /// What each transaction holds, each lock once, in the order taken.
+    held_by_txn: KeyMap<TxnId, Vec<ConflictKey>>,
     waiting_for: HashMap<TxnId, HashSet<TxnId>>,
     /// Number of live explicit exclusive relation-lock holds, so plain reads
     /// can skip the lock-table check on the hot path when none exist.
     exclusive_relations: usize,
     /// When each signal a live transaction may ask about was last published.
     signals: HashMap<Vec<u8>, u64>,
-    /// Emptied holder maps and held-key sets, reused by later locks so a
-    /// steady load of short transactions settles on a fixed set of them.
-    spare_holders: Vec<HashMap<TxnId, LockMode>>,
-    spare_held: Vec<HashSet<ConflictKey>>,
+    /// Emptied held-key lists, reused by later transactions.
+    spare_held: Vec<Vec<ConflictKey>>,
 }
 
-/// Spare lock-table containers kept for reuse.
+/// Spare held-key lists kept for reuse, and the most keys one may have room
+/// for.
 const LOCK_SPARES: usize = 256;
+const SPARE_HELD_KEYS: usize = 1024;
 
 impl LockTableState {
-    /// Record `txn_id` holding `key` in `mode`.
-    fn hold_key(&mut self, key: &ConflictKey, txn_id: TxnId, mode: LockMode) {
-        let spare = &mut self.spare_holders;
-        self.keys
-            .entry(key.clone())
-            .or_insert_with(|| spare.pop().unwrap_or_default())
-            .insert(txn_id, mode);
+    /// Hold `key`, which `txn_id` holds in `current` now, in `mode`.
+    fn hold_key(
+        &mut self,
+        key: ConflictKey,
+        current: Option<LockMode>,
+        txn_id: TxnId,
+        mode: LockMode,
+    ) {
+        if current.is_none() {
+            self.note_held(txn_id, key.clone());
+        }
+        match self.keys.entry(key) {
+            std::collections::hash_map::Entry::Occupied(held) => {
+                held.into_mut().set(txn_id, mode);
+            }
+            std::collections::hash_map::Entry::Vacant(free) => {
+                free.insert(Holders::new(txn_id, mode));
+            }
+        }
     }
 
-    /// Note that `txn_id` holds `key`, for its release.
+    /// Note a lock `txn_id` did not hold before, for its release.
     fn note_held(&mut self, txn_id: TxnId, key: ConflictKey) {
         let spare = &mut self.spare_held;
         self.held_by_txn
             .entry(txn_id)
             .or_insert_with(|| spare.pop().unwrap_or_default())
-            .insert(key);
+            .push(key);
+    }
+
+    /// Release the lock on `key` that `txn_id` holds.
+    fn drop_hold(&mut self, txn_id: TxnId, key: &ConflictKey) {
+        if let Some(range) = self.ranges.get_mut(key) {
+            if range.holders.release(txn_id) {
+                self.ranges.remove(key);
+            }
+            return;
+        }
+        let Some(holders) = self.keys.get_mut(key) else {
+            return;
+        };
+        let was_exclusive = holders.mode(txn_id) == Some(LockMode::Exclusive);
+        if holders.release(txn_id) {
+            self.keys.remove(key);
+        }
+        if was_exclusive && locked_relation(key).is_some() {
+            self.exclusive_relations = self.exclusive_relations.saturating_sub(1);
+        }
+    }
+
+    /// The other transactions being committed whose writes to `partition`
+    /// `touch` says a request meets.
+    fn committing_in(
+        &self,
+        txn_id: TxnId,
+        partition: PartitionId,
+        touch: impl Fn(&[(Vec<u8>, WriteOp)]) -> bool,
+    ) -> impl Iterator<Item = TxnId> {
+        self.committing
+            .iter()
+            .filter(move |(writer, writes)| {
+                *writer != txn_id
+                    && writes
+                        .iter()
+                        .any(|(written, ops)| *written == partition && touch(ops))
+            })
+            .map(|(writer, _)| *writer)
+    }
+
+    /// The interval locks that cover `key`.
+    fn ranges_over(&self, partition: PartitionId, key: &[u8]) -> impl Iterator<Item = &RangeHold> {
+        self.ranges.values().filter(move |held| {
+            held.partition == partition && held.start.as_slice() <= key && key < held.end.as_slice()
+        })
     }
 }
 
@@ -401,12 +558,12 @@ struct RangeRequest<'a> {
 impl LockTableState {
     fn collect_blockers(
         out: &mut HashSet<TxnId>,
-        holders: &HashMap<TxnId, LockMode>,
+        holders: &Holders,
         txn_id: TxnId,
         mode: LockMode,
         skip_owner: Option<TxnId>,
     ) {
-        for (&holder, &held_mode) in holders {
+        for (holder, held_mode) in holders.iter() {
             if holder == txn_id || Some(holder) == skip_owner {
                 continue;
             }
@@ -439,19 +596,23 @@ impl LockTableState {
                         Self::collect_blockers(&mut out, holders, txn_id, mode, skip_owner);
                     }
                 }
+                out.extend(self.committing_in(txn_id, range.partition, |ops| {
+                    let at = ops.partition_point(|(key, _)| key.as_slice() < range.start);
+                    ops.get(at)
+                        .is_some_and(|(key, _)| key.as_slice() < range.end)
+                }));
             }
             None => {
                 if let Some(holders) = self.keys.get(key) {
                     Self::collect_blockers(&mut out, holders, txn_id, mode, skip_owner);
                 }
-                for held in self.ranges.values() {
-                    if held.partition == key.0
-                        && held.start.as_slice() <= &key.1[..]
-                        && &key.1[..] < held.end.as_slice()
-                    {
-                        Self::collect_blockers(&mut out, &held.holders, txn_id, mode, skip_owner);
-                    }
+                for held in self.ranges_over(key.0, &key.1) {
+                    Self::collect_blockers(&mut out, &held.holders, txn_id, mode, skip_owner);
                 }
+                out.extend(self.committing_in(txn_id, key.0, |ops| {
+                    ops.binary_search_by(|(written, _)| written[..].cmp(&key.1))
+                        .is_ok()
+                }));
             }
         }
         out
@@ -551,10 +712,7 @@ impl LockTable {
             return Ok((true, None));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let deadline = match wait {
-            LockWait::Wait(duration) => Some(std::time::Instant::now() + duration),
-            _ => None,
-        };
+        let mut deadline = None;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg_attr(target_arch = "wasm32", allow(clippy::never_loop))]
         loop {
@@ -562,11 +720,11 @@ impl LockTable {
                 Some(_) => guard
                     .ranges
                     .get(&key)
-                    .and_then(|held| held.holders.get(&txn_id).copied()),
+                    .and_then(|held| held.holders.mode(txn_id)),
                 None => guard
                     .keys
                     .get(&key)
-                    .and_then(|holders| holders.get(&txn_id).copied()),
+                    .and_then(|holders| holders.mode(txn_id)),
             };
             if current_mode == Some(LockMode::Exclusive) || current_mode == Some(mode) {
                 guard.waiting_for.remove(&txn_id);
@@ -584,16 +742,19 @@ impl LockTable {
                 guard.waiting_for.remove(&txn_id);
                 match range {
                     Some(range) => {
-                        let held = guard
+                        if current_mode.is_none() {
+                            guard.note_held(txn_id, key.clone());
+                        }
+                        guard
                             .ranges
-                            .entry(key.clone())
+                            .entry(key)
+                            .and_modify(|held| held.holders.set(txn_id, mode))
                             .or_insert_with(|| RangeHold {
                                 partition: range.partition,
                                 start: range.start.to_vec(),
                                 end: range.end.to_vec(),
-                                holders: HashMap::new(),
+                                holders: Holders::new(txn_id, mode),
                             });
-                        held.holders.insert(txn_id, mode);
                     }
                     None => {
                         if locked_relation(&key).is_some()
@@ -602,10 +763,9 @@ impl LockTable {
                         {
                             guard.exclusive_relations += 1;
                         }
-                        guard.hold_key(&key, txn_id, mode);
+                        guard.hold_key(key, current_mode, txn_id, mode);
                     }
                 }
-                guard.note_held(txn_id, key);
                 return Ok((true, Some(current_mode)));
             }
             match wait {
@@ -616,7 +776,8 @@ impl LockTable {
                     )));
                 }
                 LockWait::SkipLocked => return Ok((false, None)),
-                LockWait::Wait(_) => {
+                #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+                LockWait::Wait(duration) => {
                     if guard.has_wait_cycle(&blockers, txn_id) {
                         guard.waiting_for.remove(&txn_id);
                         return Err(DbError::DeadlockDetected);
@@ -628,9 +789,9 @@ impl LockTable {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     {
-                        let Some(remaining) = deadline
-                            .and_then(|d| d.checked_duration_since(std::time::Instant::now()))
-                        else {
+                        let now = std::time::Instant::now();
+                        let deadline = *deadline.get_or_insert(now + duration);
+                        let Some(remaining) = deadline.checked_duration_since(now) else {
                             guard.waiting_for.remove(&txn_id);
                             return Err(DbError::LockWaitTimeout);
                         };
@@ -662,38 +823,32 @@ impl LockTable {
         }
     }
 
-    fn pin_for_commit(&self, txn_id: TxnId, write_keys: &[ConflictKey]) -> bool {
-        if txn_id == 0 || write_keys.is_empty() {
+    /// Hold every key `writes` changes until its transaction is released, so
+    /// nobody can lock one of them and read the image the commit replaces.
+    /// `false` when another transaction holds one already.
+    fn pin_for_commit(&self, txn_id: TxnId, writes: &Arc<Vec<PartitionWrites>>) -> bool {
+        if txn_id == 0 {
             return true;
         }
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for key in write_keys {
-            if key.0 == SIGNAL_PUBLISH {
-                continue;
-            }
-            if guard
-                .keys
-                .get(key)
-                .is_some_and(|holders| holders.keys().any(|&h| h != txn_id))
-            {
-                return false;
-            }
-            if guard.ranges.values().any(|held| {
-                held.partition == key.0
-                    && held.start.as_slice() <= &key.1[..]
-                    && &key.1[..] < held.end.as_slice()
-                    && held.holders.keys().any(|&h| h != txn_id)
-            }) {
-                return false;
+        let mut guard = self.state();
+        // Nothing to look for where this transaction is the only holder.
+        if guard.held_by_txn.keys().any(|holder| *holder != txn_id) {
+            for (partition, ops) in writes.iter() {
+                for (key, _) in ops {
+                    if guard
+                        .keys
+                        .get(&(*partition, key.as_slice()) as &dyn KeyParts)
+                        .is_some_and(|holders| holders.held_by_another(txn_id))
+                        || guard
+                            .ranges_over(*partition, key)
+                            .any(|held| held.holders.held_by_another(txn_id))
+                    {
+                        return false;
+                    }
+                }
             }
         }
-        for key in write_keys {
-            if key.0 == SIGNAL_PUBLISH {
-                continue;
-            }
-            guard.hold_key(key, txn_id, LockMode::Exclusive);
-            guard.note_held(txn_id, key.clone());
-        }
+        guard.committing.push((txn_id, Arc::clone(writes)));
         true
     }
 
@@ -705,50 +860,28 @@ impl LockTable {
         match prev {
             Some(mode) => {
                 if let Some(held) = guard.ranges.get_mut(key) {
-                    if held.holders.contains_key(&txn_id) {
-                        held.holders.insert(txn_id, mode);
+                    if held.holders.mode(txn_id).is_some() {
+                        held.holders.set(txn_id, mode);
                     }
-                } else {
-                    let mut downgraded = false;
-                    if let Some(holders) = guard.keys.get_mut(key)
-                        && holders.contains_key(&txn_id)
+                } else if let Some(holders) = guard.keys.get_mut(key)
+                    && let Some(held) = holders.mode(txn_id)
+                {
+                    holders.set(txn_id, mode);
+                    if held == LockMode::Exclusive
+                        && mode != LockMode::Exclusive
+                        && locked_relation(key).is_some()
                     {
-                        let was_exclusive = holders.get(&txn_id) == Some(&LockMode::Exclusive);
-                        downgraded = was_exclusive
-                            && mode != LockMode::Exclusive
-                            && locked_relation(key).is_some();
-                        holders.insert(txn_id, mode);
-                    }
-                    if downgraded {
                         guard.exclusive_relations = guard.exclusive_relations.saturating_sub(1);
                     }
                 }
             }
             None => {
-                let mut was_range = false;
-                if let Some(held) = guard.ranges.get_mut(key) {
-                    was_range = true;
-                    held.holders.remove(&txn_id);
-                    if held.holders.is_empty() {
-                        guard.ranges.remove(key);
-                    }
-                }
-                if !was_range {
-                    let was_exclusive =
-                        guard.keys.get(key).and_then(|holders| holders.get(&txn_id))
-                            == Some(&LockMode::Exclusive);
-                    if let Some(holders) = guard.keys.get_mut(key) {
-                        holders.remove(&txn_id);
-                        if holders.is_empty() {
-                            guard.keys.remove(key);
-                        }
-                    }
-                    if was_exclusive && locked_relation(key).is_some() {
-                        guard.exclusive_relations = guard.exclusive_relations.saturating_sub(1);
-                    }
-                }
+                guard.drop_hold(txn_id, key);
+                // Locks are undone latest first.
                 if let Some(held) = guard.held_by_txn.get_mut(&txn_id) {
-                    held.remove(key);
+                    if let Some(at) = held.iter().rposition(|held| held == key) {
+                        held.remove(at);
+                    }
                     if held.is_empty() {
                         guard.held_by_txn.remove(&txn_id);
                     }
@@ -764,36 +897,19 @@ impl LockTable {
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.waiting_for.remove(&txn_id);
+        let pinned = guard.committing.len();
+        guard.committing.retain(|(writer, _)| *writer != txn_id);
+        let pinned = pinned != guard.committing.len();
         let Some(mut held) = guard.held_by_txn.remove(&txn_id) else {
+            if pinned {
+                self.cvar.notify_all();
+            }
             return;
         };
-        for key in held.drain() {
-            if let Some(range) = guard.ranges.get_mut(&key) {
-                range.holders.remove(&txn_id);
-                if range.holders.is_empty() {
-                    guard.ranges.remove(&key);
-                }
-            } else {
-                let was_exclusive = guard
-                    .keys
-                    .get(&key)
-                    .and_then(|holders| holders.get(&txn_id))
-                    == Some(&LockMode::Exclusive);
-                if let Some(holders) = guard.keys.get_mut(&key) {
-                    holders.remove(&txn_id);
-                    if holders.is_empty()
-                        && let Some(holders) = guard.keys.remove(&key)
-                        && guard.spare_holders.len() < LOCK_SPARES
-                    {
-                        guard.spare_holders.push(holders);
-                    }
-                }
-                if was_exclusive && locked_relation(&key).is_some() {
-                    guard.exclusive_relations = guard.exclusive_relations.saturating_sub(1);
-                }
-            }
+        for key in held.drain(..) {
+            guard.drop_hold(txn_id, &key);
         }
-        if guard.spare_held.len() < LOCK_SPARES {
+        if guard.spare_held.len() < LOCK_SPARES && held.capacity() <= SPARE_HELD_KEYS {
             guard.spare_held.push(held);
         }
         self.cvar.notify_all();
@@ -819,7 +935,7 @@ impl LockTable {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let blocked = guard.keys.get(&key).is_some_and(|holders| {
-                holders.iter().any(|(&holder, &mode)| {
+                holders.iter().any(|(holder, mode)| {
                     mode == LockMode::Exclusive && holder != 0 && !skip_owners.contains(&holder)
                 })
             });
@@ -900,10 +1016,10 @@ pub const SIGNAL_PUBLISH: PartitionId = PartitionId::MAX;
 pub const LOGICAL_LOCK: PartitionId = PartitionId::MAX - 1;
 
 fn key_has_conflict(
-    committed_writers: &HashMap<ConflictKey, u64>,
+    committed_writers: &KeyMap<ConflictKey, u64>,
     batch_written: &HashSet<ConflictKey>,
     snapshot_seq: u64,
-    key: &ConflictKey,
+    key: &dyn KeyParts,
 ) -> bool {
     batch_written.contains(key)
         || committed_writers
@@ -947,13 +1063,31 @@ fn collect_msg_batch(
     }
 }
 
-fn partition_zero_last(writes: &mut [PartitionWrites]) {
-    // Data partitions are made durable before catalog/metadata writes. Redb
-    // uses this order inside its roll-forward WAL protocol; keeping it in the
-    // coordinator contract also prevents metadata visibility from preceding
-    // data durability in alternative OrderedKv implementations.
-    // Partitions are unique, so an unstable sort orders them fully.
-    writes.sort_unstable_by_key(|(partition, _)| (*partition == 0, *partition));
+/// Data partitions are made durable before catalog/metadata writes. Redb
+/// uses this order inside its roll-forward WAL protocol; keeping it in the
+/// coordinator contract also prevents metadata visibility from preceding
+/// data durability in alternative OrderedKv implementations.
+fn apply_order((partition, _): &PartitionWrites) -> (bool, PartitionId) {
+    (*partition == 0, *partition)
+}
+
+/// One list of operations per partition out of the writes of a batch's
+/// transactions, which have no key in common.
+fn merge_writes(batch: &[Arc<Vec<PartitionWrites>>]) -> std::borrow::Cow<'_, [PartitionWrites]> {
+    if let [writes] = batch
+        && writes.is_sorted_by_key(apply_order)
+    {
+        return writes.as_slice().into();
+    }
+    let mut merged: Vec<PartitionWrites> = Vec::new();
+    for (partition, ops) in batch.iter().flat_map(|writes| writes.iter()) {
+        match merged.iter_mut().find(|(written, _)| written == partition) {
+            Some((_, merged)) => merged.extend_from_slice(ops),
+            None => merged.push((*partition, ops.clone())),
+        }
+    }
+    merged.sort_unstable_by_key(apply_order);
+    merged.into()
 }
 
 /// A commit's reply channel.
@@ -965,8 +1099,10 @@ type CommitReply = mpsc::SyncSender<Result<u64, DbError>>;
 struct BatchScratch {
     leases: Vec<Option<WriterLease>>,
     txns: Vec<TxnId>,
-    writes: Vec<PartitionWrites>,
-    accepted: Vec<(CommitReply, Vec<ConflictKey>, Option<CommitCompletion>)>,
+    writes: Vec<Arc<Vec<PartitionWrites>>>,
+    accepted: Vec<(CommitReply, Option<CommitCompletion>)>,
+    /// The [`SIGNAL_PUBLISH`] entries of the accepted requests.
+    signals: Vec<ConflictKey>,
     replies: Vec<CommitReply>,
 }
 
@@ -984,22 +1120,16 @@ struct CoordinatorState {
     // Latest committed writer per key. Entries newer than every open writer
     /// lease are required for OCC validation; older entries can never
     /// conflict with a live transaction and are reclaimed by GC.
-    committed_writers: HashMap<ConflictKey, u64>,
+    committed_writers: KeyMap<ConflictKey, u64>,
     /// FIFO of `(seq, keys written at seq)` in publication order. GC pops
     /// entries whose sequence cannot conflict with any open transaction and
     /// removes the map entry only when it still names that sequence — a
     /// newer overwrite is never deleted.
     write_history: std::collections::VecDeque<(u64, Vec<ConflictKey>)>,
-    /// Emptied key lists of published requests and collected history,
-    /// reused by later commits.
-    spare_keys: Vec<Vec<ConflictKey>>,
     scratch: BatchScratch,
     /// The batch being collected, kept between batches.
     incoming: Vec<(CommitRequest, TxnId)>,
 }
-
-/// Spare key lists the coordinator keeps.
-const SPARE_KEY_LISTS: usize = 64;
 
 impl CoordinatorState {
     fn new(
@@ -1014,9 +1144,8 @@ impl CoordinatorState {
             publication,
             leases,
             locks: None,
-            committed_writers: HashMap::new(),
+            committed_writers: KeyMap::default(),
             write_history: std::collections::VecDeque::new(),
-            spare_keys: Vec::new(),
             scratch: BatchScratch::default(),
             incoming: Vec::new(),
         }
@@ -1027,20 +1156,22 @@ impl CoordinatorState {
         self
     }
 
-    /// Reclaim conflict history that no open writer lease can still need.
-    /// The cutoff is the oldest open lease's snapshot sequence, or the
+    /// The newest sequence whose writes no open writer lease can still
+    /// conflict with. It is the oldest open lease's snapshot sequence, or the
     /// current published sequence when no transaction is open: entries at or
     /// below it are invisible to any future validation because newer
     /// transactions always read at least that sequence. Gate-then-registry
     /// is the documented lock order: registration inside a begin's read
     /// section either completes before this evaluation or registers at the
     /// sequence this publication just produced, which the pass cannot cover.
-    fn gc_conflict_history(&mut self) {
-        let cutoff = {
-            let guard = self.publication.read().unwrap_or_else(|e| e.into_inner());
-            let registry = self.leases.lock().unwrap_or_else(|e| e.into_inner());
-            registry.oldest().unwrap_or(guard.seq)
-        };
+    fn conflict_cutoff(&self) -> u64 {
+        let guard = self.publication.read().unwrap_or_else(|e| e.into_inner());
+        let registry = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        registry.oldest().unwrap_or(guard.seq)
+    }
+
+    /// Reclaim the entries [`Self::conflict_cutoff`] allows.
+    fn gc_conflict_history(&mut self, cutoff: u64) {
         let mut visits = 0usize;
         while let Some((seq, keys)) = self.write_history.front() {
             if *seq > cutoff {
@@ -1054,8 +1185,8 @@ impl CoordinatorState {
             // Always process the whole front entry even when it exceeds the
             // remaining budget, so one very large batch cannot starve GC.
             visits += keys.len();
-            let (seq, mut keys) = self.write_history.pop_front().expect("front exists");
-            for key in keys.drain(..) {
+            let (seq, keys) = self.write_history.pop_front().expect("front exists");
+            for key in keys {
                 if self.committed_writers.get(&key) == Some(&seq) {
                     self.committed_writers.remove(&key);
                     if key.0 == SIGNAL_PUBLISH
@@ -1064,9 +1195,6 @@ impl CoordinatorState {
                         locks.forget_signal(&key.1);
                     }
                 }
-            }
-            if self.spare_keys.len() < SPARE_KEY_LISTS {
-                self.spare_keys.push(keys);
             }
         }
     }
@@ -1107,6 +1235,7 @@ impl CoordinatorState {
             txns: committed_txns,
             writes: write_vec,
             accepted,
+            signals,
             replies,
         } = scratch;
         // Only physical writes belong in this set. Lock-only validation keys
@@ -1117,22 +1246,20 @@ impl CoordinatorState {
 
         for (req, txn_id) in batch.drain(..) {
             bump(&CM_VALIDATIONS, 1);
-            let mut write_keys = self.spare_keys.pop().unwrap_or_default();
-            for (pid, ops) in &req.writes {
-                write_keys.reserve(ops.len());
-                for (key, _) in ops {
-                    bump(&CM_PAYLOAD_BYTES_CLONED, key.len() as u64);
-                    write_keys.push((*pid, Arc::<[u8]>::from(key.as_slice())));
-                }
-            }
-            let has_write_conflict = write_keys.iter().any(|key| {
-                key_has_conflict(
-                    &self.committed_writers,
-                    &batch_written,
-                    req.snapshot_seq,
-                    key,
-                )
-            });
+            let writes = Arc::new(req.writes);
+            let written = writes
+                .iter()
+                .flat_map(|(partition, ops)| ops.iter().map(|(key, _)| (*partition, &key[..])));
+            let has_write_conflict = !(self.committed_writers.is_empty()
+                && batch_written.is_empty())
+                && written.clone().any(|key| {
+                    key_has_conflict(
+                        &self.committed_writers,
+                        &batch_written,
+                        req.snapshot_seq,
+                        &key,
+                    )
+                });
             let checked_at = req
                 .lease
                 .as_ref()
@@ -1146,40 +1273,31 @@ impl CoordinatorState {
                 || self
                     .locks
                     .as_ref()
-                    .is_some_and(|locks| !locks.pin_for_commit(txn_id, &write_keys));
+                    .is_some_and(|locks| !locks.pin_for_commit(txn_id, &writes));
             if lock_blocked {
                 drop(req.lease);
                 if let Some(locks) = &self.locks {
                     locks.release_all(txn_id);
                 }
                 let _ = req.reply.send(Err(DbError::SerializationConflict));
-                write_keys.clear();
-                if self.spare_keys.len() < SPARE_KEY_LISTS {
-                    self.spare_keys.push(write_keys);
-                }
                 continue;
             }
 
-            write_keys.extend(
-                req.conflict_keys
-                    .iter()
-                    .filter(|key| key.0 == SIGNAL_PUBLISH)
-                    .cloned(),
-            );
+            let signalled = req
+                .conflict_keys
+                .iter()
+                .filter(|key| key.0 == SIGNAL_PUBLISH);
+            signals.extend(signalled.cloned());
             if batch_len > 1 {
-                batch_written.extend(write_keys.iter().cloned());
+                batch_written.extend(written.map(|(partition, key)| {
+                    bump(&CM_PAYLOAD_BYTES_CLONED, key.len() as u64);
+                    (partition, Arc::from(key))
+                }));
             }
-            // A partition's operations keep request order; a partition first
-            // written by this request moves its list in whole.
-            for (pid, ops) in req.writes {
-                match write_vec.iter_mut().find(|(written, _)| *written == pid) {
-                    Some((_, merged)) => merged.extend(ops),
-                    None => write_vec.push((pid, ops)),
-                }
-            }
+            write_vec.push(writes);
             held_leases.push(req.lease);
             committed_txns.push(txn_id);
-            accepted.push((req.reply, write_keys, req.completion));
+            accepted.push((req.reply, req.completion));
         }
 
         drop(validation_span);
@@ -1197,7 +1315,7 @@ impl CoordinatorState {
         );
         #[cfg(target_arch = "wasm32")]
         let _ = validation_start;
-        partition_zero_last(write_vec);
+        let merged = merge_writes(write_vec);
         #[cfg(not(target_arch = "wasm32"))]
         let apply_start = Some(std::time::Instant::now());
         bump(&CM_APPLIES, 1);
@@ -1227,7 +1345,7 @@ impl CoordinatorState {
             let _publication = stage::enter(Stage::Publication);
             let apply = || {
                 let _apply = stage::enter(Stage::Apply);
-                self.kv.apply_batch(write_vec)
+                self.kv.apply_batch(&merged)
             };
             // A panic after physical application leaves the outcome unknown.
             // Fence future captures rather than expose an unpublished store.
@@ -1253,7 +1371,7 @@ impl CoordinatorState {
                     // whole publication or observes all of it.
                     let _completion = stage::enter(Stage::Completion);
                     let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        for (_, _, completion) in accepted.iter_mut() {
+                        for (_, completion) in accepted.iter_mut() {
                             if let Some(completion) = completion.take() {
                                 completion();
                             }
@@ -1282,8 +1400,6 @@ impl CoordinatorState {
             guard.applying_snapshot = None;
             result
         })();
-        // The requests' operation lists are spent once applied.
-        write_vec.clear();
         match outcome {
             Ok(new_seq) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1301,30 +1417,37 @@ impl CoordinatorState {
                             .unwrap_or(0),
                     );
                 }
+                replies.extend(accepted.drain(..).map(|(reply, _)| reply));
+                // The batch's own leases are released first: they ask nothing
+                // about the batch itself.
+                held_leases.clear();
+                let cutoff = self.conflict_cutoff();
                 // Only actual writes become committed versions. Lock-only keys
-                // validate against committed writes but never create a version.
-                let mut batch_keys = self.spare_keys.pop().unwrap_or_default();
-                for (reply, mut keys, _) in accepted.drain(..) {
-                    for key in keys.drain(..) {
-                        if key.0 == SIGNAL_PUBLISH
-                            && let Some(locks) = &self.locks
-                        {
-                            locks.publish_signal(&key.1, new_seq);
+                // validate against committed writes but never create a
+                // version, and nobody asks about a version no open
+                // transaction is older than.
+                if cutoff < new_seq {
+                    let mut keys = std::mem::take(signals);
+                    if let Some(locks) = &self.locks {
+                        for (_, signal) in &keys {
+                            locks.publish_signal(signal, new_seq);
                         }
-                        batch_keys.push(key.clone());
-                        self.committed_writers.insert(key, new_seq);
                     }
-                    if self.spare_keys.len() < SPARE_KEY_LISTS {
-                        self.spare_keys.push(keys);
+                    for (partition, ops) in merged.iter() {
+                        keys.extend(ops.iter().map(|(key, _)| {
+                            bump(&CM_PAYLOAD_BYTES_CLONED, key.len() as u64);
+                            (*partition, Arc::from(&key[..]))
+                        }));
                     }
-                    replies.push(reply);
+                    for key in &keys {
+                        self.committed_writers.insert(key.clone(), new_seq);
+                    }
+                    bump(&CM_HISTORY_KEYS_RETAINED, keys.len() as u64);
+                    self.write_history.push_back((new_seq, keys));
                 }
-                bump(&CM_HISTORY_KEYS_RETAINED, batch_keys.len() as u64);
-                self.write_history.push_back((new_seq, batch_keys));
-                // Release batch leases & row locks before waking callers or sweeping history
+                // Release row locks before waking callers or sweeping history
                 // so `commit()` returns with the lease and locks already released.
                 let unlock_span = stage::enter(Stage::Unlock);
-                held_leases.clear();
                 if let Some(locks) = &self.locks {
                     for txn_id in committed_txns.drain(..) {
                         locks.release_all(txn_id);
@@ -1332,7 +1455,7 @@ impl CoordinatorState {
                 }
                 committed_txns.clear();
                 drop(unlock_span);
-                self.gc_conflict_history();
+                self.gc_conflict_history(cutoff);
                 for reply in replies.drain(..) {
                     bump(&CM_REPLIES, 1);
                     let _ = reply.send(Ok(new_seq));
@@ -1353,11 +1476,13 @@ impl CoordinatorState {
                     }
                 }
                 committed_txns.clear();
-                for (reply, _, _) in accepted.drain(..) {
+                for (reply, _) in accepted.drain(..) {
                     let _ = reply.send(Err(error.clone()));
                 }
             }
         }
+        write_vec.clear();
+        signals.clear();
     }
 }
 
@@ -2707,6 +2832,44 @@ impl Transaction {
         self.write_op(partition, key, WriteOp::Delete);
     }
 
+    /// Write many keys, given in ascending order without repeats.
+    pub fn put_sorted(&mut self, partition: PartitionId, writes: Vec<(Vec<u8>, WriteOp)>) {
+        debug_assert!(writes.is_sorted_by(|a, b| a.0 < b.0));
+        let untouched = !self.ctx.write_buf.get(&partition).is_some_and(|written| {
+            match (writes.first(), writes.last()) {
+                (Some(first), Some(last)) => written
+                    .range::<[u8], _>((
+                        std::ops::Bound::Included(first.0.as_slice()),
+                        std::ops::Bound::Included(last.0.as_slice()),
+                    ))
+                    .next()
+                    .is_some(),
+                _ => false,
+            }
+        });
+        // Keys written before keep their undo record and their place.
+        if writes.len() < 64 || !untouched {
+            for (key, op) in writes {
+                self.write_op(partition, key, op);
+            }
+            return;
+        }
+        if !self.suppress_statement_undo
+            && let Some(frame) = self.ctx.savepoints.last_mut()
+        {
+            let undo = frame.undo.entry(partition).or_default();
+            undo.reserve(writes.len());
+            for (key, _) in &writes {
+                undo.entry(Arc::from(key.as_slice())).or_insert(None);
+            }
+        }
+        self.branch_dirty = true;
+        Arc::make_mut(&mut self.ctx.write_buf)
+            .entry(partition)
+            .or_default()
+            .append(&mut writes.into_iter().collect());
+    }
+
     fn write_op(&mut self, partition: PartitionId, key: Vec<u8>, op: WriteOp) {
         stage::count(Counter::KeyBytes, key.len() as u64);
         // The first write to a key in this frame owns the previous overlay
@@ -2916,7 +3079,7 @@ impl Transaction {
         }
         self.finished = true;
         let lease = self.lease.take();
-        let writes: Vec<_> = Arc::unwrap_or_clone(std::mem::take(&mut self.ctx.write_buf))
+        let mut writes: Vec<_> = Arc::unwrap_or_clone(std::mem::take(&mut self.ctx.write_buf))
             .into_iter()
             .filter_map(|(partition, ops)| {
                 if ops.is_empty() {
@@ -2926,6 +3089,7 @@ impl Transaction {
                 }
             })
             .collect();
+        writes.sort_unstable_by_key(apply_order);
         if writes.is_empty() && self.ctx.conflict_keys.is_empty() {
             drop(lease);
             self.ctx.lock_log.clear();
@@ -3317,6 +3481,46 @@ mod tests {
         assert!(seq > 0);
     }
 
+    /// A commit in flight holds its keys against other transactions, whole
+    /// ranges included, and lets go of them with the transaction.
+    #[test]
+    fn a_commit_in_flight_locks_what_it_writes() {
+        let locks = LockTable::default();
+        let key = |name: &str| -> ConflictKey { (3, Arc::from(name.as_bytes())) };
+        let busy = |txn: TxnId, name: &str| {
+            let wait = LockWait::NoWait;
+            let mode = LockMode::Exclusive;
+            let taken = locks.acquire(txn, key(name), mode, wait, &Cancel::default(), None);
+            locks.release_all(txn);
+            taken.is_err()
+        };
+        let busy_range = |start: &str, end: &str| {
+            let (start, end) = (start.as_bytes(), end.as_bytes());
+            let (mode, wait) = (LockMode::Shared, LockWait::NoWait);
+            let taken = locks.acquire_range(9, 3, start, end, mode, wait, &Cancel::default(), None);
+            locks.release_all(9);
+            taken.is_err()
+        };
+        let put = |name: &str| (name.as_bytes().to_vec(), WriteOp::Delete);
+        let writes = Arc::new(vec![(3, vec![put("b"), put("d")])]);
+        assert!(locks.pin_for_commit(7, &writes));
+        assert!(busy(8, "b") && busy(8, "d") && !busy(8, "c"));
+        assert!(!busy(7, "b"));
+        assert!(locks.pin_for_commit(7, &writes));
+        assert!(busy_range("a", "c") && busy_range("d", "z"));
+        assert!(!busy_range("c", "d") && !busy_range("e", "z"));
+        locks.release_all(7);
+        assert!(!busy(8, "b") && !busy_range("a", "z"));
+
+        // Not while another transaction holds one of the keys.
+        let (mode, wait) = (LockMode::Shared, LockWait::NoWait);
+        locks
+            .acquire(8, key("d"), mode, wait, &Cancel::default(), None)
+            .unwrap();
+        assert!(!locks.pin_for_commit(7, &writes));
+        assert!(!busy(9, "b"));
+    }
+
     #[test]
     fn gc_reclaims_entries_older_than_every_lease() {
         let mut state = coordinator_state();
@@ -3330,7 +3534,7 @@ mod tests {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .seq = 3;
-        state.gc_conflict_history();
+        state.gc_conflict_history(state.conflict_cutoff());
         assert!(state.committed_writers.is_empty());
         assert!(state.write_history.is_empty());
     }
@@ -3349,7 +3553,7 @@ mod tests {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .seq = 5;
-        state.gc_conflict_history();
+        state.gc_conflict_history(state.conflict_cutoff());
         assert!(state.committed_writers.is_empty());
     }
 
@@ -3364,7 +3568,7 @@ mod tests {
             guard.seq = 6;
         }
         let _lease = WriterLease::register_locked(2, &state.leases);
-        state.gc_conflict_history();
+        state.gc_conflict_history(state.conflict_cutoff());
         // Oldest lease is at seq 2; a write at seq 4 is newer and must be
         // retained for that transaction's validation.
         assert_eq!(state.committed_writers.get(&key), Some(&4));
