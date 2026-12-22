@@ -1255,8 +1255,9 @@ mod redb_backend {
             if recorded_layout != StorageLayout::FilePerPartition {
                 drop(meta_db);
                 return Err(DbError::Storage(format!(
-                    "store {} records layout {recorded_layout:?} in a file-per-partition shape; refusing to guess or convert",
-                    root.display()
+                    "store {} records layout id {} ({recorded_layout:?}) in a file-per-partition shape; refusing to guess or convert",
+                    root.display(),
+                    recorded_layout.id()
                 )));
             }
             let chunks = root.join("chunks");

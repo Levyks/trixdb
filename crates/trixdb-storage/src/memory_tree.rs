@@ -10,7 +10,13 @@
 //! most [`BRANCH_CAPACITY`] children. Every branch child records the exact
 //! maximum key of its subtree (`high`), which is what makes seeks and
 //! iteration independent of any sibling links — there are deliberately no
-//! cross-version sibling pointers.
+//! cross-version sibling pointers — and the number of entries below it, which
+//! is what counts a range without visiting it.
+//!
+//! A leaf filled in key order splits where the last key went in, not in the
+//! middle: rows and index entries mostly arrive in order, and halving would
+//! leave every leaf behind them half empty. Such a split may leave a short
+//! right node, so only removal restores minimum occupancy.
 
 type VisitFn<'a, E> = dyn FnMut(&[u8], &[u8]) -> Result<(), E> + 'a;
 
@@ -104,15 +110,54 @@ pub const BRANCH_CAPACITY: usize = 32;
 
 #[derive(Clone, Debug)]
 enum Node {
-    Leaf(Vec<Entry>),
+    Leaf(Leaf),
     Branch(Vec<Child>),
+}
+
+#[derive(Clone, Debug, Default)]
+struct Leaf {
+    entries: Vec<Entry>,
+    /// Where the latest new key went in.
+    latest: u32,
+    /// How many new keys in a row each went in right after the one before.
+    ordered: u32,
+}
+
+/// Keys in a row that make an insertion an ordered load.
+const ORDERED_RUN: u32 = 8;
+
+impl std::ops::Deref for Leaf {
+    type Target = Vec<Entry>;
+
+    fn deref(&self) -> &Vec<Entry> {
+        &self.entries
+    }
+}
+
+impl std::ops::DerefMut for Leaf {
+    fn deref_mut(&mut self) -> &mut Vec<Entry> {
+        &mut self.entries
+    }
 }
 
 #[derive(Clone, Debug)]
 struct Child {
     /// The entry with the exact maximum key in this child's subtree.
     high: Entry,
+    /// Entries in this child's subtree.
+    count: usize,
     ptr: Arc<Node>,
+}
+
+impl Child {
+    /// `None` for an empty node.
+    fn new(ptr: Arc<Node>) -> Option<Self> {
+        Some(Self {
+            high: ptr.maximum()?.clone(),
+            count: ptr.count(),
+            ptr,
+        })
+    }
 }
 
 /// One immutable version of the tree. Cloning is a cheap `Arc` copy that
@@ -137,6 +182,13 @@ impl Node {
         }
     }
 
+    fn count(&self) -> usize {
+        match self {
+            Node::Leaf(entries) => entries.len(),
+            Node::Branch(children) => children.iter().map(|child| child.count).sum(),
+        }
+    }
+
     fn is_underfull(&self) -> bool {
         match self {
             Node::Leaf(entries) => entries.len() < LEAF_CAPACITY / 2,
@@ -152,7 +204,7 @@ impl Tree {
     /// An empty tree: one empty root leaf, height zero.
     pub fn new() -> Self {
         Tree {
-            root: Arc::new(Node::Leaf(Vec::new())),
+            root: Arc::new(Node::Leaf(Leaf::default())),
             len: 0,
         }
     }
@@ -186,11 +238,18 @@ impl Tree {
                     Ok((to - from) as u64)
                 }
                 Node::Branch(children) => {
+                    // Only the children at the two ends can lie partly
+                    // outside the range.
                     let first = child_index(children, start);
                     let mut count = 0;
-                    for child in &children[first..] {
-                        count += count_node(&child.ptr, start, end, cancel)?;
-                        if child.high.key() >= end {
+                    for (at, child) in children[first..].iter().enumerate() {
+                        let ends = child.high.key() >= end;
+                        count += if at == 0 || ends {
+                            count_node(&child.ptr, start, end, cancel)?
+                        } else {
+                            child.count as u64
+                        };
+                        if ends {
                             break;
                         }
                     }
@@ -235,25 +294,11 @@ impl Tree {
         if inserted {
             self.len += 1;
         }
-        if let Some((right_high, right)) = split {
-            let left_high = self
-                .root
-                .maximum()
-                .expect("split implies non-empty left")
-                .clone();
-            let children = vec![
-                Child {
-                    high: left_high,
-                    ptr: self.root.clone(),
-                },
-                Child {
-                    high: right_high,
-                    ptr: Arc::new(right),
-                },
-            ];
+        if let Some(right) = split {
+            let left = Child::new(self.root.clone()).expect("split implies non-empty left");
             // Root growth always allocates a fresh branch above the existing
             // root so a shared old root stays intact for its holders.
-            self.root = Arc::new(Node::Branch(children));
+            self.root = Arc::new(Node::Branch(vec![left, right]));
         }
     }
 
@@ -414,7 +459,7 @@ impl Tree {
         fn walk<E>(node: &Node, f: &mut VisitFn<'_, E>) -> Result<(), E> {
             match node {
                 Node::Leaf(entries) => {
-                    for entry in entries {
+                    for entry in entries.iter() {
                         f(entry.key(), entry.value())?;
                     }
                     Ok(())
@@ -476,17 +521,14 @@ fn check_node(
                     return Err("leaf keys not strictly increasing".into());
                 }
             }
-            if !is_root && entries.len() < LEAF_CAPACITY / 2 {
-                return Err(format!("underfull leaf: {}", entries.len()));
+            if !is_root && entries.is_empty() {
+                return Err("empty leaf".into());
             }
             if entries.len() > LEAF_CAPACITY {
                 return Err(format!("overfull leaf: {}", entries.len()));
             }
         }
         Node::Branch(children) => {
-            if !is_root && children.len() < BRANCH_CAPACITY / 2 {
-                return Err(format!("underfull branch: {}", children.len()));
-            }
             if children.len() > BRANCH_CAPACITY {
                 return Err(format!("overfull branch: {}", children.len()));
             }
@@ -506,6 +548,11 @@ fn check_node(
                     .ok_or_else(|| "empty child subtree".to_string())?;
                 if maximum.key() != child.high.key() {
                     return Err("child high does not match subtree maximum".into());
+                }
+                let mut count = 0;
+                count_entries(&child.ptr, &mut count);
+                if count != child.count {
+                    return Err(format!("child count {} but holds {count}", child.count));
                 }
                 check_node(&child.ptr, false, depth + 1, leaf_depths)?;
             }
@@ -532,56 +579,75 @@ fn child_index(children: &[Child], key: &[u8]) -> usize {
     index.min(children.len() - 1)
 }
 
-/// Returns (new_node, optional split as (right_high, right_node), inserted).
-fn insert_recursive(node: &mut Arc<Node>, entry: Entry) -> (Option<(Entry, Node)>, bool) {
+/// Returns the right half when the node split, and whether the key is new.
+fn insert_recursive(node: &mut Arc<Node>, entry: Entry) -> (Option<Child>, bool) {
     // Copy-on-write boundary: `node` is unique afterwards, so the mutation
     // below can never perturb a historical version.
     match unique(node) {
         Node::Leaf(entries) => {
             let position = entries.partition_point(|probe| probe.key() < entry.key());
-            let inserted = if position < entries.len() && entries[position].key() == entry.key() {
+            if position < entries.len() && entries[position].key() == entry.key() {
                 entries[position] = entry;
-                false
-            } else {
-                entries.insert(position, entry);
-                true
-            };
-            if entries.len() <= LEAF_CAPACITY {
-                (None, inserted)
-            } else {
-                let right_entries = entries.split_off(entries.len() / 2);
-                let right = Node::Leaf(right_entries);
-                let right_high = right.maximum().expect("split right is non-empty").clone();
-                (Some((right_high, right)), inserted)
+                return (None, false);
             }
+            let follows = position > 0 && position as u32 == entries.latest + 1;
+            entries.ordered = if follows { entries.ordered + 1 } else { 0 };
+            entries.latest = position as u32;
+            if entries.len() < LEAF_CAPACITY {
+                entries.insert(position, entry);
+                return (None, true);
+            }
+            // A run near the start keeps its leaf until it fills half of it.
+            let ordered = entries.ordered >= ORDERED_RUN && position >= LEAF_CAPACITY / 2;
+            let mut right = Leaf::default();
+            if ordered {
+                // What was there after the run moves out of its way, and the
+                // run goes on at the start of the new leaf.
+                right.entries.reserve_exact(LEAF_CAPACITY);
+                right.entries.push(entry);
+                right.entries.extend(entries.drain(position..));
+                right.ordered = ORDERED_RUN;
+            } else {
+                // Into its half after the cut, so neither vector outgrows a
+                // full leaf.
+                let half = LEAF_CAPACITY / 2;
+                right.entries = entries.split_off(half);
+                if position <= half {
+                    entries.insert(position, entry);
+                } else {
+                    right.entries.insert(position - half, entry);
+                }
+            }
+            (Child::new(Arc::new(Node::Leaf(right))), true)
         }
         Node::Branch(children) => {
             let index = child_index(children, entry.key());
-            let (split, inserted) = insert_recursive(&mut children[index].ptr, entry);
-            // Only the descended child's maximum can have changed — every
-            // other subtree is untouched by construction.
-            children[index].high = children[index]
-                .ptr
-                .maximum()
-                .expect("child non-empty after insert")
-                .clone();
-            if let Some((right_high, right)) = split {
-                children.insert(
-                    index + 1,
-                    Child {
-                        high: right_high,
-                        ptr: Arc::new(right),
-                    },
-                );
+            let child = &mut children[index];
+            // Only the descended child's maximum can change, and only for a
+            // key at or past it.
+            let edge = child.high.key() <= entry.key();
+            let (split, inserted) = insert_recursive(&mut child.ptr, entry);
+            child.count += usize::from(inserted);
+            if edge || split.is_some() {
+                refresh_high(child);
             }
+            let Some(right) = split else {
+                return (None, inserted);
+            };
+            child.count -= right.count;
+            children.insert(index + 1, right);
             if children.len() <= BRANCH_CAPACITY {
-                (None, inserted)
-            } else {
-                let right_children = children.split_off(children.len() / 2);
-                let right = Node::Branch(right_children);
-                let right_high = right.maximum().expect("split right is non-empty").clone();
-                (Some((right_high, right)), inserted)
+                return (None, inserted);
             }
+            // The same reasoning one level up: a split of the last child
+            // means the keys arrive in order.
+            let at = if index + 2 == children.len() {
+                children.len() - 1
+            } else {
+                children.len() / 2
+            };
+            let right = children.split_off(at);
+            (Child::new(Arc::new(Node::Branch(right))), inserted)
         }
     }
 }
@@ -597,6 +663,7 @@ fn remove_recursive(node: &mut Arc<Node>, key: &[u8]) {
         Node::Branch(children) => {
             let index = child_index(children, key);
             remove_recursive(&mut children[index].ptr, key);
+            children[index].count -= 1;
             if !children[index].ptr.is_underfull() {
                 refresh_high(&mut children[index]);
                 return;
@@ -607,27 +674,32 @@ fn remove_recursive(node: &mut Arc<Node>, key: &[u8]) {
             if index > 0 && !sibling_would_underflow(&children[index - 1].ptr) {
                 let (left, right) = children.split_at_mut(index);
                 borrow_from_left(unique(&mut left[index - 1].ptr), unique(&mut right[0].ptr));
-                refresh_high(&mut left[index - 1]);
-                refresh_high(&mut right[0]);
+                refresh(&mut left[index - 1]);
+                refresh(&mut right[0]);
             } else if index + 1 < children.len()
                 && !sibling_would_underflow(&children[index + 1].ptr)
             {
                 let (left, right) = children.split_at_mut(index + 1);
                 borrow_from_right(unique(&mut left[index].ptr), unique(&mut right[0].ptr));
-                refresh_high(&mut left[index]);
-                refresh_high(&mut right[0]);
+                refresh(&mut left[index]);
+                refresh(&mut right[0]);
             } else if children.len() > 1 {
                 // Merge the right node of the pair into the left one.
                 let left = index.saturating_sub(1);
                 let other = children.remove(left + 1);
                 let other = Arc::unwrap_or_clone(other.ptr);
                 merge_nodes(unique(&mut children[left].ptr), other);
-                refresh_high(&mut children[left]);
+                refresh(&mut children[left]);
             } else {
                 refresh_high(&mut children[index]);
             }
         }
     }
+}
+
+fn refresh(child: &mut Child) {
+    refresh_high(child);
+    child.count = child.ptr.count();
 }
 
 fn refresh_high(child: &mut Child) {

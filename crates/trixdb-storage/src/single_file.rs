@@ -29,9 +29,11 @@ use super::kv::{
     FaultPoint, KV_TABLE, KvPair, KvSnapshot, KvVisitor, OrderedKv, PartitionWrites,
     RedbDurability, StorageLayout, Visit, Visitor, WriteOp,
 };
+#[cfg(feature = "grouped-layouts")]
+use super::redb_file::read_existing_kv_value;
 use super::redb_file::{
-    create_new_redb_file, open_validated_redb, read_existing_kv_value,
-    read_existing_kv_value_offline, read_kv_value_if_present,
+    create_new_redb_file, open_validated_redb, read_existing_kv_values_offline,
+    read_kv_value_if_present,
 };
 
 const META_PREFIX: u8 = 0x00;
@@ -203,18 +205,12 @@ fn validate_group_marker(db: &Database, path: &Path, layout: StorageLayout) -> R
 
 /// Read the marker and layout id of one single/grouped store file without
 /// mutating it (recovery-required files are inspected on a private copy).
-pub(crate) fn read_layout_file_marker(
-    path: &Path,
-    offline: bool,
-) -> Result<StorageLayout, DbError> {
-    let read = |key: &[u8]| {
-        if offline {
-            read_existing_kv_value_offline(path, "layout store file", key)
-        } else {
-            read_existing_kv_value(path, "layout store file", key)
-        }
-    };
-    let marker = read(&GROUP_MARKER_KEY)?;
+pub(crate) fn read_layout_file_marker(path: &Path) -> Result<StorageLayout, DbError> {
+    let [marker, stored_layout] = read_existing_kv_values_offline(
+        path,
+        "layout store file",
+        [&GROUP_MARKER_KEY, &GROUP_LAYOUT_KEY],
+    )?;
     let Some(marker) = marker else {
         return Err(DbError::Storage(format!(
             "store {} carries no layout format marker; refusing to initialize a pre-existing unmarked file",
@@ -227,7 +223,6 @@ pub(crate) fn read_layout_file_marker(
             path.display()
         )));
     }
-    let stored_layout = read(&GROUP_LAYOUT_KEY)?;
     match stored_layout.as_deref() {
         Some([id]) => StorageLayout::from_id(*id).ok_or_else(|| {
             DbError::Storage(format!(
@@ -1380,7 +1375,8 @@ pub(crate) fn detect_grouped_layout(root: &Path, offline: bool) -> Result<Storag
     let group_zero = root.join("group-0000000000000000.redb");
     let read = |key: &[u8]| {
         if offline {
-            read_existing_kv_value_offline(&group_zero, "grouped layout group file", key)
+            read_existing_kv_values_offline(&group_zero, "grouped layout group file", [key])
+                .map(|[value]| value)
         } else {
             read_existing_kv_value(&group_zero, "grouped layout group file", key)
         }

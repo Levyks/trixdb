@@ -455,20 +455,18 @@ impl StatementEnv<'_> {
         let routine_host: Option<Arc<dyn trixdb_compiler_port::QueryRoutineHost>> = routing
             .as_ref()
             .map(|service| Arc::clone(service) as Arc<dyn trixdb_compiler_port::QueryRoutineHost>);
-        let write_scan = self.range_locks
-            && matches!(mutation, Mutation::Update(_) | Mutation::Delete(_));
+        let write_scan =
+            self.range_locks && matches!(mutation, Mutation::Update(_) | Mutation::Delete(_));
         let lock_handle = (write_scan || self.serializable_reads).then(|| txn.lock_handle());
-        let locking = lock_handle.as_ref().map(|handle| {
-            ForUpdateRuntime {
-                wait_secs: Some(txn.lock_wait().as_secs()),
-                lock_handle: handle.clone(),
-                snapshot_seq: self.snapshot_seq,
-                storage: self.engine.inner.storage.clone(),
-                retry_flag: Arc::clone(&self.retry),
-                range_locks: true,
-                implicit_shared: self.serializable_reads,
-                cancel: self.cancel.clone(),
-            }
+        let locking = lock_handle.as_ref().map(|handle| ForUpdateRuntime {
+            wait_secs: Some(txn.lock_wait().as_secs()),
+            lock_handle: handle.clone(),
+            snapshot_seq: self.snapshot_seq,
+            storage: self.engine.inner.storage.clone(),
+            retry_flag: Arc::clone(&self.retry),
+            range_locks: true,
+            implicit_shared: self.serializable_reads,
+            cancel: self.cancel.clone(),
         });
         let result = self.mutate_result(
             txn,
@@ -1042,12 +1040,16 @@ impl Session {
 
     /// The catalog cut the next statement sees.
     pub(crate) fn current_cut(&self) -> Arc<CatalogState> {
-        let base = self
-            .txn_manager
+        self.session_cut(self.base_cut())
+    }
+
+    /// The published cut the open transaction reads, without the session's
+    /// temporary tables.
+    pub(crate) fn base_cut(&self) -> Arc<CatalogState> {
+        self.txn_manager
             .pinned_catalog
             .clone()
-            .unwrap_or_else(|| self.engine.inner.catalog.pin());
-        self.session_cut(base)
+            .unwrap_or_else(|| self.engine.inner.catalog.pin())
     }
 
     /// The program of `call` for `cut`, with the proof that it may run there.
@@ -1674,6 +1676,7 @@ impl Session {
         }
         self.core
             .merge_additive_partitions(&self.engine, &mut self.txn_manager);
+        let base = schema_admission.as_ref().map(|_| self.base_cut());
         let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         if let Err(error) = txn.commit_statement_frame(frame) {
             self.txn_manager.poisoned = true;
@@ -1688,11 +1691,11 @@ impl Session {
                     .or_default() += rows;
             }
         }
-        if let Some(admission) = schema_admission {
+        if let (Some(admission), Some(base)) = (schema_admission, base) {
             // The statement's catalog writes are complete: derive the
             // dependency edges they leave before they commit.
             let compiler = self.engine.inner.compiler.as_ref();
-            if let Err(error) = crate::schema::refresh_dependency_edges(txn, compiler) {
+            if let Err(error) = crate::schema::refresh_dependency_edges(txn, &base, compiler) {
                 self.txn_manager.discard_ddl_private_txn();
                 return Err(error);
             }

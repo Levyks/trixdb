@@ -540,6 +540,7 @@ impl Session {
         self.core.ensure_txn(&self.engine, &mut self.txn_manager)?;
         self.txn_manager.ddl_private_txn = true;
         let cut = self.current_cut();
+        let base = self.base_cut();
         let rights = self.effective_rights();
         self.observe(AdmissionEvent::Authorized);
         self.observe(AdmissionEvent::FirstEffect);
@@ -560,7 +561,7 @@ impl Session {
             compiler.as_ref(),
         )
         .and_then(|partitions| {
-            crate::schema::refresh_dependency_edges(txn, compiler.as_ref())?;
+            crate::schema::refresh_dependency_edges(txn, &base, compiler.as_ref())?;
             Ok(partitions)
         });
         match applied {

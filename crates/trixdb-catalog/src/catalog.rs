@@ -1902,6 +1902,20 @@ impl Catalog {
         Self::load_state_checked(txn, true)
     }
 
+    /// `base`, the cut `txn` began from, with the catalog writes `txn` has
+    /// made since. Decodes those writes only, not the stored catalog.
+    pub fn staged_state(
+        base: &Arc<CatalogState>,
+        txn: &Transaction,
+    ) -> Result<Arc<CatalogState>, DbError> {
+        Ok(
+            match CatalogDiff::from_write_buf(&txn.context().write_buf)? {
+                Some(diff) => Arc::new(diff.apply(base, base.generation)),
+                None => Arc::clone(base),
+            },
+        )
+    }
+
     /// Read-only inspection entry used before reporting compatibility: it
     /// decodes objects without failing the inspection on a newer header.
     pub(crate) fn read_state_for_inspection(txn: &Transaction) -> Result<CatalogState, DbError> {

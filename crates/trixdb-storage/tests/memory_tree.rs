@@ -40,11 +40,7 @@ fn assert_matches_oracle(tree: &Tree, oracle: &Oracle) {
     assert_eq!(tree.len(), oracle.len());
     tree.check_invariants().expect("invariants hold");
     for (key, value) in oracle {
-        assert_eq!(
-            tree.get(key),
-            Some(value.as_ref()),
-            "get {key:?}"
-        );
+        assert_eq!(tree.get(key), Some(value.as_ref()), "get {key:?}");
     }
     let full: Vec<_> = tree.scan(&[], &[0xff; 512]).collect();
     assert_eq!(full.len(), oracle.len(), "full scan covers everything");
@@ -449,4 +445,74 @@ fn visit_range_matches_scan() {
         Err("stop")
     });
     assert_eq!(failed, Err("stop"));
+}
+
+/// Rows of several tables and indexes arrive interleaved, each in its own
+/// order. The leaves they leave behind are full, whatever sits after them.
+#[test]
+fn ordered_loads_fill_their_leaves() {
+    const RUNS: u64 = 5;
+    const ROWS: u64 = 4_000;
+    let mut tree = Tree::new();
+    let mut oracle = Oracle::new();
+    for row in 0..ROWS {
+        for run in 0..RUNS {
+            let key: Arc<[u8]> = [run.to_be_bytes(), row.to_be_bytes()].concat().into();
+            tree.insert(&key, &key);
+            oracle.insert(key.clone(), key);
+        }
+    }
+    assert_matches_oracle(&tree, &oracle);
+    // Half-full leaves would need a branch level more than this many.
+    let leaves = (RUNS * ROWS) as usize / LEAF_CAPACITY;
+    let mut capacity = BRANCH_CAPACITY;
+    let mut height = 2;
+    while capacity < leaves + leaves / 4 {
+        capacity *= BRANCH_CAPACITY;
+        height += 1;
+    }
+    assert!(tree.height() <= height, "height {}", tree.height());
+}
+
+/// Counting skips whole subtrees, so it is checked against counting entries
+/// after every mix of insertion, replacement, removal and sharing.
+#[test]
+fn counted_ranges_match_the_entries() {
+    let cancel = trixdb_core::cancel::Cancel::default();
+    let mut tree = Tree::new();
+    let mut oracle = Oracle::new();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let mut shared = Vec::new();
+    for step in 0..30_000u64 {
+        let at = if step < 10_000 { step } else { next(12_000) };
+        if step >= 10_000 && next(3) != 0 {
+            tree.remove(&key(at));
+            oracle.remove(&key(at));
+        } else {
+            tree.insert(key(at), key(step));
+            oracle.insert(key(at), key(step));
+        }
+        if step.is_multiple_of(1_500) {
+            tree.check_invariants().unwrap();
+            shared.push((tree.clone(), oracle.clone()));
+        }
+    }
+    for (tree, oracle) in &shared {
+        tree.check_invariants().unwrap();
+        for _ in 0..50 {
+            let (a, b) = (key(next(12_500)), key(next(12_500)));
+            let expected = if a < b {
+                oracle.range(a.clone()..b.clone()).count() as u64
+            } else {
+                0
+            };
+            assert_eq!(tree.count_range(&a, &b, &cancel).unwrap(), expected);
+        }
+    }
 }

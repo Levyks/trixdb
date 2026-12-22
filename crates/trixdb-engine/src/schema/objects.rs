@@ -2,6 +2,7 @@
 //! objects, with the dependency edges every change leaves behind.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use trixdb_catalog::{
     Catalog, CatalogState, CreationContext, DependencyKind, ObjectClass, ObjectDependency,
@@ -743,11 +744,20 @@ fn external_edges(catalog: &CatalogState, compiler: &dyn Compiler) -> Result<Edg
 /// table's definition version.
 pub fn refresh_dependency_edges(
     txn: &mut Transaction,
+    base: &Arc<CatalogState>,
     compiler: &dyn Compiler,
 ) -> Result<(), DbError> {
-    let catalog = Catalog::read_state(txn)?;
+    let catalog = Catalog::staged_state(base, txn)?;
     let mut edges = external_edges(&catalog, compiler)?;
     for table in catalog.tables() {
+        if edges.is_empty()
+            && !table
+                .dependencies
+                .iter()
+                .any(|edge| edge.kind.is_external())
+        {
+            continue;
+        }
         let wanted = edges
             .remove(&(table.schema.clone(), table.name.clone()))
             .unwrap_or_default();

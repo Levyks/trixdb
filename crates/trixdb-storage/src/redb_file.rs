@@ -327,6 +327,7 @@ pub(crate) fn read_kv_value_if_present(
 /// Read a value from an existing redb file at `path` without ever mutating the
 /// original: clean files are read through `Database::open` (no recovery), and
 /// files that need redb recovery are inspected on a private copy only.
+#[cfg(feature = "grouped-layouts")]
 pub(crate) fn read_existing_kv_value(
     path: &Path,
     label: &str,
@@ -353,23 +354,24 @@ pub(crate) fn read_existing_kv_value(
     }
 }
 
-/// Offline marker read that opens only a private copy of `path` read/write.
+/// Offline read of a few keys that opens only a private copy of `path` read/write.
 /// The source path itself is opened read-only (or not opened at all), so a
 /// read-only or otherwise write-protected offline source can still be
 /// inspected and validated without any write handle on the source.
-pub(crate) fn read_existing_kv_value_offline(
+pub(crate) fn read_existing_kv_values_offline<const N: usize>(
     path: &Path,
     label: &str,
-    key: &[u8],
-) -> Result<Option<Vec<u8>>, DbError> {
+    keys: [&[u8]; N],
+) -> Result<[Option<Vec<u8>>; N], DbError> {
     validate_existing_redb_file(path, label)?;
     let copy = copy_for_validation(path, label)?;
-    let value = {
+    let mut values = [const { None }; N];
+    {
         let db = Database::open(&copy.path).map_err(storage_error)?;
-        let value = read_kv_value_if_present(&db, key)?;
-        drop(db);
-        value
-    };
+        for (value, key) in values.iter_mut().zip(keys) {
+            *value = read_kv_value_if_present(&db, key)?;
+        }
+    }
     drop(copy);
-    Ok(value)
+    Ok(values)
 }
