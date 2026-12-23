@@ -1,4 +1,4 @@
-"""Publish the TrixDB 0.2.0 dependency closure through the repository Cargo queue.
+"""Publish the TrixDB 0.2.1 dependency closure through the repository Cargo queue.
 
 Dry-run is the default. Publishing requires --publish and an earlier `cargo login`.
 Run only from the prepared, clean release worktrees.
@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 ORDER = (
     "tnswire", "trixdb-redb",
     "trixdb-core", "trixdb-syntax", "trixdb-ir", "trixdb-storage",
@@ -32,6 +32,7 @@ MANIFESTS["tnswire"] = ROOT.parent / "tnswire/Cargo.toml"
 MANIFESTS["trixdb-redb"] = ROOT / "vendor/redb/Cargo.toml"
 VERSIONS = {name: VERSION for name in ORDER}
 VERSIONS["tnswire"] = "0.1.9"
+VERSIONS["trixdb-redb"] = "0.2.0"
 QUEUE = ROOT / "review/roadmap/check.py"
 
 
