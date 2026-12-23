@@ -760,3 +760,67 @@ fn correlated_scalar_rechecks_cardinality_after_data_changes() {
         assert_eq!(rows(&mut session, sql, &[]), actual);
     }
 }
+
+/// A session under SERIALIZABLE, where every read locks, plans a statement once
+/// too, and apart from the plan the same statement has without those locks.
+#[test]
+fn serializable_reads_reuse_their_own_plans() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    for sql in [
+        "CREATE TABLE a(id INT PRIMARY KEY, grp INT)",
+        "CREATE TABLE b(id INT PRIMARY KEY, aid INT, INDEX b_aid(aid))",
+        "CREATE TABLE sink(id INT)",
+        "INSERT INTO a VALUES (1, 1), (2, 1), (3, 2)",
+        "INSERT INTO b VALUES (1, 1), (2, 1), (3, 3)",
+    ] {
+        session.execute(sql, &[]).unwrap();
+    }
+    let reads = [
+        "SELECT grp FROM a WHERE id = ?",
+        "SELECT grp FROM a WHERE id = ? FOR UPDATE",
+        "SELECT id FROM a WHERE grp = ? ORDER BY id",
+        "SELECT a.id, b.id FROM a JOIN b ON b.aid = a.id WHERE a.id >= ? ORDER BY b.id",
+        "SELECT id FROM a WHERE id >= ? AND id IN (SELECT aid FROM b) ORDER BY id",
+        "SELECT COUNT(*) FROM a WHERE id > ?",
+    ];
+    let expected: Vec<Vec<_>> = reads
+        .iter()
+        .map(|sql| {
+            (1..4)
+                .map(|n| rows(&mut session, sql, &[Value::Int64(n)]))
+                .collect()
+        })
+        .collect();
+    session
+        .execute("SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[])
+        .unwrap();
+    for (sql, expected) in reads.iter().zip(&expected) {
+        for round in 0..2 {
+            session.reset_plan_stats();
+            session.execute("START TRANSACTION", &[]).unwrap();
+            for (n, expected) in (1..4).zip(expected) {
+                assert_eq!(
+                    &rows(&mut session, sql, &[Value::Int64(n)]),
+                    expected,
+                    "{sql}"
+                );
+            }
+            session.execute("COMMIT", &[]).unwrap();
+            if round == 1 {
+                let stats = session.plan_stats();
+                assert_eq!(stats.plan_lowerings, 0, "{sql}: {stats:?}");
+            }
+        }
+    }
+    let write = "INSERT INTO sink SELECT id FROM a WHERE id >= ?";
+    for _ in 0..2 {
+        session.execute("START TRANSACTION", &[]).unwrap();
+        session.execute(write, &[Value::Int64(2)]).unwrap();
+        session.execute("COMMIT", &[]).unwrap();
+    }
+    assert_eq!(
+        rows(&mut session, "SELECT COUNT(*) FROM sink", &[]),
+        vec![vec![Value::Int64(4)]]
+    );
+}

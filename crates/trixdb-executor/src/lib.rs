@@ -26,7 +26,7 @@ pub mod volcano;
 
 pub use inl::ScanInlAccess;
 pub use narrowed::Narrowed;
-pub use operators::{lock_ranges_for_path, lock_scan_ranges};
+pub use operators::{lock_point_row, lock_ranges_for_path, lock_scan_ranges};
 pub use physical::{
     BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalPlan, PhysicalQuery,
     PhysicalScanSpec, PlannedQuery, build_query_executor,

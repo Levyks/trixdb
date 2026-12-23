@@ -812,26 +812,24 @@ impl LockRowsExec {
             return Ok(true);
         }
         let key = trixdb_rowstore::encode::row_key_for_pk_values(&target.table, &key)?;
-        for &partition in &target.partitions {
-            let Some(read) = self.frozen.get(partition, &key)? else {
-                continue;
-            };
-            let acquired = self.runtime.lock_handle.lock_key(
-                (partition, std::sync::Arc::from(key.as_slice())),
-                target.mode,
-                target.wait,
-            )?;
-            if !acquired {
-                return Ok(false);
-            }
-            self.scan_locks().still_current(partition, &key, &read)?;
-            return Ok(true);
-        }
-        Err(DbError::Internal(format!(
-            "a locking read lost the row of {}",
-            target.table.qualified_name()
-        )))
+        self.scan_locks().lock_row(target, &key)
     }
+}
+
+/// Locks the row a point read found under the encoded `key`. `false` when
+/// `SKIP LOCKED` leaves it to its holder.
+pub fn lock_point_row(
+    frozen: &trixdb_storage::FrozenReadView,
+    runtime: &crate::ForUpdateRuntime,
+    target: &LockTarget,
+    key: &[u8],
+) -> Result<bool, DbError> {
+    ScanLocks {
+        frozen,
+        runtime,
+        targets: std::slice::from_ref(target),
+    }
+    .lock_row(target, key)
 }
 
 /// Locks a driving scan before evaluating its residual predicates. The same
@@ -866,6 +864,29 @@ impl LockRowsExec {
 }
 
 impl ScanLocks<'_> {
+    /// Whether the existing row of `target` under `key` is held now.
+    fn lock_row(&self, target: &LockTarget, key: &[u8]) -> Result<bool, DbError> {
+        for &partition in &target.partitions {
+            let Some(read) = self.frozen.get(partition, key)? else {
+                continue;
+            };
+            let acquired = self.runtime.lock_handle.lock_key(
+                (partition, std::sync::Arc::from(key)),
+                target.mode,
+                target.wait,
+            )?;
+            if !acquired {
+                return Ok(false);
+            }
+            self.still_current(partition, key, &read)?;
+            return Ok(true);
+        }
+        Err(DbError::Internal(format!(
+            "a locking read lost the row of {}",
+            target.table.qualified_name()
+        )))
+    }
+
     /// Take the driving scan's gap/next-key interval locks before rows are
     /// visited, so a missing-key equality probe still locks its gap.
     fn acquire_ranges(&self) -> Result<(), DbError> {

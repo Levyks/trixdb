@@ -1001,20 +1001,62 @@ impl DmlSubqueryEval for DmlSubqueryEvaluator<'_> {
     }
 }
 
+/// The programs of a query whose rows another statement consumes: one for
+/// ordinary reads and one whose every read takes shared locks, as MySQL's do
+/// under SERIALIZABLE. `None` inside when the shape depends on the values of an
+/// execution.
+#[derive(Default)]
+struct SourcePrograms {
+    plain: std::sync::OnceLock<Option<QueryProgram>>,
+    shared_reads: std::sync::OnceLock<Option<QueryProgram>>,
+}
+
+impl SourcePrograms {
+    fn compiled(&self) -> bool {
+        self.plain.get().is_some() || self.shared_reads.get().is_some()
+    }
+
+    /// The program this execution runs, compiled by the first that needs it.
+    fn get(
+        &self,
+        ctx: &ReadContext<'_, '_>,
+        compile: impl FnOnce() -> Result<Option<QueryProgram>, DbError>,
+    ) -> Option<&QueryProgram> {
+        let shared_reads = ctx
+            .for_update
+            .as_ref()
+            .is_some_and(|lock| lock.implicit_shared);
+        let slot = if shared_reads {
+            &self.shared_reads
+        } else {
+            &self.plain
+        };
+        let program = match slot.get() {
+            Some(program) => program.as_ref(),
+            // A template that does not bind may still bind with the values of
+            // this execution, which then reports the error it really has.
+            None => match compile() {
+                Ok(compiled) => slot.get_or_init(|| compiled).as_ref(),
+                Err(_) => None,
+            },
+        };
+        program.filter(|program| program.is_current(ctx.catalog.generation()))
+    }
+}
+
 /// A query whose rows another statement consumes. It is compiled by its first
 /// execution and lives as long as the program that holds it, so the cut and
 /// the binding context stay the ones it was compiled for.
 pub(crate) struct SqlSourceQuery {
     query: trixdb_syntax::ast::Query,
     usage: QueryColumnUsage,
-    /// `None` inside when its shape depends on the values of an execution.
-    program: std::sync::OnceLock<Option<QueryProgram>>,
+    programs: SourcePrograms,
 }
 
 impl std::fmt::Debug for SqlSourceQuery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqlSourceQuery")
-            .field("compiled", &self.program.get().is_some())
+            .field("compiled", &self.programs.compiled())
             .finish_non_exhaustive()
     }
 }
@@ -1024,30 +1066,17 @@ impl SqlSourceQuery {
         Self {
             usage: analyze_query_column_usage(&query, config.dialect()),
             query,
-            program: std::sync::OnceLock::new(),
+            programs: SourcePrograms::default(),
         }
     }
 
     fn collect(&self, ctx: &ReadContext<'_, '_>) -> Result<DmlSourceRows, DbError> {
-        if ctx
-            .for_update
-            .as_ref()
-            .is_some_and(|lock| lock.implicit_shared)
-        {
-            return drain(plan_query_with_column_usage(&self.query, ctx, &self.usage)?);
-        }
-        let program = match self.program.get() {
-            Some(program) => program.as_ref(),
-            // A template that does not bind may still bind with the values of
-            // this execution, which then reports the error it really has.
-            None => match QueryProgram::compile_body(&self.query, ctx, &self.usage) {
-                Ok(compiled) => self.program.get_or_init(|| compiled).as_ref(),
-                Err(_) => None,
-            },
-        };
+        let program = self.programs.get(ctx, || {
+            QueryProgram::compile_body(&self.query, ctx, &self.usage)
+        });
         drain(match program {
-            Some(program) if program.is_current(ctx.catalog.generation()) => program.open(ctx)?,
-            _ => plan_query_with_column_usage(&self.query, ctx, &self.usage)?,
+            Some(program) => program.open(ctx)?,
+            None => plan_query_with_column_usage(&self.query, ctx, &self.usage)?,
         })
     }
 
@@ -1094,13 +1123,13 @@ struct JoinSourceQuery {
     from: Vec<trixdb_syntax::ast::TableWithJoins>,
     selection: Option<trixdb_syntax::ast::Expr>,
     usage: crate::frontend_compiler::QueryColumnUsage,
-    program: std::sync::OnceLock<Option<QueryProgram>>,
+    programs: SourcePrograms,
 }
 
 impl std::fmt::Debug for JoinSourceQuery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JoinSourceQuery")
-            .field("compiled", &self.program.get().is_some())
+            .field("compiled", &self.programs.compiled())
             .finish_non_exhaustive()
     }
 }
@@ -1121,35 +1150,17 @@ impl DmlSourcePlan for JoinSourceQuery {
                 request.cancel.clone(),
             )
         };
-        if ctx
-            .for_update
-            .as_ref()
-            .is_some_and(|lock| lock.implicit_shared)
-        {
-            return crate::frontend_compiler::plan_write_source(
+        let program = self.programs.get(&ctx, || {
+            QueryProgram::compile_write_source(
                 &self.from,
                 self.selection.as_ref(),
                 &ctx,
                 &self.usage,
-            );
-        }
-        let program = match self.program.get() {
-            Some(program) => program.as_ref(),
-            None => match QueryProgram::compile_write_source(
-                &self.from,
-                self.selection.as_ref(),
-                &ctx,
-                &self.usage,
-            ) {
-                Ok(compiled) => self.program.get_or_init(|| compiled).as_ref(),
-                Err(_) => None,
-            },
-        };
+            )
+        });
         match program {
-            Some(program) if program.is_current(ctx.catalog.generation()) => {
-                drain(program.open(&ctx)?)
-            }
-            _ => crate::frontend_compiler::plan_write_source(
+            Some(program) => drain(program.open(&ctx)?),
+            None => crate::frontend_compiler::plan_write_source(
                 &self.from,
                 self.selection.as_ref(),
                 &ctx,
@@ -1170,7 +1181,7 @@ pub(crate) fn join_source_query(
             all_columns: true,
             ..Default::default()
         },
-        program: std::sync::OnceLock::new(),
+        programs: SourcePrograms::default(),
     }))
 }
 

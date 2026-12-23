@@ -207,3 +207,71 @@ fn lists_combine_with_other_predicates_writes_and_locks() {
         );
     }
 }
+
+/// A text list finds the rows its `OR` spelling does, by key or by filter.
+#[test]
+fn long_text_lists_match_or_spelling() {
+    for (config, collation) in [
+        (SessionConfig::oracle(), ""),
+        (SessionConfig::mysql(), ""),
+        (SessionConfig::mysql(), " COLLATE utf8mb4_bin"),
+    ] {
+        let engine = Engine::in_memory().unwrap();
+        let mut session = engine.session(config);
+        for sql in [
+            format!(
+                "CREATE TABLE t (id VARCHAR(20){collation} PRIMARY KEY, tag VARCHAR(20){collation})"
+            ),
+            format!(
+                "CREATE TABLE pair (a VARCHAR(20){collation}, b INT, tag VARCHAR(20){collation}, PRIMARY KEY (a, b))"
+            ),
+        ] {
+            session.execute(&sql, &[]).unwrap();
+        }
+        for n in 0..60 {
+            let tag = if n % 7 == 0 {
+                "NULL".to_string()
+            } else {
+                format!("'Tag{n}'")
+            };
+            for sql in [
+                format!("INSERT INTO t VALUES ('Key{n}', {tag})"),
+                format!("INSERT INTO pair VALUES ('Key{}', {n}, {tag})", n / 2),
+            ] {
+                session.execute(&sql, &[]).unwrap();
+            }
+        }
+        let mut long: Vec<Value> = (20..50)
+            .map(|n| {
+                let prefix = if n % 2 == 0 { "KEY" } else { "Key" };
+                Value::Varchar(format!("{prefix}{n}"))
+            })
+            .collect();
+        long.extend(["Tag3", "TAG4", "Key21", "absent"].map(|text| Value::Varchar(text.into())));
+        let mut with_null = long.clone();
+        with_null.push(Value::Null);
+        for binds in [long, with_null, vec![Value::Null, Value::Null]] {
+            for (table, column) in [("t", "id"), ("t", "tag"), ("pair", "a"), ("pair", "tag")] {
+                for negated in [false, true] {
+                    for rest in ["", " AND tag <> 'Tag23'"] {
+                        let marks = vec!["?"; binds.len()].join(", ");
+                        let equal = vec![format!("{column} = ?"); binds.len()].join(" OR ");
+                        let not = if negated { "NOT " } else { "" };
+                        let listed =
+                            format!("SELECT * FROM {table} WHERE {column} {not}IN ({marks}){rest}");
+                        let spelled = format!("SELECT * FROM {table} WHERE {not}({equal}){rest}");
+                        let sorted = |mut rows: Vec<Vec<Value>>| {
+                            rows.sort_by_key(|row| format!("{row:?}"));
+                            rows
+                        };
+                        assert_eq!(
+                            sorted(query(&mut session, &listed, &binds)),
+                            sorted(query(&mut session, &spelled, &binds)),
+                            "{listed} {collation}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

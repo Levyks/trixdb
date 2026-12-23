@@ -26,7 +26,9 @@ use trixdb_ir::spec::{FetchCount, FetchWindow, JoinType, RowLimit, RowWindow, Se
 use trixdb_planner::access::{
     AccessTemplate, choose_access, exactly_enforced, partition_bounds, primary_suffix_bounds,
 };
-use trixdb_planner::logical::{ConjunctId, LogicalConjunct, LogicalLockTarget, RowLockWait};
+use trixdb_planner::logical::{
+    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalLockTarget, RowLockWait,
+};
 
 use super::program::bind_access;
 use super::recursive::{Member, RecursiveTable};
@@ -866,6 +868,26 @@ fn execution_stats<'a>(
     ctx.instr.as_deref().filter(|_| !frame.is_describing())
 }
 
+/// How a locking clause holds its rows, under the execution's `timeout`.
+pub(super) fn lock_policy(
+    spec: &LogicalLockSpec,
+    timeout: Option<u64>,
+) -> (trixdb_storage::LockMode, trixdb_storage::LockWait) {
+    let mode = if spec.exclusive {
+        trixdb_storage::LockMode::Exclusive
+    } else {
+        trixdb_storage::LockMode::Shared
+    };
+    let wait = match spec.wait {
+        RowLockWait::Wait(limit) => {
+            trixdb_storage::LockWait::Wait(timeout.map_or(limit, std::time::Duration::from_secs))
+        }
+        RowLockWait::NoWait => trixdb_storage::LockWait::NoWait,
+        RowLockWait::SkipLocked => trixdb_storage::LockWait::SkipLocked,
+    };
+    (mode, wait)
+}
+
 fn lock_target(
     target: &LogicalLockTarget,
     timeout: Option<u64>,
@@ -877,13 +899,7 @@ fn lock_target(
         columns,
         spec,
     } = target;
-    let wait = match spec.wait {
-        RowLockWait::Wait(limit) => {
-            trixdb_storage::LockWait::Wait(timeout.map_or(limit, std::time::Duration::from_secs))
-        }
-        RowLockWait::NoWait => trixdb_storage::LockWait::NoWait,
-        RowLockWait::SkipLocked => trixdb_storage::LockWait::SkipLocked,
-    };
+    let (mode, wait) = lock_policy(spec, timeout);
     Ok(LockTarget {
         table: Arc::clone(table),
         partitions: scan_partitions(ctx, frame, table, &[])?
@@ -895,11 +911,7 @@ fn lock_target(
             .iter()
             .map(|column| columns[*column])
             .collect(),
-        mode: if spec.exclusive {
-            trixdb_storage::LockMode::Exclusive
-        } else {
-            trixdb_storage::LockMode::Shared
-        },
+        mode,
         wait,
         ranges: Vec::new(),
     })

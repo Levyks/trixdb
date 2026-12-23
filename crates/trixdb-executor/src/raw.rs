@@ -2,9 +2,9 @@
 
 use std::cmp::Ordering;
 
-use trixdb_core::{DataType, DbError, Decimal, Value};
+use trixdb_core::{CollationId, DataType, DbError, Decimal, Domain, Value};
 use trixdb_ir::CompareOp;
-use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprList, ExprRef};
 use trixdb_storage::row_codec::{RawCol, RawRow};
 
 /// What the stored bytes say about a predicate.
@@ -93,6 +93,15 @@ enum RawTest {
         has_null: bool,
         negated: bool,
     },
+    /// `IN` a list of texts, as the sorted keys the column's collation equates
+    /// them by.
+    InTexts {
+        column: usize,
+        collation: CollationId,
+        keys: Vec<Vec<u8>>,
+        has_null: bool,
+        negated: bool,
+    },
     Like {
         column: usize,
         pattern: String,
@@ -160,6 +169,23 @@ impl RawTest {
                 }
                 RawCol::Fallback => None,
             },
+            Self::InTexts {
+                column,
+                collation,
+                keys,
+                has_null,
+                negated,
+            } => match row.col_str(*column)? {
+                RawCol::Null => Some(false),
+                RawCol::Value(text) => {
+                    let key = collation.group_key(text);
+                    let found = keys
+                        .binary_search_by(|known| known.as_slice().cmp(key.as_ref()))
+                        .is_ok();
+                    Some(found != *negated && (found || !has_null))
+                }
+                RawCol::Fallback => None,
+            },
             Self::Like {
                 column,
                 pattern,
@@ -219,9 +245,16 @@ fn collect(expr: ExprRef<'_>, out: &mut Vec<RawTest>) -> bool {
             list,
             negated,
         } => {
-            let Some((column, DataType::Int64 | DataType::Decimal { .. })) = column(expr) else {
+            let Some((column, data_type)) = column(expr) else {
                 return false;
             };
+            if !matches!(data_type, DataType::Int64 | DataType::Decimal { .. }) {
+                let Some(test) = in_texts(column, data_type, list, *negated) else {
+                    return false;
+                };
+                out.push(test);
+                return true;
+            }
             let mut values = Vec::with_capacity(list.len());
             let mut has_null = false;
             for item in list {
@@ -268,6 +301,40 @@ fn collect(expr: ExprRef<'_>, out: &mut Vec<RawTest>) -> bool {
         }
         _ => false,
     }
+}
+
+/// The test of a text column against a list of texts and NULLs.
+fn in_texts(
+    column: usize,
+    data_type: &DataType,
+    list: ExprList<'_>,
+    negated: bool,
+) -> Option<RawTest> {
+    if matches!(data_type, DataType::Enum { .. } | DataType::Set { .. }) {
+        return None;
+    }
+    let Ok(Domain::Text { collation, .. }) = Domain::from_data_type(data_type) else {
+        return None;
+    };
+    let mut keys = Vec::with_capacity(list.len());
+    let mut has_null = false;
+    for item in list {
+        match item.typed_bind().unwrap_or(item).node() {
+            ExprKind::Literal(Value::Varchar(text)) => {
+                keys.push(collation.group_key(text).into_owned());
+            }
+            ExprKind::Literal(Value::Null) => has_null = true,
+            _ => return None,
+        }
+    }
+    keys.sort_unstable();
+    Some(RawTest::InTexts {
+        column,
+        collation,
+        keys,
+        has_null,
+        negated,
+    })
 }
 
 fn column<'a>(expr: ExprRef<'a>) -> Option<(usize, &'a DataType)> {
@@ -357,7 +424,15 @@ mod tests {
             (
                 DataType::Text(TextType::new(TextKind::Char, Some(8), false)),
                 texts.clone(),
-                texts,
+                texts.clone(),
+            ),
+            (
+                DataType::Collated {
+                    max_len: Some(8),
+                    collation: CollationId::UTF8MB4_0900_AI_CI,
+                },
+                texts.clone(),
+                vec![],
             ),
             (
                 DataType::Bool,
@@ -422,6 +497,21 @@ mod tests {
                 for list in [
                     vec![Value::Int64(7), Value::Int64(-7), Value::Int64(0)],
                     vec![Value::Int64(i64::MAX), Value::Null],
+                    vec![Value::Null],
+                ] {
+                    for negated in [false, true] {
+                        let list = list.iter().cloned().map(BoundExpr::literal).collect();
+                        predicates.push(BoundExpr::in_list(column(1, data_type), list, negated));
+                    }
+                }
+            }
+            if matches!(
+                data_type,
+                DataType::Varchar { .. } | DataType::Text(_) | DataType::Collated { .. }
+            ) {
+                for list in [
+                    vec![text("abc"), text("A%B"), text("a "), text("zz")],
+                    vec![text("AÇÃO"), Value::Null],
                     vec![Value::Null],
                 ] {
                     for negated in [false, true] {

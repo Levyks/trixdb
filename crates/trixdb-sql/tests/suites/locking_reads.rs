@@ -859,3 +859,89 @@ fn mysql_locking_reads_recognize_own_writes_after_an_unrelated_commit() {
         [9]
     );
 }
+
+/// A point read under a lock holds what the same read through the operators
+/// does, by primary key and by unique index.
+#[test]
+fn a_direct_point_read_locks_like_the_planned_one() {
+    for config in [SessionConfig::oracle, SessionConfig::mysql] {
+        for generic_only in [false, true] {
+            let engine = Engine::in_memory().unwrap();
+            let mut holder = engine.session(config());
+            run(
+                &mut holder,
+                "CREATE TABLE t (id INT PRIMARY KEY, u INT, v INT, UNIQUE (u))",
+            );
+            for n in [1, 2, 4] {
+                run(
+                    &mut holder,
+                    &format!("INSERT INTO t VALUES ({n}, {}, 0)", n * 10),
+                );
+            }
+            run(&mut holder, "COMMIT");
+            holder.set_plan_controls(trixdb_sql::controls::PlanControls {
+                generic_only,
+                ..Default::default()
+            });
+            let mysql = is_mysql(config);
+            // The read, the rows it returns and the rows it holds. MySQL holds
+            // what it visited, Oracle what it returned.
+            let rejected = if mysql { vec![2] } else { vec![] };
+            for (sql, returned, locked) in [
+                ("SELECT id FROM t WHERE id = 2", vec![2], vec![2]),
+                ("SELECT id FROM t WHERE u = 20", vec![2], vec![2]),
+                (
+                    "SELECT id FROM t WHERE id = 2 AND v = 1",
+                    vec![],
+                    rejected.clone(),
+                ),
+                ("SELECT id FROM t WHERE u = 20 AND v = 1", vec![], rejected),
+                ("SELECT id FROM t WHERE id = 3", vec![], vec![]),
+                ("SELECT id FROM t WHERE u = 30", vec![], vec![]),
+            ] {
+                for clause in ["FOR UPDATE", "FOR UPDATE NOWAIT", "FOR UPDATE SKIP LOCKED"] {
+                    let sql = format!("{sql} {clause}");
+                    run(&mut holder, if mysql { "BEGIN" } else { "COMMIT" });
+                    holder.reset_plan_stats();
+                    assert_eq!(ids(&mut holder, &sql), returned, "{sql} {generic_only}");
+                    let direct = holder.plan_stats().simple_selects;
+                    assert_eq!(direct, u64::from(!generic_only), "{sql}");
+                    let mut other = engine.session(config());
+                    assert_eq!(held(&mut other, "t"), locked, "{sql} {generic_only}");
+                    run(&mut other, "ROLLBACK");
+                    run(&mut holder, "ROLLBACK");
+                    assert_eq!(held(&mut other, "t"), Vec::<i64>::new(), "{sql}");
+                }
+            }
+            // A row another transaction holds.
+            let mut other = engine.session(config());
+            if mysql {
+                run(&mut other, "BEGIN");
+            }
+            assert_eq!(
+                ids(&mut other, "SELECT id FROM t WHERE id = 2 FOR UPDATE"),
+                [2]
+            );
+            for key in ["id = 2", "u = 20"] {
+                assert_eq!(
+                    ids(
+                        &mut holder,
+                        &format!("SELECT id FROM t WHERE {key} FOR UPDATE SKIP LOCKED")
+                    ),
+                    Vec::<i64>::new()
+                );
+                let error = holder
+                    .execute(
+                        &format!("SELECT id FROM t WHERE {key} FOR UPDATE NOWAIT"),
+                        &[],
+                    )
+                    .err()
+                    .unwrap();
+                assert!(
+                    !matches!(error, DbError::Internal(_)),
+                    "{key} {generic_only}: {error:?}"
+                );
+            }
+        }
+    }
+}

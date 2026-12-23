@@ -9,19 +9,21 @@
 use std::sync::Arc;
 
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
-use trixdb_executor::operators::{Executor, compare_keys_for_sort};
+use trixdb_executor::operators::{Executor, LockTarget, compare_keys_for_sort};
 use trixdb_executor::{
     IndexWalk, RangeBinding, RawTruth, RowRead, compare_raw, compares_raw, partitions_for_scan,
     scan_table_rows,
 };
-use trixdb_ir::access::RangeProgram;
+use trixdb_ir::access::{AccessPath, RangeProgram};
 use trixdb_ir::expr::{AggregateFunc, BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::{BinaryOp, CompareOp};
 use trixdb_planner::access::{choose_access, exactly_enforced, partition_bounds};
+use trixdb_planner::logical::LogicalLockSpec;
 use trixdb_planner::{IndexRangeChoice, RangeConjunct, RangeOrder, choose_index_range};
 use trixdb_storage::row_codec::{RawCol, RawRow};
 use trixdb_storage::{FrozenReadView, KvSnapshot, Transaction};
 
+use super::compiled::lock_policy;
 use super::{LogicalPlan, LogicalQuery};
 use crate::catalog::TableDef;
 use crate::controls::PlanInstrumentation;
@@ -48,6 +50,9 @@ pub(crate) struct DirectPlan {
     pub(crate) catalog_generation: u64,
     /// Resolved by each execution, whose values may set it.
     limit: Option<RowLimit<Operand>>,
+    /// The lock a locking read takes on its one row. Only a point read has a
+    /// direct path then.
+    lock: Option<LogicalLockSpec>,
     table: Arc<TableDef>,
     projection: Vec<Projection>,
     is_count_star: bool,
@@ -322,6 +327,13 @@ impl DirectPlan {
             }
             _ => return None,
         };
+        let (relation, lock) = match relation.as_ref() {
+            LogicalPlan::LockRows { input, targets } => match targets.as_slice() {
+                [target] if !subquery => (input, Some(target.spec)),
+                _ => return None,
+            },
+            _ => (relation, None),
+        };
         let (table, filter) = match relation.as_ref() {
             LogicalPlan::TableScan(scan) if scan.scan_predicate.is_none() => (&scan.table, None),
             LogicalPlan::Selection {
@@ -441,12 +453,12 @@ impl DirectPlan {
         } else {
             None
         };
-        let direct_index_range = if !subquery && table.partition.is_none() && direct_point.is_none()
-        {
-            build_index_spec(&table, &predicate, &sort_keys, counts_rows(&limit))
-        } else {
-            None
-        };
+        let direct_index_range =
+            if !subquery && lock.is_none() && table.partition.is_none() && direct_point.is_none() {
+                build_index_spec(&table, &predicate, &sort_keys, counts_rows(&limit))
+            } else {
+                None
+            };
         if limit.is_some() && !uniquely_bounded && direct_index_range.is_none() {
             return None;
         }
@@ -454,6 +466,7 @@ impl DirectPlan {
         Some(Self {
             catalog_generation,
             limit,
+            lock,
             table,
             projection,
             is_count_star,
@@ -1493,7 +1506,8 @@ pub(crate) fn execute_snapshot(
     instr: Option<&Arc<PlanInstrumentation>>,
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<DirectOutput>, DbError> {
-    if plan.catalog_generation != catalog.generation() {
+    // A snapshot has no transaction to hold a lock.
+    if plan.catalog_generation != catalog.generation() || plan.lock.is_some() {
         return Ok(None);
     }
     let instr_ref = instr.map(|i| i.as_ref());
@@ -1524,6 +1538,7 @@ pub(crate) fn execute_snapshot(
             plan,
             direct,
             window,
+            None,
             ReadView::Snapshot(snapshot.as_ref()),
             config,
             binds,
@@ -1554,16 +1569,23 @@ pub(crate) fn execute_snapshot(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Direct execution inside a transaction, which takes the locks of a locking
+/// read.
 pub(crate) fn execute_txn(
     plan: &Arc<DirectPlan>,
-    txn: &Transaction,
-    catalog: &crate::catalog::CatalogState,
-    config: &dyn BindConfig,
-    binds: &[Value],
-    instr: Option<&Arc<PlanInstrumentation>>,
-    cancel: &trixdb_core::cancel::Cancel,
+    ctx: &trixdb_compiler_port::QueryContext<'_>,
 ) -> Result<Option<DirectOutput>, DbError> {
+    let (txn, catalog, config, binds) = (ctx.txn, ctx.catalog, ctx.config, ctx.binds);
+    let (instr, cancel) = (ctx.instr.as_ref(), &ctx.cancel);
+    let locking = match (plan.lock, &ctx.for_update) {
+        (None, _) => None,
+        (Some(spec), Some(runtime)) => Some(PointLock {
+            spec,
+            runtime,
+            frozen: ctx.frozen,
+        }),
+        (Some(_), None) => return Ok(None),
+    };
     if plan.catalog_generation != catalog.generation() {
         return Ok(None);
     }
@@ -1595,6 +1617,7 @@ pub(crate) fn execute_txn(
             plan,
             direct,
             window,
+            locking,
             ReadView::Txn(txn),
             config,
             binds,
@@ -1715,6 +1738,50 @@ fn point_read<'a>(view: ReadView<'a>) -> trixdb_executor::PointRead<'a> {
     }
 }
 
+/// What a locking point read needs to hold its row.
+#[derive(Clone, Copy)]
+struct PointLock<'a> {
+    spec: LogicalLockSpec,
+    runtime: &'a trixdb_executor::ForUpdateRuntime,
+    frozen: &'a FrozenReadView,
+}
+
+impl PointLock<'_> {
+    /// The lock of the row, and of its gap where the isolation level holds
+    /// those, for the canonical `key` of `direct`.
+    fn target(
+        &self,
+        plan: &DirectPlan,
+        direct: &PointSpec,
+        key: &[Value],
+    ) -> Result<LockTarget, DbError> {
+        let ranges = if self.runtime.range_locks {
+            let path = match &direct.target {
+                PointTarget::PrimaryKey { .. } => AccessPath::Point(key.to_vec()),
+                PointTarget::UniqueIndex { index_id, .. } => AccessPath::IndexRange {
+                    index_id: *index_id,
+                    prefix: key.to_vec(),
+                    lower: None,
+                    upper: None,
+                },
+            };
+            trixdb_executor::lock_ranges_for_path(&plan.table, &path)?
+        } else {
+            Vec::new()
+        };
+        let (mode, wait) = lock_policy(&self.spec, self.runtime.wait_secs);
+        Ok(LockTarget {
+            table: Arc::clone(&plan.table),
+            // Unpartitioned tables live in partition 0.
+            partitions: vec![0],
+            primary_key: plan.table.primary_key.clone(),
+            mode,
+            wait,
+            ranges,
+        })
+    }
+}
+
 /// The columns of a point read, and its row if there is one.
 type PointRow = (Arc<[ColumnMeta]>, Option<Row>);
 
@@ -1723,6 +1790,7 @@ fn try_execute_direct_point(
     plan: &DirectPlan,
     direct: &PointSpec,
     window: RowWindow,
+    locking: Option<PointLock<'_>>,
     view: ReadView<'_>,
     config: &dyn BindConfig,
     binds: &[Value],
@@ -1757,6 +1825,16 @@ fn try_execute_direct_point(
     if let Some(instr) = instr {
         instr.stats.count(&instr.stats.program_executions, 1);
     }
+    // The key or its gap is held before the row is read, whether or not the
+    // rest of the predicate accepts the row.
+    let locking = match locking {
+        Some(locking) => {
+            let target = locking.target(plan, direct, key_values)?;
+            trixdb_executor::lock_scan_ranges(locking.frozen, locking.runtime, &target)?;
+            Some((locking, target))
+        }
+        None => None,
+    };
     let read = point_read(view);
     let row_key = match &direct.target {
         PointTarget::PrimaryKey { .. } => {
@@ -1799,6 +1877,14 @@ fn try_execute_direct_point(
             )?;
             Ok(())
         })?;
+        if matched && let Some((locking, target)) = &locking {
+            matched = trixdb_executor::lock_point_row(
+                locking.frozen,
+                locking.runtime,
+                target,
+                row_key.as_bytes(),
+            )?;
+        }
         // The one row there can be is the first an offset leaves out.
         if matched && window.offset == 0 {
             row = Some(project_owned_point(plan, row_values)?);

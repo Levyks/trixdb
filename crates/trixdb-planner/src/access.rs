@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use trixdb_catalog::{IndexDef, TableDef};
 use trixdb_core::{DataType, Row, Value};
 use trixdb_ir::access::{AccessPath, KeyBound, PrimaryRange, ProbeShape};
-use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, ScalarFunc};
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprList, ExprRef, ScalarFunc};
 use trixdb_ir::{BinaryOp, CompareOp};
 
 /// The column comparisons of a predicate's conjuncts. `V` is what a key is
@@ -841,6 +841,23 @@ pub fn exactly_enforced(predicate: &BoundExpr, table: &TableDef, force_base: boo
     )
 }
 
+/// Whether an `IN` list alone reads exactly the rows it accepts: each item is
+/// a key of the leading primary-key column, or NULL, which accepts no row.
+fn list_enforced(
+    table: &TableDef,
+    column: usize,
+    list: ExprList<'_>,
+    exact: &dyn Fn(&TableDef, usize, ExprRef<'_>) -> bool,
+) -> bool {
+    let null = |item: ExprRef<'_>| matches!(item.node(), ExprKind::Literal(Value::Null));
+    table.primary_key.first() == Some(&column)
+        && list.len() <= MAX_POINT_LIST
+        && list.iter().any(|item| !null(item))
+        && list
+            .iter()
+            .all(|item| null(item) || exact(table, column, item))
+}
+
 /// What a compiled access may treat as an exact key: binding guards it.
 fn is_exact_operand(table: &TableDef, column: usize, operand: ExprRef<'_>) -> bool {
     match operand.node() {
@@ -855,6 +872,16 @@ fn enforced(
     force_base: bool,
     exact: &dyn Fn(&TableDef, usize, ExprRef<'_>) -> bool,
 ) -> bool {
+    if let ExprKind::InList {
+        expr,
+        list,
+        negated: false,
+    } = predicate.node()
+    {
+        return !force_base
+            && matches!(expr.node(), ExprKind::Column { index, .. }
+                if list_enforced(table, *index, list, exact));
+    }
     let mut stats = ExactStats::default();
     if force_base
         || !collect_exact(predicate.as_ref(), table, exact, &mut stats)

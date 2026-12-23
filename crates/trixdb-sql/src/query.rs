@@ -43,15 +43,18 @@ pub(crate) struct SqlQuery {
     /// By slot: every occurrence of the bind is a row count or compared with a
     /// column.
     compared_slots: Vec<bool>,
-    /// Those plans, one per set of bind types, most recently used first.
+    /// The plans made at execution, most recently used first: one per set of
+    /// those types, and apart from them the ones whose every read locks.
     typed: Mutex<Vec<(Vec<trixdb_ir::mysql::Ty>, Arc<TypedPlan>)>>,
     mysql_routines: bool,
 }
 
-/// A MySQL statement planned for one set of bind types.
+/// A statement planned by an execution, for its bind types and isolation.
 struct TypedPlan {
-    /// The statement's layout with `value_typed` set, which nested plans built
-    /// at execution read too.
+    /// Every read takes shared locks, as MySQL's do under SERIALIZABLE.
+    shared_reads: bool,
+    /// The statement's layout, with `value_typed` set when the plan is by bind
+    /// types. Nested plans built at execution read it too.
     layout: BindLayout,
     /// `None` when the shape depends on more than the types, such as a
     /// statement clock or temporal arithmetic over parameters; those
@@ -164,21 +167,25 @@ impl SqlQuery {
 }
 
 impl SqlQuery {
-    /// The plan for the types of this execution's values, compiled on first
-    /// sight of those types.
-    fn typed_plan(&self, ctx: &QueryContext<'_>) -> Result<Arc<TypedPlan>, DbError> {
-        if let Some(plan) = self.cached_typed_plan(ctx.binds) {
+    /// The plan for the isolation of this execution and the types of its
+    /// values, compiled on first sight of them.
+    fn typed_plan(
+        &self,
+        ctx: &QueryContext<'_>,
+        shared_reads: bool,
+    ) -> Result<Arc<TypedPlan>, DbError> {
+        if let Some(plan) = self.cached_typed_plan(ctx.binds, shared_reads) {
             return Ok(plan);
         }
-        let signature: Vec<_> = ctx
-            .binds
+        let signature: Vec<_> = self
+            .typed_binds(ctx.binds)
             .iter()
             .enumerate()
             .map(|(slot, value)| self.plan_type(slot, value))
             .collect();
         let read = ReadContext::of_query(ctx);
         let layout = BindLayout {
-            value_typed: true,
+            value_typed: self.replan_with_binds,
             ..read.layout.clone()
         };
         let typed_read = ReadContext {
@@ -189,9 +196,11 @@ impl SqlQuery {
             QueryProgram::compile_body(query_of(&self.parsed)?, &typed_read, &self.usage)?;
         let direct = program
             .as_ref()
+            .filter(|_| self.replan_with_binds || self.declared.iter().all(direct_reads_declared))
             .and_then(QueryProgram::direct_select)
             .map(Arc::new);
         let plan = Arc::new(TypedPlan {
+            shared_reads,
             layout,
             program,
             direct,
@@ -217,12 +226,20 @@ impl SqlQuery {
         }
     }
 
+    /// The values whose types choose the plan: none when the statement is
+    /// planned from its declared types.
+    fn typed_binds<'a>(&self, binds: &'a [Value]) -> &'a [Value] {
+        if self.replan_with_binds { binds } else { &[] }
+    }
+
     /// The plan already compiled for the types of `binds`, made the most
     /// recently used.
-    fn cached_typed_plan(&self, binds: &[Value]) -> Option<Arc<TypedPlan>> {
+    fn cached_typed_plan(&self, binds: &[Value], shared_reads: bool) -> Option<Arc<TypedPlan>> {
+        let binds = self.typed_binds(binds);
         let mut plans = self.typed.lock().unwrap_or_else(|error| error.into_inner());
-        let found = plans.iter().position(|(types, _)| {
-            types.len() == binds.len()
+        let found = plans.iter().position(|(types, plan)| {
+            plan.shared_reads == shared_reads
+                && types.len() == binds.len()
                 && types
                     .iter()
                     .zip(binds)
@@ -245,33 +262,19 @@ impl QueryPort for SqlQuery {
     fn open(&self, ctx: &QueryContext<'_>) -> Result<QueryOutput, DbError> {
         // Locking policy is chosen at execution, including for prepared statements
         // compiled before the session changed isolation.
-        if ctx
+        let shared_reads = ctx
             .for_update
             .as_ref()
-            .is_some_and(|lock| lock.implicit_shared)
-        {
-            return Ok(QueryOutput::Planned(plan_query_with_column_usage(
-                query_of(&self.parsed)?,
-                &ReadContext::of_query(ctx),
-                &self.usage,
-            )?));
-        }
-        if self.replan_with_binds {
-            let typed = self.typed_plan(ctx)?;
+            .is_some_and(|lock| lock.implicit_shared);
+        if shared_reads || self.replan_with_binds {
+            let typed = self.typed_plan(ctx, shared_reads)?;
             let read = ReadContext {
                 layout: &typed.layout,
                 ..ReadContext::of_query(ctx)
             };
             if let Some(direct) = &typed.direct
-                && let Some(output) = direct::execute_txn(
-                    direct,
-                    ctx.txn,
-                    ctx.catalog,
-                    ctx.config,
-                    ctx.binds,
-                    ctx.instr.as_ref(),
-                    &ctx.cancel,
-                )?
+                && (self.replan_with_binds || values_fit_declared(&self.declared, ctx.binds))
+                && let Some(output) = direct::execute_txn(direct, ctx)?
             {
                 if let Some(instr) = &ctx.instr {
                     instr.stats.count(&instr.stats.simple_selects, 1);
@@ -293,15 +296,7 @@ impl QueryPort for SqlQuery {
         let read = ReadContext::of_query(ctx);
         if let Some(direct) = &self.direct
             && values_fit_declared(&self.declared, ctx.binds)
-            && let Some(output) = direct::execute_txn(
-                direct,
-                ctx.txn,
-                ctx.catalog,
-                ctx.config,
-                ctx.binds,
-                ctx.instr.as_ref(),
-                &ctx.cancel,
-            )?
+            && let Some(output) = direct::execute_txn(direct, ctx)?
         {
             if let Some(instr) = &ctx.instr {
                 instr.stats.count(&instr.stats.simple_selects, 1);
@@ -326,7 +321,7 @@ impl QueryPort for SqlQuery {
         // transaction.
         let typed;
         let direct = if self.replan_with_binds {
-            typed = self.cached_typed_plan(read.binds);
+            typed = self.cached_typed_plan(read.binds, false);
             match typed.as_ref().and_then(|typed| typed.direct.as_ref()) {
                 Some(direct) => direct,
                 None => return Ok(None),
