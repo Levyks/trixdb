@@ -1,0 +1,41 @@
+---
+import Base from '../layouts/Base.astro';
+import Footer from '../components/Footer.astro';
+import { statements } from '../data/measures';
+import { url } from '../lib/url';
+const file = (path: string) => `https://github.com/Levyks/trixdb/blob/master/${path}`;
+const ms = (n: number) => n.toFixed(1);
+---
+<Base title="Speed" section="performance">
+  <main id="main" class="wrap">
+    <h1>Speed</h1>
+    <p class="lead">Next to SQLite, which is hard to beat inside a program. TrixDB takes about twice as long over all of these together, and wins some.</p>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>In memory, milliseconds</th><th>SQLite</th><th>TrixDB, MySQL</th><th>TrixDB, Oracle</th></tr></thead>
+        <tbody>{statements.map(([name, sqlite, mysql, oracle]) => <tr><th scope="row">{name}</th>{[sqlite, mysql, oracle].map((n) => <td data-best={n === Math.min(sqlite, mysql, oracle) || undefined}>{ms(n)}</td>)}</tr>)}</tbody>
+      </table>
+    </div>
+    <h2>Where the time goes</h2>
+    <p>Updates and deletes of many rows are the weakest part, because each row keeps its older versions for transactions that still read them. Grouping and window functions are the strongest.</p>
+    <p>One row by key takes about a microsecond. Over the network the trip costs far more than that.</p>
+    <p>On disk, a commit waits for the disk once, and commits that arrive together share that wait. <a href={url('guides/transactions/#when-a-commit-fails')}>Many sessions save much more per second than one</a>.</p>
+    <h2>How it was measured</h2>
+    <p>On 22 December 2026, on one Windows laptop, with one session, 10,000 customers, 100,000 orders and their lines. Each number is the best of two rounds. It is a first look, not a careful benchmark. <a href={file('PERFORMANCE.md')}>The notes in the repository</a> have the details, and the other measurements.</p>
+  </main>
+  <Footer />
+</Base>
+<style>
+  main { padding-top: 56px; }
+  h1 { font-size: clamp(2.1rem, 4.4vw, 3rem); letter-spacing: -0.03em; }
+  .lead { margin-top: 12px; max-width: 62ch; font-size: 1.12rem; color: var(--muted); }
+  .scroll { margin-top: 44px; overflow-x: auto; }
+  table { width: 100%; max-width: 860px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 10px 0 10px 24px; border-bottom: 1px solid var(--line); text-align: right; font-weight: 400; white-space: nowrap; }
+  th:first-child { padding-left: 0; text-align: left; }
+  thead th { font-size: 0.9rem; color: var(--muted); }
+  td { color: var(--muted); }
+  [data-best] { color: var(--text); font-weight: 600; }
+  h2 { margin-top: 72px; font-size: 1.4rem; }
+  h2 ~ p { margin-top: 12px; max-width: 68ch; color: var(--muted); }
+</style>

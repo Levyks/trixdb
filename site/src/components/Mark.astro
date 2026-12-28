@@ -1,0 +1,7 @@
+---
+// A database of three folded parts.
+import { url } from '../lib/url';
+const { height = 28 } = Astro.props;
+---
+<img src={url('mark.svg')} alt="" height={height} width={height} />
+<style>img { display: block; flex: none; }</style>

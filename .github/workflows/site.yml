@@ -1,0 +1,85 @@
+name: Website
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The same pins as in architecture.yml.
+  MYSQLWIRE_SHA: bf1b292c0999ff07e573782fee2cdb21b08c4ada
+  TNSWIRE_SHA: a8e8eea325ef0b87feec63f2c532728532861089
+
+jobs:
+  build:
+    name: Run every sample, build, and look at every page in a browser
+    runs-on: ubuntu-latest
+    env:
+      SITE_BASE: /trixdb
+    defaults:
+      run:
+        shell: bash
+        working-directory: trixdb/site
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: trixdb
+      - uses: actions/checkout@v4
+        with:
+          repository: Levyks/tnswire
+          ref: ${{ env.TNSWIRE_SHA }}
+          path: tnswire
+      - uses: actions/checkout@v4
+        with:
+          repository: Levyks/mysqlwire
+          ref: ${{ env.MYSQLWIRE_SHA }}
+          path: mysqlwire
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: trixdb/site/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: trixdb/site/playground
+      - name: wasm-bindgen in the version of the playground
+        run: |
+          version=$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' playground/Cargo.toml)
+          test -n "$version"
+          wasm-bindgen --version 2>/dev/null | grep -qF "$version" || cargo install wasm-bindgen-cli --version "$version" --locked
+      - name: Samples of the guides and examples of the playground
+        run: cargo test --locked --manifest-path playground/Cargo.toml
+      - run: npm ci
+      - run: npm run engine
+      - run: npm run build
+      - run: npm run check
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: trixdb/site/dist
+
+  # Publishes what was built and checked above, only from the master branch.
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

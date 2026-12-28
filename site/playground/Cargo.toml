@@ -1,0 +1,41 @@
+# TrixDB in the browser, for the playground of the website. A workspace of its
+# own, so the engine's builds and lockfile do not depend on it.
+[workspace]
+
+[package]
+name = "trixdb-playground"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json = "1"
+trixdb = { path = "../../crates/trixdb", default-features = false }
+trixdb-core = { path = "../../crates/trixdb-core" }
+trixdb-sql = { path = "../../crates/trixdb-sql", default-features = false }
+
+# For the programs in the guides.
+[dev-dependencies]
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+trixdb = { path = "../../crates/trixdb", features = ["mysql", "tns"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+# The version of the command line tool that scripts/wasm.mjs asks for.
+wasm-bindgen = "=0.2.130"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

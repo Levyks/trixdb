@@ -1,0 +1,123 @@
+---
+import Base from '../layouts/Base.astro';
+import Footer from '../components/Footer.astro';
+import Install from '../components/Install.astro';
+import Playground from '../components/Playground.astro';
+import Source from '../components/Source.astro';
+import { costs } from '../data/measures';
+import { url } from '../lib/url';
+import testing from '../../../docs/testing.md?raw';
+import network from '../../../docs/network.md?raw';
+import partitions from '../../../docs/partitions.md?raw';
+
+/** A block of a guide, without the lines that only its test needs. */
+const block = (text: string, lang: string, nth = 0) => [...text.replaceAll('\r\n', '\n').matchAll(new RegExp(`\`\`\`${lang}[^\\n]*\\n([^]*?)\`\`\``, 'g'))][nth][1].replace(/^# .*\n?/gm, '').trim();
+const events = block(partitions, 'sql', 2);
+const compared: [string, string, string, string, string][] = [
+  ['Runs inside your program', 'Yes, in Rust', 'Yes', 'Yes, in Java', 'No'],
+  ['SQL', 'Oracle and MySQL', 'Its own', 'Its own, with modes for some syntax of others', 'The real one'],
+  ['PL/SQL and MySQL procedures', 'Yes', 'No', 'No', 'Yes'],
+  ['Drivers of Oracle and MySQL', 'Yes', 'No', 'No', 'Yes'],
+  ['Partitioned tables', 'Yes', 'No', 'No', 'Yes'],
+  ['Needs Docker', 'No', 'No', 'No', 'Yes'],
+];
+---
+<Base title="TrixDB">
+  <main id="main" class="wrap">
+    <header>
+      <h1>Oracle and MySQL,<br />inside your program</h1>
+      <div>
+        <p>TrixDB is an embedded database, like SQLite or H2. It speaks the SQL of Oracle and of MySQL, and their network protocols too, so your tests can run without a container.</p>
+        <div class="go">
+          <a class="button primary" href={url('guides/getting-started/')}>Get started</a>
+          <Install />
+        </div>
+      </div>
+    </header>
+
+    <Playground />
+    <p class="under">This is the real engine, compiled to WebAssembly. <a href={url('playground/')}>Open it on a page of its own</a>.</p>
+
+    <section>
+      <div class="intro">
+        <h2>Tests without containers</h2>
+        <p>Start a database inside the test, on any free port. Your application connects with the driver it already has.</p>
+        <p>Run your migrations once, and give every test a copy.</p>
+        <p><a href={url('guides/testing/')}>Replace Testcontainers</a></p>
+      </div>
+      <div>
+        <div class="box"><Source code={block(testing, 'rust')} name="A test" /></div>
+        <dl class="costs">{costs.map(([name, value]) => <div><dt>{name}</dt><dd>{value}</dd></div>)}</dl>
+      </div>
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>The drivers you know</h2>
+        <p>TrixDB listens like a MySQL server and like an Oracle server, both at once if you like. JDBC, ODP.NET, python-oracledb and others connect to it as they are.</p>
+        <p><a href={url('guides/network/')}>Connect over the network</a></p>
+      </div>
+      <div class="box"><Source code={block(network, 'rust')} name="A server for any language" /></div>
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>Partitioned tables</h2>
+        <p>SQLite and H2 don't have them. A query reads only the partitions it needs, and old ones are dropped whole.</p>
+        <p>With an interval, partitions appear when their first row does. With a retention, they leave by themselves.</p>
+        <p><a href={url('guides/partitions/')}>Partitions</a></p>
+      </div>
+      <div class="box">
+        <Source code={events} lang="sql" name="A partition for each day, kept for 30 days" />
+        <a class="try" href={`${url('playground/')}#mysql:${encodeURIComponent(events)}`}>Run it in the playground</a>
+      </div>
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>Next to the others</h2>
+        <p>TrixDB is young. It doesn't have everything the real servers have, and SQLite is faster at most things.</p>
+        <p><a href={url('guides/limits/')}>Known limits</a></p>
+        <p><a href={url('performance/')}>Speed</a></p>
+      </div>
+      <div class="scroll" tabindex="0" role="region" aria-label="Comparison">
+        <table>
+          <thead><tr><th></th><th>TrixDB</th><th>SQLite</th><th>H2</th><th>A container</th></tr></thead>
+          <tbody>{compared.map(([name, ...cells]) => <tr><th scope="row">{name}</th>{cells.map((c) => <td>{c}</td>)}</tr>)}</tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+<style>
+  header { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 28px 64px; align-items: end; padding: 64px 0 44px; }
+  h1 { font-size: clamp(2.3rem, 4.9vw, 3.8rem); line-height: 1.04; letter-spacing: -0.035em; font-weight: 620; }
+  header p { font-size: 1.12rem; line-height: 1.55; color: var(--muted); max-width: 48ch; }
+  .go { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+  .under { margin-top: 14px; font-size: 0.95rem; color: var(--muted); }
+  section { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 28px 56px; margin-top: 112px; }
+  h2 { font-size: 1.62rem; letter-spacing: -0.022em; }
+  .intro p { margin-top: 12px; color: var(--muted); }
+  .intro a { color: var(--text); font-weight: 500; }
+  .box { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; align-self: start; background: var(--surface); }
+  .try { display: block; padding: 12px 20px; border-top: 1px solid var(--line); font-size: 0.92rem; font-weight: 500; color: var(--accent); text-decoration: none; }
+  .try:hover { background: var(--hover); }
+  .costs { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px 40px; margin-top: 24px; }
+  .costs div { display: flex; flex-direction: column-reverse; justify-content: flex-end; }
+  dt { font-size: 0.92rem; color: var(--muted); }
+  dd { margin: 0; font-size: 1.5rem; font-weight: 600; letter-spacing: -0.02em; }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; min-width: 640px; border-collapse: collapse; font-size: 0.95rem; }
+  th, td { padding: 12px 18px 12px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: baseline; font-weight: 400; }
+  thead th { padding-top: 0; font-size: 0.9rem; color: var(--muted); }
+  td { color: var(--muted); }
+  td:nth-child(2) { color: var(--text); font-weight: 550; }
+  @media (max-width: 940px) {
+    header, section { grid-template-columns: minmax(0, 1fr); }
+    header { padding: 40px 0 32px; }
+    section { margin-top: 80px; }
+    .intro { max-width: 60ch; }
+  }
+  @media (max-width: 560px) { .costs { grid-template-columns: 1fr; } }
+</style>

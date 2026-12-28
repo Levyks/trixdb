@@ -1,0 +1,18 @@
+---
+import Base from '../layouts/Base.astro';
+import Footer from '../components/Footer.astro';
+import Playground from '../components/Playground.astro';
+---
+<Base title="Playground" section="playground" description="Write SQL for Oracle or MySQL and run it on TrixDB, in your browser.">
+  <main id="main" class="wrap">
+    <h1>Playground</h1>
+    <p>One database in memory, with a MySQL session and an Oracle session. Select a part to run only that. It lasts until you close the page.</p>
+    <Playground full />
+  </main>
+  <Footer />
+</Base>
+<style>
+  main { padding-top: 22px; }
+  h1 { font-size: 1.5rem; letter-spacing: -0.02em; }
+  p { margin: 4px 0 16px; color: var(--muted); }
+</style>
