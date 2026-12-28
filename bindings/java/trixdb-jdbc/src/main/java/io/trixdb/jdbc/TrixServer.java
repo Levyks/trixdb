@@ -11,8 +11,6 @@ import java.util.Objects;
 
 /** An owned network listener on an embedded database. Close it to stop admission. */
 public final class TrixServer implements AutoCloseable {
-    static final Duration DEFAULT_GRACE = Duration.ofSeconds(5);
-
     private final TrixEmbeddedDatabase owner;
     private final TrixListener listener;
     private final InetSocketAddress localAddress;
@@ -44,7 +42,10 @@ public final class TrixServer implements AutoCloseable {
         return localAddress;
     }
 
-    /** Stops this listener, allowing up to 30 seconds for existing work. */
+    /**
+     * Stops this listener and gives connected clients time to finish, up to 30
+     * seconds. Fails when statements still run after it.
+     */
     public void shutdown(Duration grace) throws SQLException {
         Objects.requireNonNull(grace, "grace");
         if (grace.isNegative() || grace.compareTo(Duration.ofSeconds(30)) > 0) {
@@ -53,9 +54,9 @@ public final class TrixServer implements AutoCloseable {
         owner.closeServer(this, grace);
     }
 
-    /** Stops this listener with a five-second grace period. Repeated calls are harmless. */
+    /** Stops this listener at once and closes the connections of its clients. Repeated calls are harmless. */
     @Override
-    public void close() throws SQLException {
-        shutdown(DEFAULT_GRACE);
+    public void close() {
+        owner.closeServer(this);
     }
 }

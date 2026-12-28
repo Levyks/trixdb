@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Data;
 using System.Data.Common;
+using System.Net;
 using TrixDB.Native;
 
 namespace TrixDB;
@@ -76,6 +77,7 @@ public sealed class TrixDbDataSource : DbDataSource
 {
     private readonly string connectionString;
     private readonly (string Key, DatabaseRegistry.Entry Entry) lease;
+    private readonly List<TrixDbServer> servers = [];
     private bool disposed;
     private readonly object gate = new();
     private TrixDbDataSource(string value)
@@ -101,6 +103,53 @@ public sealed class TrixDbDataSource : DbDataSource
             catch (TrixErrorException e) { throw TrixDbException.From(e); }
         }
     }
+    /// <summary>
+    /// Listens like a MySQL server, on a free port of this computer unless told otherwise.
+    /// Only users of the database can log in, see <see cref="EnsureBootstrapAdmin"/>.
+    /// </summary>
+    public TrixDbServer ServeMySql(IPEndPoint? endPoint = null) =>
+        Serve(database => database.ServeMysql(Address(endPoint)));
+
+    /// <summary>
+    /// Listens like an Oracle server, on a free port of this computer unless told otherwise.
+    /// Only users of the database can log in, see <see cref="EnsureBootstrapAdmin"/>.
+    /// </summary>
+    public TrixDbServer ServeOracle(IPEndPoint? endPoint = null, string serviceName = "TRIXDB") =>
+        Serve(database => database.ServeTns(Address(endPoint), serviceName));
+
+    /// <summary>Creates an administrator unless there is a user of that name, who stays as it is.</summary>
+    public void EnsureBootstrapAdmin(string user, string password)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            try { lease.Entry.Database.EnsureBootstrapAdmin(user, password); }
+            catch (TrixErrorException e) { throw TrixDbException.From(e); }
+        }
+    }
+
+    private static string Address(IPEndPoint? endPoint) => (endPoint ?? new IPEndPoint(IPAddress.Loopback, 0)).ToString();
+
+    private TrixDbServer Serve(Func<TrixDatabase, TrixListener> start)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            try
+            {
+                var server = new TrixDbServer(this, start(lease.Entry.Database));
+                lock (servers) servers.Add(server);
+                return server;
+            }
+            catch (TrixErrorException e) { throw TrixDbException.From(e); }
+        }
+    }
+
+    internal void Forget(TrixDbServer server)
+    {
+        lock (servers) servers.Remove(server);
+    }
+
     public static TrixDbDataSource Create(string connectionString) => new(connectionString);
     public TrixDbDialect Dialect { get; }
     [AllowNull]
@@ -133,7 +182,14 @@ public sealed class TrixDbDataSource : DbDataSource
         if (disposing)
             lock (gate)
             {
-                if (!disposed) { disposed = true; DatabaseRegistry.Release(lease); }
+                if (!disposed)
+                {
+                    disposed = true;
+                    TrixDbServer[] running;
+                    lock (servers) running = [.. servers];
+                    try { foreach (var server in running) server.Dispose(); }
+                    finally { DatabaseRegistry.Release(lease); }
+                }
             }
         base.Dispose(disposing);
     }

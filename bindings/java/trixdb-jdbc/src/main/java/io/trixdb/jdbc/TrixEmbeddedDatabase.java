@@ -168,6 +168,12 @@ public final class TrixEmbeddedDatabase implements AutoCloseable {
         }
     }
 
+    synchronized void closeServer(TrixServer server) {
+        if (servers.remove(server)) {
+            server.listener().close();
+        }
+    }
+
     synchronized void closeServer(TrixServer server, Duration grace) throws SQLException {
         if (!servers.remove(server)) {
             return;
@@ -220,29 +226,19 @@ public final class TrixEmbeddedDatabase implements AutoCloseable {
             return;
         }
         closed = true;
-        SQLException failure = null;
         for (TrixServer server : List.copyOf(servers)) {
-            try {
-                closeServer(server, TrixServer.DEFAULT_GRACE);
-            } catch (SQLException err) {
-                if (failure == null) failure = err;
-                else failure.addSuppressed(err);
-            }
+            closeServer(server);
         }
         if (lease != null) {
             lease.close();
-            if (failure != null) throw failure;
             return;
         }
         try {
             database.closeChecked();
         } catch (TrixError err) {
-            SQLException mapped = TrixErrorMapper.toSqlException(err);
-            if (failure == null) failure = mapped;
-            else failure.addSuppressed(mapped);
+            throw TrixErrorMapper.toSqlException(err);
         } finally {
             database.close();
         }
-        if (failure != null) throw failure;
     }
 }

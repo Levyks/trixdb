@@ -3,9 +3,10 @@
 `TrixEmbeddedDatabase` owns the embedded engine. Its MySQL and Oracle listeners
 share that engine and its committed data. Each `TrixServer` is closeable and
 reports its actual bound address. Closing the database stops its listeners
-before closing the engine. Use `shutdown(Duration)` to select a grace period;
-`close()` uses five seconds. The grace period must be between zero and 30
-seconds. A shutdown error is reported as `SQLException`.
+before closing the engine. `close()` stops at once and closes the
+connections of its clients. `shutdown(Duration)` first gives them up to 30
+seconds to finish, and reports statements that still run after it as
+`SQLException`.
 
 The no-argument methods bind to `127.0.0.1` on an available port. Supply a
 resolved `InetSocketAddress` to choose another address or port. The Oracle
@@ -33,7 +34,7 @@ public class Listeners {
             try (TrixServer mysql = db.serveMysql();
                  TrixServer oracle = db.serveOracle(new InetSocketAddress("127.0.0.1", 0), "TRIXDB")) {
                 String mysqlUrl = "jdbc:mysql://127.0.0.1:" + mysql.localAddress().getPort()
-                        + "/?sslMode=DISABLED";
+                        + "/app?sslMode=DISABLED";
                 String oracleUrl = "jdbc:oracle:thin:@//127.0.0.1:"
                         + oracle.localAddress().getPort() + "/TRIXDB";
                 try (Connection c = DriverManager.getConnection(mysqlUrl, "APP", password);

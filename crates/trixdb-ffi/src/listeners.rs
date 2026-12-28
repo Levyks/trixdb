@@ -124,7 +124,9 @@ fn run_listener(
                     0
                 };
                 let report = listener.shutdown(Duration::from_millis(grace)).await;
-                if report.timed_out || report.outstanding_workers != 0 || report.errors != 0 {
+                // Pools keep idle connections, and clients leave without a
+                // goodbye. Only work that still runs is a failure to settle.
+                if report.outstanding_workers != 0 {
                     return Err(format!("MySQL listener did not settle: {report:?}"));
                 }
             }
@@ -157,7 +159,7 @@ fn run_listener(
                     .shutdown(Duration::from_millis(grace))
                     .await
                     .map_err(|e| e.to_string())?;
-                if !report.settled() || report.errors != 0 {
+                if report.outstanding_workers != 0 {
                     return Err(format!("TNS listener did not settle: {report}"));
                 }
             }

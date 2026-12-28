@@ -4,7 +4,7 @@ Build one embedded OLTP engine for applications using MySQL 8.4 or Oracle 11g an
 
 ## Current position
 
-**0.2.2 is on crates.io.** The Maven and NuGet packages are not released, and their native libraries are built for Linux x64 only. Since 0.2.0, `IN` lists cost time in proportion to their length, single-row locking reads take the direct path, MySQL SERIALIZABLE transactions reuse plans, and TrixDB runs in the browser on its [website](https://levyks.github.io/trixdb/). Composite range selection and partitioned
+**0.2.3 is on crates.io, Maven Central and NuGet.** Since 0.2.0, `IN` lists cost time in proportion to their length, single-row locking reads take the direct path, MySQL SERIALIZABLE transactions reuse plans, and TrixDB runs in the browser on its [website](https://levyks.github.io/trixdb/). Composite range selection and partitioned
 join probes use bound values and available statistics. Safe calendar and
 case-folded predicates can reach scans, materialized membership uses bounded
 indexes, and bounded MySQL text folding accelerates repeated search patterns.

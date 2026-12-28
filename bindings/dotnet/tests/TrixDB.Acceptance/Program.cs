@@ -196,6 +196,59 @@ for (int iteration = 0; iteration < 20; iteration++)
     statement.Dispose();
     worker.GetAwaiter().GetResult();
 }
+static object? Ask(System.Data.Common.DbConnection connection, string sql)
+{
+    using var command = connection.CreateCommand();
+    command.CommandText = sql;
+    return command.ExecuteScalar();
+}
+
+// The drivers of both vendors, against one database of this process.
+{
+    TrixDbServer stopped;
+    using (var source = TrixDbDataSource.Create($"Data Source={Guid.NewGuid():N};Mode=Memory;Dialect=MySql"))
+    {
+        source.EnsureBootstrapAdmin("APP", "test");
+        using var mysql = source.ServeMySql();
+        using var oracle = source.ServeOracle();
+        string mysqlString = $"Server=127.0.0.1;Port={mysql.Port};Database=app;User ID=APP;Password=test;SslMode=None;Pooling=false";
+        string oracleString = $"User Id=APP;Password=test;Data Source=//127.0.0.1:{oracle.Port}/TRIXDB;Pooling=false";
+        using (var client = new MySqlConnector.MySqlConnection(mysqlString))
+        {
+            client.Open();
+            Ask(client, "CREATE TABLE served (id INT PRIMARY KEY, name VARCHAR(20))");
+            Ask(client, "INSERT INTO served VALUES (1, 'from MySQL')");
+        }
+        using (var client = new Oracle.ManagedDataAccess.Client.OracleConnection(oracleString))
+        {
+            client.Open();
+            Check(Equals(Ask(client, "SELECT NVL(name, 'nobody') FROM served WHERE ROWNUM = 1"), "from MySQL"), "ODP.NET reads");
+            Ask(client, "UPDATE served SET name = 'from Oracle'");
+        }
+        using (var embedded = source.OpenConnection())
+            Check(Equals(Scalar(embedded, "SELECT name FROM app.served"), "from Oracle"), "the provider reads");
+        try
+        {
+            using var wrong = new MySqlConnector.MySqlConnection(mysqlString.Replace("Password=test", "Password=no"));
+            wrong.Open();
+            Check(false, "a wrong password");
+        }
+        catch (MySqlConnector.MySqlException) { }
+        mysql.Shutdown(TimeSpan.FromSeconds(1));
+        mysql.Dispose();
+        try
+        {
+            using var late = new MySqlConnector.MySqlConnection(mysqlString);
+            late.Open();
+            Check(false, "a stopped server");
+        }
+        catch (MySqlConnector.MySqlException) { }
+        stopped = source.ServeMySql();
+    }
+    // Its data source stopped it.
+    stopped.Dispose();
+    Console.WriteLine("Servers passed");
+}
 foreach (var dialect in new[] { TrixDbDialect.MySql, TrixDbDialect.Oracle })
 {
     string name = Guid.NewGuid().ToString("N");

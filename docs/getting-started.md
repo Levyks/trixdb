@@ -75,5 +75,5 @@ fn main() -> Result<(), DbError> {
 ## Where to go next
 
 - Your tests start a database in a container? [Replace it](testing.md).
-- Your program isn't written in Rust? [Connect over the network](network.md) with the MySQL or Oracle driver it already has.
+- Your program is in Java or .NET? There are packages for [Java](java.md) and [.NET](dotnet.md). From any other language, [connect over the network](network.md).
 - You need both dialects? They [share one database](dialects.md).

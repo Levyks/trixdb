@@ -29,12 +29,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Then connect as any user, with the password `test`:
+Then connect as any user, with the password `test`. The database `app` is the schema of the user `app`, so both dialects find the same tables:
 
 | Client | Address |
 |---|---|
-| `mysql` | `mysql -h 127.0.0.1 -P 3306 -u app -ptest` |
-| JDBC, MySQL | `jdbc:mysql://127.0.0.1:3306/?user=app&password=test&useSSL=false` |
+| `mysql` | `mysql -h 127.0.0.1 -P 3306 -u app -ptest app` |
+| JDBC, MySQL | `jdbc:mysql://127.0.0.1:3306/app?user=app&password=test&useSSL=false` |
 | JDBC, Oracle thin | `jdbc:oracle:thin:app/test@//127.0.0.1:1521/TRIXDB` |
 | python-oracledb, thin mode | `oracledb.connect(user="app", password="test", dsn="127.0.0.1:1521/TRIXDB")` |
 
@@ -85,4 +85,4 @@ The MySQL listener needs Tokio. The Oracle one also runs on smol, with the featu
 
 ## Java and .NET
 
-A JDBC driver and an ADO.NET provider that run TrixDB inside the JVM or the .NET process are in the repository, under `bindings`. They aren't on Maven Central or NuGet yet, so for now use the network.
+You don't need this server there. The packages for [Java](java.md) and [.NET](dotnet.md) start the same listeners from inside a test, and have drivers of their own besides.

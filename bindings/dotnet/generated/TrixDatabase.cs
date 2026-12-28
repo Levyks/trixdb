@@ -112,6 +112,118 @@ namespace TrixDB.Native
         }
 
 
+        /// <summary>
+        /// Start a catalog-authenticated MySQL listener on this database.
+        /// </summary>
+        public TrixListener ServeMysql(string address)
+        {
+            using var receiverLease = AcquireLease();
+            ThrowIfDisposed();
+            WireWriter addressWriter = new WireWriter();
+            {
+                addressWriter.WriteString(address);
+            }
+            byte[] addressBytes = addressWriter.ToArray();
+            var boltffiFallible = NativeMethods.NativeTrixDatabaseServeMysql(this.Handle, addressBytes);
+            if (boltffiFallible.outcome != 0)
+            {
+                try
+                {
+                    if (boltffiFallible.outcome != 1)
+                    {
+                        throw new global::System.InvalidOperationException("BoltFFI rejected the call arguments");
+                    }
+                    WireReader boltffiErrorReader = new WireReader(boltffiFallible.error);
+                    throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
+                }
+                finally
+                {
+                    NativeMethods.FreeBuf(boltffiFallible.error);
+                }
+            }
+            ulong boltffiHandle = boltffiFallible.success;
+            return boltffiHandle == 0 ? throw new global::System.InvalidOperationException("BoltFFI returned a null TrixListener handle") : new TrixListener(boltffiHandle);
+        }
+
+
+        /// <summary>
+        /// Start a catalog-authenticated Oracle listener on this database.
+        /// </summary>
+        public TrixListener ServeTns(string address, string serviceName)
+        {
+            using var receiverLease = AcquireLease();
+            ThrowIfDisposed();
+            WireWriter addressWriter = new WireWriter();
+            {
+                addressWriter.WriteString(address);
+            }
+            byte[] addressBytes = addressWriter.ToArray();
+            WireWriter serviceNameWriter = new WireWriter();
+            {
+                serviceNameWriter.WriteString(serviceName);
+            }
+            byte[] serviceNameBytes = serviceNameWriter.ToArray();
+            var boltffiFallible = NativeMethods.NativeTrixDatabaseServeTns(this.Handle, addressBytes, serviceNameBytes);
+            if (boltffiFallible.outcome != 0)
+            {
+                try
+                {
+                    if (boltffiFallible.outcome != 1)
+                    {
+                        throw new global::System.InvalidOperationException("BoltFFI rejected the call arguments");
+                    }
+                    WireReader boltffiErrorReader = new WireReader(boltffiFallible.error);
+                    throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
+                }
+                finally
+                {
+                    NativeMethods.FreeBuf(boltffiFallible.error);
+                }
+            }
+            ulong boltffiHandle = boltffiFallible.success;
+            return boltffiHandle == 0 ? throw new global::System.InvalidOperationException("BoltFFI returned a null TrixListener handle") : new TrixListener(boltffiHandle);
+        }
+
+
+        /// <summary>
+        /// Start an Oracle listener with an explicit zone-less timestamp mapping.
+        /// </summary>
+        public TrixListener ServeTnsWithTimestampsAsDate(string address, string serviceName, bool timestampsAsDate)
+        {
+            using var receiverLease = AcquireLease();
+            ThrowIfDisposed();
+            WireWriter addressWriter = new WireWriter();
+            {
+                addressWriter.WriteString(address);
+            }
+            byte[] addressBytes = addressWriter.ToArray();
+            WireWriter serviceNameWriter = new WireWriter();
+            {
+                serviceNameWriter.WriteString(serviceName);
+            }
+            byte[] serviceNameBytes = serviceNameWriter.ToArray();
+            var boltffiFallible = NativeMethods.NativeTrixDatabaseServeTnsWithTimestampsAsDate(this.Handle, addressBytes, serviceNameBytes, timestampsAsDate);
+            if (boltffiFallible.outcome != 0)
+            {
+                try
+                {
+                    if (boltffiFallible.outcome != 1)
+                    {
+                        throw new global::System.InvalidOperationException("BoltFFI rejected the call arguments");
+                    }
+                    WireReader boltffiErrorReader = new WireReader(boltffiFallible.error);
+                    throw new global::TrixDB.Native.TrixErrorException(global::TrixDB.Native.TrixError.Decode(boltffiErrorReader));
+                }
+                finally
+                {
+                    NativeMethods.FreeBuf(boltffiFallible.error);
+                }
+            }
+            ulong boltffiHandle = boltffiFallible.success;
+            return boltffiHandle == 0 ? throw new global::System.InvalidOperationException("BoltFFI returned a null TrixListener handle") : new TrixListener(boltffiHandle);
+        }
+
+
         public TrixSession Connect(global::TrixDB.Native.SessionOptions options)
         {
             using var receiverLease = AcquireLease();

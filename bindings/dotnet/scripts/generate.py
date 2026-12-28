@@ -8,7 +8,8 @@ ffi = root / "crates" / "trixdb-ffi"
 generated = root / "bindings" / "dotnet" / "generated"
 if "--lifetime-only" not in sys.argv:
     if "--existing" not in sys.argv:
-        subprocess.run(["boltffi", "generate", "csharp", "--deny-skipped"], cwd=ffi, check=True)
+        subprocess.run(["boltffi", "generate", "csharp", "--cargo-arg=--features", "--cargo-arg=listeners",
+                        "--deny-skipped"], cwd=ffi, check=True)
     generated = root / "bindings" / "dotnet" / "generated"
     native = generated / "TrixNative.cs"
     text = native.read_text(encoding="utf-8")
@@ -35,7 +36,7 @@ if "--lifetime-only" not in sys.argv:
 import re
 
 for name in ("TrixDatabase", "TrixSession", "TrixPrepared", "TrixCursor",
-             "TrixExecution", "TrixCancelToken", "TrixCancelHandle", "TrixTemplate"):
+             "TrixExecution", "TrixCancelToken", "TrixCancelHandle", "TrixTemplate", "TrixListener"):
     path = generated / f"{name}.cs"
     source = path.read_text(encoding="utf-8")
     if "private void Release()" in source:

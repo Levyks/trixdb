@@ -2,7 +2,7 @@
 
 An integration test wants a real database with the SQL of production. With Testcontainers that means Docker, an image to download, and waiting for a server to start. TrixDB is a library: it starts inside the test, listens on the network like a MySQL or Oracle server, and is gone when the test ends.
 
-Your code under test doesn't change. It keeps its driver and gets another address.
+Your code under test doesn't change. It keeps its driver and gets another address. This page is for Rust. For the same in other languages, see [Java](java.md#tests-that-keep-their-driver) and [.NET](dotnet.md#tests-that-keep-their-driver).
 
 ## A server for a test
 
@@ -24,11 +24,11 @@ let server = db.serve_mysql_with_options("127.0.0.1:0", options).await?;
 
 // Your migrations, through a session in the same process.
 let mut setup = db.session_with(SessionConfig::mysql())?;
-let orders = "CREATE TABLE orders (id INT AUTO_INCREMENT PRIMARY KEY, total DECIMAL(10, 2))";
+let orders = "CREATE TABLE app.orders (id INT AUTO_INCREMENT PRIMARY KEY, total DECIMAL(10, 2))";
 setup.execute(orders, &[])?;
 
 // What your application does, with its own driver.
-let url = format!("mysql://app:test@127.0.0.1:{}", server.local_addr().port());
+let url = format!("mysql://app:test@127.0.0.1:{}/app", server.local_addr().port());
 let mut app = mysql_async::Conn::from_url(url).await?;
 app.query_drop("INSERT INTO orders (total) VALUES (10.50), (20.00)").await?;
 let count: Option<i64> = app.query_first("SELECT COUNT(*) FROM orders").await?;

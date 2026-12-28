@@ -1426,7 +1426,9 @@ impl Session {
                     return Err(error);
                 }
             };
-            if self.core.restricted() {
+            // A definition registers the schema it creates in itself. Committing
+            // it apart, after the snapshot was taken, would conflict with that.
+            if self.core.restricted() && !ddl {
                 self.register_namespace()?;
             }
             if let Err(error) =
