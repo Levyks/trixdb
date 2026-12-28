@@ -15,8 +15,8 @@ npm run check    # follows every link of dist/, opens every page in Chrome or Ed
 - Guides are read from `../docs`. `src/data/guides.ts` has their order. A block marked `sql mysql` or
   `sql oracle` gets a link that runs it in the playground.
 - `playground/` is a workspace of its own: one database with a MySQL and an Oracle session. Its
-  examples are in `playground/sql`. `cargo test` there runs the examples and every program and
-  statement of the guides.
+  examples are in `playground/sql`. `cargo test` there runs the examples, and every Rust program and
+  SQL statement of the guides. It does not run the samples in Java and C#.
 - `src/data/measures.ts` repeats numbers of `../PERFORMANCE.md`.
 
 `.github/workflows/site.yml` tests, builds and checks the site for every change, and publishes it from

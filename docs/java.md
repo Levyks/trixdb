@@ -55,9 +55,11 @@ public class SameDriver {
         try (var db = TrixEmbeddedDatabase.inMemory()) {
             db.ensureBootstrapAdmin("APP", "test");
             try (var mysql = db.serveMysql(); var oracle = db.serveOracle()) {
-                var mysqlUrl = "jdbc:mysql://127.0.0.1:" + mysql.localAddress().getPort() + "/app?sslMode=DISABLED";
+                var mysqlUrl = "jdbc:mysql://127.0.0.1:" + mysql.localAddress().getPort()
+                    + "/app?sslMode=DISABLED";
                 var oracleUrl = "jdbc:oracle:thin:@//127.0.0.1:" + oracle.localAddress().getPort() + "/TRIXDB";
 
+                // What your application does, with its own drivers.
                 try (var connection = DriverManager.getConnection(mysqlUrl, "APP", "test");
                      var statement = connection.createStatement()) {
                     statement.executeUpdate("CREATE TABLE orders (id INT PRIMARY KEY)");

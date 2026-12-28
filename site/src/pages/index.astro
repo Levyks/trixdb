@@ -9,12 +9,23 @@ import { url } from '../lib/url';
 import testing from '../../../docs/testing.md?raw';
 import network from '../../../docs/network.md?raw';
 import partitions from '../../../docs/partitions.md?raw';
+import java from '../../../docs/java.md?raw';
+import dotnet from '../../../docs/dotnet.md?raw';
 
 /** A block of a guide, without the lines that only its test needs. */
 const block = (text: string, lang: string, nth = 0) => [...text.replaceAll('\r\n', '\n').matchAll(new RegExp(`\`\`\`${lang}[^\\n]*\\n([^]*?)\`\`\``, 'g'))][nth][1].replace(/^# .*\n?/gm, '').trim();
 const events = block(partitions, 'sql', 2);
+/** The part of a program between two of its lines, without what they are indented by. */
+const part = (code: string, from: string, to: string) => {
+  const lines = code.split('\n'), start = lines.findIndex((l) => l.includes(from)), end = lines.findIndex((l, i) => i > start && l.includes(to));
+  if (start < 0 || end < 0) throw new Error(`the guide has no ${from}`);
+  const indent = lines[start].match(/^ */)![0].length;
+  return lines.slice(start, end).map((l) => l.slice(indent)).join('\n').trimEnd();
+};
+const inJava = part(block(java, 'java', 1), 'try (var db', 'try (var connection');
+const inNet = part(block(dotnet, 'csharp', 2), 'using var source', 'using (var connection');
 const compared: [string, string, string, string, string][] = [
-  ['Runs inside your program', 'Yes, in Rust', 'Yes', 'Yes, in Java', 'No'],
+  ['Runs inside your program', 'Rust, Java and .NET', 'Yes', 'Java', 'No'],
   ['SQL', 'Oracle and MySQL', 'Its own', 'Its own, with modes for some syntax of others', 'The real one'],
   ['PL/SQL and MySQL procedures', 'Yes', 'No', 'No', 'Yes'],
   ['Drivers of Oracle and MySQL', 'Yes', 'No', 'No', 'Yes'],
@@ -53,11 +64,25 @@ const compared: [string, string, string, string, string][] = [
 
     <section>
       <div class="intro">
-        <h2>The drivers you know</h2>
-        <p>TrixDB listens like a MySQL server and like an Oracle server, both at once if you like. JDBC, ODP.NET, python-oracledb and others connect to it as they are.</p>
+        <h2>Java and .NET too</h2>
+        <p>The packages start the same servers from inside a test, so Connector/J, ODP.NET and the others only get another address.</p>
+        <p>They also bring drivers that skip the network: JDBC, ADO.NET and Entity Framework Core.</p>
+        <p><a href={url('guides/java/')}>Java</a></p>
+        <p><a href={url('guides/dotnet/')}>.NET</a></p>
+      </div>
+      <div class="box two">
+        <Source code={inJava} lang="java" name="Java" />
+        <Source code={inNet} lang="csharp" name="C#" />
+      </div>
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>Any other language</h2>
+        <p>TrixDB listens like a MySQL server and like an Oracle server, both at once if you like. python-oracledb, the <code>mysql</code> client and others connect to it as they are.</p>
         <p><a href={url('guides/network/')}>Connect over the network</a></p>
       </div>
-      <div class="box"><Source code={block(network, 'rust')} name="A server for any language" /></div>
+      <div class="box"><Source code={block(network, 'rust')} name="A small server" /></div>
     </section>
 
     <section>
@@ -101,6 +126,8 @@ const compared: [string, string, string, string, string][] = [
   .intro p { margin-top: 12px; color: var(--muted); }
   .intro a { color: var(--text); font-weight: 500; }
   .box { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; align-self: start; background: var(--surface); }
+  .two > :global(* + *) { border-top: 1px solid var(--line); }
+  .intro code { font-size: 0.88em; color: var(--text); }
   .try { display: block; padding: 12px 20px; border-top: 1px solid var(--line); font-size: 0.92rem; font-weight: 500; color: var(--accent); text-decoration: none; }
   .try:hover { background: var(--hover); }
   .costs { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px 40px; margin-top: 24px; }

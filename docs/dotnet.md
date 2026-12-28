@@ -89,6 +89,7 @@ source.EnsureBootstrapAdmin("APP", "test");
 using var mysql = source.ServeMySql();
 using var oracle = source.ServeOracle();
 
+// What your application does, with its own drivers.
 using (var connection = new MySqlConnection(
     $"Server=127.0.0.1;Port={mysql.Port};Database=app;User ID=APP;Password=test;SslMode=None"))
 {

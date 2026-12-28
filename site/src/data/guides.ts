@@ -3,8 +3,12 @@
 export const guides = [
   { title: 'Start', items: [
     ['getting-started', 'Your first queries', 'From an empty project to a row, in both dialects.'],
-    ['testing', 'Replace Testcontainers', 'A database for each test, without Docker.'],
+    ['testing', 'Replace Testcontainers', 'A database for each test, without Docker, in Rust.'],
     ['network', 'Connect over the network', 'With the MySQL or Oracle driver you already have.'],
+  ] },
+  { title: 'Languages', items: [
+    ['java', 'Java', 'JDBC, Spring, Flyway, and the drivers of MySQL and Oracle.'],
+    ['dotnet', '.NET', 'ADO.NET, Entity Framework Core, and ODP.NET.'],
   ] },
   { title: 'Use', items: [
     ['dialects', 'Two dialects, one database', 'What belongs to a session, and what to a table.'],
