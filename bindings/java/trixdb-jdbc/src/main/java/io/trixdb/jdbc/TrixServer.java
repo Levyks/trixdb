@@ -56,7 +56,7 @@ public final class TrixServer implements AutoCloseable {
 
     /** Stops this listener at once and closes the connections of its clients. Repeated calls are harmless. */
     @Override
-    public void close() {
+    public void close() throws SQLException {
         owner.closeServer(this);
     }
 }
