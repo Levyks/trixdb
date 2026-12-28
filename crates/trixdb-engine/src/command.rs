@@ -28,6 +28,23 @@ pub fn execute_analyze(
     Ok(())
 }
 
+/// The partition a statement names. MySQL keeps a partition's name as written
+/// and ignores case when looking for it, so a name that nothing is spelled
+/// like exactly may differ in case.
+pub(crate) fn named_partition<'p>(
+    partitions: &'p [PartitionMeta],
+    name: &str,
+) -> Option<&'p PartitionMeta> {
+    partitions
+        .iter()
+        .find(|partition| partition.name == name)
+        .or_else(|| {
+            partitions
+                .iter()
+                .find(|partition| partition.name.eq_ignore_ascii_case(name))
+        })
+}
+
 /// Truncate all partitions or the resolved selected partition names of one
 /// table, returning the number of deleted rows.
 pub fn execute_truncate(
@@ -53,11 +70,7 @@ pub fn execute_truncate(
             }
             let mut selected = Vec::new();
             for partition_name in names {
-                let Some(partition) = available
-                    .iter()
-                    .find(|partition| partition.name == *partition_name)
-                    .cloned()
-                else {
+                let Some(partition) = named_partition(&available, partition_name).cloned() else {
                     return Err(DbError::Partition(format!(
                         "partition {partition_name} does not exist on {}",
                         table.qualified_name()

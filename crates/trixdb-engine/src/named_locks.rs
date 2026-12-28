@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 use trixdb_core::cancel::{Cancel, CancelHandle};
@@ -113,6 +114,7 @@ impl NamedLockService for SessionLocks {
             }
             NamedLockOp::Acquire => {
                 let name = name.expect("validated lock name");
+                #[cfg(not(target_arch = "wasm32"))]
                 let deadline = if timeout >= 0.0 {
                     Duration::try_from_secs_f64(timeout)
                         .ok()
@@ -145,20 +147,23 @@ impl NamedLockService for SessionLocks {
                         }
                         _ => {}
                     }
-                    let wait = match deadline {
-                        Some(end) => match end.checked_duration_since(Instant::now()) {
-                            Some(rest) if !rest.is_zero() => rest.min(Duration::from_millis(20)),
-                            _ => return Ok(Value::Int64(0)),
-                        },
-                        None => Duration::from_millis(20),
-                    };
+                    // Nobody else runs while this thread waits.
                     #[cfg(target_arch = "wasm32")]
                     {
-                        let _ = wait;
+                        let _ = timeout;
                         return Ok(Value::Int64(0));
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     {
+                        let wait = match deadline {
+                            Some(end) => match end.checked_duration_since(Instant::now()) {
+                                Some(rest) if !rest.is_zero() => {
+                                    rest.min(Duration::from_millis(20))
+                                }
+                                _ => return Ok(Value::Int64(0)),
+                            },
+                            None => Duration::from_millis(20),
+                        };
                         // The condition wait releases the registry mutex.
                         locks = self
                             .registry

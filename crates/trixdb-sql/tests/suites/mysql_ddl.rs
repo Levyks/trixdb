@@ -1091,3 +1091,32 @@ fn fixed_partition_validation_errors_are_explicit() {
         );
     }
 }
+
+#[test]
+fn one_drop_takes_a_table_and_the_ones_that_reference_it() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    for order in ["parent, child", "child, parent"] {
+        for sql in [
+            "CREATE TABLE parent (id INT PRIMARY KEY)",
+            "CREATE TABLE child (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES parent (id))",
+            "CREATE TABLE other (p INT, FOREIGN KEY (p) REFERENCES parent (id))",
+        ] {
+            session.execute(sql, &[]).unwrap();
+        }
+        let refused = session
+            .execute(&format!("DROP TABLE {order}"), &[])
+            .unwrap_err();
+        assert_eq!(trixdb_sql::mysql::code(&refused), 3730, "{refused}");
+        session.execute("SELECT * FROM child", &[]).unwrap();
+        session.execute("DROP TABLE other", &[]).unwrap();
+        session
+            .execute(&format!("DROP TABLE {order}"), &[])
+            .unwrap();
+        for gone in ["parent", "child"] {
+            session
+                .execute(&format!("SELECT * FROM {gone}"), &[])
+                .unwrap_err();
+        }
+    }
+}

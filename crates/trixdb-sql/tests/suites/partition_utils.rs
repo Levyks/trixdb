@@ -9,6 +9,7 @@ use trixdb_rowstore::partition_runtime::{
     bounds_from_comparisons, bucket_bounds, expired_partitions, partition_name,
     prune_fixed_partitions, prune_partitions, retention_cutoff, subtract_interval,
 };
+use trixdb_sql::EngineExt as _;
 
 fn micros(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
     chrono::NaiveDate::from_ymd_opt(year, month, day)
@@ -406,4 +407,39 @@ fn fixed_hash_pruning_uses_complete_equality_key() {
     let pruned = prune_fixed_partitions(&spec, &parts, &equality).unwrap();
     assert_eq!(pruned.len(), 1);
     assert_eq!(pruned[0].hash_index(), Some(index));
+}
+
+#[test]
+fn mysql_finds_a_partition_whatever_the_case_of_its_name() {
+    let engine = trixdb_sql::Engine::in_memory().unwrap();
+    let mut session = engine.session(trixdb_sql::SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE m (d DATE NOT NULL) PARTITION BY RANGE COLUMNS (d) (\
+             PARTITION january VALUES LESS THAN ('2026-02-01'), \
+             PARTITION February VALUES LESS THAN ('2026-03-01'), \
+             PARTITION march VALUES LESS THAN ('2026-04-01'))",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO m VALUES ('2026-01-05'), ('2026-02-05'), ('2026-03-05')",
+            &[],
+        )
+        .unwrap();
+    let mut left = |sql: &str| {
+        session.execute(sql, &[]).unwrap();
+        let rows = session.query("SELECT COUNT(*) FROM m", &[]).unwrap();
+        rows.into_rows().unwrap()[0].values[0].clone()
+    };
+    assert_eq!(
+        left("ALTER TABLE m DROP PARTITION january"),
+        Value::Int64(2)
+    );
+    assert_eq!(
+        left("ALTER TABLE m TRUNCATE PARTITION FEBRUARY"),
+        Value::Int64(1)
+    );
+    assert_eq!(left("ALTER TABLE m DROP PARTITION March"), Value::Int64(0));
 }

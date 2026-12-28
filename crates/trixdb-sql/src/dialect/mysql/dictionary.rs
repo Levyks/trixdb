@@ -2405,10 +2405,7 @@ pub fn execute_show_command(
                 meta("Variable_name", varchar()),
                 nullable("Value", varchar()),
             ];
-            let elapsed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let elapsed = trixdb_core::datetime::now_micros() / 1_000_000;
             let rows = vec![Row::new(vec![v("Uptime"), v(elapsed.to_string())])];
             let rows = match filter {
                 Some(filter) => rows

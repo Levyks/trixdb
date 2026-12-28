@@ -938,3 +938,25 @@ fn user_defined_type_catalog_rows_follow_create_and_drop() {
 }
 
 use trixdb_sql::EngineExt as _;
+
+#[test]
+fn a_block_that_ran_ddl_inside_a_transaction_succeeds() {
+    let engine = trixdb_sql::Engine::in_memory().unwrap();
+    let mut session = engine.session(trixdb_sql::SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE kept (id NUMBER)", &[])
+        .unwrap();
+    session.execute("INSERT INTO kept VALUES (1)", &[]).unwrap();
+    let block = "BEGIN EXECUTE IMMEDIATE 'CREATE TABLE made (id NUMBER)'; \
+                 EXECUTE IMMEDIATE 'INSERT INTO made VALUES (2)'; END;";
+    session.execute(block, &[]).unwrap();
+    // The DDL committed what came before it, and what came after is open.
+    session.rollback().unwrap();
+    let mut count = |table: &str| {
+        let rows = session
+            .query(&format!("SELECT COUNT(*) FROM {table}"), &[])
+            .unwrap();
+        rows.into_rows().unwrap()[0].values[0].as_i64_lossless()
+    };
+    assert_eq!((count("kept"), count("made")), (Some(1), Some(0)));
+}

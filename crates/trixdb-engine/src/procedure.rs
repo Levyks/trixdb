@@ -86,7 +86,8 @@ impl Session {
         self.core.block_cancel = outer;
         let returned = match result {
             Ok(returned) => {
-                if started_in.is_some() {
+                // The block may have ended the transaction, also through DDL.
+                if started_in.is_some() && self.txn_manager.has_savepoint(BLOCK_SAVEPOINT) {
                     self.core
                         .release_savepoint_inner(&mut self.txn_manager, BLOCK_SAVEPOINT)?;
                 }

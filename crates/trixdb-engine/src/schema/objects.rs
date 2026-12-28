@@ -439,7 +439,7 @@ pub(super) fn drop_partitions(
         if !seen.insert(name) {
             continue;
         }
-        let Some(partition) = partitions.iter().find(|partition| partition.name == *name) else {
+        let Some(partition) = crate::command::named_partition(&partitions, name) else {
             if if_exists {
                 continue;
             }
@@ -483,7 +483,7 @@ pub(super) fn drop_objects(
         match drop.kind {
             DropKind::Table | DropKind::MaterializedView => match catalog.table(schema, name) {
                 Some(table) => {
-                    partitions.extend(drop_table(txn, catalog, compiler, &table, drop.cascade)?);
+                    partitions.extend(drop_table(txn, catalog, compiler, &table, drop)?);
                 }
                 None if drop.kind == DropKind::Table => missing(ObjectKind::Table, target)?,
                 None => missing(ObjectKind::MaterializedView, target)?,
@@ -553,14 +553,19 @@ fn drop_table(
     catalog: &CatalogState,
     compiler: &dyn Compiler,
     table: &TableDef,
-    cascade: bool,
+    drop: &DropObjects,
 ) -> Result<Vec<u64>, DbError> {
     let mut released = BTreeSet::new();
     for (child, _) in referencing(catalog, table) {
-        if child.id == table.id || !released.insert(child.id) {
+        // A child that the same statement drops takes its foreign keys along.
+        let goes_too = drop
+            .targets
+            .iter()
+            .any(|target| target.schema == child.schema && target.name == child.name);
+        if goes_too || !released.insert(child.id) {
             continue;
         }
-        if !cascade {
+        if !drop.cascade {
             return Err(DbError::ReferencedKeyInUse {
                 target: ReferencedTarget::Table,
                 name: table.display_spelling().to_string(),
