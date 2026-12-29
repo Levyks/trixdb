@@ -965,7 +965,12 @@ fn local_parts(t: &DateTime, minutes: i16) -> Result<DateParts, String> {
 }
 
 fn descriptor(c: &ColumnInfo) -> Descriptor {
-    let class = wire_class(c.oracle_type);
+    let class = match (wire_class(c.oracle_type), c.national) {
+        ("VARCHAR2", true) => "NVARCHAR2",
+        ("CHAR", true) => "NCHAR",
+        ("CLOB", true) => "NCLOB",
+        (class, _) => class,
+    };
     let native = format!("{:?}", c.oracle_type);
     let mut d = Descriptor::new(&c.name, class_family(class), &native).with_class(class);
     // Only a constrained NUMBER reports a precision and scale.
