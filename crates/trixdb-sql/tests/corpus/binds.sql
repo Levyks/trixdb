@@ -1,6 +1,6 @@
 # ported-from: sybil/tests/corpus/binds.sql
 # port-note: fixture/setup/teardown scaffolding has been mechanically converted from PostgreSQL spelling to Oracle dialect where required.
-# Bind-variable handling. oracle-rs sends typed bind values over TTC; DbSaci
+# Bind-variable handling. A thin client sends typed bind values over TTC; DbSaci
 # currently substitutes them as SQL literals before executing. These cases pin
 # the observable behaviour for each scalar type and for placeholder edge cases.
 
@@ -130,9 +130,6 @@ SELECT COALESCE(:1, :2) FROM DUAL
 fallback
 -- end
 
-# oracle-rs 0.1.7 mis-frames the Execute descriptor area for this repeated
-# bind before DbSaci can recover it.
-
 -- case: single_placeholder_referenced_twice
 # source: sybil:binds::single_placeholder_referenced_twice
 -- bind: int 2
@@ -203,5 +200,3 @@ SELECT :p + :p FROM DUAL
 6
 -- end
 
-# oracle-rs mis-frames the execute packet when more values are supplied than the
-# SQL has placeholders (client-side).

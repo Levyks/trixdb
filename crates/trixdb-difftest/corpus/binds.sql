@@ -112,9 +112,6 @@ SELECT COALESCE(:1, :2) FROM DUAL
 fallback
 -- end
 
-# oracle-rs 0.1.7 mis-frames the Execute descriptor area for this repeated
-# bind before DbSaci can recover it.
-
 -- case: single_placeholder_referenced_twice
 -- source: binds::single_placeholder_referenced_twice
 -- bind: int 2
@@ -180,5 +177,3 @@ SELECT :p + :p FROM DUAL
 6
 -- end
 
-# oracle-rs mis-frames the execute packet when more values are supplied than the
-# SQL has placeholders (client-side).

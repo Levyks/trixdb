@@ -76,8 +76,8 @@ SELECT EXTRACT(DAY FROM (TIMESTAMP '2024-01-10 00:00:00' - TIMESTAMP '2024-01-01
 -- end
 
 # A raw INTERVAL result column (a genuine PostgreSQL `interval`, not Oracle
-# DATE-minus-DATE which is a NUMBER of days). python-oracledb thin gets the
-# native TTC form (types 182 / 183); oracle-rs and the JDBC/ODP.NET path get an
+# DATE-minus-DATE which is a NUMBER of days). python-oracledb thin and
+# oracle-thin get the native TTC form (types 182 / 183); the JDBC/ODP.NET path gets an
 # Oracle-style text rendering (previously such a column decoded as NULL).
 
 -- case: interval_day_to_second_result_column

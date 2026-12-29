@@ -78,7 +78,7 @@ fn malformed_execute_counts_are_rejected_at_the_decoding_boundary() {
     // The error response is an error message, never a row-header/row-data
     // completion that could be mistaken for a completed result.
     let error_frame =
-        wire::build_error_response_at(false, false, false, 1008, "malformed execute request", 0, 1);
+        wire::build_error_response_at(false, false, 1008, "malformed execute request", 0, 1);
     assert_eq!(
         &error_frame[..2],
         &[0, 0],

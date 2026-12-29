@@ -751,7 +751,7 @@ mod tests {
     #[test]
     fn jdbc_describes_native_floats_intervals_and_local_timestamps() {
         use trixdb_core::TextType;
-        let caps = DescribeCaps::for_client(true, true, false, false);
+        let caps = DescribeCaps::for_client(true, false, false);
         let meta = |data_type| trixdb_core::ColumnMeta::new("c", data_type, true);
         let round_trip = |column: &trixdb_core::ColumnMeta, value: Value, oracle_type: u8| {
             let described = column_meta(column, 1, caps);

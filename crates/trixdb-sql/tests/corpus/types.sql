@@ -77,7 +77,7 @@ SELECT 'plain ascii text 123' FROM DUAL
 plain ascii text 123
 -- end
 
-# DbSaci sends a zero-length VARCHAR field, which oracle-rs surfaces as NULL.
+# DbSaci sends a zero-length VARCHAR field, which clients surface as NULL.
 # This happens to match Oracle's own '' IS NULL rule.
 
 
@@ -226,10 +226,7 @@ SELECT CAST(TIMESTAMP '2024-06-01 07:00:00.25' AS TIMESTAMP WITH TIME ZONE) FROM
 # IEEE wire form (types 100 / 101), recovered via a describe-time catalog lookup
 # on the `dbsaci.binary_*` domains — verified end-to-end by the python-oracledb
 # probe (`clients/python/probe.py`: `DB_TYPE_BINARY_DOUBLE` + exact value).
-# oracle-rs 0.1.7 mis-decodes a BINARY_DOUBLE result column (its own tests only
-# cover the raw encode/decode functions, never a describe+row from a server), so
-# there is no corpus case for the declared-column path. What the corpus *can*
-# lock in is the other half: a computed double (Oracle returns NUMBER for
+# This locks in the other half: a computed double (Oracle returns NUMBER for
 # POWER/SQRT/AVG/…) must NOT be promoted to BINARY_DOUBLE.
 
 -- case: computed_double_stays_number

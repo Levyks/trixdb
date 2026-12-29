@@ -468,7 +468,6 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
         let caps = DescribeCaps {
             datetime_as_date: self.timestamps_as_date,
             ..DescribeCaps::for_client(
-                login.profile.wants_response_completion(),
                 login.profile.newer_describe_framing(),
                 login.profile.oci_dialect(),
                 login.profile.na_without_version_list(),

@@ -573,7 +573,7 @@ async fn native_numeric_interval_and_ltz_descriptors_reach_jdbc_clients() {
     let request = Request {
         statement: &stmt,
         input: Input::Single(&[]),
-        describe: DescribeCaps::for_client(true, true, false, false),
+        describe: DescribeCaps::for_client(true, false, false),
         cancel: CancelToken::new(),
         auto_commit: false,
     };
