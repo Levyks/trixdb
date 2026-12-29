@@ -4,7 +4,7 @@ Build one embedded OLTP engine for applications using MySQL 8.4 or Oracle 11g an
 
 ## Current position
 
-**0.2.3 is on crates.io, Maven Central and NuGet.** Since 0.2.0, `IN` lists cost time in proportion to their length, single-row locking reads take the direct path, MySQL SERIALIZABLE transactions reuse plans, and TrixDB runs in the browser on its [website](https://levyks.github.io/trixdb/). Composite range selection and partitioned
+**0.2.4 is on crates.io and Maven Central, and 0.2.3 on NuGet.** 0.2.4 is tested with `oracle-thin`, and lets Oracle clients read several results in turns and `LONG` columns. Since 0.2.0, `IN` lists cost time in proportion to their length, single-row locking reads take the direct path, MySQL SERIALIZABLE transactions reuse plans, and TrixDB runs in the browser on its [website](https://levyks.github.io/trixdb/). Composite range selection and partitioned
 join probes use bound values and available statistics. Safe calendar and
 case-folded predicates can reach scans, materialized membership uses bounded
 indexes, and bounded MySQL text folding accelerates repeated search patterns.
@@ -59,7 +59,7 @@ Freeze the candidate. Execute [qualification](QUALIFICATION.md) across platforms
 
 ## Wire dependency
 
-Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `a8e8eea325ef0b87feec63f2c532728532861089`, including for embedded Cargo builds. CI checks these pins. This tnswire revision combines cached cursor prefetch with temporary LOB, LONG and output bind support. The matching registry dependency is tnswire 0.1.9. Preserve unrelated sibling work.
+Use a clean sibling `../mysqlwire` at `bf1b292c0999ff07e573782fee2cdb21b08c4ada` and `../tnswire` at `1911b12db6ada652879867bd5baaa4a7515f3edf`, including for embedded Cargo builds. CI checks these pins. This tnswire revision combines cached cursor prefetch with temporary LOB, LONG and output bind support. The matching registry dependency is tnswire 0.1.9. Preserve unrelated sibling work.
 
 ## Correctness
 

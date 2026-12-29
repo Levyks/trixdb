@@ -13,5 +13,5 @@ publish = false
 [dependencies]
 libloading = "0.9"
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
-oracle-thin = { version = "0.1", default-features = false }
+oracle-thin = { version = "0.1.1", default-features = false }
 tokio = { version = "1", features = ["rt", "macros"] }

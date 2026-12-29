@@ -16,7 +16,7 @@ concurrency:
 env:
   # The same pins as in architecture.yml.
   MYSQLWIRE_SHA: bf1b292c0999ff07e573782fee2cdb21b08c4ada
-  TNSWIRE_SHA: a8e8eea325ef0b87feec63f2c532728532861089
+  TNSWIRE_SHA: 1911b12db6ada652879867bd5baaa4a7515f3edf
 
 jobs:
   build:

@@ -4,7 +4,7 @@ TrixDB is a pre-release embedded OLTP database written in Rust. Oracle and MySQL
 
 The [website](https://levyks.github.io/trixdb/) has the guides, and a [playground](https://levyks.github.io/trixdb/playground/) that runs TrixDB in the browser. Its sources are in [docs](docs) and [site](site/README.md).
 
-The workspace resolves the adjacent clean `../tnswire` checkout by path. CI pins `6e1d006f2f61eab4342df97ba197e996672ff05f` from `Levyks/tnswire` directly and applies no downstream patch. Check the [wire dependency instructions](ROADMAP.md#wire-dependency) before building on a fresh machine. [Campaign 2](ROADMAP.md#current-position) has reached its minimal usable product. See the [production roadmap](ROADMAP.md), [compatibility matrix](COMPATIBILITY.md) and [contributor guide](AGENTS.md).
+The workspace resolves the adjacent clean `../tnswire` checkout by path. CI pins `1911b12db6ada652879867bd5baaa4a7515f3edf` from `Levyks/tnswire` directly and applies no downstream patch. Check the [wire dependency instructions](ROADMAP.md#wire-dependency) before building on a fresh machine. [Campaign 2](ROADMAP.md#current-position) has reached its minimal usable product. See the [production roadmap](ROADMAP.md), [compatibility matrix](COMPATIBILITY.md) and [contributor guide](AGENTS.md).
 
 ## Embedded quickstart
 

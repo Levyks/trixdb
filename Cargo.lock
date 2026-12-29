@@ -1307,9 +1307,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "oracle-thin"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "681cf65c2e451e40aa9917e52f722fd88a0415ca30094077d188abd8564ee90d"
+checksum = "00f3f33ba8cbd39dd4f5563cf997a49fc4da4c20692d24b1c2d3eabc755df92e"
 dependencies = [
  "aes 0.8.4",
  "cbc 0.1.2",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "tnswire"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "aes 0.9.4",
  "async-channel",
@@ -2061,7 +2061,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trixdb"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "mysql_async",
@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-catalog"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde",
  "trixdb-core",
@@ -2088,7 +2088,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-compiler-port"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -2099,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "serde",
@@ -2110,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-difftest"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2129,7 +2129,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-engine"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -2153,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-executor"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-ir"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes 0.9.4",
  "chrono",
@@ -2183,7 +2183,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-planner"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -2192,14 +2192,14 @@ dependencies = [
 
 [[package]]
 name = "trixdb-redb"
-version = "0.2.0"
+version = "0.2.4"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "trixdb-rowstore"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "trixdb-catalog",
@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-server-mysql"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "futures-util",
  "mysql_async",
@@ -2228,7 +2228,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-server-tns"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2243,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-sql"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "stacker",
@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-storage"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bytes",
  "foldhash",
@@ -2276,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "trixdb-syntax"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "smallvec",
  "smol_str",

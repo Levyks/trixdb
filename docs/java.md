@@ -8,11 +8,11 @@ It needs Java 17 or newer, on Windows (x64, x86) or on Linux with glibc (x64, ar
 <dependency>
     <groupId>com.levyks</groupId>
     <artifactId>trixdb-jdbc</artifactId>
-    <version>0.2.3</version>
+    <version>0.2.4</version>
 </dependency>
 ```
 
-With Gradle: `implementation("com.levyks:trixdb-jdbc:0.2.3")`.
+With Gradle: `implementation("com.levyks:trixdb-jdbc:0.2.4")`.
 
 ## JDBC
 
@@ -124,11 +124,11 @@ For Oracle, use `dialect=oracle` and `org.hibernate.dialect.OracleDialect`. The 
 
 ## Flyway
 
-Flyway needs a small plugin to recognize a `jdbc:trixdb:` address. Add `com.levyks:trixdb-flyway:0.2.3`, which brings Flyway 12.11 with its MySQL and Oracle parsers. When you connect with the driver of MySQL or Oracle, you don't need it.
+Flyway needs a small plugin to recognize a `jdbc:trixdb:` address. Add `com.levyks:trixdb-flyway:0.2.4`, which brings Flyway 12.11 with its MySQL and Oracle parsers. When you connect with the driver of MySQL or Oracle, you don't need it.
 
 ## Micronaut
 
-`com.levyks:trixdb-micronaut:0.2.3` is for Micronaut 5 on Java 25. It runs your Flyway migrations and then starts the listeners you enable in the configuration. [Its page](../bindings/java/trixdb-micronaut/README.md) shows how.
+`com.levyks:trixdb-micronaut:0.2.4` is for Micronaut 5 on Java 25. It runs your Flyway migrations and then starts the listeners you enable in the configuration. [Its page](../bindings/java/trixdb-micronaut/README.md) shows how.
 
 ## GraalVM
 
