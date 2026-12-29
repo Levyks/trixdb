@@ -832,18 +832,18 @@ pub fn session_read_worker(
 }
 
 // ---------------------------------------------------------------------------
-// Wire (oracle-rs over a self-owned loopback listener)
+// Wire (oracle-thin over a self-owned loopback listener)
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "wire")]
 pub mod wire_layer {
     use super::*;
     use crate::fixture::wire::*;
-    use oracle_rs::Value as OV;
+    use oracle_thin::Value as OV;
 
     pub struct WireRead {
         pub fix: Arc<WireFixture>,
-        pub conn: Option<oracle_rs::Connection>,
+        pub conn: Option<oracle_thin::Connection>,
         pub plan: ReadPlan,
         pub e2e: bool,
     }
@@ -874,52 +874,26 @@ pub mod wire_layer {
             };
             let conn = fresh.as_ref().or(self.conn.as_ref()).unwrap();
             let started = std::time::Instant::now();
-            let mut result = self
-                .fix
-                .rt
-                .block_on(conn.query(&self.plan.sql, &binds))
-                .map_err(|e| anyhow!("{e:?}"))?;
-            let cursor_id = result.cursor_id;
-            let columns = result.columns.clone();
             let mut out = OpOut::default();
             let mut values: Vec<Value> = Vec::with_capacity(self.plan.proj.len());
-            let mut first = true;
-            loop {
-                let batch = std::mem::take(&mut result.rows);
-                for row in &batch {
-                    if first {
+            self.fix.rt.block_on(async {
+                let mut rows = conn.rows(&self.plan.sql, &binds).await?;
+                while let Some(row) = rows.next().await? {
+                    if out.ttfr_ns.is_none() {
                         out.ttfr_ns = Some(started.elapsed().as_nanos() as u64);
-                        first = false;
                     }
                     values.clear();
                     for (c, is_text) in self.plan.out_text.iter().enumerate() {
                         values.push(if *is_text {
-                            Value::Varchar(
-                                row.get_string(c)
-                                    .ok_or_else(|| anyhow!("text column {c} missing"))?
-                                    .to_string(),
-                            )
+                            Value::Varchar(row.get(c)?)
                         } else {
-                            Value::Int64(
-                                row_i64(row, c).ok_or_else(|| anyhow!("int column {c} missing"))?,
-                            )
+                            Value::Int64(row.get(c)?)
                         });
                     }
                     sink_values(&mut out, &values);
                 }
-                // A point read returns its single row in the execute response.
-                if self.plan.rows_per_op <= 1 {
-                    break;
-                }
-                result = self
-                    .fix
-                    .rt
-                    .block_on(conn.fetch_more(cursor_id, &columns, 100))
-                    .map_err(|e| anyhow!("{e:?}"))?;
-                if result.rows.is_empty() {
-                    break;
-                }
-            }
+                Ok::<_, oracle_thin::Error>(())
+            })?;
             if let Some(c) = fresh {
                 self.fix.rt.block_on(c.close()).ok();
             }
@@ -954,14 +928,14 @@ pub mod wire_layer {
         c.not_read_back.insert("isolation".into(), "wire session isolation is server-side default (Oracle: read committed); no client-visible getter (hook: V$SESSION or session parameter view)".into());
         c.not_read_back.insert(
             "autocommit".into(),
-            "TTI autocommit flag is the client default (off); not exposed by oracle-rs".into(),
+            "TTI autocommit flag is the client default (off); not exposed by oracle-thin".into(),
         );
         (vec![w], c)
     }
 
     pub struct WireWrite {
         pub fix: Arc<WireFixture>,
-        pub conn: Option<oracle_rs::Connection>,
+        pub conn: Option<oracle_thin::Connection>,
         pub e2e: bool,
         pub sets: Arc<Vec<WriteSet>>,
     }
@@ -978,17 +952,13 @@ pub mod wire_layer {
                 None
             };
             let conn = fresh.as_ref().or(self.conn.as_ref()).unwrap();
-            for row in &set.rows {
-                let binds: Vec<OV> = row.iter().map(to_ov).collect();
-                self.fix
-                    .rt
-                    .block_on(conn.execute(super::INSERT_WR, &binds))
-                    .map_err(|e| anyhow!("{e:?}"))?;
-            }
+            let rows = set
+                .rows
+                .iter()
+                .map(|row| row.iter().map(to_ov).collect::<Vec<OV>>());
             self.fix
                 .rt
-                .block_on(conn.commit())
-                .map_err(|e| anyhow!("{e:?}"))?;
+                .block_on(conn.execute_batch_and_commit(super::INSERT_WR, rows))?;
             if let Some(c) = fresh {
                 self.fix.rt.block_on(c.close()).ok();
             }

@@ -3,7 +3,7 @@
     python -B bench/campaign3/wire_sites.py <dhat-heap.json> <requests> [top]
 
 Each allocation is attributed to the client when any frame of its stack is in
-the client crates (`oracle_rs`, `mysql_async`, `mysql_common`), to the server
+the client crates (`oracle_thin`, `mysql_async`, `mysql_common`), to the server
 otherwise. Prints allocations per request for both, then the server's top
 sites: the first frame outside the allocator and the standard library, and
 the frame that called it.
@@ -15,7 +15,7 @@ import sys
 
 PATH, REQUESTS = sys.argv[1], int(sys.argv[2])
 TOP = int(sys.argv[3]) if len(sys.argv) > 3 else 25
-CLIENT = ("oracle_rs::", "mysql_async::", "mysql_common::", "<oracle_rs::", "<mysql_async::",
+CLIENT = ("oracle_thin::", "mysql_async::", "mysql_common::", "<oracle_thin::", "<mysql_async::",
           "<mysql_common::", "wire_patterns::")
 SKIP = ("alloc::", "dhat::", "core::", "std::", "hashbrown::", "<alloc::", "<core::", "__rust", "<dhat",
         "<std::", "smallvec::", "<smallvec", "enum2$<core", "bytes::", "<bytes::", "tokio::", "<tokio::")

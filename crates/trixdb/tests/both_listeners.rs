@@ -5,6 +5,7 @@
 #![cfg(all(feature = "tns", feature = "mysql", feature = "redb"))]
 
 use mysql_async::prelude::*;
+use oracle_thin::ValueRef;
 use trixdb::Database;
 
 const PASSWORD: &str = "shop-pw";
@@ -61,12 +62,8 @@ impl World {
 
     async fn oracle(&self) -> Oracle {
         let port = self.served.as_ref().unwrap().tns.local_addr().port();
-        let config = oracle_rs::Config::new("127.0.0.1", port, "TRIXDB", "shop", PASSWORD);
-        Oracle(
-            oracle_rs::Connection::connect_with_config(config)
-                .await
-                .unwrap(),
-        )
+        let config = oracle_thin::Config::new("127.0.0.1", port, "TRIXDB", "shop", PASSWORD);
+        Oracle(oracle_thin::Connection::connect_with(config).await.unwrap())
     }
 
     async fn mysql(&self) -> Mysql {
@@ -81,18 +78,18 @@ impl World {
     }
 }
 
-struct Oracle(oracle_rs::Connection);
+struct Oracle(oracle_thin::Connection);
 
 impl Oracle {
     async fn run(&self, sql: &str) {
         self.0
-            .execute(sql, &[])
+            .execute(sql, ())
             .await
             .unwrap_or_else(|error| panic!("oracle `{sql}`: {error}"));
     }
 
     async fn fails(&self, sql: &str) -> String {
-        match self.0.execute(sql, &[]).await {
+        match self.0.execute(sql, ()).await {
             Ok(_) => panic!("oracle `{sql}` should have failed"),
             Err(error) => error.to_string(),
         }
@@ -102,17 +99,19 @@ impl Oracle {
     async fn rows(&self, sql: &str) -> Vec<String> {
         let result = self
             .0
-            .query(sql, &[])
+            .query(sql, ())
             .await
             .unwrap_or_else(|error| panic!("oracle `{sql}`: {error}"));
         result
-            .rows
             .iter()
             .map(|row| {
-                (0..result.columns.len())
-                    .map(|column| match row.get(column) {
-                        Some(value) if !value.is_null() => value.to_string(),
-                        _ => "-".to_string(),
+                row.values()
+                    .map(|value| match value.unwrap() {
+                        ValueRef::Null => "-".to_string(),
+                        ValueRef::String(text) => text.to_string(),
+                        ValueRef::Number(number) => number.to_string(),
+                        ValueRef::Float(number) => number.to_string(),
+                        other => panic!("oracle `{sql}`: {other:?}"),
                     })
                     .collect::<Vec<_>>()
                     .join("|")
@@ -467,7 +466,7 @@ async fn a_foreign_key_race_leaves_no_orphan() {
     let deletes = async {
         for id in 0..40 {
             let sql = format!("DELETE FROM parent WHERE id = {id}");
-            match o.0.execute(&sql, &[]).await {
+            match o.0.execute(&sql, ()).await {
                 Ok(_) => o.run("COMMIT").await,
                 Err(_) => o.run("ROLLBACK").await,
             }

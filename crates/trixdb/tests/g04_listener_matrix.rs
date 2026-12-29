@@ -1,6 +1,6 @@
 //! G04 listener policy over real sockets.
 //!
-//! One table per protocol (Oracle TNS through `oracle-rs`, MySQL through
+//! One table per protocol (Oracle TNS through `oracle-thin`, MySQL through
 //! `mysql_async`, both on Tokio) drives {catalog-only, development loopback}
 //! x principal class against a listener bound to `127.0.0.1` from a string
 //! address, recording protocol, runtime, bind policy, principal class, login
@@ -151,45 +151,39 @@ async fn oracle_connect(
     port: u16,
     user: &str,
     pw: &str,
-) -> Result<oracle_rs::Connection, String> {
-    oracle_rs::Connection::connect_with_config(oracle_rs::Config::new(
-        host, port, "TRIXDB", user, pw,
-    ))
-    .await
-    .map_err(|e| e.to_string())
+) -> Result<oracle_thin::Connection, String> {
+    oracle_thin::Connection::connect_with(oracle_thin::Config::new(host, port, "TRIXDB", user, pw))
+        .await
+        .map_err(|e| e.to_string())
 }
 
-async fn oracle_seen(conn: &oracle_rs::Connection) -> Seen {
-    let ok = |sql: &'static str| async move { conn.query(sql, &[]).await.ok() };
-    let select_one = ok("SELECT 1 FROM DUAL")
-        .await
-        .is_some_and(|r| r.rows.len() == 1);
-    let user = upper_user(ok("SELECT USER FROM DUAL").await.and_then(|r| {
-        r.rows
-            .first()
-            .and_then(|r| r.get_string(0).map(String::from))
-    }));
+async fn oracle_seen(conn: &oracle_thin::Connection) -> Seen {
+    let ok = |sql: &'static str| async move { conn.query(sql, ()).await.ok() };
+    let select_one = ok("SELECT 1 FROM DUAL").await.is_some_and(|r| r.len() == 1);
+    let user = upper_user(
+        ok("SELECT USER FROM DUAL")
+            .await
+            .and_then(|r| r.first()?.get(0).ok()),
+    );
     let own_ddl = conn
-        .execute("CREATE TABLE probe_t (id NUMBER)", &[])
+        .execute("CREATE TABLE probe_t (id NUMBER)", ())
         .await
         .is_ok();
-    let view_rows = ok("SELECT val FROM app.items_v")
-        .await
-        .map(|r| r.rows.len());
+    let view_rows = ok("SELECT val FROM app.items_v").await.map(|r| r.len());
     let base_select = ok("SELECT val FROM app.items").await.is_some();
     let base_dml = conn
-        .execute("DELETE FROM app.items WHERE id = 99", &[])
+        .execute("DELETE FROM app.items WHERE id = 99", ())
         .await
         .is_ok();
     let switched = conn
-        .execute("ALTER SESSION SET CURRENT_SCHEMA = app", &[])
+        .execute("ALTER SESSION SET CURRENT_SCHEMA = app", ())
         .await
         .is_ok();
-    let user_after_switch = upper_user(ok("SELECT USER FROM DUAL").await.and_then(|r| {
-        r.rows
-            .first()
-            .and_then(|r| r.get_string(0).map(String::from))
-    }));
+    let user_after_switch = upper_user(
+        ok("SELECT USER FROM DUAL")
+            .await
+            .and_then(|r| r.first()?.get(0).ok()),
+    );
     Seen {
         select_one,
         user,
@@ -309,7 +303,15 @@ async fn tns_listener_matrix() {
                 }
                 Err(e) => (Err(e), None),
             };
-            check("tns/oracle-rs", row_auth, who, accepted, login, stmt, seen);
+            check(
+                "tns/oracle-thin",
+                row_auth,
+                who,
+                accepted,
+                login,
+                stmt,
+                seen,
+            );
         }
         listener.stop().await;
     }
@@ -594,10 +596,7 @@ async fn catalog_only_is_not_bind_restricted_and_serves_ipv6_loopback() {
                 let c = oracle_connect("::1", *port, ORDINARY, ORDINARY_PASSWORD)
                     .await
                     .expect("::1 login");
-                assert_eq!(
-                    c.query("SELECT 1 FROM DUAL", &[]).await.unwrap().rows.len(),
-                    1
-                );
+                assert_eq!(c.query("SELECT 1 FROM DUAL", ()).await.unwrap().len(), 1);
             }
         }
         stop(started);
@@ -647,10 +646,7 @@ async fn tns_listener_answers_a_tls_hello_with_an_alert_and_keeps_serving() {
     let c = oracle_connect("127.0.0.1", port, ORDINARY, ORDINARY_PASSWORD)
         .await
         .expect("plain client still served");
-    assert_eq!(
-        c.query("SELECT 1 FROM DUAL", &[]).await.unwrap().rows.len(),
-        1
-    );
+    assert_eq!(c.query("SELECT 1 FROM DUAL", ()).await.unwrap().len(), 1);
     listener.stop().await;
 }
 

@@ -8,8 +8,7 @@ features and with `tns`. This check does not publish anything.
 Method: copy each publishable crate's sources into a staging dir, rewrite the
 manifest exactly as `cargo package` does (workspace inheritance resolved to
 concrete values, workspace deps resolved to versions, internal paths dropped),
-also stage the path-patched dependencies (`tnswire`,
-`oracle-rs`), then build and run a consumer binary that depends on
+also stage the path dependencies (`tnswire`, `mysqlwire`), then build and run a consumer binary that depends on
 the workspace version of `trixdb` with `[patch.crates-io]` aimed at the staged copies.
 
 Usage: python -B review/release/stage_packages.py
@@ -44,7 +43,6 @@ WORKSPACE_CRATES = [
 PATH_PACKAGES = {
     "tnswire": TNSWIRE,
     "mysqlwire": MYSQLWIRE,
-    "oracle-rs": ROOT / "vendor" / "oracle-rs",
 }
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
 

@@ -59,7 +59,7 @@ async fn listeners_choose_the_vendor_language_independently() {
             )
             .await
             .unwrap();
-        let client = oracle_rs::Connection::connect_with_config(oracle_rs::Config::new(
+        let client = oracle_thin::Connection::connect_with(oracle_thin::Config::new(
             "127.0.0.1",
             tns.local_addr().port(),
             "TRIXDB",
@@ -69,11 +69,11 @@ async fn listeners_choose_the_vendor_language_independently() {
         .await
         .unwrap();
         let extension = client
-            .query("SELECT RAWTOHEX(SYS_GUID()), UUID_V4() FROM dual", &[])
+            .query("SELECT RAWTOHEX(SYS_GUID()), UUID_V4() FROM dual", ())
             .await;
         assert_eq!(extension.is_err(), strict_vendor, "oracle");
         client
-            .query("SELECT SYS_GUID() FROM dual", &[])
+            .query("SELECT SYS_GUID() FROM dual", ())
             .await
             .unwrap();
         client.close().await.unwrap();

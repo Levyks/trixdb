@@ -67,10 +67,10 @@ fn scalar(session: &mut trixdb::Session, sql: &str) -> Value {
     row.values.remove(0)
 }
 
-async fn oracle_connect(port: u16) -> oracle_rs::Connection {
+async fn oracle_connect(port: u16) -> oracle_thin::Connection {
     let mut last = None;
     for _ in 0..40 {
-        match oracle_rs::Connection::connect_with_config(oracle_rs::Config::new(
+        match oracle_thin::Connection::connect_with(oracle_thin::Config::new(
             "127.0.0.1",
             port,
             "TRIXDB",
@@ -86,7 +86,7 @@ async fn oracle_connect(port: u16) -> oracle_rs::Connection {
             }
         }
     }
-    panic!("oracle-rs could not connect: {last:?}");
+    panic!("oracle-thin could not connect: {last:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -102,10 +102,10 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
 
     // Both siblings observe exactly the frozen seed.
     let result = conn
-        .query("SELECT COUNT(*) FROM app_labels", &[])
+        .query("SELECT COUNT(*) FROM app_labels", ())
         .await
         .unwrap();
-    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.len(), 1);
     let mut check = embedded_child.session_with(scott_oracle()).unwrap();
     assert_eq!(
         scalar(&mut check, "SELECT COUNT(*) FROM app_labels"),
@@ -120,7 +120,7 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
     // ---- Conflicting IDs commit successfully ACROSS siblings (isolation). ----
     conn.execute(
         "INSERT INTO app_rows (id, label) VALUES (42, 'tns-copy')",
-        &[],
+        (),
     )
     .await
     .unwrap();
@@ -180,7 +180,7 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
                 "INSERT INTO events VALUES ({}, TIMESTAMP '2024-02-15 12:00:00', 'bulk')",
                 100 + i
             ),
-            &[],
+            (),
         )
         .await
         .unwrap();
@@ -190,7 +190,7 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
     // Start reading the large result, then drop the client mid-consumption:
     // the socket closes without LOGOFF while rows are still being pulled.
     let dropped = tokio::spawn(async move {
-        let _partial = conn2.query("SELECT * FROM events", &[]).await;
+        let _partial = conn2.query("SELECT * FROM events", ()).await;
         // Connection dropped here regardless of outcome — no orderly close.
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -198,8 +198,8 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
 
     // The listener still serves new clients after the abrupt disconnect.
     let conn3 = oracle_connect(port).await;
-    let result = conn3.query("SELECT 1 FROM DUAL", &[]).await.unwrap();
-    assert_eq!(result.rows.len(), 1);
+    let result = conn3.query("SELECT 1 FROM DUAL", ()).await.unwrap();
+    assert_eq!(result.len(), 1);
     drop(conn3);
     drop(conn);
 

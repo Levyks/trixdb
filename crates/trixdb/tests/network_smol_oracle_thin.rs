@@ -6,25 +6,16 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use oracle_rs::{Config as OracleConfig, Connection as OracleConnection, Value as OracleValue};
+use oracle_thin::{Config as OracleConfig, Connection as OracleConnection};
 use trixdb::SmolRuntime;
 
 #[path = "support/facade.rs"]
 mod facade;
 
-fn row_i64(row: &oracle_rs::Row, index: usize) -> Option<i64> {
-    match row.get(index)? {
-        OracleValue::Integer(value) => Some(*value),
-        OracleValue::Number(value) => value.to_i64().ok(),
-        OracleValue::String(value) => value.parse().ok(),
-        _ => None,
-    }
-}
-
 async fn connect(port: u16) -> OracleConnection {
     let mut last = None;
     for _ in 0..40 {
-        match OracleConnection::connect_with_config(OracleConfig::new(
+        match OracleConnection::connect_with(OracleConfig::new(
             "127.0.0.1",
             port,
             "TRIXDB",
@@ -40,11 +31,11 @@ async fn connect(port: u16) -> OracleConnection {
             }
         }
     }
-    panic!("oracle-rs could not connect to smol server: {last:?}");
+    panic!("oracle-thin could not connect to smol server: {last:?}");
 }
 
 #[test]
-fn smol_runtime_serves_oracle_rs_end_to_end() {
+fn smol_runtime_serves_oracle_thin_end_to_end() {
     let (addr_tx, addr_rx) = mpsc::channel::<u16>();
     let (stop_tx, stop_rx) = smol::channel::bounded::<()>(1);
 
@@ -68,46 +59,40 @@ fn smol_runtime_serves_oracle_rs_end_to_end() {
 
     let port = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    // Client driver (`oracle-rs`) runs on its own Tokio runtime over TCP against the smol server.
+    // Client driver (`oracle-thin`) runs on its own Tokio runtime over TCP against the smol server.
     let client_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     client_rt.block_on(async move {
         let conn = connect(port).await;
-        let dual = conn.query("SELECT 1 FROM DUAL", &[]).await.unwrap();
-        assert_eq!(dual.rows.len(), 1);
-        assert_eq!(row_i64(&dual.rows[0], 0), Some(1));
+        let dual = conn.query("SELECT 1 FROM DUAL", ()).await.unwrap();
+        assert_eq!(dual.len(), 1);
+        assert_eq!(dual[0].get::<i64>(0).unwrap(), 1);
 
         conn.execute(
             "CREATE TABLE smol_items (id NUMBER PRIMARY KEY, label VARCHAR2(50))",
-            &[],
+            (),
         )
         .await
         .unwrap();
-        conn.execute("INSERT INTO smol_items VALUES (1, 'smol-one')", &[])
+        conn.execute("INSERT INTO smol_items VALUES (1, 'smol-one')", ())
             .await
             .unwrap();
-        conn.execute("INSERT INTO smol_items VALUES (2, 'smol-two')", &[])
+        conn.execute("INSERT INTO smol_items VALUES (2, 'smol-two')", ())
             .await
             .unwrap();
         conn.commit().await.unwrap();
 
         let rows = conn
-            .query("SELECT id, label FROM smol_items ORDER BY id", &[])
+            .query("SELECT id, label FROM smol_items ORDER BY id", ())
             .await
             .unwrap();
-        assert_eq!(rows.rows.len(), 2);
-        assert_eq!(row_i64(&rows.rows[0], 0), Some(1));
-        assert_eq!(
-            rows.rows[0].get(1).and_then(|v| v.as_str()),
-            Some("smol-one")
-        );
-        assert_eq!(row_i64(&rows.rows[1], 0), Some(2));
-        assert_eq!(
-            rows.rows[1].get(1).and_then(|v| v.as_str()),
-            Some("smol-two")
-        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get::<i64>(0).unwrap(), 1);
+        assert_eq!(rows[0].get::<&str>(1).unwrap(), "smol-one");
+        assert_eq!(rows[1].get::<i64>(0).unwrap(), 2);
+        assert_eq!(rows[1].get::<&str>(1).unwrap(), "smol-two");
 
         conn.close().await.unwrap();
     });

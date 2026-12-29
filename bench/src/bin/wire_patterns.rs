@@ -1,7 +1,7 @@
 //! Campaign 3: allocations and latency of statements sent over the wire.
 //!
 //! One process serves an in-memory database on loopback through the TNS and
-//! MySQL listeners and drives each with its real client: `oracle-rs` for TNS,
+//! MySQL listeners and drives each with its real client: `oracle-thin` for TNS,
 //! `mysql_async` for MySQL. One pattern runs per invocation; measurement starts
 //! after the dataset, the connection and a warmup.
 //!
@@ -150,16 +150,9 @@ impl Measure {
 
 /// Optional correctness pass for the same wire workload. Keep validation out
 /// of latency measurements and allocation profiles.
-fn tns_integer(row: &oracle_rs::Row, index: usize) -> Option<i64> {
-    row.get_i64(index)
-        .or_else(|| row.get_string(index)?.parse().ok())
-}
-
-fn verify_tns_rows(rows: &[oracle_rs::Row], checksum: &mut u64) -> Result<()> {
+fn verify_tns_rows(rows: &[oracle_thin::Row], checksum: &mut u64) -> Result<()> {
     for row in rows {
-        let id = tns_integer(row, 0).with_context(|| format!("missing integer id: {row:?}"))?;
-        let name = row.get_string(1).context("missing name")?;
-        let value = tns_integer(row, 2).context("missing value")?;
+        let (id, name, value): (i64, String, i64) = row.read()?;
         if name != format!("item {id}") || value != id % 97 {
             bail!("unexpected row for id {id}");
         }
@@ -174,13 +167,13 @@ async fn tns(db: &Database, args: &Args) -> Result<Vec<u64>> {
         .await
         .map_err(|e| anyhow!("{e}"))?;
     let port = handle.local_addr().port();
-    let config = oracle_rs::Config::new("127.0.0.1", port, "TRIXDB", "shop", PASSWORD);
-    let conn = oracle_rs::Connection::connect_with_config(config)
+    let config = oracle_thin::Config::new("127.0.0.1", port, "TRIXDB", "shop", PASSWORD);
+    let conn = oracle_thin::Connection::connect_with(config)
         .await
         .map_err(|e| anyhow!("{e}"))?;
     let run = |sql: String| async {
         let sql = sql;
-        conn.execute(&sql, &[])
+        conn.execute(&sql, ())
             .await
             .map_err(|e| anyhow!("{sql}: {e}"))
     };
@@ -196,7 +189,7 @@ async fn tns(db: &Database, args: &Args) -> Result<Vec<u64>> {
         .await?;
     }
     conn.commit().await.map_err(|e| anyhow!("{e}"))?;
-    use oracle_rs::Value as V;
+    use oracle_thin::Value as V;
     let mut next_id = ROWS;
     let verify = std::env::var_os("WIRE_PATTERNS_VERIFY").is_some();
     let mut checksum = 0u64;
@@ -276,53 +269,29 @@ async fn tns(db: &Database, args: &Args) -> Result<Vec<u64>> {
                     id % 97 + *count
                 };
                 let result = conn
-                    .query(
-                        "SELECT id, name, v FROM items WHERE id = :1",
-                        &[V::Integer(id)],
-                    )
-                    .await
-                    .map_err(|e| anyhow!("{e}"))?;
-                let row = result.rows.first().context("missing written row")?;
-                let actual = tns_integer(row, 2).context("missing written value")?;
+                    .query("SELECT id, name, v FROM items WHERE id = :1", (id,))
+                    .await?;
+                let row = result.first().context("missing written row")?;
+                let (read_id, read_name, actual): (i64, String, i64) = row.read()?;
                 let name = if inserting {
                     "new item".to_string()
                 } else {
                     format!("item {id}")
                 };
-                if result.rows.len() != 1
-                    || tns_integer(row, 0) != Some(id)
-                    || row.get_string(1) != Some(name.as_str())
-                    || actual != expected
-                {
+                if result.len() != 1 || read_id != id || read_name != name || actual != expected {
                     bail!("unexpected written row {id}");
                 }
                 checksum = checksum.wrapping_add((id as u64).wrapping_mul(97) ^ actual as u64);
             }
         } else {
-            let mut result = conn
+            let result = conn
                 .query(&sql, &binds)
                 .await
                 .map_err(|e| anyhow!("{sql}: {e}"))?;
-            // Every row is read, as an application reads a result. oracle-rs
-            // does not surface the continuation flag of an execute, so a full
-            // first batch is followed by fetches until an empty one.
             if verify {
-                verify_tns_rows(&result.rows, &mut checksum)?;
+                verify_tns_rows(&result, &mut checksum)?;
             }
-            let mut rows = result.rows.len();
-            let (cursor_id, columns) = (result.cursor_id, std::mem::take(&mut result.columns));
-            let mut last = rows;
-            while last == 100 {
-                result = conn
-                    .fetch_more(cursor_id, &columns, 100)
-                    .await
-                    .map_err(|e| anyhow!("{sql}: {e}"))?;
-                if verify {
-                    verify_tns_rows(&result.rows, &mut checksum)?;
-                }
-                last = result.rows.len();
-                rows += last;
-            }
+            let rows = result.len();
             if std::env::var_os("WIRE_PATTERNS_ROWS").is_some() {
                 eprintln!("run {i}: rows {rows}");
             }

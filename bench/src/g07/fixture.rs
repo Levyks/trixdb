@@ -198,7 +198,7 @@ impl Scratch {
 #[cfg(feature = "wire")]
 pub mod wire {
     use super::*;
-    use oracle_rs::{Config as OracleConfig, Connection as OracleConnection};
+    use oracle_thin::{Config as OracleConfig, Connection as OracleConnection};
     use trixdb::{Database, TnsHandle, TnsOptions};
 
     pub const USER: &str = "G07BENCH";
@@ -266,7 +266,7 @@ pub mod wire {
             for _ in 0..40 {
                 match self
                     .rt
-                    .block_on(OracleConnection::connect_with_config(OracleConfig::new(
+                    .block_on(OracleConnection::connect_with(OracleConfig::new(
                         "127.0.0.1",
                         self.port,
                         "TRIXDB",
@@ -280,23 +280,13 @@ pub mod wire {
                     }
                 }
             }
-            Err(anyhow!("oracle-rs could not connect: {last:?}"))
+            Err(anyhow!("oracle-thin could not connect: {last:?}"))
         }
 
         pub fn stop(mut self) {
             if let Some(h) = self.handle.take() {
                 self.rt.block_on(h.stop());
             }
-        }
-    }
-
-    pub fn row_i64(row: &oracle_rs::Row, index: usize) -> Option<i64> {
-        use oracle_rs::Value as V;
-        match row.get(index)? {
-            V::Integer(v) => Some(*v),
-            V::Number(v) => v.to_i64().ok(),
-            V::String(v) => v.parse().ok(),
-            _ => None,
         }
     }
 }

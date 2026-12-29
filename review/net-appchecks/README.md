@@ -19,7 +19,7 @@ On Windows with the integrated network fixture at `f2aa5c79`, both commands pass
 The paired wire revision is `03e19f5568592bf326466c703bd290f4b7ef4cfe`. Run with JDK 21 and the ojdbc11 jar supplied in `TRIXDB_OJDBC_JAR`.
 
 ```powershell
-python -B review/roadmap/check.py root 1800 test --locked -p trixdb --features tns,mysql --test network_jdbc --test network_procedure --test both_listeners --test network_oracle_rs
+python -B review/roadmap/check.py root 1800 test --locked -p trixdb --features tns,mysql --test network_jdbc --test network_procedure --test both_listeners --test network_oracle_thin
 python -B review/roadmap/check.py root 1800 test --locked -p trixdb-sql --features test-support --test integration mysql_named_locks
 python -B review/roadmap/check.py wire 1800 test --locked --lib
 ```

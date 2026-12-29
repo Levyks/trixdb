@@ -12,10 +12,3 @@ oracle_dates::months_between_shape
 transactions_concurrency::read_only_transaction_rejects_writes
 # NaN and Infinity are not yet representable in BINARY_DOUBLE.
 oracle_nvl_decode::nanvl_replaces_nan
-# oracle-rs (the `tns` client) cannot decode INTERVAL result columns and drops
-# a parenthesised set operation's second branch; the same server answers both
-# correctly to JDBC thin (`tns-jdbc`) and python-oracledb.
-intervals::interval_day_to_second_result_column@tns
-intervals::interval_year_to_month_result_column@tns
-intervals::negative_interval_result_column@tns
-oracle_dialect::parenthesised_union@tns

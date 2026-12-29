@@ -8,7 +8,7 @@ use std::error::Error;
 use std::ffi::{CString, c_char};
 
 use mysql_async::prelude::Queryable;
-use oracle_rs::Value;
+use oracle_thin::Value;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -108,12 +108,12 @@ async fn mysql(port: u16, password: &str) -> Result<()> {
 }
 
 async fn tns(port: u16, password: &str) -> Result<()> {
-    let config = oracle_rs::Config::new("127.0.0.1", port, "TRIXDB", "training", password);
-    let conn = oracle_rs::Connection::connect_with_config(config).await?;
+    let config = oracle_thin::Config::new("127.0.0.1", port, "TRIXDB", "training", password);
+    let conn = oracle_thin::Connection::connect_with(config).await?;
     conn.execute(
         "CREATE TABLE parts (id NUMBER PRIMARY KEY, name VARCHAR2(24), v NUMBER, \
          price NUMBER(12,2), made TIMESTAMP)",
-        &[],
+        (),
     )
     .await?;
     for start in (0..ROWS).step_by(500) {
@@ -128,7 +128,7 @@ async fn tns(port: u16, password: &str) -> Result<()> {
             .collect();
         conn.execute(
             &format!("INSERT INTO parts {}", rows.join(" UNION ALL ")),
-            &[],
+            (),
         )
         .await?;
     }
@@ -145,24 +145,19 @@ async fn tns(port: u16, password: &str) -> Result<()> {
                 vec![Value::Integer(id), Value::Integer(id + 98)],
             ),
         ] {
-            found += conn.query(&sql, &binds).await?.rows.len();
+            found += conn.query(&sql, &binds).await?.len();
         }
         if found != 101 {
             return Err(format!("Oracle returned {found} rows").into());
         }
         conn.execute(
             "UPDATE parts SET v = v + 1 WHERE id = :1",
-            &[Value::Integer(id)],
+            (id,),
         )
         .await?;
         conn.execute(
             "INSERT INTO parts (id, name, v, price) VALUES (:1, :2, :3, :4)",
-            &[
-                Value::Integer(ROWS + round),
-                Value::String("new part".into()),
-                Value::Integer(1),
-                Value::Integer(2),
-            ],
+            (ROWS + round, "new part", 1, 2),
         )
         .await?;
         conn.commit().await?;

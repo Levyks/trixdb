@@ -81,7 +81,7 @@ Implement protocol fixes and packet regressions directly in [tnswire](ROADMAP.md
 |---|---|---|
 | OR28 | Partial | Connect, negotiation, auth, parse, describe, bind, execute, array iteration, fetch, error, close, break and reconnect. Probe NUMBER, DATE, timezone, intervals, national text, RAW, LONG, LOB, OUT binds and reference cursors. Compare thin and OCI behavior |
 | OR29 | Partial | Replay sanitized real exchanges across Tokio and smol. Verify packet splitting, character boundaries, prefetch, round trips, early close, cancellation and disconnect. Reject hostile counts before allocation. Bound temporary LOBs, handles and queued rows/bytes |
-| OR30 | Unassessed | Run oracle-rs, python-oracledb, JDBC Thin with both ojdbc8 and ojdbc11, ODP.NET, OCI, DBeaver, DataGrip, Java, simulator and ORM workflows. Exercise metadata browsing, migration, package calls, LOB streaming, transactions and pool reset |
+| OR30 | Unassessed | Run oracle-thin, python-oracledb, JDBC Thin with both ojdbc8 and ojdbc11, ODP.NET, OCI, DBeaver, DataGrip, Java, simulator and ORM workflows. Exercise metadata browsing, migration, package calls, LOB streaming, transactions and pool reset |
 
 ojdbc thin reads CLOB, NCLOB and BLOB through locators framed from a live Oracle 23 capture: a describe-only reply, the define with LOB prefetch, prefetch cells with UTF-16 character data and Oracle's locator flags, then function 0x60 for the rest. [LobProbe](crates/trixdb/tests/java_jdbc/LobProbe.java) passes against Oracle 23 and TrixDB, with prefetch and without. Temporary and piecewise LOB writes, and locators for OCI and ODP.NET, remain refused. HASH partitions keep TrixDB's stable placement; Oracle's comes from an internal hash applications do not observe.
 

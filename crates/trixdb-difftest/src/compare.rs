@@ -94,7 +94,7 @@ pub const CONVERSIONS: &[Conversion] = &[
         reason: "the embedded engine evaluates some NUMBER expressions in 64-bit floating point \
                  (descriptor native FLOAT64) where Oracle yields an exact decimal; equal when the \
                  float's shortest round-trip decimal is that decimal. Only the engine's own FLOAT64 \
-                 descriptor qualifies: oracle-rs reports a NUMBER as integer or decimal text, \
+                 descriptor qualifies: oracle-thin reports a NUMBER as its exact decimal, \
                  never as an f64, so a NUMBER column's float is a real difference",
         dialect: Dialect::Oracle,
         equal: |f, a, b| match (a, b) {

@@ -17,7 +17,7 @@ mysql_async = { version = "0.37", default-features = false, features = ["default
 trixdb-core.workspace = true
 trixdb-ir.workspace = true
 trixdb-sql = { workspace = true, features = ["test-support"] }
-oracle-rs = "0.1"
+oracle-thin = { version = "0.1", default-features = false }
 async-trait.workspace = true
 tokio.workspace = true
 tempfile = "3"

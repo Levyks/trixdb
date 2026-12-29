@@ -7,8 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use oracle_rs::types::{LobData, LobValue};
-use oracle_rs::{Config, Connection, Value as WireValue};
+use oracle_thin::{
+    ColumnInfo, Config, Connection, DateTime, Lob, OracleType, Row, Value as WireValue, ValueRef,
+    Zone,
+};
 use trixdb::{
     BoundParam, Database, DbError, Decimal as CoreDecimal, MemoryTemplate, Outcome as DbOutcome,
     Session, SessionConfig, StatementRef, TnsHandle, Value,
@@ -773,7 +775,7 @@ impl Target for Redb {
 }
 
 // ---------------------------------------------------------------------------
-// Wire (the TrixDB listener, read by oracle-rs)
+// Wire (the TrixDB listener, read by oracle-thin)
 // ---------------------------------------------------------------------------
 
 /// How a TNS wire client is configured for a variant.
@@ -840,8 +842,8 @@ async fn wire_connect(
 ) -> Result<Wire, String> {
     let (host, port) = address.rsplit_once(':').ok_or("address needs host:port")?;
     let port = port.parse().map_err(|_| "bad port".to_string())?;
-    let config = Config::new(host, port, service, user, pass).stmtcachesize(spec.cache);
-    let conn = tokio::time::timeout(CASE_TIMEOUT, Connection::connect_with_config(config))
+    let config = Config::new(host, port, service, user, pass).statement_cache_size(spec.cache);
+    let conn = tokio::time::timeout(CASE_TIMEOUT, Connection::connect_with(config))
         .await
         .map_err(|_| "connect timeout".to_string())?
         .map_err(|e| format!("connect: {e}"))?;
@@ -854,19 +856,9 @@ async fn wire_connect(
 
 /// A server-reported error carries its ORA code; anything else (transport,
 /// protocol, decoding) is a fault of the harness or its driver.
-fn wire_error(e: &oracle_rs::Error, stage: Stage, rows_before: usize) -> Outcome {
+fn wire_error(e: &oracle_thin::Error, stage: Stage, rows_before: usize) -> Outcome {
     let message = e.to_string();
-    let code = match e {
-        oracle_rs::Error::OracleError { code, .. } => Some(*code),
-        _ => message.split_once("ORA-").and_then(|(_, rest)| {
-            rest.chars()
-                .take_while(char::is_ascii_digit)
-                .collect::<String>()
-                .parse()
-                .ok()
-        }),
-    };
-    match code {
+    match e.code() {
         Some(code) if code > 0 => Outcome::Error {
             code,
             message,
@@ -881,48 +873,47 @@ fn wire_error(e: &oracle_rs::Error, stage: Stage, rows_before: usize) -> Outcome
 }
 
 fn wire_bind(bind: &Bind) -> WireValue {
-    use oracle_rs::types::OracleDate;
     match bind {
         Bind::Null => WireValue::Null,
         Bind::Int(v) => WireValue::Integer(*v),
-        Bind::Float(v) => WireValue::Float(*v),
+        // As the other targets bind it: the exact decimal, not a BINARY_DOUBLE.
+        Bind::Float(v) => WireValue::Number(v.to_string().parse().expect("a number")),
         Bind::Str(s) => WireValue::String(s.clone()),
         Bind::Bytes(b) => WireValue::Bytes(b.clone()),
-        Bind::Date(y, mo, d, h, mi, s) => WireValue::Date(OracleDate {
-            year: *y,
+        Bind::Date(y, mo, d, h, mi, s) => WireValue::Date(DateTime {
+            year: *y as i16,
             month: *mo,
             day: *d,
             hour: *h,
             minute: *mi,
             second: *s,
+            nanosecond: 0,
+            zone: None,
         }),
     }
 }
 
-/// The character-set form of a column in the national character set.
-const NATIONAL_FORM: u8 = 2;
-
-/// The type class of an oracle-rs column type, by the driver's variant name;
-/// empty for a type this harness has no model of.
-fn wire_class(debug: &str) -> &'static str {
-    match debug {
-        "Varchar" => "VARCHAR2",
-        "Number" => "NUMBER",
-        "Long" => "LONG",
-        "Date" => "DATE",
-        "Raw" => "RAW",
-        "LongRaw" => "LONG RAW",
-        "Char" => "CHAR",
-        "BinaryFloat" => "BINARY_FLOAT",
-        "BinaryDouble" => "BINARY_DOUBLE",
-        "Clob" => "CLOB",
-        "Blob" => "BLOB",
-        "Timestamp" => "TIMESTAMP",
-        "TimestampTz" => "TIMESTAMP WITH TIME ZONE",
-        "TimestampLtz" => "TIMESTAMP WITH LOCAL TIME ZONE",
-        "IntervalYm" => "INTERVALYM",
-        "IntervalDs" => "INTERVALDS",
-        "Boolean" => "BOOLEAN",
+/// The type class of a column type; empty for a type this harness has no
+/// model of.
+fn wire_class(ty: OracleType) -> &'static str {
+    match ty {
+        OracleType::Varchar => "VARCHAR2",
+        OracleType::Number => "NUMBER",
+        OracleType::Long => "LONG",
+        OracleType::Date => "DATE",
+        OracleType::Raw => "RAW",
+        OracleType::LongRaw => "LONG RAW",
+        OracleType::Char => "CHAR",
+        OracleType::BinaryFloat => "BINARY_FLOAT",
+        OracleType::BinaryDouble => "BINARY_DOUBLE",
+        OracleType::Clob => "CLOB",
+        OracleType::Blob => "BLOB",
+        OracleType::Timestamp => "TIMESTAMP",
+        OracleType::TimestampTz => "TIMESTAMP WITH TIME ZONE",
+        OracleType::TimestampLtz => "TIMESTAMP WITH LOCAL TIME ZONE",
+        OracleType::IntervalYm => "INTERVALYM",
+        OracleType::IntervalDs => "INTERVALDS",
+        OracleType::Boolean => "BOOLEAN",
         _ => "",
     }
 }
@@ -944,74 +935,88 @@ pub(crate) fn class_family(class: &str) -> Family {
     }
 }
 
+fn date_parts(d: &DateTime) -> DateParts {
+    DateParts {
+        year: d.year.into(),
+        month: d.month,
+        day: d.day,
+        hour: d.hour,
+        minute: d.minute,
+        second: d.second,
+    }
+}
+
+/// The local fields of a timestamp with a zone, which arrives in UTC.
+fn local_parts(t: &DateTime, minutes: i16) -> Result<DateParts, String> {
+    use chrono::{Datelike, Timelike};
+    let utc = chrono::NaiveDate::from_ymd_opt(t.year.into(), t.month.into(), t.day.into())
+        .and_then(|d| d.and_hms_opt(t.hour.into(), t.minute.into(), t.second.into()));
+    let local = utc
+        .and_then(|utc| utc.checked_add_signed(chrono::Duration::minutes(minutes.into())))
+        .ok_or_else(|| format!("no such timestamp: {t}"))?;
+    Ok(DateParts {
+        year: local.year() as _,
+        month: local.month() as u8,
+        day: local.day() as u8,
+        hour: local.hour() as u8,
+        minute: local.minute() as u8,
+        second: local.second() as u8,
+    })
+}
+
+fn descriptor(c: &ColumnInfo) -> Descriptor {
+    let class = wire_class(c.oracle_type);
+    let native = format!("{:?}", c.oracle_type);
+    let mut d = Descriptor::new(&c.name, class_family(class), &native).with_class(class);
+    // Only a constrained NUMBER reports a precision and scale.
+    if class == "NUMBER" && c.precision > 0 {
+        d.precision = Some(i32::from(c.precision));
+        d.scale = Some(i32::from(c.scale));
+    }
+    d.nullable = Some(c.nullable);
+    d
+}
+
 impl Wire {
     /// A typed cell from the driver's value. An unsupported value or a failed
     /// LOB read is an error of the whole observation, never cell text.
-    async fn value(&self, value: &WireValue, desc: &Descriptor) -> Result<Cell, String> {
+    async fn value(&self, value: ValueRef<'_>, desc: &Descriptor) -> Result<Cell, String> {
         Ok(match value {
-            WireValue::Null => Cell::Null,
-            // The driver hands a NUMBER column's value over as its decimal
-            // text when it is declared NUMBER (observed against the TrixDB
-            // listener); the column type, not the text, says it is a number.
-            WireValue::String(s) if desc.class == "NUMBER" => {
-                Cell::Exact(Decimal::parse(s).map_err(|e| {
-                    format!("column {} is NUMBER but its text is not: {e}", desc.name)
-                })?)
-            }
-            WireValue::String(s) => Cell::Text(s.clone()),
-            WireValue::Integer(v) => Cell::Exact(Decimal::from_i64(*v)),
-            WireValue::Float(v) => {
+            ValueRef::Null => Cell::Null,
+            ValueRef::String(s) => Cell::Text(s.to_owned()),
+            ValueRef::Number(n) => Cell::Exact(Decimal::parse(&n.to_string())?),
+            ValueRef::Float(v) => {
                 if desc.class == "BINARY_FLOAT" {
-                    Cell::Float(Float::f32(*v as f32))
+                    Cell::Float(Float::f32(v as f32))
                 } else {
-                    Cell::Float(Float::f64(*v))
+                    Cell::Float(Float::f64(v))
                 }
             }
-            WireValue::Number(n) => Cell::Exact(Decimal::parse(n.as_str())?),
-            WireValue::Boolean(b) => Cell::Bool(*b),
-            WireValue::Bytes(b) => Cell::Bytes(b.clone()),
-            WireValue::Date(d) => Cell::Date(DateParts {
-                year: d.year,
-                month: d.month,
-                day: d.day,
-                hour: d.hour,
-                minute: d.minute,
-                second: d.second,
+            ValueRef::Boolean(b) => Cell::Bool(b),
+            ValueRef::Bytes(b) => Cell::Bytes(b.to_vec()),
+            ValueRef::Date(d) => Cell::Date(date_parts(&d)),
+            ValueRef::YearMonth(v) => Cell::Interval(IntervalParts::YearMonth { months: v.months }),
+            ValueRef::Interval(v) => Cell::Interval(IntervalParts::DaySecond {
+                nanos: i128::from(v.days) * 86_400_000_000_000 + i128::from(v.nanoseconds),
             }),
-            WireValue::IntervalYm(months) => Cell::Interval(IntervalParts::YearMonth {
-                months: i64::from(*months),
-            }),
-            WireValue::IntervalDs(micros) => Cell::Interval(IntervalParts::DaySecond {
-                nanos: i128::from(*micros) * 1000,
-            }),
-            WireValue::Timestamp(t) => {
-                let offset = (desc.family == Family::TimestampTz).then(|| {
-                    let sign = if t.tz_hour_offset < 0 || t.tz_minute_offset < 0 {
-                        -1
-                    } else {
-                        1
-                    };
-                    sign * (i16::from(t.tz_hour_offset.unsigned_abs()) * 60
-                        + i16::from(t.tz_minute_offset.unsigned_abs()))
-                });
+            ValueRef::Timestamp(t) => {
+                let (date, offset_minutes) = match t.zone {
+                    None => (date_parts(&t), None),
+                    Some(Zone::Offset(minutes)) => (local_parts(&t, minutes)?, Some(minutes)),
+                    Some(Zone::Region(region)) => {
+                        return Err(format!(
+                            "column {} is in the unmodelled region {region}",
+                            desc.name
+                        ));
+                    }
+                };
                 Cell::Timestamp(TimeParts {
-                    date: DateParts {
-                        year: t.year,
-                        month: t.month,
-                        day: t.day,
-                        hour: t.hour,
-                        minute: t.minute,
-                        second: t.second,
-                    },
-                    nanos: t.microsecond * 1000,
-                    offset_minutes: offset,
+                    date,
+                    nanos: t.nanosecond,
+                    offset_minutes,
                 })
             }
-            WireValue::Lob(LobValue::Locator(locator)) => match self.conn.read_lob(locator).await {
-                Ok(LobData::String(s)) => Cell::Text(s),
-                Ok(LobData::Bytes(b)) => Cell::Bytes(b.to_vec()),
-                Err(e) => return Err(format!("lob read failed: {e}")),
-            },
+            ValueRef::Lob(lob) => self.lob(lob).await?,
             other => {
                 return Err(format!(
                     "unsupported wire value in column {}: {other:?}",
@@ -1021,9 +1026,18 @@ impl Wire {
         })
     }
 
+    async fn lob(&self, lob: &Lob) -> Result<Cell, String> {
+        match self.conn.read_lob(lob).await {
+            Ok(WireValue::String(s)) => Ok(Cell::Text(s)),
+            Ok(WireValue::Bytes(b)) => Ok(Cell::Bytes(b)),
+            Ok(other) => Err(format!("a LOB read gave {other:?}")),
+            Err(e) => Err(format!("lob read failed: {e}")),
+        }
+    }
+
     async fn query(&mut self, sql: &str, binds: &[WireValue]) -> Outcome {
         self.counts.add(variant::TEXT_RUNS, 1);
-        let mut result = match self.conn.query(sql, binds).await {
+        let mut result = match self.conn.execute(sql, binds).await {
             Ok(r) => r,
             Err(e) => return wire_error(&e, Stage::Execute, 0),
         };
@@ -1031,70 +1045,42 @@ impl Wire {
             // Re-execute on the same connection: the second run reuses the
             // cursor the first one cached. Only the second result is judged.
             self.counts.add(variant::REEXECUTIONS, 1);
-            result = match self.conn.query(sql, binds).await {
+            result = match self.conn.execute(sql, binds).await {
                 Ok(r) => r,
                 Err(e) => return wire_error(&e, Stage::Execute, 0),
             };
         }
-        let columns = result.columns.clone();
         let mut raw = std::mem::take(&mut result.rows);
-        let mut more = result.has_more_rows;
-        while more && result.cursor_id != 0 {
+        while result.has_more_rows {
             self.counts.add(variant::FETCH_CALLS, 1);
-            match self
-                .conn
-                .fetch_more(result.cursor_id, &columns, self.spec.fetch as u32)
-                .await
-            {
-                Ok(batch) => {
-                    if batch.rows.len() > self.spec.fetch {
-                        self.counts.add(variant::FETCH_OVERRUNS, 1);
-                    }
-                    more = batch.has_more_rows;
-                    raw.extend(batch.rows);
-                }
+            result = match self.conn.fetch_more(&result, self.spec.fetch as u32).await {
+                Ok(r) => r,
                 Err(e) => return wire_error(&e, Stage::LaterFetch, raw.len()),
+            };
+            if result.rows.len() > self.spec.fetch {
+                self.counts.add(variant::FETCH_OVERRUNS, 1);
             }
+            raw.append(&mut result.rows);
         }
-        let descriptors: Vec<Descriptor> = columns
-            .iter()
-            .map(|c| {
-                let native = format!("{:?}", c.oracle_type);
-                let class = match (wire_class(&native), c.csfrm) {
-                    ("VARCHAR2", NATIONAL_FORM) => "NVARCHAR2",
-                    ("CHAR", NATIONAL_FORM) => "NCHAR",
-                    ("CLOB", NATIONAL_FORM) => "NCLOB",
-                    (class, _) => class,
-                };
-                let mut d =
-                    Descriptor::new(&c.name, class_family(class), &native).with_class(class);
-                // Only a constrained NUMBER reports a precision and scale.
-                if class == "NUMBER" && c.precision > 0 {
-                    d.precision = Some(i32::from(c.precision));
-                    d.scale = Some(i32::from(c.scale));
-                }
-                d.nullable = Some(c.nullable);
-                d
-            })
-            .collect();
+        let descriptors: Vec<Descriptor> = result.columns.iter().map(descriptor).collect();
         if std::env::var_os("DIFFTEST_DEBUG_WIRE").is_some() {
             eprintln!(
                 "wire columns {:?}; first row {:?}",
-                columns
+                result
+                    .columns
                     .iter()
                     .map(|c| (&c.name, &c.oracle_type))
                     .collect::<Vec<_>>(),
-                raw.first()
-                    .map(|r| (0..r.len()).map(|i| r.get(i).cloned()).collect::<Vec<_>>())
+                raw.first().map(|r: &Row| r.values().collect::<Vec<_>>())
             );
         }
         let mut rows = Vec::with_capacity(raw.len());
         for (n, row) in raw.iter().enumerate() {
-            let mut cells = Vec::with_capacity(row.len());
-            for i in 0..row.len() {
-                let cell = match (row.get(i), descriptors.get(i)) {
-                    (Some(v), Some(d)) => self.value(v, d).await,
-                    _ => Err(format!("row {n} column {i} has no value or descriptor")),
+            let mut cells = Vec::with_capacity(descriptors.len());
+            for (value, desc) in row.values().zip(&descriptors) {
+                let cell = match value {
+                    Ok(v) => self.value(v, desc).await,
+                    Err(e) => Err(format!("column {}: {e}", desc.name)),
                 };
                 match cell {
                     Ok(c) => cells.push(c),
@@ -1134,8 +1120,7 @@ impl Wire {
 #[async_trait]
 impl Conn for Wire {
     fn caps(&self) -> Caps {
-        // oracle-rs returns the first rows (a fixed prefetch of 100) with
-        // the execute; later fetches are separate calls of the chosen size.
+        // oracle-thin returns the first rows with the execute; later fetches are separate calls of the chosen size.
         Caps {
             prepare: false,
             first_fetch: false,

@@ -114,7 +114,7 @@ let db = Database::in_memory().unwrap();
 db.ensure_bootstrap_admin("admin", "choose-a-password").unwrap(); // catalog-only login
 let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
 let port = listener.local_addr().port();
-// …Oracle clients connect: oracle-rs, python-oracledb thin, JDBC thin, ODP.NET…
+// …Oracle clients connect: oracle-thin, python-oracledb thin, JDBC thin, ODP.NET…
 let report = listener.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
 ```
 

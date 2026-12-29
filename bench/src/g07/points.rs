@@ -274,7 +274,7 @@ pub fn numeric_point(ctx: &mut Ctx, name: &str) -> Result<()> {
     let extra = params(&[("axis_numeric", name.to_string())]);
     {
         let layer = Layer::Wire;
-        ctx.skip(Some(layer), &plan.name, "wire sink converts only integer and text columns; decimal/time/float columns need an oracle-rs value decoder in the sink", Some("typed oracle-rs row decoder in bench"));
+        ctx.skip(Some(layer), &plan.name, "wire sink converts only integer and text columns; decimal/time/float columns need a value decoder in the sink", Some("typed row decoder in bench"));
     }
     let samples = with_ops(ctx, 40, |ctx| {
         read_layers(
@@ -378,13 +378,6 @@ fn unsigned_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
 // ---------------- writes ----------------
 
 pub fn writes_rows_point(ctx: &mut Ctx, txn_rows: usize) -> Result<()> {
-    let layers: Vec<Layer> = Layer::ALL
-        .into_iter()
-        .filter(|l| *l != Layer::Wire || txn_rows <= 100)
-        .collect();
-    if txn_rows > 100 {
-        ctx.skip(Some(Layer::Wire), &format!("write_chain_rows{txn_rows}"), "oracle-rs issues one round trip per row; > 100 rows per transaction measures client round trips, not the wire layer", Some("batch execute in the client or a wire array-DML path"));
-    }
     let cap = match txn_rows {
         0..=10 => usize::MAX,
         11..=100 => 200,
@@ -392,7 +385,9 @@ pub fn writes_rows_point(ctx: &mut Ctx, txn_rows: usize) -> Result<()> {
         _ => 8,
     };
     let extra = params(&[("axis_writes", format!("rows{txn_rows}"))]);
-    with_ops(ctx, cap, |ctx| write_layers(ctx, &layers, txn_rows, &extra))
+    with_ops(ctx, cap, |ctx| {
+        write_layers(ctx, &Layer::ALL, txn_rows, &extra)
+    })
 }
 
 const WX_COLS: &str = "id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, s VARCHAR2(24), x1 INTEGER, x2 INTEGER, x3 INTEGER, x4 INTEGER, x5 INTEGER, x6 INTEGER, x7 INTEGER, x8 INTEGER";
@@ -1411,23 +1406,14 @@ fn disconnected_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
             // Open a result larger than one batch, read the first batch, then vanish.
             {
                 let conn = self.fix.connect()?;
-                let r = self
-                    .fix
-                    .rt
-                    .block_on(conn.query(&self.sql, &[]))
-                    .map_err(|e| anyhow!("{e:?}"))?;
-                ensure!(!r.rows.is_empty(), "scan returned no rows");
+                let r = self.fix.rt.block_on(conn.execute(&self.sql, ()))?;
+                ensure!(r.has_more_rows, "the scan fits in the first batch");
                 // dropped without close: the socket closes under the open server cursor
             }
             // The listener must still serve a correct, independent query.
             let conn = self.fix.connect()?;
-            let r = self
-                .fix
-                .rt
-                .block_on(conn.query(&self.count_sql, &[]))
-                .map_err(|e| anyhow!("{e:?}"))?;
-            let n = crate::fixture::wire::row_i64(&r.rows[0], 0)
-                .ok_or_else(|| anyhow!("count missing"))?;
+            let r = self.fix.rt.block_on(conn.query_one(&self.count_sql, ()))?;
+            let n: i64 = r.get(0)?;
             ensure!(n as u64 == self.rows, "count {n} after disconnect");
             self.fix.rt.block_on(conn.close()).ok();
             Ok(OpOut::count(1, 1))

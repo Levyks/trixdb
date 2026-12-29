@@ -38,7 +38,7 @@ Then connect as any user, with the password `test`. The database `app` is the sc
 | JDBC, Oracle thin | `jdbc:oracle:thin:app/test@//127.0.0.1:1521/TRIXDB` |
 | python-oracledb, thin mode | `oracledb.connect(user="app", password="test", dsn="127.0.0.1:1521/TRIXDB")` |
 
-The repository tests the Oracle listener with JDBC thin, python-oracledb, ODP.NET and oracle-rs, and the MySQL one with mysql_async. Others may need something that isn't there yet.
+The repository tests the Oracle listener with JDBC thin, python-oracledb, ODP.NET and oracle-thin, and the MySQL one with mysql_async. Others may need something that isn't there yet.
 
 ## Real users
 

@@ -529,7 +529,7 @@ impl Profile {
         match dialect {
             Dialect::Oracle => Self {
                 dialect,
-                driver: "oracle-rs 0.1 (wire)".into(),
+                driver: "oracle-thin 0.1 (wire)".into(),
                 sql_modes: Vec::new(),
                 charset: "UTF-8 (client)".into(),
                 zone: "+00:00".into(),

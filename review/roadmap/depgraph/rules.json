@@ -270,7 +270,7 @@
       "mysqlwire",
       "mysql_async",
       "mysql_common",
-      "oracle-rs"
+      "oracle-thin"
     ],
     "server_allowed_in": [
       "server",
@@ -339,7 +339,7 @@
       "mysqlwire",
       "mysql_async",
       "mysql_common",
-      "oracle-rs",
+      "oracle-thin",
       "async-trait",
       "async-lock",
       "async-channel",
@@ -780,7 +780,7 @@
         "mysqlwire",
         "mysql_async",
         "mysql_common",
-        "oracle-rs"
+        "oracle-thin"
       ]
     },
     "public_exports": {
@@ -894,7 +894,6 @@
   "external_path_packages": [
     "tnswire",
     "mysqlwire",
-    "oracle-rs",
     "trixdb-redb"
   ],
   "unsupported_target_edges": {

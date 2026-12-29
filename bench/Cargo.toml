@@ -13,8 +13,8 @@ build = "build.rs"
 
 [features]
 default = ["wire"]
-# TNS client/listener for the Wire layer (self-owned loopback listener + oracle-rs client).
-wire = ["trixdb/tns", "trixdb/mysql", "dep:oracle-rs", "dep:mysql_async"]
+# TNS client/listener for the Wire layer (self-owned loopback listener + oracle-thin client).
+wire = ["trixdb/tns", "trixdb/mysql", "dep:oracle-thin", "dep:mysql_async"]
 join-profile = ["trixdb-sql/join-profile", "trixdb-engine/join-profile"]
 # Statement section clocks (trixdb-sql `test-support`). Off by default so Session numbers carry no section
 # timing; build one binary with and one without it for an instrumentation A/B pair.
@@ -47,7 +47,7 @@ trixdb-storage = { path = "../crates/trixdb-storage" }
 anyhow = "1"
 redb = { package = "trixdb-redb", path = "../vendor/redb", version = "0.2.0" }
 sha2 = "0.11"
-oracle-rs = { version = "0.1", optional = true }
+oracle-thin = { version = "0.1", default-features = false, optional = true }
 mysql_async = { version = "0.37", optional = true, default-features = false, features = ["default-rustls"] }
 duckdb = { version = "1.20001.0", optional = true }
 tikv-jemallocator = { version = "0.8", optional = true }
